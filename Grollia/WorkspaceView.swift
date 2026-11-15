@@ -7,6 +7,11 @@ struct WorkspaceView: View {
   @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var store: SessionStore
   @State private var selection: UUID?
+  @State private var search = ""
+  @State private var showArchived = false
+  @State private var showAgents = false
+  @State private var showRoom = false
+  @State private var chosen: Set<UUID> = []
 
   init(store: SessionStore) { _store = State(initialValue: store) }
 
@@ -19,6 +24,9 @@ struct WorkspaceView: View {
           Text("Grollia").font(.title2.weight(.semibold))
           Spacer()
           Menu {
+            Button("New group room") { showRoom = true }
+            Button("Manage agents") { showAgents = true }
+            Divider()
             ForEach(agents) { agent in
               Button(
                 "\(agent.name) · \(agent.runtime == .codex ? "Local CLI" : "Unverified adapter")"
@@ -36,10 +44,18 @@ struct WorkspaceView: View {
         }
         .padding(.horizontal, 18).padding(.vertical, 16)
 
+        TextField("Search conversations", text: $search).textFieldStyle(.roundedBorder).padding(
+          .horizontal)
+        Toggle("Archived", isOn: $showArchived).padding(.horizontal)
         List(selection: $selection) {
           Section("Conversations") {
-            ForEach(threads.filter { $0.kind == .direct }) { thread in
+            ForEach(store.search(threads, query: search, archived: showArchived)) { thread in
               ThreadRow(thread: thread).tag(thread.id)
+                .contextMenu {
+                  Button(thread.archived ? "Restore" : "Archive") {
+                    store.archive(thread, archived: !thread.archived)
+                  }
+                }
             }
           }
         }
@@ -48,6 +64,13 @@ struct WorkspaceView: View {
         Label("Local workspace", systemImage: "internaldrive")
           .font(.caption).foregroundStyle(.secondary)
           .padding(20)
+        if store.search(threads, query: search, archived: showArchived).isEmpty {
+          Text(
+            showArchived
+              ? "No archived conversations" : "No matching conversations. Create one from the menu."
+          )
+          .font(.caption).foregroundStyle(.secondary).padding()
+        }
       }
       .navigationSplitViewColumnWidth(min: 245, ideal: 270, max: 340)
     } detail: {
@@ -58,6 +81,56 @@ struct WorkspaceView: View {
           "Choose a conversation", systemImage: "text.alignleft",
           description: Text("Create a Codex thread to begin."))
       }
+    }
+    .sheet(isPresented: $showRoom) {
+      VStack(alignment: .leading, spacing: 14) {
+        Text("Choose room identities").font(.headline)
+        Text(
+          "Codex members only. At most two replies per message; domains use keyword filtering, then each local agent judges whether to contribute."
+        ).font(.caption)
+        ForEach(agents.filter { $0.runtime == .codex }) { agent in
+          Toggle(
+            agent.name + " · " + agent.domain,
+            isOn: Binding(
+              get: { chosen.contains(agent.id) },
+              set: { value in
+                if value { chosen.insert(agent.id) } else { chosen.remove(agent.id) }
+              }))
+        }
+        HStack {
+          Button("Cancel") { showRoom = false }
+          Button("Create room") {
+            if let room = store.createRoom(
+              title: "New room", agents: agents.filter { chosen.contains($0.id) })
+            {
+              selection = room.id
+              chosen = []
+              showRoom = false
+            }
+          }.disabled(chosen.count < 2)
+        }
+      }.padding(24).frame(width: 460)
+    }
+    .sheet(isPresented: $showAgents) {
+      VStack(alignment: .leading) {
+        Text("Agents").font(.title2)
+        ScrollView {
+          ForEach(agents) { agent in
+            AgentEditor(agent: agent).padding(.vertical, 8).disabled(
+              !store.active.isEmpty || !store.groupTasks.isEmpty)
+          }
+        }
+        HStack {
+          Button("Add Codex identity") {
+            store.context.insert(Agent(name: "New identity", runtime: .codex))
+            store.save()
+          }
+          Button("Done") {
+            store.save()
+            showAgents = false
+          }
+        }
+      }.padding(24).frame(width: 540, height: 580)
     }
     .tint(.grolliaGreen)
     .frame(minWidth: 820, minHeight: 620)
@@ -94,4 +167,29 @@ private struct ThreadRow: View {
 
 extension Color {
   static let grolliaGreen = Color(red: 0.23, green: 0.43, blue: 0.32)
+}
+
+private struct AgentEditor: View {
+  @Bindable var agent: Agent
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      TextField("Name", text: $agent.name)
+      Picker("Runtime", selection: $agent.runtime) {
+        ForEach(RuntimeKind.allCases, id: \.self) { runtime in
+          Text(runtime == .codex ? "Codex" : runtime.rawValue + " · Unverified").tag(runtime)
+        }
+      }
+      TextField("Domain keywords (general accepts all)", text: $agent.domain)
+      TextField("Instructions", text: $agent.instructions, axis: .vertical).lineLimit(2...6)
+      TextField("Default working directory", text: $agent.defaultWorkdir)
+      TextField("Model ID (empty uses runtime default)", text: $agent.model).disabled(
+        agent.runtime != .codex)
+      TextField("Thinking effort ID (runtime validates)", text: $agent.effort).disabled(
+        agent.runtime != .codex)
+      Text(
+        "Model and effort overrides use the Codex public protocol. Other runtime controls are unavailable."
+      ).font(.caption).foregroundStyle(.secondary)
+      Divider()
+    }
+  }
 }

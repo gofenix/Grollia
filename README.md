@@ -69,3 +69,39 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 本轮正常 `xcodebuild` 和 `swift test` 经开发执行器的精确操作批准后运行成功。产品 runtime 始终使用 `approvalsReviewer: user`，开发执行器的自动 reviewer 不参与产品授权。
 
 两轮 `GrolliaSmoke` 使用官方 `codex app-server --listen stdio://` 与 CLI 自有登录。第一轮回复 `HELLO-GROLLIA`，重开本地 store 后第二轮仅发送新问题，并回复同一问候词。两轮 CLI thread id 为 `01a1df8e-b5d9-7b21-a7c9-dd56320ceb15`。测试覆盖 resume 请求不携带完整历史、显式允许与拒绝权限、同组进程清理、无关进程存活、大输入可取消，以及重启保留 partial reply。
+
+## Group/session milestone
+
+新建菜单提供 Manage agents 和 New group room。可新增/编辑 identity 的姓名、instructions、domain keywords、默认工作目录与 runtime。Model ID 与 thinking effort ID 仅为 Codex 启用，使用已安装 app-server public schema 的 `turn/start.model` 和 `turn/start.effort`；空值沿用 runtime 默认，填写的 ID 由 CLI 校验。自定义值尚未实测供应商兼容性。切换既有 direct thread 的 runtime 后拒绝跨 runtime 恢复，需新建会话。
+
+群创建选择至少两个独立 Codex identity，可共用同一个安装的 codex。每个 `RoomMember` 持有独立 CLI session ID 和 context cursor，room 间也分离。新输入只提供该 member cursor 后的可见 room context，成功后推进到其回复序号。中断时清除该 member 的不确定 CLI session 并重置 cursor，下一次新建 session 从 room context 重建。默认使用 room 工作目录，初值来自第一个成员，可在 Thread settings 编辑。
+
+- 点击成员按钮插入 `@{agent-uuid}`，精确选定 identity，重名也可区分。
+- 手输 `@Name` 支持无空格名字，必须唯一且完整匹配。未知/歧义 mention 不广播，不会退回默认调度。
+- 无 mention 时按成员顺序做 domain **词项相交**筛选，`general` 接受所有主题。这个过滤器没有语义理解，可能漏掉同义词。最多选择两个候选，严格逐个运行。
+- 被选中的本地 Codex 根据 identity/domain 与新 context 判断是否有新的相关贡献。无贡献返回 silence marker，UI 隐藏该结果。代码只硬性抑制大小写/空白归一化后的**字面重复**，语义重复的避免依赖本地模型指令，未作强保证。
+- 只有用户发送触发调度，assistant 回复不触发下一轮。取消会停止当前 app-owned process group 和后续成员；同组外自行脱离的 daemon 仍不在清理覆盖内。
+- Search 检索标题和消息，标题可直接编辑；侧栏右键 Archive/Restore，Archived 切换存档列表。状态持久化。没有 CLI 原生 follow-up 生成源，因此不生成建议。
+
+工具 name/summary/result 与错误在写入前进行 best-effort redaction，启动时也处理旧 trace/error。识别 bearer/header、常见 token 前缀、key/password/cookie assignment、私钥块，并将 trace/error 限长至 8192 字符。此规则不可能识别任意秘密；没有读取真实秘密进行验证。普通用户聊天正文不做该 trace redaction。
+
+### 本轮验收
+
+```sh
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build
+swift test --package-path Packages/GrolliaCore
+# 实际执行的 live probe，总计四个模型 turn，使用同一 SessionStore / room scheduler / adapter
+Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" group
+# 对已经写入的 probe store 离线复核，不再次调用模型
+Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" group-receipt \
+  "$PWD/.build/group-probe-9ACC2B08-C8AF-494C-9A7C-89B6530CD9A4.store"
+```
+
+四个真实 turn 分别为 Atlas 定向输入、Birch 定向输入、重开 store 后无 mention 的 Atlas、Birch 顺序回复。Atlas 的 thread id 是 `01a1dfbb-ed65-7850-b741-e3ee23f69c8d`，Birch 是 `01a1dfbc-0e09-7c80-822a-6030aeb7956d`。两轮各自回复 `Atlas ORCHID` / `Birch LOTUS`，没有 session 混用。probe 最初误要求重复回复可见，因此最后断言失败；修正验收器后对同一存储离线校验通过，后两条重复回复保持 hidden。没有追加模型调用。
+
+测试覆盖 exact/ambiguous mention、词项路由、跨 room/session 隔离、cursor 增量、串行有界调度、silence/字面重复、无自触发循环、取消、搜索/重命名/存档/成员 reopen、synthetic redaction，以及之前的 direct/permission/process 测试。
+
+GUI 的原拒绝仍然有效，本轮未访问 GUI、截图或 UI scripting。视觉与真实模型触发的权限/工具 UI 验收仍未完成。Claude/Pi/agy 保留未验证状态，本轮无 live smoke。
+
+官方 Swift Subprocess 1.0.2 已通过正常批准获取并检查 source（tag commit `dbe21bd7dfd4ffef8c32588918542a8abfa1b54c`）。其 `TeardownStep.send` 支持隔离 process group；尚需证明可替换当前 duplex writer/backpressure、`waitid(WNOWAIT)` leader-exit cleanup 与 PID ownership 生命周期后才迁移。本阶段保留通过回归测试的 POSIX transport，没有引入第二个 spawn 实现。

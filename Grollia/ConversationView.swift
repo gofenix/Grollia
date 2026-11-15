@@ -10,13 +10,20 @@ struct ConversationView: View {
       HStack(spacing: 12) {
         Image(systemName: "text.alignleft").foregroundStyle(Color.grolliaGreen)
         VStack(alignment: .leading, spacing: 3) {
-          Text(thread.title).font(.headline).lineLimit(1)
-          Text("\(thread.agent?.name ?? "Assistant") · 1:1 conversation")
-            .font(.caption).foregroundStyle(.secondary)
+          TextField("Conversation title", text: $thread.title).textFieldStyle(.plain).font(
+            .headline
+          )
+          .onSubmit { store.rename(thread, to: thread.title) }
+          Text(
+            thread.kind == .group
+              ? "Group · \(thread.members.count) identities"
+              : "\(thread.agent?.name ?? "Assistant") · 1:1 conversation"
+          )
+          .font(.caption).foregroundStyle(.secondary)
         }
         Spacer()
         Text(
-          store.active[thread.id] == nil
+          !store.isBusy(thread)
             ? (thread.agent?.runtime == .codex
               ? "Codex · Local CLI" : "Unverified adapter") : "Running"
         ).font(.caption).foregroundStyle(.secondary)
@@ -27,18 +34,20 @@ struct ConversationView: View {
           TextField("Working directory", text: $thread.workingDirectory)
           TextField("CLI path (automatic when empty)", text: $thread.binaryPath)
           Text(
-            "Model and thinking use runtime defaults. Codex chat and session resume are verified. Codex uses a read-only sandbox and asks you for permission. Other adapters are unverified."
+            "Model and thinking follow agent settings. Codex chat and session resume are verified. Codex uses a read-only sandbox and asks you for permission. Other adapters are unverified."
           )
           .font(.caption).foregroundStyle(.secondary)
-        }.padding(12).disabled(store.active[thread.id] != nil)
+        }.padding(12).disabled(store.isBusy(thread))
       }.padding(.horizontal, 28).padding(.bottom, 8)
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
         VStack(alignment: .leading) {
           Text("Runtime requests permission").font(.headline)
           Text(request.method).font(.caption)
           if !request.canApprove {
-            Text("This request requires the CLI's interactive client. Stop this run to continue there.")
-              .font(.caption).foregroundStyle(.secondary)
+            Text(
+              "This request requires the CLI's interactive client. Stop this run to continue there."
+            )
+            .font(.caption).foregroundStyle(.secondary)
           }
           ScrollView {
             Text(request.detail).textSelection(.enabled).font(
@@ -53,6 +62,16 @@ struct ConversationView: View {
           }
         }.padding(16)
       }
+      if thread.kind == .group {
+        HStack {
+          ForEach(thread.members.sorted { $0.position < $1.position }) { member in
+            if let agent = member.agent {
+              Button("@" + agent.name) { thread.draft += RoomPolicy.mention(agent) + " " }
+                .help("Insert exact identity mention")
+            }
+          }
+        }.padding(.horizontal, 28).padding(.bottom, 8)
+      }
       Divider()
       ScrollViewReader { proxy in
         ScrollView {
@@ -66,8 +85,13 @@ struct ConversationView: View {
                 .foregroundStyle(.secondary)
               }.padding(.vertical, 50)
             }
-            ForEach(thread.orderedMessages) { message in
-              MessageView(message: message, agentName: thread.agent?.name ?? "Assistant") {
+            ForEach(thread.orderedMessages.filter { !$0.hidden }) { message in
+              MessageView(
+                message: message,
+                agentName: message.senderName.map {
+                  "\($0) · \(message.senderRuntime ?? "runtime")"
+                } ?? thread.agent?.name ?? "Assistant"
+              ) {
                 prompt in
                 store.send(prompt, in: thread)
               }
@@ -104,7 +128,7 @@ private struct ComposerView: View {
         HStack {
           Text("Local history · ⌘Return to send").font(.caption).foregroundStyle(.secondary)
           Spacer()
-          if store.active[thread.id] != nil { Button("Stop") { store.cancel(thread) } }
+          if store.isBusy(thread) { Button("Stop") { store.cancel(thread) } }
           Button {
             store.send(thread.draft, in: thread)
           } label: {
@@ -114,7 +138,7 @@ private struct ComposerView: View {
           .buttonStyle(.borderedProminent).tint(.grolliaGreen)
           .disabled(
             thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              || store.active[thread.id] != nil
+              || store.isBusy(thread) || thread.archived
           )
           .keyboardShortcut(.return, modifiers: .command)
           .accessibilityLabel("Send message")
@@ -130,6 +154,7 @@ private struct ComposerView: View {
     .frame(maxWidth: 720)
     .frame(maxWidth: .infinity)
     .padding(.horizontal, 32).padding(.top, 12).padding(.bottom, 18)
+    .onChange(of: thread.title) { _, _ in store.save() }
     .onChange(of: thread.draft) { _, _ in store.save() }
     .onChange(of: thread.workingDirectory) { _, _ in store.save() }
     .onChange(of: thread.binaryPath) { _, _ in store.save() }

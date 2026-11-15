@@ -34,8 +34,15 @@ public enum CodexProtocol {
     if let sessionID { params["threadId"] = sessionID }
     return (sessionID == nil ? "thread/start" : "thread/resume", params)
   }
-  public static func turnRequest(sessionID: String, prompt: String) -> [String: Any] {
-    ["threadId": sessionID, "input": [["type": "text", "text": prompt, "text_elements": []]]]
+  public static func turnRequest(
+    sessionID: String, prompt: String, model: String = "", effort: String = ""
+  ) -> [String: Any] {
+    var params: [String: Any] = [
+      "threadId": sessionID, "input": [["type": "text", "text": prompt, "text_elements": []]],
+    ]
+    if !model.isEmpty { params["model"] = model }
+    if !effort.isEmpty { params["effort"] = effort }
+    return params
   }
   public static func events(method: String, params: [String: Any]) -> [RuntimeEvent] {
     let delta = params["delta"] as? String ?? ""
@@ -76,7 +83,10 @@ public enum CodexProtocol {
   private var emit: (RuntimeEvent) -> Void = { _ in }
   private var session: (String) -> Void = { _ in }
 
-  public init() {}
+  public var model = ""
+  public var effort = ""
+  private let instructions: String
+  public init(instructions: String = "") { self.instructions = instructions }
 
   public func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
@@ -193,7 +203,10 @@ public enum CodexProtocol {
         fail("Codex needs login. Run codex login in Terminal, then retry.")
         return
       }
-      let (method, params) = CodexProtocol.threadRequest(sessionID: sessionID, directory: directory)
+      let (method, baseParams) = CodexProtocol.threadRequest(
+        sessionID: sessionID, directory: directory)
+      var params = baseParams
+      if !instructions.isEmpty { params["developerInstructions"] = instructions }
       try request(3, method, params)
     case 3:
       guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String else {
@@ -202,7 +215,9 @@ public enum CodexProtocol {
       }
       sessionID = id
       session(id)
-      try request(4, "turn/start", CodexProtocol.turnRequest(sessionID: id, prompt: prompt))
+      try request(
+        4, "turn/start",
+        CodexProtocol.turnRequest(sessionID: id, prompt: prompt, model: model, effort: effort))
     case 4: timeout?.cancel()
     default: break
     }

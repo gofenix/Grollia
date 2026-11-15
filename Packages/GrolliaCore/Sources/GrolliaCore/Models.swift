@@ -33,6 +33,11 @@ public enum RuntimeEvent: Sendable {
 @Model public final class Agent {
   @Attribute(.unique) public var id: UUID
   public var name: String
+  public var model: String = ""
+  public var effort: String = ""
+  public var instructions: String = ""
+  public var domain: String = "general"
+  public var defaultWorkdir: String = FileManager.default.homeDirectoryForCurrentUser.path
   public var runtime: RuntimeKind
   @Relationship(deleteRule: .nullify, inverse: \ChatThread.agent)
   public var threads: [ChatThread] = []
@@ -50,8 +55,12 @@ public enum RuntimeEvent: Sendable {
   public var kind: ThreadKind
   public var createdAt: Date
   public var updatedAt: Date
+  public var archived: Bool = false
+  @Relationship(deleteRule: .cascade, inverse: \RoomMember.room)
+  public var members: [RoomMember] = []
   public var draft: String = ""
   public var workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+  public var sessionRuntime: String?
   public var cliSessionID: String?
   public var binaryPath: String = ""
   public var agent: Agent?
@@ -67,7 +76,8 @@ public enum RuntimeEvent: Sendable {
   }
   public var orderedMessages: [Message] { messages.sorted { $0.sequence < $1.sequence } }
   public var preview: String {
-    orderedMessages.last?.text.replacingOccurrences(of: "\n", with: " ") ?? "Start a conversation"
+    orderedMessages.last(where: { !$0.hidden })?.text.replacingOccurrences(of: "\n", with: " ")
+      ?? "Start a conversation"
   }
 }
 
@@ -77,6 +87,10 @@ public enum RuntimeEvent: Sendable {
   public var text: String
   public var sequence: Int
   public var createdAt: Date
+  public var hidden: Bool = false
+  public var senderName: String?
+  public var senderRuntime: String?
+  public var senderAgentID: UUID?
   public var thinking: String = ""
   public var followUps: [FollowUp]
   public var thread: ChatThread?
@@ -134,5 +148,19 @@ public enum RuntimeEvent: Sendable {
     self.result = result
     self.duration = duration
     self.sequence = sequence
+  }
+}
+
+@Model public final class RoomMember {
+  @Attribute(.unique) public var id: UUID
+  public var agent: Agent?
+  public var room: ChatThread?
+  public var sessionID: String?
+  public var cursor: Int = -1
+  public var position: Int = 0
+  public init(agent: Agent, position: Int) {
+    id = UUID()
+    self.agent = agent
+    self.position = position
   }
 }
