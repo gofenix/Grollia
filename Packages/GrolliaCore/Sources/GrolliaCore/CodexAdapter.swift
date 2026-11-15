@@ -1,0 +1,241 @@
+import Foundation
+import Observation
+
+public struct PermissionRequest: Identifiable {
+  public let id: String
+  public let wireID: Any
+  public init(id: Int, method: String, detail: String) {
+    self.id = String(id)
+    self.wireID = id
+    self.method = method
+    self.detail = detail
+  }
+  public init(wireID: String, method: String, detail: String) {
+    self.id = wireID
+    self.wireID = wireID
+    self.method = method
+    self.detail = detail
+  }
+  public let method: String
+  public let detail: String
+  public var canApprove: Bool {
+    method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval"
+      || method == "can_use_tool"
+  }
+}
+
+public enum CodexProtocol {
+  public static func threadRequest(sessionID: String?, directory: String) -> (String, [String: Any])
+  {
+    var params: [String: Any] = [
+      "cwd": directory, "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+      "sandbox": "read-only",
+    ]
+    if let sessionID { params["threadId"] = sessionID }
+    return (sessionID == nil ? "thread/start" : "thread/resume", params)
+  }
+  public static func turnRequest(sessionID: String, prompt: String) -> [String: Any] {
+    ["threadId": sessionID, "input": [["type": "text", "text": prompt, "text_elements": []]]]
+  }
+  public static func events(method: String, params: [String: Any]) -> [RuntimeEvent] {
+    let delta = params["delta"] as? String ?? ""
+    switch method {
+    case "item/agentMessage/delta": return [.text(delta)]
+    case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta": return [.thinking(delta)]
+    case "item/started", "item/completed":
+      guard let item = params["item"] as? [String: Any], let id = item["id"] as? String,
+        let type = item["type"] as? String,
+        !["agentMessage", "userMessage", "reasoning"].contains(type)
+      else { return [] }
+      let summary = item["command"] as? String ?? type
+      if method == "item/started" { return [.toolUse(callID: id, name: type, summary: summary)] }
+      return [
+        .toolResult(
+          callID: id,
+          summary: item["aggregatedOutput"] as? String ?? item["status"] as? String ?? "Completed")
+      ]
+    case "error":
+      if params["willRetry"] as? Bool == true { return [] }
+      let error = params["error"] as? [String: Any]
+      return [.error(error?["message"] as? String ?? "Codex reported an error")]
+    default: return []
+    }
+  }
+}
+
+@MainActor @Observable public final class CodexAdapter {
+  public private(set) var permissions: [PermissionRequest] = []
+  private let process = OwnedProcess()
+  private var buffer = Data()
+  private var prompt = ""
+  private var directory = ""
+  private var sessionID: String?
+  private var terminal = false
+  private var itemText: [String: String] = [:]
+  private var timeout: Task<Void, Never>?
+  private var emit: (RuntimeEvent) -> Void = { _ in }
+  private var session: (String) -> Void = { _ in }
+
+  public init() {}
+
+  public func start(
+    binary: String, directory: String, sessionID: String?, prompt: String,
+    session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
+  ) throws {
+    self.prompt = prompt
+    self.directory = directory
+    self.sessionID = sessionID
+    self.session = session
+    self.emit = emit
+    try process.start(
+      binary: binary, arguments: ["app-server", "--listen", "stdio://"], directory: directory,
+      receive: { [weak self] in self?.receive($0) },
+      exited: { [weak self] status in
+        guard let self else { return }
+        self.process.didExit()
+        if !self.terminal {
+          self.fail(
+            "Codex exited before completing the turn (status \(status)). Check CLI login and availability in Terminal."
+          )
+        }
+      })
+    try request(
+      1, "initialize",
+      [
+        "clientInfo": ["name": "grollia", "version": "0.2.0"],
+        "capabilities": ["experimentalApi": false],
+      ])
+    timeout = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(90))
+      guard !Task.isCancelled else { return }
+      self?.fail("Codex initialization timed out. Check local CLI connectivity.")
+    }
+  }
+
+  private func request(_ id: Int, _ method: String, _ params: [String: Any]) throws {
+    try send(["id": id, "method": method, "params": params])
+  }
+  private func send(_ object: [String: Any]) throws {
+    var data = try JSONSerialization.data(withJSONObject: object)
+    data.append(10)
+    try process.write(data)
+  }
+  private func receive(_ data: Data) {
+    buffer.append(data)
+    guard buffer.count < 16 * 1024 * 1024 else {
+      fail("Codex protocol frame exceeded 16 MiB")
+      return
+    }
+    while let newline = buffer.firstIndex(of: 10) {
+      let line = buffer.prefix(upTo: newline)
+      buffer.removeSubrange(...newline)
+      do {
+        guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+          continue
+        }
+        try handle(object)
+      } catch { fail("Codex protocol error: \(error.localizedDescription)") }
+    }
+  }
+  private func handle(_ object: [String: Any]) throws {
+    guard !terminal else { return }
+    if let method = object["method"] as? String {
+      let params = object["params"] as? [String: Any] ?? [:]
+      if let rawID = object["id"] {
+        let detail =
+          String(
+            data: try JSONSerialization.data(
+              withJSONObject: params, options: [.prettyPrinted, .sortedKeys]), encoding: .utf8)
+          ?? method
+        if let id = rawID as? Int {
+          permissions.append(PermissionRequest(id: id, method: method, detail: detail))
+        } else if let id = rawID as? String {
+          permissions.append(PermissionRequest(wireID: id, method: method, detail: detail))
+        }
+        return
+      }
+      if method == "item/agentMessage/delta", let id = params["itemId"] as? String,
+        let delta = params["delta"] as? String
+      {
+        itemText[id, default: ""] += delta
+      }
+      if method == "item/completed", let item = params["item"] as? [String: Any],
+        item["type"] as? String == "agentMessage",
+        let id = item["id"] as? String, let text = item["text"] as? String
+      {
+        let partial = itemText[id] ?? ""
+        if text.hasPrefix(partial) { emit(.text(String(text.dropFirst(partial.count)))) }
+      }
+      for event in CodexProtocol.events(method: method, params: params) { emit(event) }
+      if method == "turn/completed" {
+        let turn = params["turn"] as? [String: Any] ?? [:]
+        if turn["status"] as? String == "completed" {
+          finish()
+        } else {
+          fail(
+            (turn["error"] as? [String: Any])?["message"] as? String
+              ?? "Codex turn \(turn["status"] ?? "failed")")
+        }
+      }
+      return
+    }
+    if let error = object["error"] as? [String: Any] {
+      fail(error["message"] as? String ?? "Codex rejected a request")
+      return
+    }
+    let result = object["result"] as? [String: Any] ?? [:]
+    switch object["id"] as? Int {
+    case 1:
+      try send(["method": "initialized"])
+      try request(2, "account/read", ["refreshToken": false])
+    case 2:
+      if result["requiresOpenaiAuth"] as? Bool == true && result["account"] is NSNull {
+        fail("Codex needs login. Run codex login in Terminal, then retry.")
+        return
+      }
+      let (method, params) = CodexProtocol.threadRequest(sessionID: sessionID, directory: directory)
+      try request(3, method, params)
+    case 3:
+      guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String else {
+        fail("Codex did not return a thread id")
+        return
+      }
+      sessionID = id
+      session(id)
+      try request(4, "turn/start", CodexProtocol.turnRequest(sessionID: id, prompt: prompt))
+    case 4: timeout?.cancel()
+    default: break
+    }
+  }
+  public func answer(_ request: PermissionRequest, approve: Bool) {
+    do {
+      if request.canApprove {
+        try send(["id": request.wireID, "result": ["decision": approve ? "accept" : "decline"]])
+      } else {
+        try send([
+          "id": request.wireID,
+          "error": ["code": -32601, "message": "Grollia cannot answer this request type"],
+        ])
+      }
+      permissions.removeAll { $0.id == request.id }
+    } catch { fail("Could not send permission response") }
+  }
+  public func cancel() {
+    terminal = true
+    timeout?.cancel()
+    permissions = []
+    process.stop()
+  }
+  private func finish() {
+    terminal = true
+    timeout?.cancel()
+    permissions = []
+    emit(.done)
+    process.stop()
+  }
+  private func fail(_ message: String) {
+    guard !terminal else { return }
+    emit(.error(message))
+    cancel()
+  }
+}

@@ -1,72 +1,268 @@
+import Darwin
 import Foundation
 import SwiftData
 import Testing
+
 @testable import GrolliaCore
 
 @MainActor struct SessionTests {
-    @Test func seedIsIdempotentAndPairsToolCalls() throws {
-        let container = try Persistence.makeContainer(inMemory: true)
-        let store = SessionStore(context: container.mainContext)
-        try store.seedIfNeeded()
-        try store.seedIfNeeded()
-        #expect(try container.mainContext.fetchCount(FetchDescriptor<Agent>()) == 4)
-        let threads = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
-        #expect(threads.count == 1)
-        let thread = try #require(threads.first)
-        #expect(thread.orderedMessages.count == 2)
-        let run = try #require(thread.orderedMessages.last?.run)
-        #expect(run.steps.count == 2)
-        #expect(Set(run.steps.map(\.callID)).count == 2)
-        #expect(run.steps.allSatisfy { $0.result != nil && $0.run === run })
-    }
+  @Test func continuationHasOnlyNewInput() throws {
+    let (method, parameters) = CodexProtocol.threadRequest(
+      sessionID: "persisted-thread", directory: "/tmp")
+    #expect(method == "thread/resume")
+    #expect(parameters["threadId"] as? String == "persisted-thread")
+    #expect(parameters["history"] == nil)
+    #expect(parameters["approvalPolicy"] as? String == "untrusted")
+    let turn = CodexProtocol.turnRequest(sessionID: "persisted-thread", prompt: "Second message")
+    let input = try #require(turn["input"] as? [[String: Any]])
+    #expect(input.count == 1)
+    #expect(input[0]["text"] as? String == "Second message")
+  }
 
-    @Test func followUpSendsPromptAndDoesNotCreateCompletedRun() throws {
-        let container = try Persistence.makeContainer(inMemory: true)
-        let store = SessionStore(context: container.mainContext)
-        try store.seedIfNeeded()
-        let thread = try #require(container.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
-        let chip = try #require(thread.orderedMessages.last?.followUps.first)
-        #expect(chip.label != chip.prompt)
-        #expect(store.send(chip.prompt, in: thread))
-        #expect(thread.orderedMessages[2].text == chip.prompt)
-        #expect(thread.orderedMessages[3].run?.status == .unavailable)
-        #expect(thread.orderedMessages[3].run?.steps.isEmpty == true)
-        #expect(!store.send(" \n ", in: thread))
-        #expect(thread.messages.count == 4)
+  @Test func mapsTextThinkingAndPairedToolEvents() {
+    if case .text("hello") = CodexProtocol.events(
+      method: "item/agentMessage/delta", params: ["delta": "hello"]
+    ).first {
+    } else {
+      Issue.record("Missing text delta")
     }
+    if case .thinking("reason") = CodexProtocol.events(
+      method: "item/reasoning/summaryTextDelta", params: ["delta": "reason"]
+    ).first {
+    } else {
+      Issue.record("Missing thinking delta")
+    }
+    let item: [String: Any] = [
+      "id": "call-1", "type": "commandExecution", "command": "pwd", "aggregatedOutput": "/tmp",
+    ]
+    if case .toolUse("call-1", "commandExecution", "pwd") = CodexProtocol.events(
+      method: "item/started", params: ["item": item]
+    ).first {
+    } else {
+      Issue.record("Missing tool start")
+    }
+    if case .toolResult("call-1", "/tmp") = CodexProtocol.events(
+      method: "item/completed", params: ["item": item]
+    ).first {
+    } else {
+      Issue.record("Missing paired result")
+    }
+  }
 
-    @Test func diskStoreSurvivesReopenAndCascadeDeletes() throws {
-        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appending(path: "test.store")
-        let id = try writeStore(at: url)
-        let reopened = try Persistence.makeContainer(at: url)
-        let context = reopened.mainContext
-        let threads = try context.fetch(FetchDescriptor<ChatThread>())
-        let thread = try #require(threads.first { $0.id == id })
-        #expect(thread.agent?.runtime == .claude)
-        #expect(thread.title == "A persistent question")
-        #expect(thread.draft == "An unfinished thought")
-        #expect(thread.messages.count == 2)
-        context.delete(thread)
-        // Also delete the demo to check the entire relationship graph cascades.
-        for other in threads where other.id != id { context.delete(other) }
-        try context.save()
-        #expect(try context.fetchCount(FetchDescriptor<Message>()) == 0)
-        #expect(try context.fetchCount(FetchDescriptor<Run>()) == 0)
-        #expect(try context.fetchCount(FetchDescriptor<ToolStep>()) == 0)
-        #expect(try context.fetchCount(FetchDescriptor<Agent>()) == 4)
-    }
+  @Test func permissionApprovalIsExplicitAndCapabilitySpecific() {
+    #expect(
+      PermissionRequest(id: 1, method: "item/commandExecution/requestApproval", detail: "pwd")
+        .canApprove)
+    #expect(!PermissionRequest(id: 2, method: "unknown/request", detail: "").canApprove)
+  }
 
-    private func writeStore(at url: URL) throws -> UUID {
-        let container = try Persistence.makeContainer(at: url)
-        let store = SessionStore(context: container.mainContext)
-        try store.seedIfNeeded()
-        let agent = try #require(container.mainContext.fetch(FetchDescriptor<Agent>()).first { $0.runtime == .claude })
-        let thread = try #require(store.createThread(agent: agent))
-        #expect(store.send("A persistent question", in: thread))
-        thread.draft = "An unfinished thought"
-        #expect(store.save())
-        return thread.id
+  @Test func cancellationOnlyTargetsOwnedProcessGroup() async throws {
+    let unrelated = OwnedProcess()
+    let owned = OwnedProcess()
+    var unrelatedExited = false
+    var ownedExited = false
+    try unrelated.start(
+      binary: "/bin/sleep", arguments: ["20"], directory: "/tmp", receive: { _ in },
+      exited: { _ in unrelatedExited = true })
+    defer { unrelated.stop() }
+    try owned.start(
+      binary: "/bin/sh", arguments: ["-c", "sleep 20 & wait"], directory: "/tmp", receive: { _ in },
+      exited: { _ in ownedExited = true })
+    let pid = owned.pid
+    #expect(getpgid(pid) == pid)
+    owned.stop()
+    for _ in 0..<100 where !ownedExited { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(ownedExited)
+    #expect(!unrelatedExited)
+    #expect(kill(unrelated.pid, 0) == 0)
+    #expect(owned.pid == 0)
+  }
+
+  @Test func leaderExitCleansDescendantsAndLargeInputDoesNotBlock() async throws {
+    let leader = OwnedProcess()
+    var childPID: pid_t = 0
+    var exited = false
+    try leader.start(
+      binary: "/bin/sh", arguments: ["-c", "sleep 20 & echo $!"], directory: "/tmp",
+      receive: { data in
+        childPID =
+          Int32(
+            String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+          ?? 0
+      },
+      exited: { _ in exited = true })
+    defer { leader.stop() }
+    for _ in 0..<100 where !exited { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(exited)
+    #expect(childPID > 0)
+    // A killed descendant may briefly be a zombie until launchd reaps it.
+    var info = proc_bsdinfo()
+    var stopped = false
+    for _ in 0..<100 {
+      let count = proc_pidinfo(childPID, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+      stopped = count == 0 || info.pbi_status == SZOMB
+      if stopped { break }
+      try await Task.sleep(for: .milliseconds(20))
     }
+    #expect(stopped)
+    let blocked = OwnedProcess()
+    var blockedExited = false
+    try blocked.start(
+      binary: "/bin/sleep", arguments: ["20"], directory: "/tmp", receive: { _ in },
+      exited: { _ in blockedExited = true })
+    try blocked.write(Data(repeating: 65, count: 2 * 1024 * 1024))
+    // This line must remain reachable while the CLI refuses stdin.
+    blocked.stop()
+    for _ in 0..<100 where !blockedExited { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(blockedExited)
+  }
+
+  @Test func diskPersistsCLISessionAndNewSeedHasNoSamples() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "test.store")
+    try writeStore(url)
+    let reopened = try Persistence.makeContainer(at: url)
+    let thread = try #require(reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
+    #expect(thread.cliSessionID == "persisted-codex-thread")
+    #expect(thread.workingDirectory == "/tmp")
+    #expect(thread.messages.isEmpty)
+    #expect(try reopened.mainContext.fetchCount(FetchDescriptor<Agent>()) == 4)
+  }
+
+  @Test func restartPreservesPartialReplyAndMarksInterruptedRun() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "restart.store")
+    try writeInterruptedRun(url)
+    let reopened = try Persistence.makeContainer(at: url)
+    try SessionStore(context: reopened.mainContext).seedIfNeeded()
+    let thread = try #require(reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
+    #expect(thread.cliSessionID == "interrupted-thread")
+    let message = try #require(thread.messages.first)
+    #expect(message.text.hasPrefix("Partial streamed answer"))
+    #expect(message.run?.status == .failed)
+  }
+
+  private func writeInterruptedRun(_ url: URL) throws {
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    try store.seedIfNeeded()
+    let agent = try #require(container.mainContext.fetch(FetchDescriptor<Agent>()).first { $0.runtime == .codex })
+    let thread = try #require(store.createThread(agent: agent))
+    thread.cliSessionID = "interrupted-thread"
+    let message = Message(role: .assistant, text: "Partial streamed answer", sequence: 0)
+    message.run = Run(status: .running)
+    thread.messages = [message]
+    #expect(store.save())
+  }
+
+  @Test func codexHandshakeWaitsForUserAndResumes() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = directory.appending(path: "fixture")
+    let script = #"""
+      #!/usr/bin/python3 -u
+      import json, sys
+      def send(x):
+          print(json.dumps(x), flush=True)
+      for line in sys.stdin:
+          req=json.loads(line)
+          method=req.get('method')
+          rid=req.get('id')
+          if method=='initialize': send({'id':rid,'result':{}})
+          elif method=='account/read': send({'id':rid,'result':{'requiresOpenaiAuth':False}})
+          elif method in ['thread/start','thread/resume']:
+              assert 'history' not in req['params']
+              if method=='thread/resume': assert req['params']['threadId']=='fixture-thread'
+              send({'id':rid,'result':{'thread':{'id':'fixture-thread'}}})
+          elif method=='turn/start':
+              assert len(req['params']['input'])==1
+              send({'id':rid,'result':{'turn':{'id':'turn'}}})
+              send({'id':100,'method':'item/commandExecution/requestApproval','params':{'command':'pwd','cwd':'/tmp'}})
+          elif rid==100:
+              assert req['result']['decision'] in ['decline','accept']
+              send({'method':'item/agentMessage/delta','params':{'delta':'User '+req['result']['decision']}})
+              send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
+      """#
+    try script.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    var sessionID: String?
+    for approve in [false, true] {
+      let adapter = CodexAdapter()
+      var text = ""
+      var done = false
+      var failure = ""
+      try adapter.start(
+        binary: executable.path, directory: directory.path, sessionID: sessionID, prompt: "hello",
+        session: { sessionID = $0 },
+        emit: { event in
+          if case .text(let delta) = event { text += delta }
+          if case .done = event { done = true }
+          if case .error(let error) = event { failure = error }
+        })
+      defer { adapter.cancel() }
+      for _ in 0..<150 where adapter.permissions.isEmpty {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      let request = try #require(adapter.permissions.first, "Fixture failed: \(failure)")
+      #expect(text.isEmpty)
+      #expect(!done)
+      adapter.answer(request, approve: approve)
+      for _ in 0..<150 where !done { try await Task.sleep(for: .milliseconds(20)) }
+      #expect(done)
+      #expect(text == (approve ? "User accept" : "User decline"))
+      #expect(sessionID == "fixture-thread")
+    }
+  }
+
+  @Test func streamAdaptersMapEventsAndUseResumeFlags() throws {
+    #expect(
+      StreamProtocol.arguments(runtime: .claude, sessionID: "c1", prompt: "hello").suffix(2) == [
+        "--resume", "c1",
+      ])
+    #expect(
+      StreamProtocol.arguments(runtime: .agy, sessionID: "a1", prompt: "hello").suffix(2) == [
+        "--conversation", "a1",
+      ])
+    #expect(
+      StreamProtocol.arguments(runtime: .pi, sessionID: "/tmp/p.jsonl", prompt: "new").contains(
+        "/tmp/p.jsonl"))
+    for runtime in [RuntimeKind.claude, .pi, .agy] {
+      #expect(
+        !StreamProtocol.arguments(runtime: runtime, sessionID: nil, prompt: "hello").contains(
+          "--dangerously-skip-permissions"))
+    }
+    let event: [String: Any] = [
+      "type": "message_update",
+      "assistantMessageEvent": ["type": "text_delta", "delta": "pi text"],
+    ]
+    if case .text("pi text") = StreamProtocol.events(event, runtime: .pi).first {
+    } else {
+      Issue.record("Pi delta missing")
+    }
+    let agy: [String: Any] = [
+      "type": "step_update",
+      "step_update": ["step_type": "agent_response", "text_delta": "agy text"],
+    ]
+    if case .text("agy text") = StreamProtocol.events(agy, runtime: .agy).first {
+    } else {
+      Issue.record("agy delta missing")
+    }
+  }
+
+  private func writeStore(_ url: URL) throws {
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    try store.seedIfNeeded()
+    try store.seedIfNeeded()
+    #expect(try container.mainContext.fetchCount(FetchDescriptor<ChatThread>()) == 0)
+    let agent = try #require(
+      container.mainContext.fetch(FetchDescriptor<Agent>()).first { $0.runtime == .codex })
+    let thread = try #require(store.createThread(agent: agent))
+    thread.cliSessionID = "persisted-codex-thread"
+    thread.workingDirectory = "/tmp"
+    #expect(store.save())
+  }
 }

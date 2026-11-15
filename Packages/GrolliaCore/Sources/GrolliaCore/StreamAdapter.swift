@@ -1,0 +1,291 @@
+import Foundation
+import Observation
+
+@MainActor public protocol RuntimeConnection: AnyObject {
+  var permissions: [PermissionRequest] { get }
+  func start(
+    binary: String, directory: String, sessionID: String?, prompt: String,
+    session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void) throws
+  func answer(_ request: PermissionRequest, approve: Bool)
+  func cancel()
+}
+extension CodexAdapter: RuntimeConnection {}
+
+public enum StreamProtocol {
+  public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String) -> [String]
+  {
+    switch runtime {
+    case .claude:
+      return [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--permission-prompt-tool", "stdio",
+      ]
+        + (sessionID.map { ["--resume", $0] } ?? [])
+    case .agy:
+      return ["-p", prompt, "--output-format", "stream-json"]
+        + (sessionID.map { ["--conversation", $0] } ?? [])
+    case .pi:
+      return ["-p", "--mode", "json"] + (sessionID.map { ["--session", $0] } ?? []) + [prompt]
+    case .codex: return []
+    }
+  }
+
+  public static func events(_ object: [String: Any], runtime: RuntimeKind) -> [RuntimeEvent] {
+    let type = object["type"] as? String ?? ""
+    if runtime == .pi {
+      let update = object["assistantMessageEvent"] as? [String: Any] ?? [:]
+      if type == "message_update", let delta = update["delta"] as? String {
+        return update["type"] as? String == "thinking_delta"
+          ? [.thinking(delta)] : update["type"] as? String == "text_delta" ? [.text(delta)] : []
+      }
+      let id = object["toolCallId"] as? String ?? ""
+      if type == "tool_execution_start" {
+        return [
+          .toolUse(
+            callID: id, name: object["toolName"] as? String ?? "Tool",
+            summary: describe(object["args"]))
+        ]
+      }
+      if type == "tool_execution_end" {
+        return [.toolResult(callID: id, summary: describe(object["result"]))]
+      }
+      if type == "error" { return [.error(object["message"] as? String ?? "Pi failed")] }
+      return []
+    }
+    if runtime == .agy, type == "step_update", let step = object["step_update"] as? [String: Any] {
+      let kind = step["step_type"] as? String
+      if kind == "agent_response", let delta = step["text_delta"] as? String {
+        return [.text(delta)]
+      }
+      if kind == "thinking", let delta = step["text_delta"] as? String { return [.thinking(delta)] }
+      if kind == "tool", let index = step["step_index"] as? Int {
+        let id = "step-\(index)"
+        let tool = step["tool_info"] as? [String: Any] ?? [:]
+        if (step["state"] as? String)?.lowercased() == "done" {
+          return [.toolResult(callID: id, summary: describe(tool["output"]))]
+        }
+        return [
+          .toolUse(
+            callID: id, name: tool["name"] as? String ?? step["tool_name"] as? String ?? "Tool",
+            summary: describe(tool["parameters"]))
+        ]
+      }
+    }
+    if type == "stream_event", let event = object["event"] as? [String: Any] {
+      if let delta = event["delta"] as? [String: Any] {
+        if let text = delta["text"] as? String { return [.text(text)] }
+        if let thinking = delta["thinking"] as? String { return [.thinking(thinking)] }
+      }
+    }
+    if type == "assistant" || type == "user", let message = object["message"] as? [String: Any],
+      let content = message["content"] as? [[String: Any]]
+    {
+      return content.compactMap { block in
+        if block["type"] as? String == "tool_use", let id = block["id"] as? String {
+          return .toolUse(
+            callID: id, name: block["name"] as? String ?? "Tool", summary: describe(block["input"]))
+        }
+        if block["type"] as? String == "tool_result", let id = block["tool_use_id"] as? String {
+          return .toolResult(callID: id, summary: describe(block["content"]))
+        }
+        return nil
+      }
+    }
+    return []
+  }
+  static func describe(_ value: Any?) -> String {
+    guard let value else { return "" }
+    if let text = value as? String { return text }
+    guard JSONSerialization.isValidJSONObject(value),
+      let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+    else { return "" }
+    return String(data: data, encoding: .utf8) ?? ""
+  }
+}
+
+/// Public JSON CLI protocols. These adapters require environment verification.
+@MainActor @Observable public final class StreamAdapter: RuntimeConnection {
+  public private(set) var permissions: [PermissionRequest] = []
+  private let runtime: RuntimeKind
+  private let process = OwnedProcess()
+  private var buffer = Data()
+  private var terminal = false
+  private var completed = false
+  private var receivedText = false
+  private var sessionID: String?
+  private var piDirectory: URL?
+  private var permissionInput: [String: [String: Any]] = [:]
+  private var emit: (RuntimeEvent) -> Void = { _ in }
+  private var session: (String) -> Void = { _ in }
+
+  public init(runtime: RuntimeKind) { self.runtime = runtime }
+
+  public func start(
+    binary: String, directory: String, sessionID: String?, prompt: String,
+    session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
+  ) throws {
+    self.emit = emit
+    self.session = session
+    self.sessionID = sessionID
+    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: sessionID, prompt: prompt)
+    if runtime == .pi && sessionID == nil {
+      let root = try FileManager.default.url(
+        for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+      )
+      .appending(path: "Grollia/PiSessions/\(UUID().uuidString)")
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      piDirectory = root
+      arguments.insert(contentsOf: ["--session-dir", root.path], at: arguments.count - 1)
+    }
+    try process.start(
+      binary: binary, arguments: arguments, directory: directory,
+      receive: { [weak self] in self?.receive($0) },
+      exited: { [weak self] status in
+        guard let self else { return }
+        self.process.didExit()
+        guard !self.terminal else { return }
+        if self.runtime == .pi, let root = self.piDirectory,
+          let file = try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil
+          ).first(where: { $0.pathExtension == "jsonl" })
+        {
+          self.sessionID = file.path
+          self.session(file.path)
+        }
+        if status == 0 && self.completed && self.sessionID != nil && self.receivedText {
+          self.terminal = true
+          self.emit(.done)
+        } else {
+          self.fail(
+            "CLI exited without a successful, resumable result (status \(status)). Check login and CLI version in Terminal."
+          )
+        }
+      })
+    if runtime == .claude {
+      try send(["type": "user", "message": ["role": "user", "content": prompt]])
+    }
+  }
+
+  private func send(_ object: [String: Any]) throws {
+    var data = try JSONSerialization.data(withJSONObject: object)
+    data.append(10)
+    try process.write(data)
+  }
+  private func receive(_ data: Data) {
+    buffer.append(data)
+    guard buffer.count < 16 * 1024 * 1024 else {
+      fail("CLI frame exceeded 16 MiB")
+      return
+    }
+    while let newline = buffer.firstIndex(of: 10) {
+      let line = buffer.prefix(upTo: newline)
+      buffer.removeSubrange(...newline)
+      guard !terminal else { return }
+      do {
+        guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+          continue
+        }
+        try handle(object)
+      } catch { fail("CLI stream contained invalid JSON") }
+    }
+  }
+  private func handle(_ object: [String: Any]) throws {
+    let type = object["type"] as? String ?? ""
+    if let id = object["session_id"] as? String {
+      sessionID = id
+      session(id)
+    }
+    let step = object["step_update"] as? [String: Any] ?? [:]
+    let result = object["result"] as? [String: Any] ?? [:]
+    if let id = object["conversation_id"] as? String ?? step["conversation_id"] as? String
+      ?? result["conversation_id"] as? String
+    {
+      sessionID = id
+      session(id)
+    }
+    if type == "control_request", let id = object["request_id"] as? String {
+      let request = object["request"] as? [String: Any] ?? [:]
+      permissionInput[id] = request
+      permissions.append(
+        PermissionRequest(
+          wireID: id, method: request["subtype"] as? String ?? "unknown",
+          detail: StreamProtocol.describe(request)))
+      return
+    }
+    if type.lowercased().contains("permission") || type == "approval_request" {
+      permissions.append(
+        PermissionRequest(
+          wireID: UUID().uuidString, method: "unsupported", detail: StreamProtocol.describe(object))
+      )
+      return
+    }
+    for event in StreamProtocol.events(object, runtime: runtime) {
+      if case .text = event { receivedText = true }
+      emit(event)
+    }
+    if type == "result" {
+      if let status = result["status"] as? String,
+        !["", "SUCCESS", "COMPLETED"].contains(status.uppercased())
+      {
+        fail("CLI result status: " + status)
+        return
+      }
+      if object["is_error"] as? Bool == true
+        || result["error"] != nil && !(result["error"] is NSNull)
+      {
+        fail(
+          "CLI reported a failed result. "
+            + StreamProtocol.describe(result["error"] ?? object["result"]))
+        return
+      }
+      if !receivedText, let text = object["result"] as? String ?? result["response"] as? String {
+        emit(.text(text))
+        receivedText = true
+      }
+      completed = true
+      // Claude stream-json keeps stdin open for control responses. End the
+      // app-owned process only after its explicit result event.
+      if runtime == .claude || runtime == .agy {
+        guard sessionID != nil, receivedText else {
+          fail("CLI returned no text or resumable session id")
+          return
+        }
+        terminal = true
+        emit(.done)
+        process.stop()
+      }
+    }
+    if type == "agent_end" { completed = true }
+  }
+  public func answer(_ request: PermissionRequest, approve: Bool) {
+    guard runtime == .claude, let input = permissionInput[request.id],
+      request.method == "can_use_tool"
+    else {
+      fail(
+        "This CLI permission request needs its interactive client. Run stopped without approval.")
+      return
+    }
+    do {
+      let response: [String: Any] =
+        approve
+        ? ["behavior": "allow", "updatedInput": input["input"] as? [String: Any] ?? [:]]
+        : ["behavior": "deny", "message": "User declined in Grollia"]
+      try send([
+        "type": "control_response",
+        "response": ["subtype": "success", "request_id": request.id, "response": response],
+      ])
+      permissions.removeAll { $0.id == request.id }
+      permissionInput.removeValue(forKey: request.id)
+    } catch { fail("Could not send CLI permission response") }
+  }
+  public func cancel() {
+    terminal = true
+    permissions = []
+    process.stop()
+  }
+  private func fail(_ message: String) {
+    guard !terminal else { return }
+    emit(.error(message))
+    cancel()
+  }
+}
