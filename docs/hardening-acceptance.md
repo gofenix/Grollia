@@ -484,3 +484,44 @@ All three selected existing fixture tests passed. They cover unrelated owned-pro
 No product defect was identified. This commit changes only this document. Full normal arm64 xcodebuild and all Swift tests were not rerun for documentation-only acceptance. The helper build and three selected fixture tests are current evidence. The prior full build and 49-test run at `11afe25` remain historical evidence for identical product source.
 
 Live direct cancellation with partial text, same-group writer cleanup and fresh-session recovery now has one bounded successful example. Group cancellation during an actual model turn remains fixture-only. GUI Stop interaction, permission/tool UI and naturally late provider callbacks remain unverified. The binding GUI refusal was respected. Detached daemons that deliberately leave the owned process group remain outside the documented cleanup guarantee. Official Subprocess migration remains a pending reviewed technical-plan deviation. agy permission support and absent Pi/omp remain outside this stage. No development executor, unrelated Codex session or ChatGPT.app process was targeted.
+
+## Live group cancellation, serialized member isolation and recovery (2026-11-16)
+
+This documentation-only acceptance starts at `afa007d` and uses a new `.build/group-cancel-acceptance/room.store`. It runs actual SessionStore, RoomPolicy and CodexAdapter through a transparent capture wrapper. Atlas has domain `garden`, Birch `botany`. No prior store or user data was edited. Exactly **five real Codex model turns** occurred across three separate helper invocations, each reopening the store. There were no retries, tools, permission requests or approval responses.
+
+### Bounded live sequence
+
+| Call | Scheduling / result | CLI session |
+| --- | --- | --- |
+| 1 | No mention, lexical garden routing selects only Atlas. Cancel through SessionStore while running after 83 streamed characters. Partial reply persists as cancelled, member session cleared and cursor reset to -1. Birch never launches | `01a1e379-db96-7600-a450-4b20bc7f781a` |
+| 2 | Exact UUID mentions Atlas and Birch, in roster order. Atlas starts fresh with null resume and canceled partial context, then completes a short summary | `01a1e37a-a96d-7281-a320-06039266fe39` |
+| 3 | Only after Atlas completes, Birch starts its independent reply. Cancel after 105 streamed characters. Birch persists cancelled and loses ambiguous continuation. Atlas keeps its completed session and cursor 3 | `01a1e37a-dafb-71c0-9b03-3ea28db5c036` |
+| 4 | Reopen store and exact-mention both members. Atlas resumes the call-2 session. Captured input contains only cursor-new messages and current roster metadata, omitting both earlier Atlas replies | Same as call 2 |
+| 5 | Birch starts fresh with null resume. Captured input contains visible room history, including its exact partial reply labeled `(cancelled)`. Short reply completes in a distinct new session | `01a1e37b-c50c-7ec1-a6af-e9e331324107` |
+
+The earlier cancelled Atlas session is never resumed. Its call-2 input contains its retained partial output with the cancelled status label. Birch's call-3 input already includes Atlas's completed contribution. Final read-only SQLite inspection confirms eight messages, five runs in order cancelled/completed/cancelled/completed/completed, unchanged cancelled partials of 83 and 105 characters, independent CLI IDs and zero tool steps. No normal conversation history was deleted.
+
+### Process ownership and terminal-state checks
+
+The temporary executable override records its PID, starts a synthetic same-group heartbeat writer, then execs the discovered `/opt/homebrew/bin/codex` with the actual adapter's `app-server --listen stdio://` arguments. OwnedProcess creates the group atomically. This writer is lifecycle instrumentation, not a model tool. Before each cancellation the helper verifies the recorded leader owns its group, the writer shares that group and the group differs from the helper's executor group.
+
+- Default Atlas cancellation targets leader/group `30090`, writer `30094`, with helper group `30087`.
+- Serialized Birch cancellation targets leader/group `31668`, writer `31670`, with helper group `30956`.
+
+Only `store.cancel(room)` performs cancellation. Each leader disappears. After two seconds to settle, heartbeat sizes of 1085 and 1130 bytes respectively remain unchanged for another two seconds. An existence-only signal-0 check confirms each recorded group is gone. No process-name signal, unrelated PID target, development-session target or ChatGPT.app target is used. In a serial room the completed other member has no concurrent live process to protect. Evidence here proves preservation and later successful resume of Atlas's saved continuation. Concurrent unrelated-process isolation also remains covered by the refreshed local fixture.
+
+After each cancellation the helper invokes synthetic late text, done, error and session callbacks captured at the SessionStore boundary. They do not mutate the cancelled run, partial text, error or cleared continuation. Group scheduling drains without launching an extra adapter. These late callbacks are fixture evidence, not observed provider events. No natural late provider event or real permission interaction is claimed. Any permission request would cancel only the owned probe run and stop acceptance without approval.
+
+### Commands, receipts and acceptance boundary
+
+```sh
+swift build --package-path .build/group-cancel-acceptance > .build/group-cancel-build.log 2>&1
+.build/group-cancel-acceptance/.build/debug/GroupCancelAcceptance default > .build/group-cancel-default.log 2>&1
+.build/group-cancel-acceptance/.build/debug/GroupCancelAcceptance serial > .build/group-cancel-serial.log 2>&1
+.build/group-cancel-acceptance/.build/debug/GroupCancelAcceptance recovery > .build/group-cancel-recovery.log 2>&1
+swift test --package-path Packages/GrolliaCore --filter 'serialBoundedRepliesSeparateSessionsAndSendOnlyNewContext|silenceDuplicatesAndCancellationDoNotLoop|legacyCancelledMemberIsInvalidatedWithoutClearingOtherMembers|cancellationOnlyTargetsOwnedProcessGroup|cancellationStopsOwnedBackgroundWrites' > .build/group-cancel-fixtures.log 2>&1
+```
+
+All commands exited 0 using normal development approvals where needed. The helper compiled unchanged GrolliaCore. All five selected existing fixture tests passed. Combined receipt is `.build/group-cancel-live-receipt.json`. Full synthetic inputs are `default-input-1.json`, `serial-input-1.json`, `serial-input-2.json`, `recovery-input-1.json` and `recovery-input-2.json` under the ignored helper directory. The helper refuses an existing store for the initial call and checks expected message/membership state before later calls to avoid repeated acceptance turns.
+
+No product defect was identified and no product code changed. Full normal arm64 xcodebuild and all Swift tests were not rerun for documentation-only acceptance. Prior full build and 49 tests at `11afe25` remain historical evidence for identical product source. These bounded successful examples cover default and serial multi-mention cancellation with member-specific recovery. GUI Stop interaction, real tool permissions and naturally late provider callbacks remain unverified. Detached processes that intentionally leave the owned group remain outside cleanup guarantees. Official Subprocess migration still requires review, agy permission support remains unverified and Pi/omp remain unavailable. No GUI access, installation, provider/config/system/team changes or PRD edit occurred.
