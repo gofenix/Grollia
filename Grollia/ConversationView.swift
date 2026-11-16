@@ -37,6 +37,10 @@ struct ConversationView: View {
         VStack(alignment: .leading) {
           TextField("Working directory", text: $thread.workingDirectory)
           TextField("CLI path (automatic when empty)", text: $thread.binaryPath)
+          if let agent = thread.agent, thread.kind == .direct {
+            RuntimeSettingsView(agent: agent, override: thread.binaryPath,
+              directory: thread.workingDirectory) { store.save() }
+          }
           Text(
             "Model and thinking follow agent settings. Codex chat and session resume are verified. Codex uses a read-only sandbox and asks you for permission. Claude text chat and resume are verified. Other adapters and live tool/permission UI remain unverified."
           )

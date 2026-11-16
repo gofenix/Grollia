@@ -182,3 +182,51 @@ xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
 38 tests / 4 suites passed; full native arm64 app build succeeded. Copy payload fidelity is tested and the button implementation is compiled; actual user-click clipboard behavior, visual wrapping, accessibility and layout are **not GUI verified** under the binding Grollia app refusal. No GUI action, screenshot, model call, external dependency or PRD edit occurred. Prior Codex/Claude and current-group live receipts remain historical; no new runtime verification is claimed.
 
 Next substantial PRD gap: runtime capability/availability presentation and validated model/thinking choices. Current Codex fields accept raw IDs with runtime validation, rather than a capability-backed selection UI. Real tool/permission UI, agy/Pi availability/interoperability and first-party transport deviation also remain open.
+
+## Runtime availability and catalog-backed settings (2026-11-16)
+
+### Delivered behavior
+
+Manage agents and direct Thread settings now share a native runtime inspector. Refresh resolves the executable (explicit absolute override, absolute PATH directories, GUI-friendly macOS/common user locations), shows its exact path, and separates executable availability from historical chat verification and current login status. Invalid overrides do not silently fall back; executable directories and relative PATH entries are rejected. Thread checks honor its workdir/executable override; agent checks use its default workdir/automatic discovery. Group identities use Manage agents; group settings do not pretend the room anchor's catalog represents every member.
+
+Codex metadata uses the same OwnedProcess lifecycle and official `codex app-server --listen stdio://`: initialize → initialized → account/read(refreshToken:false) → paginated model/list(includeHidden:false,limit:100). It starts no thread/turn and never answers server permission requests. It stops after 20 seconds, five pages, repeated cursors, oversized frames or protocol failure. Cancel and view dismissal stop only its owned process group. Configuration changes invalidate the visible catalog. Account payloads and raw provider diagnostics are not retained/logged; UI keeps only a generic login classification. No auth files or global settings are read or changed by Grollia.
+
+Model choices are the catalog `data[].model` IDs/displayName, excluding hidden/duplicate/invalid rows. Thinking choices come only from that model's `supportedReasoningEfforts[].reasoningEffort`. Runtime default sends no override. Selecting a different model clears a non-advertised effort. Existing persisted custom values are retained, explicitly marked unverified/not in catalog, and can be reset; there is no new arbitrary-ID input. Selection is stored in existing Agent fields and passes through existing turn/start.model/effort; existing fingerprint-based continuation reset remains effective. Picker choices are advertised, not live model/effort verified.
+
+### Public surfaces consulted and actual choices
+
+- Installed `/opt/homebrew/bin/codex --version`: **0.169.0**. Existing CLI-generated `.build/codex-schema/v2/ModelListParams.json` and `ModelListResponse.json`, including cursor/nextCursor, model/displayName/hidden and supportedReasoningEfforts. Existing public initialize/account/read/turn-start schema and product handshake are reused.
+- Installed Claude `--help` documents --model and --effort (low/medium/high/xhigh/max). The current adapter does not wire those controls, so it offers **no model/effort selections** and explains that the CLI decides. Executable found does not claim login verified; historical text/resume evidence remains separate.
+- Installed agy `--help` documents --model and --effort (low/medium/high/xhigh/max). It offers **no selections** while its adapter/permission interoperability remains unverified. No agy chat or models command was executed. Its help initially wrote to stderr; that public output was inspected, not a config file.
+- Pi/omp were absent from PATH and remain unavailable here; **no options**, installation or model list was invented.
+
+A single explicit real metadata probe ran through RuntimeInspector/CodexCatalogProbe, using CLI-owned login, and exited 0:
+
+```sh
+Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" catalog \
+  > .build/capabilities-live-catalog.log 2>&1
+```
+
+The CLI reported signed in and advertised these exact choices (no hardcoded product list):
+
+| Model IDs returned | Efforts returned |
+| --- | --- |
+| gpt-6.1-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra | low, medium, high, xhigh, max, ultra |
+| gpt-6-luna, gpt-5.6-luna | low, medium, high, xhigh, max |
+
+Both pickers also offer Runtime default. Other configured CLI/provider catalogs may differ. This was **one metadata probe, zero model turns**, not verification of every listed choice. No account identifiers, credentials or raw account response appear in the receipt.
+
+### Automated evidence and remaining boundaries
+
+CapabilityTests cover discovery precedence and missing/invalid/directory paths; missing runtimes offer no options; hidden/invalid/duplicate catalog rows; model-specific efforts; persisted selection through SwiftData reopen and existing turn request fields; a real local stdio fixture with pagination, exact metadata-only requests and stop-without-response on permission; cancellation/reset rejects late results. Existing chat/group/member/tool/Markdown/permission/cancellation regressions remain green.
+
+Final normal commands passed (43 tests / 5 suites; full arm64 build, exit 0):
+
+```sh
+swift test --package-path Packages/GrolliaCore > .build/capabilities-tests.log 2>&1
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build \
+  > .build/capabilities-xcode.log 2>&1
+```
+
+No new dependency/schema fields. GUI/visual settings interaction and a real selected-model/effort chat remain unverified. No GUI action or approval research occurred. Claude/agy/Pi received no model probes this stage. Real tool/permission UI and first-party Subprocess deviation remain open. Next product integration gap is exposing Claude's documented model/effort controls with capability validation; availability is shown honestly but those overrides are deliberately not yet wired in its adapter.

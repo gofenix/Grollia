@@ -127,8 +127,17 @@ public struct RuntimeFailure: Error, LocalizedError, Sendable {
 
 public enum RuntimeDiscovery {
   public static func find(_ runtime: RuntimeKind, override: String = "") -> String? {
+    find(runtime, override: override, path: ProcessInfo.processInfo.environment["PATH"] ?? "",
+      home: FileManager.default.homeDirectoryForCurrentUser.path) { path in
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory)
+          && !directory.boolValue && FileManager.default.isExecutableFile(atPath: path)
+      }
+  }
+  public static func find(_ runtime: RuntimeKind, override: String, path: String, home: String,
+    isExecutable: (String) -> Bool) -> String? {
     if !override.isEmpty {
-      return override.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: override) ? override : nil
+      return override.hasPrefix("/") && isExecutable(override) ? override : nil
     }
     let names: [String]
     switch runtime {
@@ -137,18 +146,21 @@ public enum RuntimeDiscovery {
     case .pi: names = ["pi", "omp"]
     case .agy: names = ["agy"]
     }
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
     let directories =
-      (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+      path.split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
       + [
         "/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "\(home)/.bun/bin",
         "\(home)/.npm-global/bin",
         "/Applications/Codex.app/Contents/Resources",
+        "/Applications/Codex.app/Contents/Resources/bin",
         "/Applications/ChatGPT.app/Contents/Resources",
         "\(home)/Applications/Codex.app/Contents/Resources",
+        "\(home)/Applications/Codex.app/Contents/Resources/bin",
+        "\(home)/Applications/ChatGPT.app/Contents/Resources",
+        "\(home)/Applications/ChatGPT.app/Contents/Resources/bin",
         "/Applications/ChatGPT.app/Contents/Resources/bin",
       ]
     return directories.flatMap { directory in names.map { directory + "/" + $0 } }
-      .first { FileManager.default.isExecutableFile(atPath: $0) }
+      .first { isExecutable($0) }
   }
 }

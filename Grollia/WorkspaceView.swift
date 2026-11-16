@@ -116,7 +116,7 @@ struct WorkspaceView: View {
         Text("Agents").font(.title2)
         ScrollView {
           ForEach(agents) { agent in
-            AgentEditor(agent: agent).padding(.vertical, 8).disabled(
+            AgentEditor(agent: agent, store: store).padding(.vertical, 8).disabled(
               !store.active.isEmpty || !store.groupTasks.isEmpty)
           }
         }
@@ -176,6 +176,7 @@ extension Color {
 
 private struct AgentEditor: View {
   @Bindable var agent: Agent
+  let store: SessionStore
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       TextField("Name", text: $agent.name)
@@ -187,14 +188,74 @@ private struct AgentEditor: View {
       TextField("Domain keywords (general accepts all)", text: $agent.domain)
       TextField("Instructions", text: $agent.instructions, axis: .vertical).lineLimit(2...6)
       TextField("Default working directory", text: $agent.defaultWorkdir)
-      TextField("Model ID (empty uses runtime default)", text: $agent.model).disabled(
-        agent.runtime != .codex)
-      TextField("Thinking effort ID (runtime validates)", text: $agent.effort).disabled(
-        agent.runtime != .codex)
-      Text(
-        "Model and effort overrides use the Codex public protocol. Other runtime controls are unavailable."
-      ).font(.caption).foregroundStyle(.secondary)
+      RuntimeSettingsView(agent: agent, directory: agent.defaultWorkdir) { store.save() }
       Divider()
     }
+  }
+}
+
+/// Catalog values are local CLI advertisements, not claims of provider verification.
+struct RuntimeSettingsView: View {
+  @Bindable var agent: Agent
+  var override = ""
+  let directory: String
+  let save: () -> Bool
+  @State private var inspector = RuntimeInspector()
+  private var efforts: [String] { inspector.models.first { $0.id == agent.model }?.efforts ?? [] }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(RuntimeCapabilities.verification(agent.runtime)).font(.caption)
+      HStack {
+        Text(inspector.status).font(.caption).foregroundStyle(.secondary)
+        Spacer()
+        if inspector.checking {
+          Button("Cancel check") { inspector.cancel() }
+        } else {
+          Button("Refresh availability") {
+            inspector.refresh(runtime: agent.runtime, override: override, directory: directory)
+          }
+        }
+      }
+      if let binary = inspector.binary {
+        Text(binary).font(.caption.monospaced()).textSelection(.enabled)
+      }
+      Text(RuntimeCapabilities.controlReason(agent.runtime, available: inspector.binary != nil))
+        .font(.caption).foregroundStyle(.secondary)
+      if agent.runtime == .codex {
+        if !inspector.models.isEmpty {
+          Picker("Model · advertised, unverified", selection: $agent.model) {
+            Text("Runtime default").tag("")
+            ForEach(inspector.models) { model in Text(model.name + " · " + model.id).tag(model.id) }
+            if !agent.model.isEmpty && !inspector.models.contains(where: { $0.id == agent.model }) {
+              Text(agent.model + " · saved value not in catalog, unverified").tag(agent.model)
+            }
+          }
+          Picker("Thinking · advertised, unverified", selection: $agent.effort) {
+            Text("Runtime default").tag("")
+            ForEach(efforts, id: \.self) { Text($0).tag($0) }
+            if !agent.effort.isEmpty && !efforts.contains(agent.effort) {
+              Text(agent.effort + " · saved value not advertised, unverified").tag(agent.effort)
+            }
+          }.disabled(efforts.isEmpty && agent.effort.isEmpty)
+        } else {
+          Text("Model/thinking choices unavailable until this CLI returns a catalog.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        if !agent.model.isEmpty || !agent.effort.isEmpty {
+          Text("Saved: \(agent.model.isEmpty ? "runtime model" : agent.model) / \(agent.effort.isEmpty ? "runtime effort" : agent.effort) · custom overrides not live verified")
+            .font(.caption).foregroundStyle(.secondary)
+          Button("Use runtime defaults") { agent.model = ""; agent.effort = ""; _ = save() }
+        }
+      }
+    }
+    .onChange(of: agent.model) { _, _ in
+      if !efforts.contains(agent.effort) { agent.effort = "" }
+      _ = save()
+    }
+    .onChange(of: agent.effort) { _, _ in _ = save() }
+    .onChange(of: agent.runtime) { _, _ in inspector.reset() }
+    .onChange(of: override) { _, _ in inspector.reset() }
+    .onChange(of: directory) { _, _ in inspector.reset() }
+    .onDisappear { inspector.cancel() }
   }
 }

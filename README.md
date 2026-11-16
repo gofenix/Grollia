@@ -143,3 +143,11 @@ Codex 使用公开 status、exitCode、MCP error、durationMs；Claude 使用显
 使用自有 Foundation parser 与 SwiftUI，无新增依赖、WebView 或 Markdown 编辑器。原始 HTML 回退为文本，仅允许 http/https/mailto 链接。不是完整 CommonMark/GFM：不含语法高亮、远程图片或交互式任务列表。原始消息持久化格式不变。
 
 本轮 38 项测试及正常 arm64 app build 通过，包含 SessionStore 流入与 SwiftData 重开。未调用模型，未使用 GUI；剪贴板点击和视觉排版仍待人工验收。详见 [structured reply acceptance](docs/hardening-acceptance.md#native-structured-replies-2026-11-16)。
+
+## 运行时可用性与模型设置
+
+Manage agents / 单聊 Thread settings 提供 Refresh availability，显示本机可执行路径，区分“找到 CLI”“登录状态”和“历史聊天已验证”。Codex 通过官方 app-server 的 account/read 与 model/list 读取状态和模型目录，不启动对话。刷新可取消，切换路径/runtime/workdir 会清除旧目录显示。
+
+Codex 模型和 thinking 下拉仅显示该 CLI 返回的选项；Runtime default 不发送 override。旧自定义值保留并标记未验证，可恢复默认。选择不同模型时清除不受支持的 effort。Claude/agy help 虽公开相应参数，当前 adapter 尚未接入这些控制，界面明确说明；Pi/omp 缺失时不提供虚构选项。
+
+本轮一次真实 metadata 检查返回 8 个 Codex 模型，**零模型对话 turn**；仅证明目录协议可用，不证明所有 model/effort 组合。43 项测试和正常 arm64 build 通过。GUI 未访问，视觉/实际选择后对话仍待验收。精确选项、公开来源和日志见 [capability acceptance](docs/hardening-acceptance.md#runtime-availability-and-catalog-backed-settings-2026-11-16)。

@@ -15,6 +15,19 @@ import SwiftData
       throw RuntimeFailure("Pass a writable working directory")
     }
     let directory = CommandLine.arguments[1]
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "catalog" {
+      let inspector = RuntimeInspector()
+      inspector.refresh(runtime: .codex, override: "", directory: directory)
+      for _ in 0..<250 where inspector.checking { try await Task.sleep(for: .milliseconds(100)) }
+      guard !inspector.checking, !inspector.models.isEmpty else {
+        inspector.cancel()
+        throw RuntimeFailure(inspector.status)
+      }
+      print(inspector.status)
+      for model in inspector.models { print("MODEL \(model.id) EFFORTS \(model.efforts.joined(separator: ","))") }
+      print("CATALOG VERIFIED: metadata only; no thread/turn started")
+      return
+    }
     if CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "group-receipt" {
       let container = try Persistence.makeContainer(at: URL(filePath: CommandLine.arguments[3]))
       let room = try requireThread(container)
