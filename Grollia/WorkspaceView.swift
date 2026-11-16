@@ -157,7 +157,12 @@ private struct ThreadRow: View {
         Spacer(minLength: 8)
         Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
       }
-      Text(thread.agent?.name ?? "Assistant").font(.caption).foregroundStyle(.secondary)
+      Text(
+        thread.kind == .group
+          ? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.name }
+            .joined(separator: ", ")
+          : thread.agent?.name ?? "Assistant"
+      ).font(.caption).foregroundStyle(.secondary).lineLimit(1)
       Text(thread.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
     }
     .padding(.vertical, 9)

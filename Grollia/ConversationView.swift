@@ -1,9 +1,11 @@
 import GrolliaCore
+import SwiftData
 import SwiftUI
 
 struct ConversationView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
+  @State private var showMembers = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -24,7 +26,7 @@ struct ConversationView: View {
         Spacer()
         Text(
           !store.isBusy(thread)
-            ? (thread.agent?.runtime == .codex
+            ? (thread.kind == .group ? "Codex room · Local CLI" : thread.agent?.runtime == .codex
               ? "Codex · Local CLI"
               : (thread.agent?.runtime == .claude
                 ? "Claude · Chat verified" : "Unverified adapter")) : "Running"
@@ -65,13 +67,20 @@ struct ConversationView: View {
         }.padding(16)
       }
       if thread.kind == .group {
-        HStack {
-          ForEach(thread.members.sorted { $0.position < $1.position }) { member in
-            if let agent = member.agent {
-              Button("@" + agent.name) { thread.draft += RoomPolicy.mention(agent) + " " }
-                .help("Insert exact identity mention")
+        HStack(alignment: .top) {
+          ScrollView(.horizontal) {
+            HStack {
+              ForEach(thread.members.sorted { $0.position < $1.position }) { member in
+                if let agent = member.agent {
+                  Button("@" + agent.name) { thread.draft += RoomPolicy.mention(agent) + " " }
+                    .help("Insert exact identity mention · " + agent.domain)
+                }
+              }
             }
           }
+          Button("Manage members") { showMembers = true }
+            .disabled(store.isBusy(thread) || thread.archived)
+            .help("Stop replies and restore archived rooms before editing members")
         }.padding(.horizontal, 28).padding(.bottom, 8)
       }
       Divider()
@@ -82,7 +91,9 @@ struct ConversationView: View {
               VStack(alignment: .leading, spacing: 12) {
                 Text("A fresh conversation").font(.title2.weight(.semibold))
                 Text(
-                  "Write a message to \(thread.agent?.name ?? "your assistant"). Choose a working directory above, then send to start a local CLI session."
+                  thread.kind == .group
+                    ? "Mention members above to choose exact identities, or send without a mention for one relevant responder. Manage members to add, remove or reorder identities."
+                    : "Write a message to \(thread.agent?.name ?? "your assistant"). Choose a working directory above, then send to start a local CLI session."
                 )
                 .foregroundStyle(.secondary)
               }.padding(.vertical, 50)
@@ -111,6 +122,102 @@ struct ConversationView: View {
       ComposerView(thread: thread, store: store)
     }
     .background(Color(nsColor: .textBackgroundColor))
+    .sheet(isPresented: $showMembers) {
+      RoomMembersEditor(room: thread, store: store)
+    }
+  }
+}
+
+/// A draft roster: cancelling the sheet never mutates SwiftData or CLI sessions.
+private struct RoomMembersEditor: View {
+  let room: ChatThread
+  let store: SessionStore
+  @Query(sort: \Agent.name) private var agents: [Agent]
+  @Environment(\.dismiss) private var dismiss
+  @State private var selection: [UUID]
+  @State private var originalMemberships: [UUID]
+  @State private var saveError: String?
+
+  init(room: ChatThread, store: SessionStore) {
+    self.room = room
+    self.store = store
+    let members = room.members.sorted { $0.position < $1.position }
+    _originalMemberships = State(initialValue: members.map(\.id))
+    _selection = State(initialValue: members.compactMap { $0.agent?.id })
+  }
+
+  private var chosen: [Agent] { selection.compactMap { id in agents.first { $0.id == id } } }
+  private var valid: Bool {
+    chosen.count == selection.count && chosen.count >= 2
+      && chosen.allSatisfy { $0.runtime == .codex }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text("Manage room members").font(.title2)
+      Text("Order sets the default responder priority. Exact mentions still select up to two members, one at a time.")
+        .font(.callout).foregroundStyle(.secondary)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          Text("Members · \(selection.count)").font(.headline)
+          ForEach(Array(selection.enumerated()), id: \.element) { index, id in
+            HStack {
+              VStack(alignment: .leading, spacing: 3) {
+                Text(agents.first { $0.id == id }?.name ?? "Missing identity")
+                if let agent = agents.first(where: { $0.id == id }) {
+                  Text(agent.runtime.rawValue + " · " + agent.domain)
+                    .font(.caption).foregroundStyle(.secondary)
+                  if agent.runtime != .codex {
+                    Text("Unavailable in rooms. Remove this member or change its runtime in Manage agents.")
+                      .font(.caption).foregroundStyle(.red)
+                  }
+                }
+              }
+              Spacer()
+              Button { selection.swapAt(index, index - 1) } label: {
+                Image(systemName: "arrow.up")
+              }.disabled(index == 0).accessibilityLabel("Move member up")
+              Button { selection.swapAt(index, index + 1) } label: {
+                Image(systemName: "arrow.down")
+              }.disabled(index == selection.count - 1).accessibilityLabel("Move member down")
+              Button("Remove") { selection.removeAll { $0 == id } }
+            }
+          }
+          Divider()
+          Text("Add Codex identities").font(.headline)
+          let available = agents.filter { $0.runtime == .codex && !selection.contains($0.id) }
+          if available.isEmpty {
+            Text("No more Codex identities. Create one in the sidebar's Manage agents menu.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
+          ForEach(available) { agent in
+            HStack {
+              Text(agent.name + " · " + agent.domain)
+              Spacer()
+              Button("Add") { selection.append(agent.id) }
+            }
+          }
+        }
+      }
+      Text("Keep at least two Codex members. New members receive the existing visible room history. Removing a member keeps its past replies, but discards its room continuation; rejoining starts a new session. Retained members keep their sessions. Draft mentions are unchanged.")
+        .font(.caption).foregroundStyle(.secondary)
+      if let saveError { Text(saveError).font(.caption).foregroundStyle(.red) }
+      HStack {
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        Spacer()
+        Button("Save members") {
+          if store.updateRoomMembers(room, agents: chosen, expectedMemberIDs: originalMemberships) {
+            dismiss()
+          } else {
+            // Keep validation/storage failures visible in this sheet.
+            saveError = store.errorMessage
+            store.errorMessage = nil
+          }
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(!valid || store.isBusy(room) || room.archived)
+      }
+    }.padding(24).frame(width: 600, height: 560)
   }
 }
 
@@ -122,7 +229,8 @@ private struct ComposerView: View {
     VStack(alignment: .leading, spacing: 10) {
       VStack(spacing: 8) {
         TextField(
-          "Message \(thread.agent?.name ?? "assistant")…", text: $thread.draft, axis: .vertical
+          thread.kind == .group ? "Message room…" : "Message \(thread.agent?.name ?? "assistant")…",
+          text: $thread.draft, axis: .vertical
         )
         .textFieldStyle(.plain).lineLimit(2...6)
         .font(.system(size: 14)).padding(.top, 3)

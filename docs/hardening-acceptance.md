@@ -84,3 +84,44 @@ swift test --package-path Packages/GrolliaCore
 `permissionWireTypesReuseAndDuplicateResponsesAreIsolated` uses a real local protocol fixture with numeric/string collisions, a reused numeric ID, explicit refusal, explicit acceptance and duplicate/stale responses. Refusal leaves the run alive until the fixture completes. `ambiguousOrBooleanPermissionIDsStopWithoutApproval` checks invalid input. `cancellationStopsOwnedBackgroundWrites` checks that same-group background file writes stop after cancellation and leader cleanup. These are fixture/process evidence, not UI or model-triggered tool/permission evidence.
 
 Earlier interrupted-context, atomic cursor completion, settings-change isolation, queued cancellation and persistence regressions also pass. Current group live evidence does not extend to cancelling a live provider turn. Visual inspection and model-triggered permission/tool UI remain pending under the existing app-access refusal. Claude text/resume evidence remains historical from `acbe95c`. agy interoperability and Pi availability remain incomplete.
+
+## Editable room membership milestone (2026-11-16)
+
+### Gap selected against the current PRD
+
+Existing rooms had no membership editor: identities were fixed at creation despite persisted per-member sessions. This stage completes an existing-room membership workflow rather than adding runtimes or repeating model probes. Native Markdown is still lightweight; tool failure presentation, capability discovery, first-party transport and human GUI acceptance remain separate gaps.
+
+### Product behavior
+
+- Group header offers **Manage members**. The sheet drafts additions, removals and order changes locally; Cancel does not write the roster. It lists identity names, runtime and domains, and links the user to Manage agents when no more Codex identities exist.
+- Save requires at least two distinct Codex identities. Removed/missing/unsupported identities can be removed. Group member buttons scroll horizontally; the sidebar shows the current member names. Empty group/composer text describes the room flow.
+- Member order sets deterministic default-one priority and the order for exact multi-mentions. Existing lexical routing and two-target bound are unchanged.
+- Retained RoomMember objects keep membership UUID, CLI session, configuration fingerprint and cursor. New members receive the existing **visible** room history, as disclosed before saving. Removed members' past messages/runs retain their sender attribution; only their local room continuation is deleted. Rejoining creates a new membership/session, without deleting any CLI-owned remote history. Other rooms and direct sessions are unaffected. Room workdir, draft and messages are preserved.
+- Every group turn includes current roster metadata ahead of its incremental context, so a retained CLI session sees who has joined/left. This metadata does not replay old message history or trigger new replies. Config fingerprint changes still follow the existing per-member reset policy.
+- Both UI and SessionStore reject archived/busy rooms, including queued turns before process startup. The sheet captures original membership UUIDs in State; a stale editor cannot overwrite a newer roster. Save failures stay visible in the sheet. Reorder/add/remove cause no CLI calls by themselves.
+- No schema change, new dependency, runtime permission behavior change, provider call, GUI access or screenshot was introduced.
+
+### Evidence and limits
+
+| Acceptance | Current evidence | Scope |
+| --- | --- | --- |
+| Add/remove/reorder; retained continuation | `editingRosterPreservesContinuationAndRejoinStartsFreshAcrossReopen` | Actual SessionStore and SwiftData, fixture runtime |
+| Retained resumed input excludes initial history; newcomer receives it | Same integration test captures exact adapter inputs/resume IDs | Fixture, no provider calls |
+| Reopen member order, session IDs/cursors, anchor/workdir/history; no orphan memberships | Same test closes original container helper, opens disk store, queries models | Disk persistence tested |
+| Rejoin fresh membership and context, removed @ no longer routable; other room unchanged | Same test, then actual SessionStore send through fixture | Tested |
+| Invalid count/duplicates/runtime, direct room, archived, queued/active and stale save | `rosterEditsRejectInvalidStaleArchivedAndBusyChanges` | Tested, no invalid mutation |
+| Full native arm64 build | Normal xcodebuild below | Passed, exit 0 |
+| All Swift tests | Normal swift test below | 29 tests / 2 suites passed, exit 0 |
+| Native sheet layout, keyboard/VoiceOver interaction | No GUI attempted under binding refusal | Pending human app approval |
+| Live Codex after roster editing | No new model calls this stage | Not verified; prior text/group continuity receipts above are historical evidence |
+
+Final commands and ignored logs:
+
+```sh
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build \
+  > .build/membership-xcode.log 2>&1
+swift test --package-path Packages/GrolliaCore > .build/membership-tests.log 2>&1
+```
+
+This is a local development build and source sync, not a signed/notarized release. Existing data needs no migration. GUI and real model-triggered tool/permission acceptance remain pending; agy is unverified, Pi/omp unavailable and the POSIX transport deviation remains open under its migration plan. Next substantial chat usability gap: preserve explicit tool outcome/failure information through adapters/models into the chronological trace instead of treating any returned result as a success.

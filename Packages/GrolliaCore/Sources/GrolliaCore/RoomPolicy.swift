@@ -4,6 +4,16 @@ import Foundation
 /// Deterministic lexical candidate selection, not a semantic relevance model.
 /// The selected local agent decides whether it has a useful new contribution.
 public enum RoomPolicy {
+  /// Current roster accompanies every turn, including resumed sessions after edits.
+  /// It is metadata, not replayed message history or an invitation to schedule peers.
+  public static func rosterContext(_ members: [RoomMember]) -> String {
+    let roster = members.sorted { $0.position < $1.position }.compactMap { member -> String? in
+      guard let agent = member.agent else { return nil }
+      return "\(mention(agent)) \(agent.name) · \(agent.runtime.rawValue) · \(agent.domain)"
+    }.joined(separator: "\n")
+    return "Current room members (in scheduling order; historical senders may have left):\n" + roster
+  }
+
   public static func mention(_ agent: Agent) -> String {
     "@{\(agent.id.uuidString.lowercased())}"
   }

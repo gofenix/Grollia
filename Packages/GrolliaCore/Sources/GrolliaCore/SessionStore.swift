@@ -297,6 +297,42 @@ import SwiftData
     return save() ? room : nil
   }
 
+  /// Edits only the roster. Retained memberships own their existing continuation;
+  /// removal deletes that membership, so a later rejoin starts a fresh session.
+  @discardableResult public func updateRoomMembers(
+    _ room: ChatThread, agents: [Agent], expectedMemberIDs: [UUID]
+  ) -> Bool {
+    guard room.kind == .group, !room.archived, !isBusy(room) else {
+      errorMessage = "Restore the room and stop any running or queued replies before editing members."
+      return false
+    }
+    let previous = room.members.sorted { $0.position < $1.position }
+    guard previous.map(\.id) == expectedMemberIDs else {
+      errorMessage = "The room membership changed. Close and reopen Manage members before saving."
+      return false
+    }
+    guard agents.count >= 2, Set(agents.map(\.id)).count == agents.count,
+      agents.allSatisfy({ $0.runtime == .codex })
+    else {
+      errorMessage = "Choose at least two distinct Codex identities."
+      return false
+    }
+    let selected = Set(agents.map(\.id))
+    room.members = agents.enumerated().map { position, agent in
+      let member = previous.first { $0.agent?.id == agent.id }
+        ?? RoomMember(agent: agent, position: position)
+      member.position = position
+      return member
+    }
+    for member in previous where member.agent.map({ selected.contains($0.id) }) != true {
+      context.delete(member)
+    }
+    // The anchor is used for display/defaults only; room workdir stays explicit.
+    room.agent = agents[0]
+    room.updatedAt = .now
+    return save()
+  }
+
   public func rename(_ thread: ChatThread, to title: String) {
     let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !title.isEmpty else { return }
@@ -395,7 +431,8 @@ import SwiftData
     do {
       try adapter.start(
         binary: binary, directory: room.workingDirectory, sessionID: member.sessionID,
-        prompt: "New room context since your last successful reply:\n" + contextText,
+        prompt: RoomPolicy.rosterContext(room.members)
+          + "\nNew room context since your last successful reply:\n" + contextText,
         session: { [weak self] id in
           guard reply.run?.status == .running else { return }
           member.sessionID = id

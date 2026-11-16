@@ -138,6 +138,124 @@ import Testing
     store.archive(room, archived: false)
     #expect(!room.archived)
   }
+
+  @Test func editingRosterPreservesContinuationAndRejoinStartsFreshAcrossReopen() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appending(path: "membership.store")
+    let receipt = try await persistEditedRoster(url)
+    let container = try Persistence.makeContainer(at: url)
+    let recorder = Recorder()
+    let store = SessionStore(context: container.mainContext, makeCodex: recorder.connection)
+    let rooms = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
+    let room = try #require(rooms.first { $0.title == "Edited" })
+    let other = try #require(rooms.first { $0.title == "Other" })
+    let agents = try container.mainContext.fetch(FetchDescriptor<Agent>())
+    let alpha = try #require(agents.first { $0.name == "Alpha" })
+    let beta = try #require(agents.first { $0.name == "Beta" })
+    let members = room.members.sorted { $0.position < $1.position }
+    #expect(members.map(\.agent?.name) == ["Beta", "Gamma"])
+    #expect(members[0].id == receipt.betaMembership)
+    #expect(members[0].sessionID == receipt.betaSession)
+    #expect(members[0].cursor == receipt.betaCursor)
+    #expect(members[1].sessionID == receipt.gammaSession)
+    #expect(room.workingDirectory == "/tmp")
+    #expect(room.agent?.id == beta.id)
+    #expect(room.messages.contains { $0.senderAgentID == alpha.id && $0.senderName == "Alpha" })
+    #expect(other.members.first { $0.agent?.id == alpha.id }?.sessionID == "other-alpha-session")
+    #expect(try container.mainContext.fetchCount(FetchDescriptor<RoomMember>()) == 4)
+
+    // A removed identity's exact mention cannot invoke it, including a saved draft.
+    #expect(RoomPolicy.select(RoomPolicy.mention(alpha), members: room.members).isEmpty)
+    #expect(store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: members.map(\.id)))
+    let rejoined = try #require(room.members.first { $0.agent?.id == alpha.id })
+    #expect(rejoined.id != receipt.alphaMembership)
+    #expect(rejoined.sessionID == nil && rejoined.cursor == -1)
+    #expect(store.send(RoomPolicy.mention(alpha) + " rejoin", in: room))
+    try await wait(store, room)
+    #expect(recorder.resumes.count == 1 && recorder.resumes[0] == nil)
+    #expect(recorder.prompts[0].contains("initial marker"))
+    #expect(other.members.first { $0.agent?.id == alpha.id }?.sessionID == "other-alpha-session")
+  }
+
+  private func persistEditedRoster(_ url: URL) async throws -> (
+    alphaMembership: UUID, betaMembership: UUID, betaSession: String,
+    betaCursor: Int, gammaSession: String
+  ) {
+    let container = try Persistence.makeContainer(at: url)
+    let recorder = Recorder()
+    let store = SessionStore(context: container.mainContext, makeCodex: recorder.connection)
+    let alpha = Agent(name: "Alpha", runtime: .codex)
+    let beta = Agent(name: "Beta", runtime: .codex)
+    let gamma = Agent(name: "Gamma", runtime: .codex)
+    for agent in [alpha, beta, gamma] { container.mainContext.insert(agent) }
+    alpha.defaultWorkdir = "/tmp"
+    let room = try #require(store.createRoom(title: "Edited", agents: [alpha, beta]))
+    room.binaryPath = "/bin/echo"
+    let other = try #require(store.createRoom(title: "Other", agents: [alpha, beta]))
+    other.members.first { $0.agent?.id == alpha.id }?.sessionID = "other-alpha-session"
+    #expect(store.send("@Alpha @Beta initial marker", in: room))
+    try await wait(store, room)
+    let initial = room.members.sorted { $0.position < $1.position }
+    let alphaMembership = initial[0].id
+    let betaSession = try #require(initial[1].sessionID)
+    let betaCursor = initial[1].cursor
+    let alphaSession = initial[0].sessionID
+    let alphaCursor = initial[0].cursor
+    #expect(store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: initial.map(\.id)))
+    #expect(room.members.first { $0.agent?.id == alpha.id }?.sessionID == alphaSession)
+    #expect(room.members.first { $0.agent?.id == alpha.id }?.cursor == alphaCursor)
+    let reorderedIDs = room.members.sorted { $0.position < $1.position }.map(\.id)
+    #expect(reorderedIDs == [initial[1].id, alphaMembership])
+    #expect(store.updateRoomMembers(room, agents: [beta, gamma], expectedMemberIDs: reorderedIDs))
+    #expect(room.members.first { $0.agent?.id == beta.id }?.cursor == betaCursor)
+    #expect(RoomPolicy.select("default", members: room.members).first?.agent?.id == beta.id)
+    recorder.outputs = ["Beta after edit", "Gamma joins"]
+    #expect(store.send("@Beta @Gamma next marker", in: room))
+    try await wait(store, room)
+    #expect(recorder.resumes[2] == betaSession && recorder.resumes[3] == nil)
+    #expect(!recorder.prompts[2].contains("initial marker"))
+    #expect(recorder.prompts[3].contains("initial marker"))
+    #expect(recorder.prompts[2].hasPrefix(RoomPolicy.rosterContext(room.members)))
+    #expect(recorder.peak == 1)
+    let retained = try #require(room.members.first { $0.agent?.id == beta.id })
+    return (
+      alphaMembership, retained.id, betaSession, retained.cursor,
+      try #require(room.members.first { $0.agent?.id == gamma.id }?.sessionID)
+    )
+  }
+
+  @Test func rosterEditsRejectInvalidStaleArchivedAndBusyChanges() async throws {
+    let (container, store, recorder, room, alpha, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let original = room.members.sorted { $0.position < $1.position }.map(\.id)
+    let claude = Agent(name: "Claude", runtime: .claude)
+    container.mainContext.insert(claude)
+    for invalid in [[alpha], [alpha, alpha], [alpha, claude]] {
+      #expect(!store.updateRoomMembers(room, agents: invalid, expectedMemberIDs: original))
+      #expect(room.members.sorted { $0.position < $1.position }.map(\.id) == original)
+    }
+    room.archived = true
+    #expect(!store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: original))
+    room.archived = false
+    recorder.hold = true
+    #expect(store.send("@Alpha @Beta queued", in: room))
+    // Even before a runtime has started, the queued task protects the roster.
+    #expect(!store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: original))
+    for _ in 0..<100 where store.active[room.id] == nil {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    #expect(store.active[room.id] != nil)
+    #expect(!store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: original))
+    store.cancel(room)
+    try await wait(store, room)
+    #expect(store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: original))
+    #expect(!store.updateRoomMembers(room, agents: [alpha, beta], expectedMemberIDs: original))
+    #expect(store.errorMessage?.contains("membership changed") == true)
+    let direct = try #require(store.createThread(agent: alpha))
+    #expect(!store.updateRoomMembers(direct, agents: [alpha, beta], expectedMemberIDs: []))
+    #expect(direct.kind == .direct && direct.members.isEmpty)
+  }
   func persistRoom(_ url: URL) throws {
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)

@@ -34,11 +34,11 @@ swift test --package-path Packages/GrolliaCore
 | Runtime | 实现 | 此环境的实测 |
 | --- | --- | --- |
 | Codex | app-server stdio JSON-RPC，initialize、account/read、thread/start/resume、turn/start、流事件与权限响应 | 本机真实两轮聊天通过；重开 SwiftData store 后使用同一 CLI thread id 继续，第二轮成功回忆首轮问候词 |
-| Claude Code | stream-json stdin/stdout、resume、partial deltas、工具调用与 control_request 权限响应 | 已实现，真实探针在 60 秒后超时 |
+| Claude Code | stream-json stdin/stdout、resume、partial deltas、工具调用与 control_request 权限响应 | text/resume 两轮与 store reopen 已验证；工具和权限 UI 未实测 |
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
-Codex 的 text/chat 与 session resume 已实测，其他适配器保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试，尚未通过真实模型工具请求进行端到端 UI 验收。此次 Computer Use 未批准访问 Grollia，视觉检查未完成。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
+Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试，尚未通过真实模型工具请求进行端到端 UI 验收。此次 Computer Use 未批准访问 Grollia，视觉检查未完成。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
 Codex 新会话使用 read-only sandbox、untrusted approval policy 和 user reviewer，权限弹窗只发送用户显式选择的一次性 accept/decline。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 
@@ -78,7 +78,7 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 
 - 点击成员按钮插入 `@{agent-uuid}`，精确选定 identity，重名也可区分。
 - 手输 `@Name` 支持无空格名字，必须唯一且完整匹配。未知/歧义 mention 不广播，不会退回默认调度。
-- 无 mention 时按成员顺序做 domain **词项相交**筛选，`general` 接受所有主题。这个过滤器没有语义理解，可能漏掉同义词。最多选择两个候选，严格逐个运行。
+- 无 mention 时按成员顺序做 domain **词项相交**筛选，`general` 接受所有主题。这个过滤器没有语义理解，可能漏掉同义词。默认最多选择一个候选；明确 @ 多个成员时最多两个，严格逐个运行。
 - 被选中的本地 Codex 根据 identity/domain 与新 context 判断是否有新的相关贡献。无贡献返回 silence marker，UI 隐藏该结果。代码只硬性抑制大小写/空白归一化后的**字面重复**，语义重复的避免依赖本地模型指令，未作强保证。
 - 只有用户发送触发调度，assistant 回复不触发下一轮。取消会停止当前 app-owned process group 和后续成员；同组外自行脱离的 daemon 仍不在清理覆盖内。
 - Search 检索标题和消息，标题可直接编辑；侧栏右键 Archive/Restore，Archived 切换存档列表。状态持久化。没有 CLI 原生 follow-up 生成源，因此不生成建议。
@@ -121,3 +121,11 @@ Claude 本轮以 public stream-json、host permission prompts 和 manual permiss
 本轮用一次四 turn Codex probe 验证当前 default-one：amber 默认只有 Atlas；精确 mention Atlas/Birch 后串行运行，两者 session 分离；Birch 本地判断 silence；重开 store 后 violet 默认仅 Birch，原 session 回忆 `QUARTZ`。没有重复旧四轮 probe，也没有再次调用 Claude/agy/Pi。真实案例只证明该次 silence，字面去重继续由 fixture 验证。
 
 本轮修复权限 request 数字/字符串 ID 混用与复用回调的 stale approval 风险，按 wire type/value、method 和 occurrence UUID 匹配。正常 arm64 build 与 27 项 Swift 测试通过。最新逐次 live receipt 见 [acceptance report](docs/hardening-acceptance.md)，未完成的 first-party transport 迁移及证明义务见 [migration plan](docs/subprocess-migration-plan.md)。GUI 与真实模型工具/权限 UI 仍未验收，agy/Pi 与 transport deviation 也未完成。
+
+## 编辑现有群成员
+
+群顶部 **Manage members** 可添加、移除和上下调整 Codex identities，至少保留两个。顺序决定默认候选优先级；运行中、排队中和已存档群不能修改。Cancel 不保存修改。
+
+留任成员保留独立 session/cursor；新成员会看到已有可见群历史。移除保留历史回复和署名，但忘记该成员在本群的本地 continuation；以后重新加入会新建 session。其他群不受影响，群工作目录与草稿保持不变。每轮为现有 session 补充当前成员名单，消息仍按 cursor 增量发送。过期编辑器保存会被拒绝，需重新打开。
+
+本轮无模型调用；通过真实 SwiftData 磁盘重开与 SessionStore/fixture 集成验证，29 项测试及正常 arm64 app build 通过。新编辑界面尚未视觉验收，既有 GUI 拒绝未重试。详见 [membership acceptance](docs/hardening-acceptance.md#editable-room-membership-milestone-2026-11-16)。
