@@ -202,7 +202,9 @@ import SwiftData
       }
       if store.active[thread.id] == nil {
         guard thread.orderedMessages.last?.run?.status == .completed else {
-          throw RuntimeFailure(thread.orderedMessages.last?.text ?? "Run failed")
+          throw RuntimeFailure(
+            thread.orderedMessages.last?.run?.errorMessage ?? thread.orderedMessages.last?.text
+              ?? "Run failed")
         }
         return
       }

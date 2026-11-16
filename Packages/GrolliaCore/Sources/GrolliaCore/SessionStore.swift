@@ -61,7 +61,28 @@ import SwiftData
     // A process cannot survive app relaunch. Preserve partial output honestly.
     for run in try context.fetch(FetchDescriptor<Run>()) where run.status == .running {
       run.status = .failed
-      run.message?.text += "\n\nRun interrupted when Grollia closed."
+      run.errorMessage = "Run interrupted when Grollia closed."
+      if let message = run.message, let thread = message.thread {
+        invalidate(thread, reply: message)
+      }
+    }
+    // Recover ambiguous sessions written by earlier app versions as well.
+    for thread in try context.fetch(FetchDescriptor<ChatThread>()) {
+      if thread.kind == .direct {
+        if let last = thread.orderedMessages.last, [.failed, .cancelled].contains(last.run?.status)
+        {
+          invalidate(thread, reply: last)
+        }
+      } else {
+        for member in thread.members {
+          if let last = thread.orderedMessages.last(where: { $0.senderAgentID == member.agent?.id }
+          ),
+            [.failed, .cancelled].contains(last.run?.status)
+          {
+            invalidate(thread, reply: last)
+          }
+        }
+      }
     }
     for step in try context.fetch(FetchDescriptor<ToolStep>()) {
       step.name = TracePrivacy.redact(step.name)
@@ -69,7 +90,8 @@ import SwiftData
       step.result = step.result.map(TracePrivacy.redact)
     }
     for run in try context.fetch(FetchDescriptor<Run>()) where run.status == .failed {
-      if let message = run.message { message.text = TracePrivacy.redact(message.text) }
+      if let message = run.message { message.text = TracePrivacy.scrub(message.text, limit: nil) }
+      run.errorMessage = run.errorMessage.map(TracePrivacy.redact)
     }
     try context.save()
   }
@@ -106,6 +128,14 @@ import SwiftData
       errorMessage = "Choose an existing absolute working directory."
       return false
     }
+    guard let agent = thread.agent else { return false }
+    let key = SessionContext.key(
+      agent, directory: thread.workingDirectory, binary: thread.binaryPath)
+    if let previous = thread.contextKey, previous != key {
+      thread.cliSessionID = nil
+      thread.contextCursor = -1
+    }
+    thread.contextKey = key
     let sequence = (thread.messages.map(\.sequence).max() ?? -1) + 1
     let user = Message(role: .user, text: text, sequence: sequence)
     let reply = Message(role: .assistant, text: "", sequence: sequence + 1)
@@ -128,11 +158,17 @@ import SwiftData
     }
     active[thread.id] = adapter
     started[thread.id] = .now
+    let input =
+      thread.cliSessionID == nil && !thread.messages.filter({ $0.sequence < user.sequence }).isEmpty
+      ? "Conversation context, including interrupted partial output:\n"
+        + SessionContext.transcript(thread.orderedMessages.filter { $0.id != reply.id })
+      : text
     do {
       try adapter.start(
         binary: binary, directory: thread.workingDirectory, sessionID: thread.cliSessionID,
-        prompt: text,
+        prompt: input,
         session: { [weak self] id in
+          guard run.status == .running else { return }
           thread.sessionRuntime = runtime.rawValue
           thread.cliSessionID = id
           run.cliSessionID = id
@@ -143,7 +179,7 @@ import SwiftData
   }
 
   func apply(_ event: RuntimeEvent, reply: Message, thread: ChatThread) {
-    guard let run = reply.run else { return }
+    guard let run = reply.run, run.status == .running else { return }
     run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
     switch event {
     case .text(let delta):
@@ -180,8 +216,9 @@ import SwiftData
       }
     case .error(let message):
       silencePrefixes.removeValue(forKey: reply.id)
-      reply.text += "\n\n" + TracePrivacy.redact(message)
+      run.errorMessage = TracePrivacy.redact(message)
       run.status = .failed
+      invalidate(thread, reply: reply)
       active.removeValue(forKey: thread.id)?.cancel()
       started.removeValue(forKey: thread.id)
     case .done:
@@ -194,13 +231,21 @@ import SwiftData
       }
       if thread.kind == .group
         && thread.messages.contains(where: {
-          $0.id != reply.id && $0.role == .assistant && !$0.hidden
+          $0.id != reply.id && $0.role == .assistant && !$0.hidden && $0.run?.status == .completed
+            && $0.sequence
+              > (thread.messages.filter { $0.role == .user }.map(\.sequence).max() ?? -1)
             && RoomPolicy.normalized($0.text) == RoomPolicy.normalized(reply.text)
         })
       {
         reply.hidden = true
       }
       run.status = .completed
+      if thread.kind == .group {
+        thread.members.first(where: { $0.agent?.id == reply.senderAgentID })?.cursor =
+          reply.sequence
+      } else {
+        thread.contextCursor = reply.sequence
+      }
       active.removeValue(forKey: thread.id)
       started.removeValue(forKey: thread.id)
     case .followUps(let values): reply.followUps = values
@@ -213,7 +258,10 @@ import SwiftData
     for adapter in active.values { adapter.cancel() }
     active.removeAll()
     if let runs = try? context.fetch(FetchDescriptor<Run>()) {
-      for run in runs where run.status == .running { run.status = .cancelled }
+      for run in runs where run.status == .running {
+        run.status = .cancelled
+        if let reply = run.message, let thread = reply.thread { invalidate(thread, reply: reply) }
+      }
     }
     save()
   }
@@ -224,6 +272,7 @@ import SwiftData
     if let reply = thread.orderedMessages.last { silencePrefixes.removeValue(forKey: reply.id) }
     if let run = thread.orderedMessages.last?.run, run.status == .running {
       run.status = .cancelled
+      if let reply = run.message { invalidate(thread, reply: reply) }
       run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
     }
     started.removeValue(forKey: thread.id)
@@ -271,6 +320,14 @@ import SwiftData
 
   private func sendGroup(_ text: String, in room: ChatThread) -> Bool {
     let candidates = RoomPolicy.select(text, members: room.members)
+    let configurations = Dictionary(
+      uniqueKeysWithValues: candidates.compactMap { member -> (UUID, String)? in
+        guard let agent = member.agent else { return nil }
+        return (
+          member.id,
+          SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
+        )
+      })
     let user = Message(
       role: .user, text: text, sequence: (room.messages.map(\.sequence).max() ?? -1) + 1)
     room.messages.append(user)
@@ -282,6 +339,13 @@ import SwiftData
       defer { self.groupTasks.removeValue(forKey: room.id) }
       for member in candidates {
         guard !Task.isCancelled, let agent = member.agent else { break }
+        guard
+          configurations[member.id]
+            == SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
+        else {
+          self.errorMessage = "A queued member changed. Send again with the updated settings."
+          break
+        }
         await self.reply(in: room, member: member, agent: agent)
         if room.orderedMessages.last?.run?.status == .failed { break }
       }
@@ -296,11 +360,15 @@ import SwiftData
       errorMessage = "Room member requires an available Codex CLI."
       return
     }
+    let key = SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
+    if let previous = member.contextKey, previous != key {
+      member.sessionID = nil
+      member.cursor = -1
+    }
+    member.contextKey = key
     let fresh = room.orderedMessages.filter { $0.sequence > member.cursor && !$0.hidden }
     guard fresh.contains(where: { $0.role == .user }) else { return }
-    let contextText = fresh.map {
-      "[\($0.sequence) \($0.senderName ?? $0.role.rawValue)] \($0.text)"
-    }.joined(separator: "\n")
+    let contextText = SessionContext.transcript(fresh)
     let reply = Message(
       role: .assistant, text: "", sequence: (room.messages.map(\.sequence).max() ?? -1) + 1)
     reply.senderName = agent.name
@@ -329,6 +397,7 @@ import SwiftData
         binary: binary, directory: room.workingDirectory, sessionID: member.sessionID,
         prompt: "New room context since your last successful reply:\n" + contextText,
         session: { [weak self] id in
+          guard reply.run?.status == .running else { return }
           member.sessionID = id
           reply.run?.cliSessionID = id
           if self?.save() == false { self?.cancel(room) }
@@ -342,7 +411,9 @@ import SwiftData
       let normalized = RoomPolicy.normalized(reply.text)
       if normalized == "grollia_silent"
         || room.messages.contains(where: {
-          $0.id != reply.id && $0.role == .assistant && RoomPolicy.normalized($0.text) == normalized
+          $0.id != reply.id && $0.role == .assistant && $0.run?.status == .completed
+            && $0.sequence > (room.messages.filter { $0.role == .user }.map(\.sequence).max() ?? -1)
+            && RoomPolicy.normalized($0.text) == normalized
         })
       {
         reply.hidden = true
@@ -354,6 +425,18 @@ import SwiftData
       member.cursor = -1
     }
     save()
+  }
+
+  private func invalidate(_ thread: ChatThread, reply: Message) {
+    if thread.kind == .group {
+      if let member = thread.members.first(where: { $0.agent?.id == reply.senderAgentID }) {
+        member.sessionID = nil
+        member.cursor = -1
+      }
+    } else {
+      thread.cliSessionID = nil
+      thread.contextCursor = -1
+    }
   }
 
   @discardableResult public func save() -> Bool {

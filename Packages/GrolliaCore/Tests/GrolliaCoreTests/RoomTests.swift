@@ -7,6 +7,8 @@ import Testing
 @MainActor private final class Recorder {
   var prompts: [String] = []
   var resumes: [String?] = []
+  var hold = false
+  var callbacks: [(RuntimeEvent) -> Void] = []
   var simultaneous = 0
   var peak = 0
   var outputs = ["Alpha contribution", "Beta contribution"]
@@ -22,6 +24,7 @@ import Testing
     binary: String, directory: String, sessionID: String?, prompt: String,
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
+    recorder.callbacks.append(emit)
     recorder.prompts.append(prompt)
     recorder.resumes.append(sessionID)
     recorder.simultaneous += 1
@@ -33,7 +36,7 @@ import Testing
       guard !Task.isCancelled else { return }
       recorder.simultaneous -= 1
       emit(.text(output))
-      emit(.done)
+      if !recorder.hold { emit(.done) }
     }
   }
   func answer(_ request: PermissionRequest, approve: Bool) {}
@@ -78,14 +81,14 @@ import Testing
   @Test func serialBoundedRepliesSeparateSessionsAndSendOnlyNewContext() async throws {
     let (container, store, recorder, room, alpha, beta) = try setup()
     defer { withExtendedLifetime(container) {} }
-    #expect(store.send("first", in: room))
+    #expect(store.send("@Alpha @Beta first", in: room))
     try await wait(store, room)
     #expect(recorder.prompts.count == 2)
     #expect(recorder.peak == 1)
     let firstIDs = room.members.map(\.sessionID)
     #expect(Set(firstIDs.compactMap { $0 }).count == 2)
     recorder.outputs = ["Alpha second", "Beta second"]
-    #expect(store.send("second", in: room))
+    #expect(store.send("@Alpha @Beta second", in: room))
     try await wait(store, room)
     #expect(
       recorder.resumes.suffix(2).map { $0 }
@@ -100,11 +103,11 @@ import Testing
     let (container, store, recorder, room, _, _) = try setup()
     defer { withExtendedLifetime(container) {} }
     recorder.outputs = ["Same answer", "Same answer"]
-    #expect(store.send("first", in: room))
+    #expect(store.send("@Alpha @Beta first", in: room))
     try await wait(store, room)
     #expect(room.messages.filter { $0.role == .assistant && !$0.hidden }.count == 1)
     recorder.outputs = ["GROLLIA_SILENT", "GROLLIA_SILENT"]
-    #expect(store.send("second", in: room))
+    #expect(store.send("@Alpha @Beta second", in: room))
     try await wait(store, room)
     #expect(room.messages.filter { $0.role == .assistant && !$0.hidden }.count == 1)
     #expect(store.send("third", in: room))
@@ -163,6 +166,112 @@ import Testing
     #expect(!store.send("Do not resume another runtime", in: direct))
   }
 
+  @Test func defaultRoomUsesOneResponderAndQueuedEditsStop() async throws {
+    let (container, store, recorder, room, _, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    #expect(store.send("first", in: room))
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 1)
+    recorder.hold = true
+    #expect(store.send("@Alpha @Beta second", in: room))
+    for _ in 0..<100 where recorder.callbacks.count < 2 {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    beta.instructions = "Changed while queued"
+    recorder.callbacks[1](.done)
+    #expect(
+      room.members.first(where: { $0.position == 0 })?.cursor == room.orderedMessages.last?.sequence
+    )
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 2)
+    #expect(store.errorMessage?.contains("queued member changed") == true)
+  }
+
+  @Test func directCancellationRebuildsContextAndRejectsLateEvents() async throws {
+    let (container, store, recorder, _, alpha, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let thread = try #require(store.createThread(agent: alpha))
+    thread.binaryPath = "/bin/echo"
+    recorder.hold = true
+    #expect(store.send("remember first", in: thread))
+    for _ in 0..<100 where thread.orderedMessages.last?.text.isEmpty == true {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let partial = try #require(thread.orderedMessages.last)
+    #expect(!partial.text.isEmpty)
+    let partialText = partial.text
+    store.cancel(thread)
+    #expect(thread.cliSessionID == nil)
+    recorder.hold = false
+    #expect(store.send("second request", in: thread))
+    #expect(recorder.resumes.last! == nil)
+    #expect(recorder.prompts.last?.contains("remember first") == true)
+    #expect(recorder.prompts.last?.contains(partialText) == true)
+    recorder.callbacks[0](.text("late corruption"))
+    recorder.callbacks[0](.done)
+    #expect(partial.run?.status == .cancelled)
+    #expect(!partial.text.contains("late corruption"))
+    #expect(store.isBusy(thread))
+    try await wait(store, thread)
+    alpha.instructions = "New identity instructions"
+    #expect(store.send("third", in: thread))
+    #expect(recorder.resumes.last! == nil)
+    try await wait(store, thread)
+  }
+
+  @Test func roomConfigurationChangesResetOnlyThatMember() async throws {
+    let (container, store, recorder, room, alpha, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    #expect(store.send("@Alpha @Beta initial", in: room))
+    try await wait(store, room)
+    let betaID = room.members.first { $0.position == 1 }?.sessionID
+    alpha.instructions = "Changed instructions"
+    #expect(store.send("@Alpha updated", in: room))
+    try await wait(store, room)
+    #expect(recorder.resumes.last! == nil)
+    #expect(recorder.prompts.last?.contains("initial") == true)
+    #expect(room.members.first { $0.position == 1 }?.sessionID == betaID)
+    room.workingDirectory = "/"
+    #expect(store.send("@Alpha moved", in: room))
+    try await wait(store, room)
+    #expect(recorder.resumes.last! == nil)
+  }
+
+  @Test func legacyCancelledMemberIsInvalidatedWithoutClearingOtherMembers() throws {
+    let (container, store, _, room, alpha, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let a = try #require(room.members.first { $0.agent?.id == alpha.id })
+    let b = try #require(room.members.first { $0.agent?.id == beta.id })
+    a.sessionID = "ambiguous"
+    a.cursor = 5
+    b.sessionID = "completed-session"
+    b.cursor = 2
+    let partial = Message(role: .assistant, text: "Partial remains visible", sequence: 6)
+    partial.senderAgentID = alpha.id
+    partial.run = Run(status: .cancelled)
+    room.messages.append(partial)
+    try store.seedIfNeeded()
+    #expect(a.sessionID == nil && a.cursor == -1)
+    #expect(b.sessionID == "completed-session" && b.cursor == 2)
+    #expect(partial.text == "Partial remains visible")
+  }
+
+  @Test func failureAndRestartDoNotTruncateLongPartialOutput() throws {
+    let (container, store, _, room, alpha, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let message = Message(
+      role: .assistant, text: String(repeating: "partial ", count: 2000), sequence: 0)
+    message.senderAgentID = alpha.id
+    message.run = Run(status: .running)
+    room.messages.append(message)
+    store.apply(.error("password=synthetic-secret"), reply: message, thread: room)
+    let length = message.text.count
+    #expect(length > 8192)
+    try store.seedIfNeeded()
+    #expect(message.text.count == length)
+    #expect(message.run?.errorMessage == "[REDACTED]")
+  }
+
   @Test func codexOverridesUsePublicFields() {
     let params = CodexProtocol.turnRequest(
       sessionID: "t", prompt: "new", model: "model-id", effort: "high")
@@ -195,5 +304,6 @@ import Testing
     store.apply(.error("Authorization: Bearer pretend-token"), reply: message, thread: room)
     #expect(!message.run!.steps[0].summary.contains("synthetic-value"))
     #expect(!message.text.contains("pretend-token"))
+    #expect(message.run?.errorMessage?.contains("[REDACTED]") == true)
   }
 }

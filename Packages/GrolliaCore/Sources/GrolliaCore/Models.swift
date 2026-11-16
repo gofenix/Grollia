@@ -60,6 +60,8 @@ public enum RuntimeEvent: Sendable {
   public var members: [RoomMember] = []
   public var draft: String = ""
   public var workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+  public var contextKey: String?
+  public var contextCursor: Int = -1
   public var sessionRuntime: String?
   public var cliSessionID: String?
   public var binaryPath: String = ""
@@ -110,6 +112,7 @@ public enum RuntimeEvent: Sendable {
 
 @Model public final class Run {
   @Attribute(.unique) public var id: UUID
+  public var errorMessage: String?
   public var status: RunStatus
   public var duration: Double
   public var cliSessionID: String?
@@ -155,6 +158,7 @@ public enum RuntimeEvent: Sendable {
   @Attribute(.unique) public var id: UUID
   public var agent: Agent?
   public var room: ChatThread?
+  public var contextKey: String?
   public var sessionID: String?
   public var cursor: Int = -1
   public var position: Int = 0

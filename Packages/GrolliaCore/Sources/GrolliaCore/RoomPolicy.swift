@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Deterministic lexical candidate selection, not a semantic relevance model.
@@ -27,7 +28,7 @@ public enum RoomPolicy {
       let domains = agent.domain.lowercased().split { !$0.isLetter && !$0.isNumber }.map(
         String.init)
       return domains.contains("general") || !words.isDisjoint(with: domains)
-    }.prefix(2).map { $0 }
+    }.prefix(1).map { $0 }
   }
 
   public static func normalized(_ text: String) -> String {
@@ -37,7 +38,8 @@ public enum RoomPolicy {
 
 /// Best-effort minimization for stored traces/errors. Never reads real secrets.
 public enum TracePrivacy {
-  public static func redact(_ text: String) -> String {
+  public static func redact(_ text: String) -> String { scrub(text, limit: 8192) }
+  public static func scrub(_ text: String, limit: Int?) -> String {
     var result = text
     for pattern in [
       #"(?im)^\s*(?:authorization|cookie|set-cookie)\s*:[^\r\n]*"#,
@@ -49,6 +51,24 @@ public enum TracePrivacy {
       result = result.replacingOccurrences(
         of: pattern, with: "[REDACTED]", options: .regularExpression)
     }
-    return String(result.prefix(8192))
+    return limit.map { String(result.prefix($0)) } ?? result
+  }
+}
+
+public enum SessionContext {
+  public static func key(_ agent: Agent, directory: String, binary: String) -> String {
+    let values = [
+      agent.id.uuidString, agent.name, agent.runtime.rawValue, agent.instructions,
+      agent.domain, agent.model, agent.effort, directory, binary,
+    ]
+    let data = try! JSONSerialization.data(withJSONObject: values)
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+  public static func transcript(_ messages: [Message]) -> String {
+    messages.filter { !$0.hidden }.map { message in
+      let state = message.run.map { " (" + $0.status.rawValue + ")" } ?? ""
+      return
+        "[\(message.sequence) \(message.senderName ?? message.role.rawValue)\(state)] \(message.text)"
+    }.joined(separator: "\n")
   }
 }

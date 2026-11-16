@@ -105,3 +105,13 @@ Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" group-receipt \
 GUI 的原拒绝仍然有效，本轮未访问 GUI、截图或 UI scripting。视觉与真实模型触发的权限/工具 UI 验收仍未完成。Claude/Pi/agy 保留未验证状态，本轮无 live smoke。
 
 官方 Swift Subprocess 1.0.2 已通过正常批准获取并检查 source（tag commit `dbe21bd7dfd4ffef8c32588918542a8abfa1b54c`）。其 `TeardownStep.send` 支持隔离 process group；尚需证明可替换当前 duplex writer/backpressure、`waitid(WNOWAIT)` leader-exit cleanup 与 PID ownership 生命周期后才迁移。本阶段保留通过回归测试的 POSIX transport，没有引入第二个 spawn 实现。
+
+## Hardening stage (2026-11-16)
+
+当前房间默认仅一个 responder；明确 mention 多个成员时最多两个，按顺序执行。字面重复只在当前用户 turn 内抑制。旧 group milestone 的两 responder live receipt 是历史证据。
+
+中断/取消后清除不确定 continuation，保留 partial output，下一次新建 CLI session 从聊天 context 重建。成功 resumed direct turn 仍只发送新 prompt。identity/instructions/domain/runtime/model/effort/有效 workdir/CLI override 的 fingerprint 变化会使相关 session 重建；排队期间修改成员配置则停止队列并提示重发。默认 workdir 仅影响新会话，已有会话使用自身设置。
+
+Claude 本轮以 public stream-json、host permission prompts 和 manual permission mode 完成两轮真实聊天及 store reopen，session ID `9984775d-de68-4f40-a40b-540974e15010` 保持一致。仅 text/resume 已验证，tools/permission UI 待验收。agy 因 print permission response contract 不明确，本轮未做 live probe；Pi/omp 未安装。其他历史状态以上述最新结果为准。
+
+详细验收清单、精确命令、回归测试和剩余 GUI 批准路径见 [hardening acceptance](docs/hardening-acceptance.md)。本轮继续保留已测 POSIX transport。

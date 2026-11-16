@@ -18,7 +18,7 @@ public enum StreamProtocol {
     case .claude:
       return [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        "--include-partial-messages", "--permission-prompt-tool", "stdio",
+        "--include-partial-messages", "--permission-prompts", "host", "--permission-mode", "manual",
       ]
         + (sessionID.map { ["--resume", $0] } ?? [])
     case .agy:
@@ -32,7 +32,13 @@ public enum StreamProtocol {
 
   public static func events(_ object: [String: Any], runtime: RuntimeKind) -> [RuntimeEvent] {
     let type = object["type"] as? String ?? ""
+    if type == "error" { return [.error(describe(object["error"] ?? object["message"]))] }
     if runtime == .pi {
+      if type == "turn_end", let message = object["message"] as? [String: Any],
+        ["error", "aborted"].contains(message["stopReason"] as? String ?? "")
+      {
+        return [.error(message["errorMessage"] as? String ?? "Pi turn failed or aborted")]
+      }
       let update = object["assistantMessageEvent"] as? [String: Any] ?? [:]
       if type == "message_update", let delta = update["delta"] as? String {
         return update["type"] as? String == "thinking_delta"
@@ -109,6 +115,8 @@ public enum StreamProtocol {
   private let runtime: RuntimeKind
   private let process = OwnedProcess()
   private var buffer = Data()
+  private var timeout: Task<Void, Never>?
+  private var deadline: Duration = .seconds(60)
   private var terminal = false
   private var completed = false
   private var receivedText = false
@@ -119,6 +127,10 @@ public enum StreamProtocol {
   private var session: (String) -> Void = { _ in }
 
   public init(runtime: RuntimeKind) { self.runtime = runtime }
+  init(runtime: RuntimeKind, deadline: Duration) {
+    self.runtime = runtime
+    self.deadline = deadline
+  }
 
   public func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
@@ -154,6 +166,7 @@ public enum StreamProtocol {
         }
         if status == 0 && self.completed && self.sessionID != nil && self.receivedText {
           self.terminal = true
+          self.timeout?.cancel()
           self.emit(.done)
         } else {
           self.fail(
@@ -161,6 +174,11 @@ public enum StreamProtocol {
           )
         }
       })
+    timeout = Task { [weak self] in
+      try? await Task.sleep(for: self?.deadline ?? .seconds(60))
+      guard !Task.isCancelled else { return }
+      self?.fail("CLI produced no recognized output within 60 seconds. Run stopped.")
+    }
     if runtime == .claude {
       try send(["type": "user", "message": ["role": "user", "content": prompt]])
     }
@@ -205,6 +223,7 @@ public enum StreamProtocol {
     }
     if type == "control_request", let id = object["request_id"] as? String {
       let request = object["request"] as? [String: Any] ?? [:]
+      timeout?.cancel()
       permissionInput[id] = request
       permissions.append(
         PermissionRequest(
@@ -213,6 +232,7 @@ public enum StreamProtocol {
       return
     }
     if type.lowercased().contains("permission") || type == "approval_request" {
+      timeout?.cancel()
       permissions.append(
         PermissionRequest(
           wireID: UUID().uuidString, method: "unsupported", detail: StreamProtocol.describe(object))
@@ -220,6 +240,7 @@ public enum StreamProtocol {
       return
     }
     for event in StreamProtocol.events(object, runtime: runtime) {
+      timeout?.cancel()
       if case .text = event { receivedText = true }
       emit(event)
     }
@@ -235,7 +256,7 @@ public enum StreamProtocol {
       {
         fail(
           "CLI reported a failed result. "
-            + StreamProtocol.describe(result["error"] ?? object["result"]))
+            + StreamProtocol.describe(result["error"] ?? object["errors"] ?? object["result"]))
         return
       }
       if !receivedText, let text = object["result"] as? String ?? result["response"] as? String {
@@ -251,6 +272,7 @@ public enum StreamProtocol {
           return
         }
         terminal = true
+        timeout?.cancel()
         emit(.done)
         process.stop()
       }
@@ -258,6 +280,9 @@ public enum StreamProtocol {
     if type == "agent_end" { completed = true }
   }
   public func answer(_ request: PermissionRequest, approve: Bool) {
+    guard !terminal,
+      permissions.contains(where: { $0.id == request.id && $0.method == request.method })
+    else { return }
     guard runtime == .claude, let input = permissionInput[request.id],
       request.method == "can_use_tool"
     else {
@@ -279,6 +304,7 @@ public enum StreamProtocol {
     } catch { fail("Could not send CLI permission response") }
   }
   public func cancel() {
+    timeout?.cancel()
     terminal = true
     permissions = []
     process.stop()

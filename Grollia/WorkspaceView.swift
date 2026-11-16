@@ -29,7 +29,7 @@ struct WorkspaceView: View {
             Divider()
             ForEach(agents) { agent in
               Button(
-                "\(agent.name) · \(agent.runtime == .codex ? "Local CLI" : "Unverified adapter")"
+                "\(agent.name) · \(agent.runtime == .codex || agent.runtime == .claude ? "Chat verified" : "Unverified adapter")"
               ) {
                 if let thread = store.createThread(agent: agent) { selection = thread.id }
               }
@@ -86,7 +86,7 @@ struct WorkspaceView: View {
       VStack(alignment: .leading, spacing: 14) {
         Text("Choose room identities").font(.headline)
         Text(
-          "Codex members only. At most two replies per message; domains use keyword filtering, then each local agent judges whether to contribute."
+          "Codex members only. One responder by default. Explicit mentions select up to two identities. Domain keywords filter candidates; each local agent judges whether to contribute."
         ).font(.caption)
         ForEach(agents.filter { $0.runtime == .codex }) { agent in
           Toggle(

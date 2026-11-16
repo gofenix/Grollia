@@ -25,7 +25,9 @@ struct ConversationView: View {
         Text(
           !store.isBusy(thread)
             ? (thread.agent?.runtime == .codex
-              ? "Codex · Local CLI" : "Unverified adapter") : "Running"
+              ? "Codex · Local CLI"
+              : (thread.agent?.runtime == .claude
+                ? "Claude · Chat verified" : "Unverified adapter")) : "Running"
         ).font(.caption).foregroundStyle(.secondary)
       }
       .padding(.horizontal, 28).padding(.vertical, 18)
@@ -34,7 +36,7 @@ struct ConversationView: View {
           TextField("Working directory", text: $thread.workingDirectory)
           TextField("CLI path (automatic when empty)", text: $thread.binaryPath)
           Text(
-            "Model and thinking follow agent settings. Codex chat and session resume are verified. Codex uses a read-only sandbox and asks you for permission. Other adapters are unverified."
+            "Model and thinking follow agent settings. Codex chat and session resume are verified. Codex uses a read-only sandbox and asks you for permission. Claude text chat and resume are verified. Other adapters and live tool/permission UI remain unverified."
           )
           .font(.caption).foregroundStyle(.secondary)
         }.padding(12).disabled(store.isBusy(thread))
@@ -181,6 +183,9 @@ private struct MessageView: View {
       }
       if let run = message.run, !run.isDemo {
         Text(run.status.rawValue.capitalized).font(.caption).foregroundStyle(.secondary)
+      }
+      if let error = message.run?.errorMessage {
+        Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
       }
       if !message.thinking.isEmpty {
         DisclosureGroup("Thinking") {

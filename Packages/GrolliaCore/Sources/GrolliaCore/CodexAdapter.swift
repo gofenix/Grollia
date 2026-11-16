@@ -152,6 +152,7 @@ public enum CodexProtocol {
     if let method = object["method"] as? String {
       let params = object["params"] as? [String: Any] ?? [:]
       if let rawID = object["id"] {
+        timeout?.cancel()
         let detail =
           String(
             data: try JSONSerialization.data(
@@ -223,6 +224,16 @@ public enum CodexProtocol {
     }
   }
   public func answer(_ request: PermissionRequest, approve: Bool) {
+    guard !terminal,
+      permissions.contains(where: { $0.id == request.id && $0.method == request.method })
+    else { return }
+    guard
+      ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].contains(
+        request.method)
+    else {
+      fail("Unsupported interactive request. Run stopped without approval.")
+      return
+    }
     do {
       if request.canApprove {
         try send(["id": request.wireID, "result": ["decision": approve ? "accept" : "decline"]])

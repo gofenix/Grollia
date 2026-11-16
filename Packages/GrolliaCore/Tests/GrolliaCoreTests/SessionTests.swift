@@ -99,7 +99,8 @@ import Testing
     var info = proc_bsdinfo()
     var stopped = false
     for _ in 0..<100 {
-      let count = proc_pidinfo(childPID, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+      let count = proc_pidinfo(
+        childPID, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
       stopped = count == 0 || info.pbi_status == SZOMB
       if stopped { break }
       try await Task.sleep(for: .milliseconds(20))
@@ -138,7 +139,7 @@ import Testing
     let reopened = try Persistence.makeContainer(at: url)
     try SessionStore(context: reopened.mainContext).seedIfNeeded()
     let thread = try #require(reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
-    #expect(thread.cliSessionID == "interrupted-thread")
+    #expect(thread.cliSessionID == nil)
     let message = try #require(thread.messages.first)
     #expect(message.text.hasPrefix("Partial streamed answer"))
     #expect(message.run?.status == .failed)
@@ -148,7 +149,8 @@ import Testing
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)
     try store.seedIfNeeded()
-    let agent = try #require(container.mainContext.fetch(FetchDescriptor<Agent>()).first { $0.runtime == .codex })
+    let agent = try #require(
+      container.mainContext.fetch(FetchDescriptor<Agent>()).first { $0.runtime == .codex })
     let thread = try #require(store.createThread(agent: agent))
     thread.cliSessionID = "interrupted-thread"
     let message = Message(role: .assistant, text: "Partial streamed answer", sequence: 0)
@@ -250,6 +252,82 @@ import Testing
     } else {
       Issue.record("agy delta missing")
     }
+  }
+
+  @Test func unsupportedCodexRequestWaitsThenStopsWithoutApproval() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "unknown-request")
+    try #"""
+    #!/usr/bin/python3 -u
+    import sys,json,time
+    print(json.dumps({'id':900,'method':'unknown/permission','params':{'reason':'fixture'}}),flush=True)
+    time.sleep(10)
+    """#.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = CodexAdapter()
+    var failed = false
+    var done = false
+    try adapter.start(
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+      session: { _ in },
+      emit: { event in
+        if case .error = event { failed = true }
+        if case .done = event { done = true }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<150 where adapter.permissions.isEmpty {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let request = try #require(adapter.permissions.first)
+    #expect(!failed && !done)
+    adapter.answer(
+      PermissionRequest(id: 404, method: "item/fileChange/requestApproval", detail: "forged"),
+      approve: true)
+    #expect(adapter.permissions.count == 1)
+    adapter.answer(request, approve: true)
+    #expect(failed && !done)
+    #expect(adapter.permissions.isEmpty)
+  }
+
+  @Test func streamErrorsAndPiAbortsAreNotSuccess() {
+    for runtime in [RuntimeKind.claude, .agy] {
+      let events = StreamProtocol.events(
+        ["type": "error", "message": "fixture failure"], runtime: runtime)
+      if case .error("fixture failure") = events.first {
+      } else {
+        Issue.record("Missing stream failure")
+      }
+    }
+    let pi = StreamProtocol.events(
+      ["type": "turn_end", "message": ["stopReason": "aborted"]], runtime: .pi)
+    if case .error = pi.first {} else { Issue.record("Pi abort was ignored") }
+    let args = StreamProtocol.arguments(runtime: .claude, sessionID: "s", prompt: "hello")
+    #expect(args.contains("manual") && args.contains("host"))
+    #expect(!args.contains("bypassPermissions"))
+  }
+
+  @Test func hungStreamRuntimeTerminatesWithoutClaimingSuccess() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "hang")
+    try "#!/bin/sh\nsleep 10\n".write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = StreamAdapter(runtime: .claude, deadline: .milliseconds(50))
+    var failed = false
+    var done = false
+    try adapter.start(
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+      session: { _ in },
+      emit: { event in
+        if case .error = event { failed = true }
+        if case .done = event { done = true }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<150 where !failed { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(failed && !done)
   }
 
   private func writeStore(_ url: URL) throws {
