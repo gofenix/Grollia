@@ -20,9 +20,9 @@ swift test --package-path Packages/GrolliaCore
 
 ## 使用
 
-1. 从侧栏新建菜单选择 runtime，创建 1:1 会话。
-2. 展开 Thread settings，填写绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
-3. 输入消息并按 ⌘Return。实际输出会流入文档式消息，思考与工具步骤可展开，Stop 终止 Grollia 启动的进程组。
+1. 侧栏 `+` 菜单（或 ⌘N）选择 **New Bot…**，填名字、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开。
+2. 展开 Thread settings 可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
+3. 输入消息并按 ⌘Return。实际输出会流入文档式消息；思考与每个工具调用各占一行，运行中的行自动展开，结束后自动收起。
 4. Codex 和 Claude 的可识别权限请求会在会话上方等待用户批准或拒绝。未知请求显示细节并允许停止，不能批准。
 
 运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Grollia 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
@@ -38,7 +38,7 @@ swift test --package-path Packages/GrolliaCore
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
-Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试，尚未通过真实模型工具请求进行端到端 UI 验收。此次 Computer Use 未批准访问 Grollia，视觉检查未完成。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
+Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled，**批准后真正执行命令的成功路径仍未验收**。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
 Codex 新会话使用 read-only sandbox、untrusted approval policy 和 user reviewer，权限弹窗只发送用户显式选择的一次性 accept/decline。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 
@@ -167,3 +167,13 @@ StreamAdapter 现在传递公开 `--model` / `--effort`，并在有 override 的
 指令不变时 resume 只发送新输入；修改/清空指令时新建 CLI session 并从本地历史重建。旧版“保存但未应用”指令的 Claude session 会在升级后首次使用时隔离重建。Codex 路径保持既有行为。
 
 本轮 49 项测试和正常 arm64 build 通过。两次真实调用中：首轮按保存指令返回标记；重开 store 后修改指令，第二轮确实使用新 session，但模型将变更策略视为疑似注入并拒绝返回新标记。因此指令变更后的行为遵从尚未验证通过，没有重复调用强求通过。GUI 未访问，详见 [instruction acceptance](docs/hardening-acceptance.md#claude-saved-instruction-forwarding-2026-11-16)。
+
+## Bot 名册与逐条 trace 时间线 (2026-11-16)
+
+侧栏现在按 **Bots / Rooms / Older conversations** 三段组织。`+` 菜单（或 ⌘N）是 **New Bot…**，不再为某个 runtime 直接开 1:1 会话：Bot 是有名字、有 runtime、有工作目录的持久个体，创建时同事务分配唯一一条长期会话并立即打开。`Manage Bots` 改名自 Manage agents，仍可改名字、instructions、domain、runtime 和默认工作目录。升级时每个已有 agent 认领其最新一条未归档会话作为 home，其余遗留 direct 会话归入 Older conversations，不删除任何历史。
+
+trace 不再是单块折叠：每段思考与每个工具调用各占一行，按事件到达顺序交错成一条时间线。运行中的行自动展开，结果到达后自动收起；整轮结束时外框从 Working 收为 Finished。行内显示工具名、摘要、时长与来源、成功/失败/取消/未知状态，展开可见完整 summary、result 和 call id。历史上没有分段记录的旧消息回退为单个折叠块，不需要迁移数据。
+
+实现上 `TraceSegment` 是新 SwiftData 模型（thinking / tool 两类，各自按 sequence 排序），`Message.traceRows` 从 segments 派生渲染行；`ToolStep` 仍独立计数，避免与工具顺序耦合。
+
+本轮 65 项 Swift 测试与正常 arm64 build 通过，并在真实 app 中用真实 Codex 走了一次工具请求：权限面板出现、选择 Decline 后工具状态为 cancelled、外框收为 Finished，`ZTRACESEGMENT` 持久化 `tool` 段。批准后真正执行命令的路径仍未验收。旧 store 在迁移后正常打开且历史行回退为折叠块。详见 [bot roster acceptance](docs/hardening-acceptance.md#bot-roster-and-per-step-trace-2026-11-16)。

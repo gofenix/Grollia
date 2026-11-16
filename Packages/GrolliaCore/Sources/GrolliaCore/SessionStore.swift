@@ -4,7 +4,8 @@ import SwiftData
 
 @MainActor public enum Persistence {
   public static let schema = Schema([
-    Agent.self, ChatThread.self, Message.self, Run.self, ToolStep.self, RoomMember.self,
+    Agent.self, ChatThread.self, Message.self, Run.self, ToolStep.self, TraceSegment.self,
+    RoomMember.self,
   ])
 
   public static func makeContainer(at url: URL? = nil, inMemory: Bool = false) throws
@@ -97,15 +98,87 @@ import SwiftData
       if let message = run.message { message.text = TracePrivacy.scrub(message.text, limit: nil) }
       run.errorMessage = run.errorMessage.map(TracePrivacy.redact)
     }
+    // One-time Bot ownership: every identity gets one durable conversation.
+    try assignMissingBotThreads()
     try context.save()
   }
 
   public func createThread(agent: Agent) -> ChatThread? {
-    let thread = ChatThread(title: "New conversation", agent: agent)
+    let thread = ChatThread(title: agent.name, agent: agent)
     thread.workingDirectory = agent.defaultWorkdir
     context.insert(thread)
     guard save() else { return nil }
     return thread
+  }
+
+  /// Creates a Bot and its one long-lived conversation in a single save.
+  @discardableResult
+  public func createBot(name: String, runtime: RuntimeKind, workdir: String) -> Agent? {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      errorMessage = "Give the bot a name."
+      return nil
+    }
+    let directory = workdir.trimmingCharacters(in: .whitespacesAndNewlines)
+    let bot = Agent(name: String(trimmed.prefix(60)), runtime: runtime)
+    bot.defaultWorkdir = directory.isEmpty
+      ? FileManager.default.homeDirectoryForCurrentUser.path : directory
+    context.insert(bot)
+    let thread = ChatThread(title: bot.name, agent: bot)
+    thread.workingDirectory = bot.defaultWorkdir
+    context.insert(thread)
+    bot.botThreadID = thread.id
+    guard save() else { return nil }
+    return bot
+  }
+
+  /// The Bot's durable conversation. A missing or archived home thread is
+  /// repaired in place so the roster never shows a dead Bot.
+  @discardableResult public func homeThread(for bot: Agent) -> ChatThread? {
+    let threads = (try? context.fetch(FetchDescriptor<ChatThread>())) ?? []
+    if let id = bot.botThreadID, let existing = threads.first(where: { $0.id == id }),
+      !existing.archived
+    {
+      return existing
+    }
+    let thread = ChatThread(title: bot.name, agent: bot)
+    thread.workingDirectory = bot.defaultWorkdir
+    context.insert(thread)
+    bot.botThreadID = thread.id
+    guard save() else { return nil }
+    return thread
+  }
+
+  /// Unclaimed direct threads are the pre-roster history; rooms stay separate.
+  public func olderConversations(_ threads: [ChatThread], bots: [Agent]) -> [ChatThread] {
+    let claimed = Set(bots.compactMap(\.botThreadID))
+    return threads.filter { $0.kind == .direct && !claimed.contains($0.id) }
+  }
+
+  public func bots(_ bots: [Agent], query: String) -> [Agent] {
+    guard !query.isEmpty else { return bots }
+    return bots.filter { bot in
+      bot.name.localizedCaseInsensitiveContains(query)
+        || bot.domain.localizedCaseInsensitiveContains(query)
+        || bot.instructions.localizedCaseInsensitiveContains(query)
+    }
+  }
+
+  private func assignMissingBotThreads() throws {
+    let threads = try context.fetch(FetchDescriptor<ChatThread>())
+    for bot in try context.fetch(FetchDescriptor<Agent>()) where bot.botThreadID == nil {
+      let owned = threads.filter {
+        $0.kind == .direct && !$0.archived && $0.agent?.id == bot.id
+      }
+      if let newest = owned.max(by: { $0.updatedAt < $1.updatedAt }) {
+        bot.botThreadID = newest.id
+      } else {
+        let thread = ChatThread(title: bot.name, agent: bot)
+        thread.workingDirectory = bot.defaultWorkdir
+        context.insert(thread)
+        bot.botThreadID = thread.id
+      }
+    }
   }
 
   @discardableResult public func send(_ prompt: String, in thread: ChatThread) -> Bool {
@@ -206,7 +279,9 @@ import SwiftData
       } else {
         reply.text += delta
       }
-    case .thinking(let delta): reply.thinking += delta
+    case .thinking(let delta):
+      reply.thinking += delta
+      appendThinking(delta, to: run)
     case .toolUse(let id, let name, let summary):
       guard !id.isEmpty else { break }
       if let step = run.steps.first(where: { $0.callID == id }) {
@@ -222,6 +297,7 @@ import SwiftData
         step.observedStart = true
         step.outcome = .running
         run.steps.append(step)
+        appendTool(step, to: run)
       }
     case .toolResult(let id, let summary, let outcome, let duration):
       guard !id.isEmpty else { break }
@@ -233,6 +309,7 @@ import SwiftData
         step = ToolStep(callID: id, name: "Tool", summary: "Start event unavailable",
           duration: 0, sequence: run.steps.count)
         run.steps.append(step)
+        appendTool(step, to: run)
       }
       step.result = TracePrivacy.redact(summary)
       step.outcome = outcome == .running ? .unknown : outcome
@@ -496,6 +573,24 @@ import SwiftData
       member.cursor = -1
     }
     save()
+  }
+
+  /// Consecutive reasoning deltas merge into the trailing thinking segment; any
+  /// tool segment in between starts a new one, preserving the observed order.
+  private func appendThinking(_ delta: String, to run: Run) {
+    guard !delta.isEmpty else { return }
+    let ordered = run.orderedSegments
+    if let last = ordered.last, last.kind == .thinking {
+      last.text += delta
+      return
+    }
+    let segment = TraceSegment(kind: .thinking, sequence: run.segments.count, text: delta)
+    run.segments.append(segment)
+  }
+
+  private func appendTool(_ step: ToolStep, to run: Run) {
+    let segment = TraceSegment(kind: .tool, sequence: run.segments.count, step: step)
+    run.segments.append(segment)
   }
 
   private func finishTools(_ run: Run, cancelled: Bool, interrupted: Bool = false) {

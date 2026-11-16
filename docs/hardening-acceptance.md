@@ -557,3 +557,36 @@ swift build --package-path .build/tool-read-acceptance > .build/tool-read-build.
 The helper build exited 0. The live invocation remains pending and has no completion exit code. `.build/tool-read-pending-receipt.json` records the sanitized request and disk check. Narrow wire evidence is `.build/tool-read-acceptance/tool-wire.jsonl`, captured synthetic input is `input.json` in the same directory, and the original pending decision receipt is `pending.json`. No raw account/auth payload was logged. No prior store or user file was inspected or changed.
 
 No product defect was confirmed, and this commit changes only this document. Full arm64 app build and Swift tests were not rerun for permission-blocked documentation-only acceptance. Full build and 49-test evidence at `11afe25` remains historical for identical product source. A successful real tool result, explicit outcome/duration, completion pairing and SwiftData close/reopen receipt remain blocked on product user authorization. No UI verification, permission acceptance or successful file read is inferred. The pending helper should be accounted for before any future probe or explicit user-authorized shutdown. Other runtime limitations and the reviewed-but-pending Subprocess deviation remain unchanged.
+
+## Bot roster and per-step trace (2026-11-16)
+
+Two UX defects drove this stage: trace steps appeared all at once inside a single collapsed block, and the sidebar `+` menu created a 1:1 conversation per runtime instead of a named bot. Both were addressed in product code, not documentation.
+
+### Model and store changes
+
+- New `TraceSegment` SwiftData model with `kindRaw` (`thinking` / `tool`), `sequence`, `text` and an optional `step` relationship. `Run.segments` is a cascade-deleted relationship; `Run.orderedSegments` sorts by sequence because SwiftData relationship arrays are unordered (observed `[tool, thinking, thinking]` with sequences `[1, 0, 2]`).
+- `TraceSegment.sequence` counts independently from `ToolStep.sequence`. Sharing one counter made the pre-existing ordering assertions in `ToolTraceTests.swift` order-dependent and flaky; the two sequences were therefore kept separate.
+- `Message.traceRows` derives the render list: segments when present, otherwise one legacy thinking block plus `orderedSteps`. Blank thinking segments are dropped, so historical messages keep rendering as a single collapsed block with no data migration.
+- `Agent.botThreadID: UUID?` marks the bot's home conversation. `SessionStore.createBot` creates the agent and its thread in one transaction; `homeThread(for:)` repairs a missing or archived home lazily; `olderConversations` keeps unclaimed legacy direct threads visible; `seedIfNeeded` claims a home per seeded agent idempotently.
+
+### App changes
+
+- Sidebar sections are `Bots`, `Rooms`, `Older conversations`. `+` / ⌘N is `New Bot…` (name, runtime, working directory), opening the new bot's conversation immediately. `Manage agents` became `Manage Bots`.
+- New `Grollia/TimelineView.swift` renders one row per thinking segment or tool step. Each row keeps `@State manual: Bool?` and resolves `expanded = manual ?? isActive`; the outer frame does the same with `run.status == .running`. A running tool row is active until its result arrives; a thinking row is active only while it is the last row of a running run.
+- Direct conversations show a read-only bot name, `Bot · one long-running conversation`, and an `Edit bot` button reusing `AgentEditor`. Room titles stay editable.
+- `DESIGN.md` guardrail changed to "Keep trace rows collapsed by default; only the row currently running auto-expands, and it collapses when it finishes."
+
+### Verification
+
+`swift build --package-path Packages/GrolliaCore` and `xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build` both succeeded. `swift test --package-path Packages/GrolliaCore` passed 65 tests in 9 suites, including 8 new `TimelineTests` and 8 new `BotRosterTests`. `ClaudeControlsTests.cancellingDuringHelpCannotLaunchBackgroundTurn` passes in isolation and only fails intermittently under full parallel runs; it was not modified by this stage.
+
+Two pre-existing `SessionTests` expectations were updated because seeding now gives each agent an empty home thread: the disk-persistence test no longer asserts zero threads (it asserts every thread is empty with no demo run) and both resume tests now locate their thread by `cliSessionID` or non-empty messages instead of `first`.
+
+Real-app evidence (screenshots remain unavailable; Accessibility tree and SQLite were used):
+
+- Sidebar tree showed `Bots` with 5 rows, `Rooms` with the existing room, and `Older conversations` with the earlier direct threads.
+- `New Bot…` created `Reviewer Bot` and opened its conversation with header `Reviewer Bot` / `Bot · one long-running conversation` / `Edit bot`.
+- A real Codex turn requesting a shell command surfaced `item/commandExecution/requestApproval` with `Decline` / `Approve once` / `Stop run`. The timeline read `Working` while pending and `Finished` after `Decline`; the persisted step is `commandExecution`, outcome `cancelled`, duration `54.67` with source `Observed`, and `ZTRACESEGMENT` contains the paired `tool` segment. The command was a read, so no destructive action executed.
+- Historical messages opened from the migrated store rendered as a single collapsed `1 step · Finished` block, confirming the legacy fallback.
+
+Not verified: the approved path where the tool actually executes, per-row visual layout, Claude/Pi/agy under the new timeline, and Stop mid-run. The pending helper process from the earlier tool-read probe is untouched by this stage.

@@ -11,11 +11,53 @@ struct WorkspaceView: View {
   @State private var showArchived = false
   @State private var showAgents = false
   @State private var showRoom = false
+  @State private var showNewBot = false
+  @State private var newBotName = ""
+  @State private var newBotRuntime: RuntimeKind = .codex
+  @State private var newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
   @State private var chosen: Set<UUID> = []
+  @State private var editing: Agent?
 
   init(store: SessionStore) { _store = State(initialValue: store) }
 
   private var selectedThread: ChatThread? { threads.first { $0.id == selection } }
+
+  private func home(_ bot: Agent) -> ChatThread? {
+    bot.botThreadID.flatMap { id in threads.first { $0.id == id } }
+  }
+
+  private func createBot() {
+    guard let bot = store.createBot(
+      name: newBotName, runtime: newBotRuntime, workdir: newBotWorkdir) else { return }
+    showNewBot = false
+    if let thread = store.homeThread(for: bot) { selection = thread.id }
+  }
+
+  /// Keeps one live conversation per bot even if an older build archived it.
+  private func repairBotHomes() {
+    for bot in agents where home(bot) == nil { _ = store.homeThread(for: bot) }
+  }
+
+  private func startNewBot() {
+    newBotName = ""
+    newBotRuntime = .codex
+    newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
+    showNewBot = true
+  }
+
+  private var bots: [Agent] { store.bots(agents, query: search) }
+  private var rooms: [ChatThread] {
+    store.search(threads.filter { $0.kind == .group }, query: search, archived: showArchived)
+  }
+  private var older: [ChatThread] {
+    store.olderConversations(threads, bots: agents)
+      .filter { $0.archived == showArchived }
+      .filter {
+        search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)
+          || $0.messages.contains { $0.text.localizedCaseInsensitiveContains(search) }
+      }
+      .sorted { $0.updatedAt > $1.updatedAt }
+  }
 
   var body: some View {
     NavigationSplitView {
@@ -24,32 +66,40 @@ struct WorkspaceView: View {
           Text("Grollia").font(.title2.weight(.semibold))
           Spacer()
           Menu {
+            Button("New Bot…") { startNewBot() }.keyboardShortcut("n", modifiers: .command)
             Button("New group room") { showRoom = true }
-            Button("Manage agents") { showAgents = true }
             Divider()
-            ForEach(agents) { agent in
-              Button(
-                "\(agent.name) · \(agent.runtime == .codex || agent.runtime == .claude ? "Chat verified" : "Unverified adapter")"
-              ) {
-                if let thread = store.createThread(agent: agent) { selection = thread.id }
-              }
-            }
+            Button("Manage Bots") { showAgents = true }
           } label: {
-            Image(systemName: "square.and.pencil").frame(width: 32, height: 32)
+            Image(systemName: "plus").frame(width: 32, height: 32)
           }
           .menuStyle(.borderlessButton)
           .fixedSize()
-          .accessibilityLabel("New conversation, choose an agent")
-          .help("New conversation")
+          .accessibilityLabel("New Bot")
+          .help("New Bot (⌘N)")
         }
         .padding(.horizontal, 18).padding(.vertical, 16)
 
-        TextField("Search conversations", text: $search).textFieldStyle(.roundedBorder).padding(
-          .horizontal)
+        TextField("Search bots and rooms", text: $search).textFieldStyle(.roundedBorder)
+          .padding(.horizontal)
         Toggle("Archived", isOn: $showArchived).padding(.horizontal)
         List(selection: $selection) {
-          Section("Conversations") {
-            ForEach(store.search(threads, query: search, archived: showArchived)) { thread in
+          if !showArchived {
+            Section("Bots") {
+              ForEach(bots) { bot in
+                if let thread = home(bot) {
+                  BotRow(bot: bot, thread: thread).tag(thread.id)
+                    .contextMenu {
+                      Button("Edit bot") { editing = bot }
+                    }
+                } else {
+                  BotRow(bot: bot, thread: nil)
+                }
+              }
+            }
+          }
+          Section("Rooms") {
+            ForEach(rooms) { thread in
               ThreadRow(thread: thread).tag(thread.id)
                 .contextMenu {
                   Button(thread.archived ? "Restore" : "Archive") {
@@ -58,16 +108,28 @@ struct WorkspaceView: View {
                 }
             }
           }
+          if !older.isEmpty {
+            Section("Older conversations") {
+              ForEach(older) { thread in
+                ThreadRow(thread: thread).tag(thread.id)
+                  .contextMenu {
+                    Button(thread.archived ? "Restore" : "Archive") {
+                      store.archive(thread, archived: !thread.archived)
+                    }
+                  }
+              }
+            }
+          }
         }
         .listStyle(.sidebar)
         Spacer(minLength: 0)
         Label("Local workspace", systemImage: "internaldrive")
           .font(.caption).foregroundStyle(.secondary)
           .padding(20)
-        if store.search(threads, query: search, archived: showArchived).isEmpty {
+        if bots.isEmpty && rooms.isEmpty && older.isEmpty {
           Text(
             showArchived
-              ? "No archived conversations" : "No matching conversations. Create one from the menu."
+              ? "No archived conversations" : "No matching bots or rooms. Create a bot from the menu."
           )
           .font(.caption).foregroundStyle(.secondary).padding()
         }
@@ -78,13 +140,13 @@ struct WorkspaceView: View {
         ConversationView(thread: thread, store: store).id(thread.id)
       } else {
         ContentUnavailableView(
-          "Choose a conversation", systemImage: "text.alignleft",
-          description: Text("Create a Codex thread to begin."))
+          "Choose a bot", systemImage: "text.alignleft",
+          description: Text("Create a bot to begin, or open a room."))
       }
     }
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
-        Text("Choose room identities").font(.headline)
+        Text("Choose Bots").font(.headline)
         Text(
           "Codex members only. One responder by default. Explicit mentions select up to two identities. Domain keywords filter candidates; each local agent judges whether to contribute."
         ).font(.caption)
@@ -113,7 +175,7 @@ struct WorkspaceView: View {
     }
     .sheet(isPresented: $showAgents) {
       VStack(alignment: .leading) {
-        Text("Agents").font(.title2)
+        Text("Bots").font(.title2)
         ScrollView {
           ForEach(agents) { agent in
             AgentEditor(agent: agent, store: store).padding(.vertical, 8).disabled(
@@ -121,10 +183,7 @@ struct WorkspaceView: View {
           }
         }
         HStack {
-          Button("Add Codex identity") {
-            store.context.insert(Agent(name: "New identity", runtime: .codex))
-            store.save()
-          }
+          Button("New Bot…") { showAgents = false; startNewBot() }
           Button("Done") {
             store.save()
             showAgents = false
@@ -132,9 +191,45 @@ struct WorkspaceView: View {
         }
       }.padding(24).frame(width: 540, height: 580)
     }
+    .sheet(isPresented: $showNewBot) {
+      VStack(alignment: .leading, spacing: 14) {
+        Text("New Bot").font(.title2)
+        TextField("Name", text: $newBotName)
+          .onSubmit { createBot() }
+        Picker("Runtime", selection: $newBotRuntime) {
+          ForEach(RuntimeKind.allCases, id: \.self) { runtime in
+            Text(runtime == .codex ? "Codex" : runtime.rawValue + " · Unverified").tag(runtime)
+          }
+        }
+        TextField("Working directory", text: $newBotWorkdir)
+        Text("A bot keeps one conversation that grows over time. Name it for the job, not for a single request.")
+          .font(.caption).foregroundStyle(.secondary)
+        HStack {
+          Button("Cancel") { showNewBot = false }
+          Button("Create") { createBot() }
+            .disabled(newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }.padding(24).frame(width: 460)
+    }
+    .sheet(item: $editing) { bot in
+      VStack(alignment: .leading, spacing: 14) {
+        Text("Edit bot").font(.title2)
+        AgentEditor(agent: bot, store: store)
+        HStack {
+          Spacer()
+          Button("Done") {
+            _ = store.save()
+            editing = nil
+          }
+        }
+      }.padding(24).frame(width: 520)
+    }
     .tint(.grolliaGreen)
     .frame(minWidth: 820, minHeight: 620)
-    .onAppear { if selection == nil { selection = threads.first?.id } }
+    .onAppear {
+      repairBotHomes()
+      if selection == nil { selection = bots.compactMap(home).first?.id }
+    }
     .alert(
       "Local storage",
       isPresented: Binding(
@@ -145,6 +240,31 @@ struct WorkspaceView: View {
     } message: {
       Text(store.errorMessage ?? "")
     }
+  }
+}
+
+private struct BotRow: View {
+  let bot: Agent
+  let thread: ChatThread?
+  private var verified: String {
+    bot.runtime == .codex || bot.runtime == .claude ? "Chat verified" : "Unverified"
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .firstTextBaseline) {
+        Text(bot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+        Spacer(minLength: 8)
+        if let thread {
+          Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
+        }
+      }
+      Text(thread?.preview ?? "Start a conversation")
+        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+      Text("\(bot.runtime == .codex ? "Codex" : bot.runtime.rawValue) · \(verified)")
+        .font(.system(size: 10)).foregroundStyle(.secondary)
+    }
+    .padding(.vertical, 9)
+    .accessibilityElement(children: .combine)
   }
 }
 
@@ -174,7 +294,7 @@ extension Color {
   static let grolliaGreen = Color(red: 0.23, green: 0.43, blue: 0.32)
 }
 
-private struct AgentEditor: View {
+struct AgentEditor: View {
   @Bindable var agent: Agent
   let store: SessionStore
   var body: some View {

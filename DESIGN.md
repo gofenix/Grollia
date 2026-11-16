@@ -19,7 +19,7 @@ Sidebar ideal 270 pt. Conversation reading column max 720 pt with 32 pt outer gu
 Background steps and subtle native fills distinguish controls. No floating message cards, decorative shadows, or gradients.
 
 ## Guardrails
-Use plain text for user input. Use Markdown only for assistant content. Keep tool disclosures collapsed initially. Label sample activity explicitly. Do not imply a runtime ran when it did not. Keep icon-only actions labeled for accessibility.
+Use plain text for user input. Use Markdown only for assistant content. Keep trace rows collapsed by default; only the row currently running auto-expands, and it collapses when it finishes. Label sample activity explicitly. Do not imply a runtime ran when it did not. Keep icon-only actions labeled for accessibility.
 
 ## Responsive behavior
 NavigationSplitView handles sidebar visibility. Long content wraps; fenced code scrolls horizontally. Follow-up actions switch to a vertical stack when space is tight. Respect native appearance and accessibility settings; no custom animation.

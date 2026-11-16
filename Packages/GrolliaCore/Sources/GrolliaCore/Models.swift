@@ -24,6 +24,55 @@ public enum ToolOutcome: String, Codable, Sendable {
   case running, success, failure, cancelled, unknown
 }
 
+/// Chronological trace kinds. Thinking and tool work interleave in one timeline.
+public enum TraceKind: String, Codable, Sendable {
+  case thinking, tool
+}
+
+/// One row of the interleaved reasoning/tool timeline owned by a Run.
+///
+/// `sequence` counts only segments, independently of `ToolStep.sequence`, so the
+/// existing ordered-step contract and its stored legacy values stay untouched.
+@Model public final class TraceSegment {
+  @Attribute(.unique) public var id: UUID
+  public var kindRaw: String
+  public var sequence: Int
+  public var text: String = ""
+  public var run: Run?
+  public var step: ToolStep?
+  public var kind: TraceKind {
+    get { TraceKind(rawValue: kindRaw) ?? .thinking }
+    set { kindRaw = newValue.rawValue }
+  }
+  public init(kind: TraceKind, sequence: Int, text: String = "", step: ToolStep? = nil) {
+    id = UUID()
+    kindRaw = kind.rawValue
+    self.sequence = sequence
+    self.text = text
+    self.step = step
+  }
+}
+
+/// A renderable timeline row. Derived from stored segments so ordering and the
+/// legacy fallback stay testable without a UI.
+public enum TraceRow: Identifiable, Sendable {
+  case thinking(id: UUID, text: String, isLegacy: Bool)
+  case tool(id: UUID, stepID: UUID, name: String, summary: String, outcome: ToolOutcome,
+    duration: Double, durationSource: String?, result: String?, callID: String)
+  public var id: UUID {
+    switch self {
+    case .thinking(let id, _, _): return id
+    case .tool(let id, _, _, _, _, _, _, _, _): return id
+    }
+  }
+  public var isRunning: Bool {
+    switch self {
+    case .thinking: return false
+    case .tool(_, _, _, _, let outcome, _, _, _, _): return outcome == .running
+    }
+  }
+}
+
 public enum RuntimeEvent: Sendable {
   case text(String)
   case thinking(String)
@@ -43,6 +92,8 @@ public enum RuntimeEvent: Sendable {
   public var domain: String = "general"
   public var defaultWorkdir: String = FileManager.default.homeDirectoryForCurrentUser.path
   public var runtime: RuntimeKind
+  /// The Bot's one long-lived conversation. Nil until seeded or created.
+  public var botThreadID: UUID?
   @Relationship(deleteRule: .nullify, inverse: \ChatThread.agent)
   public var threads: [ChatThread] = []
   public init(name: String, runtime: RuntimeKind) {
@@ -86,7 +137,6 @@ public enum RuntimeEvent: Sendable {
       ?? "Start a conversation"
   }
 }
-
 @Model public final class Message {
   @Attribute(.unique) public var id: UUID
   public var role: MessageRole
@@ -112,6 +162,41 @@ public enum RuntimeEvent: Sendable {
     createdAt = at
     self.followUps = followUps
   }
+
+  /// Interleaved reasoning/tool rows for this reply.
+  ///
+  /// Runs written before trace segments existed have no ordering information, so
+  /// they fall back to one thinking block followed by the ordered tool steps.
+  public var traceRows: [TraceRow] {
+    guard let run else { return [] }
+    if !run.segments.isEmpty {
+      return run.segments.sorted { $0.sequence < $1.sequence }.compactMap { segment in
+        switch segment.kind {
+        case .thinking:
+          let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+          return text.isEmpty ? nil : .thinking(id: segment.id, text: segment.text, isLegacy: false)
+        case .tool:
+          guard let step = segment.step else { return nil }
+          return .tool(
+            id: segment.id, stepID: step.id, name: step.name, summary: step.summary,
+            outcome: step.outcome, duration: step.duration,
+            durationSource: step.durationSource, result: step.result, callID: step.callID)
+        }
+      }
+    }
+    var rows: [TraceRow] = []
+    if !thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      rows.append(.thinking(id: id, text: thinking, isLegacy: true))
+    }
+    rows.append(
+      contentsOf: run.orderedSteps.map { step in
+        .tool(
+          id: step.id, stepID: step.id, name: step.name, summary: step.summary,
+          outcome: step.outcome, duration: step.duration,
+          durationSource: step.durationSource, result: step.result, callID: step.callID)
+      })
+    return rows
+  }
 }
 
 @Model public final class Run {
@@ -124,6 +209,8 @@ public enum RuntimeEvent: Sendable {
   public var message: Message?
   @Relationship(deleteRule: .cascade, inverse: \ToolStep.run)
   public var steps: [ToolStep] = []
+  @Relationship(deleteRule: .cascade, inverse: \TraceSegment.run)
+  public var segments: [TraceSegment] = []
   public init(status: RunStatus, duration: Double = 0, isDemo: Bool = false) {
     id = UUID()
     self.status = status
@@ -131,6 +218,7 @@ public enum RuntimeEvent: Sendable {
     self.isDemo = isDemo
   }
   public var orderedSteps: [ToolStep] { steps.sorted { $0.sequence < $1.sequence } }
+  public var orderedSegments: [TraceSegment] { segments.sorted { $0.sequence < $1.sequence } }
 }
 
 @Model public final class ToolStep {

@@ -124,7 +124,10 @@ import Testing
     let url = directory.appending(path: "test.store")
     try writeStore(url)
     let reopened = try Persistence.makeContainer(at: url)
-    let thread = try #require(reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
+    let thread = try #require(
+      reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first {
+        $0.cliSessionID == "persisted-codex-thread"
+      })
     #expect(thread.cliSessionID == "persisted-codex-thread")
     #expect(thread.workingDirectory == "/tmp")
     #expect(thread.messages.isEmpty)
@@ -138,7 +141,11 @@ import Testing
     try writeInterruptedRun(url)
     let reopened = try Persistence.makeContainer(at: url)
     try SessionStore(context: reopened.mainContext).seedIfNeeded()
-    let thread = try #require(reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
+    let thread = try #require(
+      reopened.mainContext.fetch(FetchDescriptor<ChatThread>()).first {
+        !$0.messages.isEmpty
+      })
+    // An interrupted run loses its CLI session so the next turn starts clean.
     #expect(thread.cliSessionID == nil)
     let message = try #require(thread.messages.first)
     #expect(message.text.hasPrefix("Partial streamed answer"))
@@ -467,7 +474,11 @@ import Testing
     let store = SessionStore(context: container.mainContext)
     try store.seedIfNeeded()
     try store.seedIfNeeded()
-    #expect(try container.mainContext.fetchCount(FetchDescriptor<ChatThread>()) == 0)
+    // Seeding now gives every identity one empty Bot conversation and no demo runs.
+    for thread in try container.mainContext.fetch(FetchDescriptor<ChatThread>()) {
+      #expect(thread.messages.isEmpty)
+    }
+    #expect(try container.mainContext.fetchCount(FetchDescriptor<Run>()) == 0)
     let agent = try #require(
       container.mainContext.fetch(FetchDescriptor<Agent>()).first { $0.runtime == .codex })
     let thread = try #require(store.createThread(agent: agent))

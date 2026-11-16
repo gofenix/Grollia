@@ -6,24 +6,30 @@ struct ConversationView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
   @State private var showMembers = false
+  @State private var editingBot = false
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 12) {
         Image(systemName: "text.alignleft").foregroundStyle(Color.grolliaGreen)
         VStack(alignment: .leading, spacing: 3) {
-          TextField("Conversation title", text: $thread.title).textFieldStyle(.plain).font(
-            .headline
-          )
-          .onSubmit { store.rename(thread, to: thread.title) }
+          if thread.kind == .group {
+            TextField("Room title", text: $thread.title).textFieldStyle(.plain).font(.headline)
+              .onSubmit { store.rename(thread, to: thread.title) }
+          } else {
+            Text(thread.agent?.name ?? thread.title).font(.headline).lineLimit(1)
+          }
           Text(
             thread.kind == .group
               ? "Group · \(thread.members.count) identities"
-              : "\(thread.agent?.name ?? "Assistant") · 1:1 conversation"
+              : "Bot · one long-running conversation"
           )
           .font(.caption).foregroundStyle(.secondary)
         }
         Spacer()
+        if thread.agent != nil && thread.kind == .direct {
+          Button("Edit bot") { editingBot = true }.font(.caption)
+        }
         Text(
           !store.isBusy(thread)
             ? (thread.kind == .group ? "Codex room · Local CLI" : thread.agent?.runtime == .codex
@@ -33,6 +39,21 @@ struct ConversationView: View {
         ).font(.caption).foregroundStyle(.secondary)
       }
       .padding(.horizontal, 28).padding(.vertical, 18)
+      .sheet(isPresented: $editingBot) {
+        if let agent = thread.agent {
+          VStack(alignment: .leading, spacing: 14) {
+            Text("Edit bot").font(.title2)
+            AgentEditor(agent: agent, store: store)
+            HStack {
+              Spacer()
+              Button("Done") {
+                _ = store.save()
+                editingBot = false
+              }
+            }
+          }.padding(24).frame(width: 520)
+        }
+      }
       DisclosureGroup("Thread settings") {
         VStack(alignment: .leading) {
           TextField("Working directory", text: $thread.workingDirectory)
@@ -299,17 +320,15 @@ private struct MessageView: View {
       if let error = message.run?.errorMessage {
         Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
       }
-      if !message.thinking.isEmpty {
-        DisclosureGroup("Thinking") {
-          Text(message.thinking).font(.caption).textSelection(.enabled)
-        }
+      let rows = message.traceRows
+      if !rows.isEmpty {
+        TimelineView(rows: rows, isRunning: message.run?.status == .running)
       }
       if message.role == .assistant {
         MarkdownView(source: message.text)
       } else {
         Text(message.text).font(.system(size: 15)).lineSpacing(5).textSelection(.enabled)
       }
-      if let run = message.run, !run.steps.isEmpty { ToolTraceView(run: run) }
       if !message.followUps.isEmpty && message.run?.isDemo != true {
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 8) { chips }
@@ -335,68 +354,5 @@ private struct MessageView: View {
       .buttonStyle(.bordered).controlSize(.regular)
       .help(followUp.prompt)
     }
-  }
-}
-
-private struct ToolTraceView: View {
-  let run: Run
-  @State private var expanded = false
-
-  private func icon(_ outcome: ToolOutcome) -> String {
-    switch outcome {
-    case .running: "clock"
-    case .success: "checkmark.circle"
-    case .failure: "exclamationmark.circle"
-    case .cancelled: "stop.circle"
-    case .unknown: "questionmark.circle"
-    }
-  }
-
-  var body: some View {
-    DisclosureGroup(isExpanded: $expanded) {
-      VStack(alignment: .leading, spacing: 16) {
-        ForEach(run.orderedSteps) { step in
-          VStack(alignment: .leading, spacing: 5) {
-            HStack {
-              Label(step.name, systemImage: icon(step.outcome)).font(
-                .system(size: 12, weight: .semibold))
-              Spacer()
-              Text(step.outcome.rawValue.capitalized)
-                .foregroundStyle(step.outcome == .failure ? Color.red : Color.secondary)
-              if let source = step.durationSource {
-                Text("\(step.duration, specifier: "%.1f")s · \(source)").monospacedDigit()
-              } else {
-                Text("Duration unavailable").foregroundStyle(.secondary)
-              }
-            }
-            Text(step.summary)
-            if let result = step.result {
-              Text(result).foregroundStyle(step.outcome == .failure ? Color.red : Color.secondary)
-                .textSelection(.enabled).lineLimit(8)
-              DisclosureGroup("Full sanitized result") {
-                ScrollView { Text(result).textSelection(.enabled) }.frame(maxHeight: 220)
-              }
-            }
-            Text("call_id: \(step.callID)").font(.system(size: 10, design: .monospaced))
-              .foregroundStyle(.secondary)
-          }
-        }
-      }
-      .font(.caption).padding(.top, 12).padding(.leading, 4)
-    } label: {
-      HStack(spacing: 8) {
-        Image(systemName: "terminal")
-        Text("\(run.steps.count) steps")
-        if run.steps.contains(where: { $0.outcome == .failure }) {
-          Text("· \(run.steps.filter { $0.outcome == .failure }.count) failed").foregroundStyle(.red)
-        }
-        Text("·")
-        Text("\(run.duration, specifier: "%.1f")s").monospacedDigit()
-        Text(run.isDemo ? "· Sample activity" : "· Tool activity").foregroundStyle(.secondary)
-      }
-      .font(.caption)
-    }
-    .padding(12)
-    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
   }
 }
