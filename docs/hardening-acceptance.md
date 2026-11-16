@@ -386,3 +386,35 @@ Current-stage evidence is recorded below.
 | GUI | Pending app approval | No access/retry/research this stage |
 
 Targeted current command was `swift test --package-path Packages/GrolliaCore --filter 'cancellationOnlyTargetsOwnedProcessGroup|leaderExitCleansDescendantsAndLargeInputDoesNotBlock|cancellationStopsOwnedBackgroundWrites'`. The independent sentinel survived, owned descendants stopped, a blocked large write stayed cancellable and ongoing same-group writes ceased. Candidate first-party transport equivalence, complete output/queued-write lifecycle, rare PID reuse schedules and detached-daemon ownership remain pending. This document and the migration plan are the only tracked changes. No runtime migration or first-party production dependency claim is made.
+
+## Live existing-room membership editing acceptance (2026-11-16)
+
+This stage exercises the delivered member editor's SessionStore operation followed by real Codex turns. Product source is unchanged from `11afe25`; the stage started from clean pushed `4f6a506`. A new synthetic `.build/membership-acceptance/room.store` was created. Existing user/probe stores were not mutated. The ignored harness refuses to recreate an existing store in its initial stage.
+
+### Path and evidence collection
+
+The standalone ignored Swift package under `.build/membership-acceptance` imports the actual local GrolliaCore. SessionStore uses its normal RoomPolicy, group task, member cursor and persistence logic. Its injectable factory returns a transparent RuntimeConnection wrapper around the real CodexAdapter. The wrapper captures only the synthetic prompt and requested resume ID before forwarding start/session/events/cancel without alteration. Model and effort are runtime defaults. No substitute runtime, manufactured reply or permission approval is used. Three separate executable invocations reopen the same synthetic store, so continuation and roster persistence cross process boundaries.
+
+The harness built successfully, exit 0, with `swift build --package-path .build/membership-acceptance > .build/membership-live-build.log 2>&1`. Exactly **three real Codex turns** then ran, all completed visibly and each invocation exited 0.
+
+| Call / command suffix | Actual action | Observed evidence |
+| --- | --- | --- |
+| 1 / `new` | Create Atlas/Birch room, exact UUID mention Atlas, user chooses Kyoto and asks for a quiet activity | Atlas replies with a Kyoto activity, creates session `01a1e35b-d4cf-7722-a701-0b710e987019` |
+| 2 / `retain` | Reopen store, replace Birch with Cedar through updateRoomMembers, then send a no-mention travel question asking for the destination and an activity in November | Atlas remains the single default responder and resumes the same session, recalling Kyoto. Membership UUID, saved session and cursor were preserved across the roster save. Captured resume input omits Kyoto, the original destination sentence and the prior assistant reply. It contains current roster metadata and cursor-new messages only |
+| 3 / `newcomer` | Reopen edited room, exact UUID mention Cedar and ask for a new two-stop itinerary using the earlier destination/month | Cedar starts fresh with null resume ID and distinct session `01a1e35d-8f51-77e0-8192-008b8cb108e1`. Its captured input includes the earlier visible Kyoto/November context. The actual reply names Kyoto and November and adds a two-stop walking itinerary |
+
+Each command used `.build/membership-acceptance/.build/debug/MembershipAcceptance "$PWD" <suffix>`, with stdout/stderr saved separately in `.build/membership-live-call1.log`, `.build/membership-live-call2.log`, `.build/membership-live-call3.log`. Full synthetic adapter inputs are `.build/membership-acceptance/new-request-1.json`, `retain-request-1.json`, `newcomer-request-1.json`. Offline read-only inspection after call 3 generated `.build/membership-live-receipt.json` and confirmed all three completed runs, sender order Atlas/Atlas/Cedar, seven retained messages, no hidden replies and zero tool steps. Atlas persisted at cursor 4, Cedar at cursor 6. No normal history was removed.
+
+### Removed member and busy editing
+
+After the saved roster change, exact Birch UUID/name mentions and its finance-only default-domain query selected no member. An actual SessionStore.send to the removed Birch UUID appended a user message and scheduled **zero** adapters/model turns. That synthetic no-target message remains in visible room history and is correctly included in subsequent cursor-new context.
+
+For each real turn, a synchronous membership-change attempt immediately after send was rejected while the group task was queued. A second attempt was rejected after the active CodexAdapter became observable. The attempted rosters would have changed membership. Both returned the existing explanation `Restore the room and stop any running or queued replies before editing members.` Each invocation asserted the roster IDs were unchanged and exactly one adapter started. Rejected editing preserved the already authorized reply. It did not cancel the running turn or launch an extra reply. Birch never had a live CLI session in this particular probe, which kept the model-turn count at three.
+
+### Current fixture evidence and boundaries
+
+Two existing regressions were refreshed and passed, exit 0, using `swift test --package-path Packages/GrolliaCore --filter 'editingRosterPreservesContinuationAndRejoinStartsFreshAcrossReopen|rosterEditsRejectInvalidStaleArchivedAndBusyChanges' > .build/membership-live-fixtures.log 2>&1`. They retain coverage of removing/rejoining an identity with continuation, other-room isolation, reorder, missing/unsupported/invalid members, stale editors, archive guards and disk reopen.
+
+This commit updates only this acceptance document. Full arm64 xcodebuild and all Swift tests were not rerun for documentation-only changes. The ignored harness compiled the unchanged actual core successfully. The prior full app build and 49 tests at `11afe25` remain historical evidence for the identical product source. No defect was identified requiring a business-code change.
+
+No live refusal, permission request, tool call or extra automatic reply occurred. The harness would stop and cancel only its owned run on a permission request. Exactly three CLI model turns were used, with no agy/Claude/Pi call, installation or global/config/provider change. GUI member-sheet interaction and visual layout remain unverified under the binding refusal. Removing a member that already has a real CLI session, rejoining, cancellation during membership-related real provider work, and broad semantic silence/deduplication remain fixture-only or unverified. Existing source-level process ownership limitations and the pending official Subprocess migration decision remain documented separately.
