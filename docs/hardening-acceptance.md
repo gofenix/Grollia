@@ -525,3 +525,35 @@ swift test --package-path Packages/GrolliaCore --filter 'serialBoundedRepliesSep
 All commands exited 0 using normal development approvals where needed. The helper compiled unchanged GrolliaCore. All five selected existing fixture tests passed. Combined receipt is `.build/group-cancel-live-receipt.json`. Full synthetic inputs are `default-input-1.json`, `serial-input-1.json`, `serial-input-2.json`, `recovery-input-1.json` and `recovery-input-2.json` under the ignored helper directory. The helper refuses an existing store for the initial call and checks expected message/membership state before later calls to avoid repeated acceptance turns.
 
 No product defect was identified and no product code changed. Full normal arm64 xcodebuild and all Swift tests were not rerun for documentation-only acceptance. Prior full build and 49 tests at `11afe25` remain historical evidence for identical product source. These bounded successful examples cover default and serial multi-mention cancellation with member-specific recovery. GUI Stop interaction, real tool permissions and naturally late provider callbacks remain unverified. Detached processes that intentionally leave the owned group remain outside cleanup guarantees. Official Subprocess migration still requires review, agy permission support remains unverified and Pi/omp remain unavailable. No GUI access, installation, provider/config/system/team changes or PRD edit occurred.
+
+## Bounded live tool-read attempt blocked on explicit permission (2026-11-16)
+
+Starting at `34c7936`, this stage used a new `.build/tool-read-acceptance/chat.store` and a new synthetic `sample.txt` in that directory. The file contains only `The paper comet is amber. Its count is seven.` The actual SessionStore / CodexAdapter made exactly **one real model call** requesting a single cat read of that exact file and a short answer based on its contents. Instructions prohibited other reads, networking, writes and escalation. No second call or alternate command was attempted.
+
+The CLI requested explicit user approval. Acceptance stopped at that pending decision, without accepting or declining. The helper remains alive waiting in execution session `13651`, with its product app-server connection held open. It does not run another turn or call the permission answer method. No product policy, sandbox, CLI flags or global settings were changed. Development approval of the helper launch did not answer the product request.
+
+### Exact observed pending request
+
+- Method `item/commandExecution/requestApproval`, numeric wire ID `0`, occurrence UUID `E7C95CB2-1236-4A14-9F8D-804021E8C46E`.
+- CLI thread/session `01a1e382-23e2-72c0-97b0-70d828a835c1`, turn `01a1e382-2438-70d3-b735-29f98d8f7ab8`.
+- Item/call_id `exec-a86b2d52-bc55-45ec-b989-59c044054e1f`.
+- Pending command `/bin/zsh -lc 'rtk read /Users/fenix/github/Grollia/.build/tool-read-acceptance/sample.txt'` with cwd `/Users/fenix/github/Grollia/.build/tool-read-acceptance`.
+
+The requested cat read appeared as the above `rtk read` command in the public event. Its rewriting source was not investigated. No tool execution or read result is claimed. Only one tool start was observed and zero tool completions. The pending request needs an explicit user decision. No real permission UI interaction was performed under the binding GUI refusal.
+
+### Public event and persistence evidence
+
+A temporary transparent stdio wrapper launches the discovered `/opt/homebrew/bin/codex` with the actual adapter's unchanged `app-server --listen stdio://` arguments. It forwards transport bytes without logging account/auth responses. Its narrow recording allowlist captures only commandExecution `item/started` / `item/completed` fields for this exact synthetic target. Output capture would accept only an exact match to the known synthetic file contents. Original `untrusted`, `read-only`, `approvalsReviewer: user` parameters remain unchanged.
+
+The actual public `item/started` contains `item.type: commandExecution`, `id` matching the pending request's `itemId`, `status: inProgress`, `exitCode: null` and `durationMs: null`. There is no `item/completed`, explicit success/failure, aggregated result or actual duration to verify. CodexAdapter emits tool_use with this item ID. SessionStore persists one ToolStep associated with the correct Run, observedStart true, outcome running and result nil. The Run remains running with the same CLI session. An independent read-only SQLite connection confirmed these associations. The helper was deliberately kept pending, so completed-run close/reopen persistence and tool-result pairing remain unverified by this live attempt. Historical fixtures still cover those mappings.
+
+### Commands and boundaries
+
+```sh
+swift build --package-path .build/tool-read-acceptance > .build/tool-read-build.log 2>&1
+.build/tool-read-acceptance/.build/debug/ToolReadAcceptance > .build/tool-read-live.log 2>&1
+```
+
+The helper build exited 0. The live invocation remains pending and has no completion exit code. `.build/tool-read-pending-receipt.json` records the sanitized request and disk check. Narrow wire evidence is `.build/tool-read-acceptance/tool-wire.jsonl`, captured synthetic input is `input.json` in the same directory, and the original pending decision receipt is `pending.json`. No raw account/auth payload was logged. No prior store or user file was inspected or changed.
+
+No product defect was confirmed, and this commit changes only this document. Full arm64 app build and Swift tests were not rerun for permission-blocked documentation-only acceptance. Full build and 49-test evidence at `11afe25` remains historical for identical product source. A successful real tool result, explicit outcome/duration, completion pairing and SwiftData close/reopen receipt remain blocked on product user authorization. No UI verification, permission acceptance or successful file read is inferred. The pending helper should be accounted for before any future probe or explicit user-authorized shutdown. Other runtime limitations and the reviewed-but-pending Subprocess deviation remain unchanged.
