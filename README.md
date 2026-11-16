@@ -135,3 +135,11 @@ Claude 本轮以 public stream-json、host permission prompts 和 manual permiss
 工具 trace 现在区分 Running / Success / Failure / Cancelled / Unknown。只有公开协议的明确结果会标成功，缺少 outcome、旧历史和不完整工具均不会假装成功。工具失败可被 assistant 恢复，不等于整轮失败。展开后按收到事件的先后展示摘要、结果和时长来源；错误内容沿用脱敏与长度限制。Stop 标记尚在运行的工具为 cancelled，正常结束/失败/重启缺少工具结果时为 unknown。
 
 Codex 使用公开 status、exitCode、MCP error、durationMs；Claude 使用显式 is_error。其余 adapter 的 outcome 未验证。本轮零模型调用，32 项测试、磁盘重开/旧合成 store 迁移与正常 arm64 build 通过；未做 GUI 或真实模型工具验收。详见 [tool outcome acceptance](docs/hardening-acceptance.md#explicit-tool-outcomes-2026-11-16)。
+
+## 原生结构化回复
+
+回复支持带语言标签及 Copy 的代码围栏、有序/无序/嵌套列表、可对齐和横向滚动的 pipe 表格，以及标题、段落、引用和行内格式。Copy 直接写入原始代码文本，保留空格、换行与特殊字符；未闭合围栏有明确标记。表格列内换行，长代码横向滚动。
+
+使用自有 Foundation parser 与 SwiftUI，无新增依赖、WebView 或 Markdown 编辑器。原始 HTML 回退为文本，仅允许 http/https/mailto 链接。不是完整 CommonMark/GFM：不含语法高亮、远程图片或交互式任务列表。原始消息持久化格式不变。
+
+本轮 38 项测试及正常 arm64 app build 通过，包含 SessionStore 流入与 SwiftData 重开。未调用模型，未使用 GUI；剪贴板点击和视觉排版仍待人工验收。详见 [structured reply acceptance](docs/hardening-acceptance.md#native-structured-replies-2026-11-16)。

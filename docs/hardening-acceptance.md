@@ -155,3 +155,30 @@ xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
 ```
 
 Zero provider/model calls this stage. Tool outcome UI is NOT real-model or visually verified; GUI refusal remains binding and was not retried. Real permission UI, agy/Pi and first-party Subprocess remain incomplete. Next PRD usability gap: richer structured Markdown/code blocks (language/copy/table/list handling); existing renderer is intentionally lightweight. No PRD page was changed.
+
+## Native structured replies (2026-11-16)
+
+The previous line-by-line renderer discarded fence language, lacked code copying/tables and flattened list nesting. It is replaced by an own Foundation parser in GrolliaCore plus native SwiftUI presentation. No dependency, web view, remote content loader, editor or schema change was added.
+
+- Backtick and tilde fences carry a language label (first info-string token), exact code payload and closed/unclosed state. Copy writes only that payload through NSPasteboard's string API and reports the write result. It preserves tabs, blank lines, trailing newline, CRLF and special characters; no surrounding UI, fence or language token is copied. Language-less blocks are labeled Code; unterminated streamed fences remain visibly unclosed. Code lines scroll horizontally without wrapping/truncation.
+- Pipe tables require a matching header/delimiter row and at least three hyphens per separator. Colon markers control left/center/right alignment. Fixed 190-point text columns wrap vertically, with whole-table horizontal scrolling. Escaped pipes and pipes in matched inline backtick spans do not split columns. Header-only/empty-cell tables are supported; ragged or malformed rows remain visible text, never silently discarded.
+- Ordered/unordered/mixed list items retain source markers and indentation; indented text continues the previous item. Native rows wrap, with indentation visually capped at 24 source columns to keep deep content readable. Headings 1–6, grouped paragraphs and blockquotes are supported; inline emphasis/code/link interpretation uses Foundation AttributedString.
+- Raw HTML-looking content falls back to verbatim text, including tags/attributes. There is no HTML interpretation or execution. Inline links are filtered to http/https/mailto and the SwiftUI OpenURL handler enforces the same policy. File/data/javascript/custom/relative URLs are not actionable. Unsupported Markdown remains a limited text-based fallback; this is not full CommonMark/GFM (no task checkbox interaction, nested block AST, syntax highlighting or remote images).
+- Raw Message.text remains the persistence source; no schema migration. Direct/group messages share MarkdownView. Runtime continuation, permissions, tools, membership and genuine-source-only follow-ups are unchanged.
+
+### Current evidence
+
+`ReplyMarkdownTests` exercises unterminated/language-less/mixed-width backtick and tilde fences, exact CRLF/tab/blank-line copy payload, very long Unicode/special-character code, mixed nested lists and continuations, paragraph boundaries, valid/empty/malformed/ragged tables, escaped/inline-code pipes, HTML literal fallback, blocked URL schemes and inline code intent. Its integration test streams text through the actual SessionStore, closes the disk-container helper, reopens SwiftData and checks both raw Markdown and the exact code payload used by Copy. No provider or clipboard action occurs in tests.
+
+Final normal commands, exit 0:
+
+```sh
+swift test --package-path Packages/GrolliaCore > .build/markdown-tests.log 2>&1
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build \
+  > .build/markdown-xcode.log 2>&1
+```
+
+38 tests / 4 suites passed; full native arm64 app build succeeded. Copy payload fidelity is tested and the button implementation is compiled; actual user-click clipboard behavior, visual wrapping, accessibility and layout are **not GUI verified** under the binding Grollia app refusal. No GUI action, screenshot, model call, external dependency or PRD edit occurred. Prior Codex/Claude and current-group live receipts remain historical; no new runtime verification is claimed.
+
+Next substantial PRD gap: runtime capability/availability presentation and validated model/thinking choices. Current Codex fields accept raw IDs with runtime validation, rather than a capability-backed selection UI. Real tool/permission UI, agy/Pi availability/interoperability and first-party transport deviation also remain open.
