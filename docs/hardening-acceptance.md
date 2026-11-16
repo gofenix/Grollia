@@ -44,3 +44,43 @@ Claude live receipt used the same adapter as the product, existing CLI-owned log
 - No GUI, screenshot, or UI-script retry was made. The prior tool denial provided no formal app-approval procedure. An authorized human must complete app-level approval before visual/tool-permission UI acceptance can proceed.
 
 The prior real group receipt is historical evidence for the previous default-two scheduling policy. Current default-one behavior is covered by regression fixtures, and is not claimed as a fresh live group validation.
+
+## Current default-one live acceptance (2026-11-16)
+
+This section supersedes the earlier fixture-only status for current group scheduling. A single probe used four Codex model turns through the actual SessionStore, RoomPolicy, group task and CodexAdapter. It used a new synthetic store, `.build/current-group-5A82C4DE-B104-46CE-B6AE-5CE9E0B0DA7C.store`. No Claude, agy or Pi calls occurred this stage.
+
+Command executed once, exit 0:
+
+```sh
+Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" group \
+  > .build/current-default-group-live.log 2>&1
+```
+
+| Live call | User action | Observed result | Proves |
+| --- | --- | --- | --- |
+| 1 | No mention, amber-domain prompt | Only Atlas ran, returned `AMBER_READY` | Current default launches exactly one relevant lexical candidate |
+| 2 | Exact UUID mentions of Atlas and Birch | Atlas returned `QUARTZ` on its existing CLI thread | Exact first target and member continuation |
+| 3 | Same multi-mention round, after Atlas completed | Birch completed with a hidden empty rendered reply | Second target ran serially on a distinct thread; local silence marker was withheld from rendered text |
+| 4 | Reopen store, no mention, violet-domain recall question | Only Birch ran, returned `QUARTZ` on its original thread | Persisted member-specific continuation and current default targeting after reopen |
+
+Atlas thread `01a1e201-bb46-7db2-8cdc-dd6c585ff5f8`; Birch thread `01a1e202-6b31-7173-8370-029861e636c5`. Both were retained across the store reopen. Call 4's incremental room input contained the new recall question, rather than the prior acknowledgment. The probe checks run counts, sender sequence `[Atlas, Atlas, Birch, Birch]`, separate stable IDs, completed states and non-overlapping recorded run timestamps. Exit 0 and the receipt were inspected.
+
+The hidden Birch response is evidence of one local semantic silence decision. This live probe did not exercise literal duplicate suppression because Birch chose silence. Literal duplicates remain fixture tested. Lexical routing does not establish semantic relevance for arbitrary language, and one successful silence case does not establish general semantic deduplication. No permission request or real tool call occurred in this probe.
+
+### Permission identity defects fixed in this stage
+
+Previously numeric ID `7` and string ID `"7"` both became the UI identity `"7"`. Matching by that string and method could route an old approval to a reused callback. Requests now retain a typed `PermissionWireID` and a fresh UUID for every occurrence. Both adapters match the occurrence, wire type/value and method. The response serializes the original wire type. Stream input payloads are indexed by occurrence UUID.
+
+Duplicate pending wire IDs and invalid boolean Codex IDs stop the run without approval. A reused ID after resolution is a new occurrence. Repeated clicks, forged requests and stale objects cannot approve it.
+
+Final normal commands passed, with 27 tests:
+
+```sh
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build
+swift test --package-path Packages/GrolliaCore
+```
+
+`permissionWireTypesReuseAndDuplicateResponsesAreIsolated` uses a real local protocol fixture with numeric/string collisions, a reused numeric ID, explicit refusal, explicit acceptance and duplicate/stale responses. Refusal leaves the run alive until the fixture completes. `ambiguousOrBooleanPermissionIDsStopWithoutApproval` checks invalid input. `cancellationStopsOwnedBackgroundWrites` checks that same-group background file writes stop after cancellation and leader cleanup. These are fixture/process evidence, not UI or model-triggered tool/permission evidence.
+
+Earlier interrupted-context, atomic cursor completion, settings-change isolation, queued cancellation and persistence regressions also pass. Current group live evidence does not extend to cancelling a live provider turn. Visual inspection and model-triggered permission/tool UI remain pending under the existing app-access refusal. Claude text/resume evidence remains historical from `acbe95c`. agy interoperability and Pi availability remain incomplete.

@@ -330,6 +330,138 @@ import Testing
     #expect(failed && !done)
   }
 
+  @Test func permissionWireTypesReuseAndDuplicateResponsesAreIsolated() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "typed-permissions")
+    try #"""
+    #!/usr/bin/python3 -u
+    import sys,json
+    def send(x): print(json.dumps(x),flush=True)
+    def permission(rid): send({'id':rid,'method':'item/commandExecution/requestApproval','params':{'command':'fixture'}})
+    permission(7)
+    permission('7')
+    numbers=0
+    strings=0
+    for line in sys.stdin:
+        x=json.loads(line)
+        if 'result' not in x: continue
+        rid=x['id']
+        decision=x['result']['decision']
+        if type(rid) is int:
+            numbers+=1
+            assert (numbers==1 and decision=='decline') or (numbers==2 and decision=='accept')
+            if numbers==1: permission(7)
+        elif type(rid) is str:
+            strings+=1
+            assert rid=='7' and strings==1 and decision=='decline'
+        else: raise AssertionError('wrong wire type')
+        if numbers==2 and strings==1:
+            send({'method':'item/agentMessage/delta','params':{'delta':'three explicit decisions'}})
+            send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
+    """#.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = CodexAdapter()
+    var text = ""
+    var done = false
+    var failure = ""
+    try adapter.start(
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+      session: { _ in },
+      emit: { event in
+        if case .text(let delta) = event { text += delta }
+        if case .done = event { done = true }
+        if case .error(let error) = event { failure = error }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<150 where adapter.permissions.count != 2 {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let number = try #require(adapter.permissions.first { $0.requestID == .integer(7) })
+    let string = try #require(adapter.permissions.first { $0.requestID == .string("7") })
+    #expect(number.id != string.id)
+    adapter.answer(
+      PermissionRequest(wireID: "7", method: number.method, detail: "forged"), approve: true)
+    #expect(adapter.permissions.count == 2)
+    adapter.answer(number, approve: false)
+    adapter.answer(number, approve: true)  // Duplicate response must be ignored.
+    for _ in 0..<150 where !adapter.permissions.contains(where: { $0.requestID == .integer(7) }) {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let reused = try #require(adapter.permissions.first { $0.requestID == .integer(7) })
+    #expect(reused.id != number.id)
+    adapter.answer(number, approve: true)  // Old UI object cannot approve a reused id.
+    #expect(adapter.permissions.count == 2)
+    #expect(!done && failure.isEmpty)  // Refusal did not cancel the run.
+    adapter.answer(string, approve: false)
+    adapter.answer(reused, approve: true)
+    for _ in 0..<150 where !done && failure.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(done, "\(failure)")
+    #expect(text == "three explicit decisions")
+    adapter.answer(reused, approve: true)  // Terminal stale response also ignored.
+    #expect(adapter.permissions.isEmpty)
+  }
+
+  @Test func cancellationStopsOwnedBackgroundWrites() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let marker = root.appending(path: "ticks")
+    let process = OwnedProcess()
+    var exited = false
+    try process.start(
+      binary: "/bin/sh",
+      arguments: ["-c", "while :; do echo tick >> ticks; sleep 0.01; done & wait"],
+      directory: root.path,
+      receive: { _ in }, exited: { _ in exited = true })
+    defer { process.stop() }
+    for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker.path) {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(FileManager.default.fileExists(atPath: marker.path))
+    process.stop()
+    for _ in 0..<100 where !exited { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(exited)
+    let stopped = try Data(contentsOf: marker)
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(try Data(contentsOf: marker) == stopped)
+  }
+
+  @Test func ambiguousOrBooleanPermissionIDsStopWithoutApproval() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for boolean in [false, true] {
+      let executable = root.appending(path: "bad-ids")
+      let script = """
+        #!/usr/bin/python3 -u
+        import json,time
+        request={'id': \(boolean ? "True" : "7"), 'method':'item/commandExecution/requestApproval','params':{}}
+        print(json.dumps(request),flush=True)
+        \(boolean ? "" : "print(json.dumps(request),flush=True)")
+        time.sleep(10)
+        """
+      try script.write(to: executable, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o700], ofItemAtPath: executable.path)
+      let adapter = CodexAdapter()
+      var failed = false
+      var done = false
+      try adapter.start(
+        binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+        session: { _ in },
+        emit: { event in
+          if case .error = event { failed = true }
+          if case .done = event { done = true }
+        })
+      defer { adapter.cancel() }
+      for _ in 0..<150 where !failed { try await Task.sleep(for: .milliseconds(10)) }
+      #expect(failed && !done)
+      #expect(adapter.permissions.isEmpty)
+    }
+  }
+
   private func writeStore(_ url: URL) throws {
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)

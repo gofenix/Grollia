@@ -115,3 +115,9 @@ GUI 的原拒绝仍然有效，本轮未访问 GUI、截图或 UI scripting。�
 Claude 本轮以 public stream-json、host permission prompts 和 manual permission mode 完成两轮真实聊天及 store reopen，session ID `9984775d-de68-4f40-a40b-540974e15010` 保持一致。仅 text/resume 已验证，tools/permission UI 待验收。agy 因 print permission response contract 不明确，本轮未做 live probe；Pi/omp 未安装。其他历史状态以上述最新结果为准。
 
 详细验收清单、精确命令、回归测试和剩余 GUI 批准路径见 [hardening acceptance](docs/hardening-acceptance.md)。本轮继续保留已测 POSIX transport。
+
+## Current-default acceptance
+
+本轮用一次四 turn Codex probe 验证当前 default-one：amber 默认只有 Atlas；精确 mention Atlas/Birch 后串行运行，两者 session 分离；Birch 本地判断 silence；重开 store 后 violet 默认仅 Birch，原 session 回忆 `QUARTZ`。没有重复旧四轮 probe，也没有再次调用 Claude/agy/Pi。真实案例只证明该次 silence，字面去重继续由 fixture 验证。
+
+本轮修复权限 request 数字/字符串 ID 混用与复用回调的 stale approval 风险，按 wire type/value、method 和 occurrence UUID 匹配。正常 arm64 build 与 27 项 Swift 测试通过。最新逐次 live receipt 见 [acceptance report](docs/hardening-acceptance.md)，未完成的 first-party transport 迁移及证明义务见 [migration plan](docs/subprocess-migration-plan.md)。GUI 与真实模型工具/权限 UI 仍未验收，agy/Pi 与 transport deviation 也未完成。

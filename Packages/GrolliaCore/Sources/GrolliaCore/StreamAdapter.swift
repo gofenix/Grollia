@@ -122,7 +122,7 @@ public enum StreamProtocol {
   private var receivedText = false
   private var sessionID: String?
   private var piDirectory: URL?
-  private var permissionInput: [String: [String: Any]] = [:]
+  private var permissionInput: [UUID: [String: Any]] = [:]
   private var emit: (RuntimeEvent) -> Void = { _ in }
   private var session: (String) -> Void = { _ in }
 
@@ -224,11 +224,15 @@ public enum StreamProtocol {
     if type == "control_request", let id = object["request_id"] as? String {
       let request = object["request"] as? [String: Any] ?? [:]
       timeout?.cancel()
-      permissionInput[id] = request
-      permissions.append(
-        PermissionRequest(
-          wireID: id, method: request["subtype"] as? String ?? "unknown",
-          detail: StreamProtocol.describe(request)))
+      let pending = PermissionRequest(
+        wireID: id, method: request["subtype"] as? String ?? "unknown",
+        detail: StreamProtocol.describe(request))
+      guard !permissions.contains(where: { $0.requestID == pending.requestID }) else {
+        fail("Duplicate pending CLI permission request id. Run stopped without approval.")
+        return
+      }
+      permissionInput[pending.id] = request
+      permissions.append(pending)
       return
     }
     if type.lowercased().contains("permission") || type == "approval_request" {
@@ -281,7 +285,7 @@ public enum StreamProtocol {
   }
   public func answer(_ request: PermissionRequest, approve: Bool) {
     guard !terminal,
-      permissions.contains(where: { $0.id == request.id && $0.method == request.method })
+      permissions.contains(where: { $0.matches(request) })
     else { return }
     guard runtime == .claude, let input = permissionInput[request.id],
       request.method == "can_use_tool"
@@ -297,7 +301,7 @@ public enum StreamProtocol {
         : ["behavior": "deny", "message": "User declined in Grollia"]
       try send([
         "type": "control_response",
-        "response": ["subtype": "success", "request_id": request.id, "response": response],
+        "response": ["subtype": "success", "request_id": request.wireID, "response": response],
       ])
       permissions.removeAll { $0.id == request.id }
       permissionInput.removeValue(forKey: request.id)

@@ -50,38 +50,99 @@ import SwiftData
   }
   @MainActor static func group(directory: String) async throws {
     let url = URL(filePath: directory).appending(
-      path: ".build/group-probe-\(UUID().uuidString).store")
-    let sessions = try await startGroup(url: url, directory: directory)
+      path: ".build/current-group-\(UUID().uuidString).store")
+    print("PROBE STORE \(url.path)")
+    let saved = try await currentGroupStart(url: url, directory: directory)
+    // The first helper's ModelContainer has left scope. Reopen from disk.
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)
     try store.seedIfNeeded()
     let room = try requireThread(container)
-    guard room.members.count == 2, Set(room.members.compactMap(\.sessionID)).count == 2 else {
-      throw RuntimeFailure("Members did not retain distinct CLI sessions")
-    }
     for member in room.members {
-      guard sessions[member.agent!.name] == member.sessionID else {
-        throw RuntimeFailure("Member session changed during reopen")
+      guard let name = member.agent?.name, saved[name] == member.sessionID else {
+        throw RuntimeFailure("Persisted member session changed during reopen")
       }
+    }
+    guard RoomPolicy.select("violet recall", members: room.members).map(\.agent?.name) == ["Birch"]
+    else {
+      throw RuntimeFailure("Unexpected default target after reopen")
     }
     guard
       store.send(
-        "Each identity: give your own name and assigned marker, one short line each. No tools.",
+        "violet: What acknowledgment did I ask the mentioned members to remember? Reply with only that word. No tools.",
         in: room)
-    else { throw RuntimeFailure("Room send failed") }
+    else { throw RuntimeFailure("Reopened send failed") }
     try await waitRoom(store, room)
-    let runs = room.orderedMessages.filter { $0.role == .assistant }
-    guard runs.count == 4, runs.allSatisfy({ $0.run?.status == .completed }) else {
-      throw RuntimeFailure("Expected exactly four completed local turns")
+    let replies = room.orderedMessages.filter { $0.role == .assistant }
+    for reply in replies {
+      print(
+        "RECEIPT \(reply.senderName ?? "?") session=\(reply.run?.cliSessionID ?? "?") hidden=\(reply.hidden) status=\(reply.run?.status.rawValue ?? "?") text=\(reply.text)"
+      )
     }
-    for reply in runs.suffix(2) {
-      guard sessions[reply.senderName ?? ""] == reply.run?.cliSessionID else {
-        throw RuntimeFailure("Default reply did not resume its member session")
-      }
-
+    guard replies.count == 4, replies.map(\.senderName) == ["Atlas", "Atlas", "Birch", "Birch"],
+      replies.allSatisfy({ $0.run?.status == .completed }),
+      replies.last?.run?.cliSessionID == saved["Birch"],
+      replies.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) == "QUARTZ"
+    else {
+      throw RuntimeFailure(
+        "Current group receipt did not meet the expected targeting/continuity contract")
     }
-    try validateGroup(room)
+    for pair in zip(replies, replies.dropFirst()) {
+      guard pair.1.createdAt >= pair.0.createdAt.addingTimeInterval(pair.0.run?.duration ?? 0)
+      else { throw RuntimeFailure("Member executions overlapped") }
+    }
+    print(
+      "CURRENT GROUP VERIFIED: four turns; default-one relevance; exact multi-mention; serialized; per-member continuation after reopen"
+    )
+  }
 
+  @MainActor static func currentGroupStart(url: URL, directory: String) async throws -> [String:
+    String]
+  {
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    let a = Agent(name: "Atlas", runtime: .codex)
+    let b = Agent(name: "Birch", runtime: .codex)
+    a.domain = "amber"
+    b.domain = "violet"
+    for agent in [a, b] {
+      agent.defaultWorkdir = directory
+      agent.instructions =
+        "Harmless memory verification. Never use tools. An explicit instruction to remember a word is relevant to you when mentioned. A direct user recall question about a remembered word is a useful contribution even if the word is already in the room. Use the room's silence rule when you have no additional reply."
+      container.mainContext.insert(agent)
+    }
+    guard let room = store.createRoom(title: "Current default-one acceptance", agents: [a, b])
+    else { throw RuntimeFailure("Room creation failed") }
+    guard RoomPolicy.select("amber greeting", members: room.members).map(\.agent?.id) == [a.id],
+      store.send("amber: Reply exactly AMBER_READY. No tools.", in: room)
+    else { throw RuntimeFailure("Default selection failed") }
+    try await waitRoom(store, room)
+    let first = room.messages.filter { $0.role == .assistant }
+    guard first.count == 1, first[0].senderAgentID == a.id, first[0].run?.status == .completed
+    else { throw RuntimeFailure("Default launched unexpected member count") }
+    print("ROUND 1 default-one Atlas completed")
+    let mentions = RoomPolicy.mention(a) + " " + RoomPolicy.mention(b)
+    guard
+      store.send(
+        mentions
+          + " Each mentioned identity: remember the acknowledgment QUARTZ. Reply exactly QUARTZ if your response adds useful information; otherwise follow the room silence rule. No tools.",
+        in: room)
+    else { throw RuntimeFailure("Multi-mention send failed") }
+    try await waitRoom(store, room)
+    let replies = room.orderedMessages.filter { $0.role == .assistant }
+    guard replies.count == 3, replies.allSatisfy({ $0.run?.status == .completed }),
+      replies.map(\.senderName) == ["Atlas", "Atlas", "Birch"],
+      Set(room.members.compactMap(\.sessionID)).count == 2,
+      replies[0].run?.cliSessionID == replies[1].run?.cliSessionID
+    else { throw RuntimeFailure("Multi-mention session separation failed") }
+    print(
+      "ROUND 2 exact multi-mention Atlas/Birch completed; Birch hidden=\(replies[2].hidden) text=\(replies[2].text)"
+    )
+    return Dictionary(
+      uniqueKeysWithValues: room.members.compactMap { member in
+        guard let name = member.agent?.name, let id = member.sessionID else { return nil }
+        return (name, id)
+      })
   }
 
   @MainActor static func validateGroup(_ room: ChatThread) throws {
@@ -114,41 +175,6 @@ import SwiftData
         "\(reply.senderName ?? "?") \(reply.run?.cliSessionID ?? "?") hidden=\(reply.hidden): \(reply.text)"
       )
     }
-  }
-
-  @MainActor static func startGroup(url: URL, directory: String) async throws -> [String: String] {
-    let container = try Persistence.makeContainer(at: url)
-    let store = SessionStore(context: container.mainContext)
-    let a = Agent(name: "Atlas", runtime: .codex)
-    let b = Agent(name: "Birch", runtime: .codex)
-    for agent in [a, b] {
-      agent.defaultWorkdir = directory
-      agent.instructions =
-        "When asked for each identity's marker, always supply your own identity and assigned marker only. Other identities cannot answer for you. Never use tools for this harmless memory exercise."
-      container.mainContext.insert(agent)
-    }
-    guard let room = store.createRoom(title: "Bounded group acceptance", agents: [a, b]) else {
-      throw RuntimeFailure("Room creation failed")
-    }
-    for (agent, marker) in [(a, "ORCHID"), (b, "LOTUS")] {
-      guard
-        store.send(
-          RoomPolicy.mention(agent) + " Your assigned marker is " + marker
-            + ". Remember it. Reply only with your name and marker. No tools.", in: room)
-      else { throw RuntimeFailure("Targeted send failed") }
-      try await waitRoom(store, room)
-      guard room.orderedMessages.last?.senderAgentID == agent.id,
-        room.orderedMessages.last?.run?.status == .completed
-      else { throw RuntimeFailure("Mention did not target the expected identity") }
-    }
-    guard room.messages.filter({ $0.role == .assistant }).count == 2 else {
-      throw RuntimeFailure("Mention caused extra replies")
-    }
-    return Dictionary(
-      uniqueKeysWithValues: room.members.compactMap { member in
-        guard let name = member.agent?.name, let id = member.sessionID else { return nil }
-        return (name, id)
-      })
   }
 
   @MainActor static func waitRoom(_ store: SessionStore, _ room: ChatThread) async throws {

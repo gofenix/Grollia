@@ -1,23 +1,37 @@
+import CoreFoundation
 import Foundation
 import Observation
 
+public enum PermissionWireID: Hashable, Sendable {
+  case integer(Int)
+  case string(String)
+}
+
 public struct PermissionRequest: Identifiable {
-  public let id: String
-  public let wireID: Any
+  /// Unique to this occurrence, even when the server reuses a JSON-RPC id.
+  public let id = UUID()
+  public let requestID: PermissionWireID
+  public let method: String
+  public let detail: String
+  public var wireID: Any {
+    switch requestID {
+    case .integer(let value): return value
+    case .string(let value): return value
+    }
+  }
   public init(id: Int, method: String, detail: String) {
-    self.id = String(id)
-    self.wireID = id
+    requestID = .integer(id)
     self.method = method
     self.detail = detail
   }
   public init(wireID: String, method: String, detail: String) {
-    self.id = wireID
-    self.wireID = wireID
+    requestID = .string(wireID)
     self.method = method
     self.detail = detail
   }
-  public let method: String
-  public let detail: String
+  public func matches(_ other: PermissionRequest) -> Bool {
+    id == other.id && requestID == other.requestID && method == other.method
+  }
   public var canApprove: Bool {
     method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval"
       || method == "can_use_tool"
@@ -158,11 +172,22 @@ public enum CodexProtocol {
             data: try JSONSerialization.data(
               withJSONObject: params, options: [.prettyPrinted, .sortedKeys]), encoding: .utf8)
           ?? method
-        if let id = rawID as? Int {
-          permissions.append(PermissionRequest(id: id, method: method, detail: detail))
-        } else if let id = rawID as? String {
-          permissions.append(PermissionRequest(wireID: id, method: method, detail: detail))
+        let pending: PermissionRequest
+        if let id = rawID as? String {
+          pending = PermissionRequest(wireID: id, method: method, detail: detail)
+        } else if let number = rawID as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(), let id = Int(number.stringValue)
+        {
+          pending = PermissionRequest(id: id, method: method, detail: detail)
+        } else {
+          fail("Invalid JSON-RPC permission request id. Run stopped without approval.")
+          return
         }
+        guard !permissions.contains(where: { $0.requestID == pending.requestID }) else {
+          fail("Duplicate pending JSON-RPC request id. Run stopped without approval.")
+          return
+        }
+        permissions.append(pending)
         return
       }
       if method == "item/agentMessage/delta", let id = params["itemId"] as? String,
@@ -225,7 +250,7 @@ public enum CodexProtocol {
   }
   public func answer(_ request: PermissionRequest, approve: Bool) {
     guard !terminal,
-      permissions.contains(where: { $0.id == request.id && $0.method == request.method })
+      permissions.contains(where: { $0.matches(request) })
     else { return }
     guard
       ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].contains(
