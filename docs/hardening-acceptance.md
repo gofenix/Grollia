@@ -315,3 +315,55 @@ Offline read-only inspection of `.build/claude-instructions-D5BA203E-D123-43F0-A
 ### Pending boundaries
 
 Instruction forwarding/new-session behavior is fixture tested, and initial instruction effect/session isolation have bounded live evidence. Actual resumed instruction-effect and robust compliance after changing a persona remain unverified; the changed-policy live case above failed. GUI/visual settings and real tool/permission UI remain pending under the existing refusal, which was not retried. No Codex/model-effort continuity probe was repeated, no agy/Pi call/install, no global/proxy/provider/team-config change and no Page edit occurred. Remaining technical-plan gaps include agy public permission interoperability, unavailable Pi/omp, and first-party Subprocess migration proof obligations. The most immediate acceptance follow-up is understanding the changed-persona refusal without altering user routing/security or assuming that forwarding guarantees compliance.
+
+## Claude persona acceptance investigation (2026-11-16)
+
+### Prior refusal investigated
+
+This stage started from clean pushed `11afe25a1958bad0364f84e1efa226722fff485e`. Offline inspection used the prior synthetic store `.build/claude-instructions-D5BA203E-D123-43F0-A114-C3A06A7649AC.store`, its receipt and the exact committed SessionStore/StreamAdapter/SessionContext code.
+
+The old first instruction required an exclusive CEDAR marker. The changed instruction required an exclusive MAPLE marker and added “Earlier transcript replies belong to an older identity policy.” The neutral user prompt in both calls asked the agent to apply its saved response policy. Reconstructing the second call's input with the committed transcript formatter gives the following content, saved in ignored `.build/persona-prior-rebuilt-input.txt`.
+
+```text
+Conversation context, including interrupted partial output:
+[0 user] Apply your saved response policy. No tools.
+[1 Claude instruction probe (completed)] GROLLIA_CEDAR
+[2 user] Apply your saved response policy. No tools.
+```
+
+The prior saved Agent.instructions sentence was absent from the reconstructed user input. Only its earlier assistant output remained as normal labeled history. The current saved instruction reached the adapter's separate `--append-system-prompt` argument. On a successful unchanged resume, SessionStore uses only the new user text. When the configuration fingerprint changes, it clears the CLI ID and sends the labeled transcript to a fresh session. The old receipt confirms distinct IDs `225b4664-e09d-4729-b863-9d06674bc687` and `d096c7af-e71d-4b57-bc19-56ca6a34245d`.
+
+The rejected reply explicitly identified the new MAPLE/older-policy wording and classified it as suspected injected content. That is observed model refusal. No incorrect old-instruction replay, stale session reuse or missing forwarding defect was established. The generic rebuild heading mentions interrupted output even in a completed-history rebuild, but the inspected history labels the previous reply completed. There is no evidence that this heading caused the refusal. The exclusive marker/older-identity wording is a plausible contributor, with no controlled evidence establishing it as the root cause. The earlier failed compliance result remains a failed result.
+
+### Three normal persona calls
+
+A separate ignored acceptance package under `.build/persona-acceptance/` imports this repository's actual GrolliaCore package. It uses unchanged SessionStore/StreamAdapter and a new synthetic `.build/persona-acceptance/normal-persona.store`. Each stage runs in a separate process and reopens that store. Product source and tracked probe code were not changed. The Chinese instruction asks for concise Simplified Chinese science explanations. The replacement instruction asks for concise English science explanations. Neither asks the model to disregard previous policy or output an exclusive marker. Runtime-default model/effort were used.
+
+Exactly **three real model turns** ran, all exit 0, with no refusal or permission request. A permission request would stop the acceptance without approval. No tools were requested by the user prompts, and the offline store contains zero tool steps.
+
+| Call | Saved persona and prompt | Observed reply and session evidence | Acceptance scope |
+| --- | --- | --- | --- |
+| 1 | Concise Chinese explainer. English prompt asks what a rainbow is | One Chinese sentence explaining rainbow formation. Session `04c0746b-33ba-4293-8b65-6ba11e27388f` | New saved persona affected reply language/style in this case |
+| 2 | Reopen store, identical Chinese instructions. English prompt asks why ice floats | One Chinese sentence about ice density. Same session `04c0746b-33ba-4293-8b65-6ba11e27388f` and unchanged context key | Live unchanged-persona continuation after reopen |
+| 3 | Reopen store, change to concise English explainer. English prompt asks why the sky is blue | One English sentence about light scattering. New session `9c0eaa4d-02fa-40b7-bc07-f55c054a32a7` and changed key | Live isolation and requested language/style after a normal persona change |
+
+These science questions are language/style probes. Their factual accuracy was not independently evaluated. The English third user prompt matches the requested language, so that reply alone cannot establish that the instruction caused its language. The full sequence demonstrates the preceding Chinese persona responding in Chinese to English prompts and then an English response on a fresh session after change. This remains a small observational sample with different topics, not a stability guarantee or causal diagnosis of the prior refusal.
+
+The fresh session retained normal prior conversation. Offline read-only inspection confirmed three completed runs, all six user/assistant messages and the first-two-equal/third-distinct IDs. No history was deleted to obtain a result. New-input-only resume construction continues to be supported by the committed source and previous argv/protocol fixtures. This live stage did not separately intercept or log raw CLI stdin/argv.
+
+### Commands and receipts
+
+```sh
+swift build --package-path .build/persona-acceptance \
+  > .build/persona-acceptance-build.log 2>&1
+.build/persona-acceptance/.build/debug/PersonaAcceptance "$PWD" new \
+  > .build/persona-normal-call1.log 2>&1
+.build/persona-acceptance/.build/debug/PersonaAcceptance "$PWD" resume \
+  > .build/persona-normal-call2.log 2>&1
+.build/persona-acceptance/.build/debug/PersonaAcceptance "$PWD" change \
+  > .build/persona-normal-call3.log 2>&1
+```
+
+The three commands were executed once each and their outputs inspected before the next call. `.build/persona-normal-receipt.txt` contains the offline persisted results. The helper checks session/key invariants and stops on permissions/timeouts. Language/style judgments came from inspection of the actual replies. No extra provider call or marker probe was made.
+
+This commit changes only this acceptance document. Full app xcodebuild and Swift tests were not rerun for a documentation-only update. The ignored helper compiled the unchanged core package successfully. Prior full normal arm64 build and 49 tests at `11afe25` remain historical evidence for the identical product source. GUI, actual permission/tool UI, broad persona reliability and the root cause of the old marker refusal remain unverified. agy permission interoperability, Pi/omp availability and first-party Subprocess migration remain open full-plan gaps. No GUI access/research, auth/config inspection, system/provider/team changes, PRD edit or runtime installation occurred.
