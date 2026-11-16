@@ -19,7 +19,7 @@ public enum RuntimeCapabilities {
     guard available else { return "Model/thinking controls unavailable until a local CLI is found. Refresh availability." }
     switch runtime {
     case .codex: return "Refresh reads this CLI's public model catalog. Catalog choices are advertised, not live model/effort verified."
-    case .claude: return "CLI help supports --model/--effort; this adapter does not expose those overrides. Settings are decided by the runtime."
+    case .claude: return "Refresh reads installed public --help. Only advertised aliases/efforts are offered; model/effort combinations require live verification."
     case .agy: return "CLI help supports --model/--effort; adapter controls stay unavailable until permission interoperability is verified."
     case .pi: return "Model/thinking controls are unavailable in this unverified adapter."
     }
@@ -134,15 +134,35 @@ public enum RuntimeCapabilities {
 @MainActor @Observable public final class RuntimeInspector {
   public private(set) var binary: String?
   public private(set) var models: [RuntimeModel] = []
+  public private(set) var claude: ClaudeCapabilities?
   public private(set) var status = "Not checked. Refresh to discover the local CLI."
   public private(set) var checking = false
   private var probe: CodexCatalogProbe?
+  private var helpProbe: ClaudeHelpProbe?
   public init() {}
   public func refresh(runtime: RuntimeKind, override: String, directory: String) {
     cancel()
     binary = RuntimeDiscovery.find(runtime, override: override)
     models = []
+    claude = nil
     guard let binary else { status = "CLI not found. Set an absolute executable path in Thread settings or install/login using the CLI itself."; return }
+    if runtime == .claude {
+      checking = true
+      status = "Reading public Claude help; login is CLI-owned and not checked."
+      let current = ClaudeHelpProbe()
+      helpProbe = current
+      do {
+        try current.start(binary: binary, directory: directory) { [weak self] result in
+          guard let self, self.helpProbe === current else { return }
+          self.helpProbe = nil; self.checking = false
+          switch result {
+          case .success(let capabilities): self.claude = capabilities; self.status = "Public help read. Login not checked; advertised choices are not a model entitlement guarantee."
+          case .failure: self.status = "Claude help unavailable. Only Runtime default is supported."
+          }
+        }
+      } catch { current.cancel(); status = "Could not launch public Claude help." }
+      return
+    }
     guard runtime == .codex else {
       status = "Executable found. Login not checked; manage login in the CLI."
       return
@@ -165,10 +185,13 @@ public enum RuntimeCapabilities {
   }
   public func cancel() {
     if checking { status = "Catalog check cancelled." }
+    let help = helpProbe
+    helpProbe = nil
+    help?.cancel()
     let previous = probe
     probe = nil
     previous?.cancel()
     checking = false
   }
-  public func reset() { cancel(); binary = nil; models = []; status = "Settings changed. Refresh to discover capabilities." }
+  public func reset() { cancel(); binary = nil; models = []; claude = nil; status = "Settings changed. Refresh to discover capabilities." }
 }

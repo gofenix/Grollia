@@ -151,3 +151,11 @@ Manage agents / 单聊 Thread settings 提供 Refresh availability，显示本�
 Codex 模型和 thinking 下拉仅显示该 CLI 返回的选项；Runtime default 不发送 override。旧自定义值保留并标记未验证，可恢复默认。选择不同模型时清除不受支持的 effort。Claude/agy help 虽公开相应参数，当前 adapter 尚未接入这些控制，界面明确说明；Pi/omp 缺失时不提供虚构选项。
 
 本轮一次真实 metadata 检查返回 8 个 Codex 模型，**零模型对话 turn**；仅证明目录协议可用，不证明所有 model/effort 组合。43 项测试和正常 arm64 build 通过。GUI 未访问，视觉/实际选择后对话仍待验收。精确选项、公开来源和日志见 [capability acceptance](docs/hardening-acceptance.md#runtime-availability-and-catalog-backed-settings-2026-11-16)。
+
+## Claude 模型与 effort
+
+刷新 Claude availability 会读取当前可执行文件的公开 `--help`。本机 help 明确列出 model aliases：fable / opus / sonnet；effort：low / medium / high / xhigh / max。另有 Runtime default，选择默认时不传对应 flag。其他完整模型 ID 没有枚举，因此不提供任意输入。旧值不受当前 help 支持时需替换或恢复默认。
+
+StreamAdapter 现在传递公开 `--model` / `--effort`，并在有 override 的 turn 启动前检查同一 binary 的 help。resume、stream-json、manual/host 权限交互沿用现有路径，不自动批准。更改设置沿用 context fingerprint 使下次会话重建。
+
+一次真实 `sonnet + low` 问候完成，随后重开 store，选项和 session 保留；未追加第二轮模型调用。其他组合仅为 help 公布、未逐项实测，不能保证账号权限或模型内部行为。46 项测试与正常 arm64 build 通过，GUI/权限 UI 仍未验收。详见 [Claude control acceptance](docs/hardening-acceptance.md#claude-public-modeleffort-controls-2026-11-16)。

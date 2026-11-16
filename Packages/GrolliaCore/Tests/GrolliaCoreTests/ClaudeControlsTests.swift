@@ -1,0 +1,129 @@
+import Foundation
+import SwiftData
+import Testing
+@testable import GrolliaCore
+
+@MainActor struct ClaudeControlsTests {
+  static let help = """
+    --model <model> Model for current session (e.g. 'fable', 'opus', or 'sonnet')
+    --effort <level> Effort level (low, medium, high, xhigh, max)
+    --permission-mode <mode> Permission mode
+  """
+  @Test func onlyPublicHelpOptionsAndDefaultsAreOffered() {
+    let capabilities = ClaudeCapabilities.parse(help: Self.help)
+    #expect(capabilities.models == ["fable", "opus", "sonnet"])
+    #expect(capabilities.efforts == ["low", "medium", "high", "xhigh", "max"])
+    #expect(ClaudeCapabilities.parse(help: "").models.isEmpty)
+    #expect(ClaudeCapabilities.parse(help: "--model <model> Name\n--effort <level> Effort").efforts.isEmpty)
+    #expect(capabilities.permits(model: "", effort: ""))
+    #expect(!capabilities.permits(model: "invented", effort: "low"))
+    let defaults = StreamProtocol.arguments(runtime: .claude, sessionID: nil, prompt: "new")
+    #expect(!defaults.contains("--model") && !defaults.contains("--effort"))
+    let selected = StreamProtocol.arguments(runtime: .claude, sessionID: "session", prompt: "new", model: "sonnet", effort: "low")
+    #expect(selected.suffix(6) == ["--resume", "session", "--model", "sonnet", "--effort", "low"])
+    #expect(selected.contains("host") && selected.contains("manual"))
+    #expect(!StreamProtocol.arguments(runtime: .agy, sessionID: nil, prompt: "new", model: "sonnet", effort: "low").contains("--model"))
+  }
+  @Test func cancellingDuringHelpCannotLaunchBackgroundTurn() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = directory.appending(path: "fixture")
+    let started = directory.appending(path: "started")
+    let turn = directory.appending(path: "turn")
+    let script = """
+      #!/usr/bin/python3
+      import sys,time
+      from pathlib import Path
+      if '--help' in sys.argv:
+          Path(\(String(reflecting: started.path))).write_text('help')
+          time.sleep(0.4)
+          print("--model <model> Example 'sonnet'\\n--effort <level> Effort (low)",flush=True)
+      else:
+          Path(\(String(reflecting: turn.path))).write_text('unexpected turn')
+      """
+    try script.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = StreamAdapter(runtime: .claude)
+    adapter.model = "sonnet"; adapter.effort = "low"
+    var events = 0
+    try adapter.start(binary: executable.path, directory: directory.path, sessionID: nil,
+      prompt: "never sent", session: { _ in Issue.record("Post-cancel session") }, emit: { _ in events += 1 })
+    for _ in 0..<100 where !FileManager.default.fileExists(atPath: started.path) {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(FileManager.default.fileExists(atPath: started.path))
+    adapter.cancel()
+    try await Task.sleep(for: .milliseconds(500))
+    #expect(events == 0 && !FileManager.default.fileExists(atPath: turn.path))
+  }
+
+  @Test func actualSessionStoreFlagsResumeReopenAndSettingsChanges() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "claude-fixture")
+    let receipt = root.appending(path: "receipt")
+    let script = """
+      #!/usr/bin/python3
+      import sys,json,uuid
+      if '--help' in sys.argv:
+          print(\(String(reflecting: Self.help)))
+          sys.exit(0)
+      args=sys.argv[1:]
+      prompt=json.loads(sys.stdin.readline())['message']['content']
+      with open(\(String(reflecting: receipt.path)),'a') as f:
+          f.write(json.dumps({'args':args,'prompt':prompt})+'\\n')
+      session=args[args.index('--resume')+1] if '--resume' in args else str(uuid.uuid4())
+      print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'HELLO'}),flush=True)
+      """
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let url = root.appending(path: "choices.store")
+    let firstID = try await firstTurn(url, binary: binary.path, directory: root.path)
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    let thread = try #require(container.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
+    let agent = try #require(thread.agent)
+    #expect(agent.model == "sonnet" && agent.effort == "low")
+    #expect(thread.cliSessionID == firstID)
+    #expect(store.send("second only", in: thread))
+    try await wait(store, thread)
+    #expect(thread.cliSessionID == firstID)
+    agent.effort = "medium"
+    #expect(store.send("third changed", in: thread))
+    try await wait(store, thread)
+    #expect(thread.cliSessionID != firstID)
+    let rows = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").map {
+      try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+    }
+    #expect(rows.count == 3)
+    let resumed = try #require(rows[1]["args"] as? [String])
+    #expect(resumed.contains("--model") && resumed.contains("sonnet") && resumed.contains("--effort") && resumed.contains("low"))
+    #expect(resumed.contains(firstID) && rows[1]["prompt"] as? String == "second only")
+    #expect((rows[2]["args"] as? [String])?.contains("--resume") == false)
+    #expect((rows[2]["args"] as? [String])?.contains("medium") == true)
+    agent.model = "invented"
+    #expect(store.send("must not launch", in: thread))
+    try await wait(store, thread, success: false)
+    #expect(thread.orderedMessages.last?.run?.errorMessage?.contains("not advertised") == true)
+    #expect(try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").count == 3)
+  }
+  private func firstTurn(_ url: URL, binary: String, directory: String) async throws -> String {
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    let agent = Agent(name: "Claude", runtime: .claude)
+    agent.model = "sonnet"; agent.effort = "low"
+    container.mainContext.insert(agent)
+    let thread = try #require(store.createThread(agent: agent))
+    thread.binaryPath = binary; thread.workingDirectory = directory
+    #expect(store.send("first marker", in: thread))
+    try await wait(store, thread)
+    return try #require(thread.cliSessionID)
+  }
+  private func wait(_ store: SessionStore, _ thread: ChatThread, success: Bool = true) async throws {
+    for _ in 0..<300 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(!store.isBusy(thread))
+    #expect(thread.orderedMessages.last?.run?.status == (success ? .completed : .failed))
+  }
+}

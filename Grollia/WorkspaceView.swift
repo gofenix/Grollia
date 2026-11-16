@@ -246,10 +246,30 @@ struct RuntimeSettingsView: View {
             .font(.caption).foregroundStyle(.secondary)
           Button("Use runtime defaults") { agent.model = ""; agent.effort = ""; _ = save() }
         }
+      } else if agent.runtime == .claude {
+        Picker("Claude model · advertised, unverified", selection: $agent.model) {
+          Text("Runtime default").tag("")
+          ForEach(inspector.claude?.models ?? [], id: \.self) { Text($0).tag($0) }
+          if !agent.model.isEmpty && !(inspector.claude?.models.contains(agent.model) ?? false) {
+            Text(agent.model + " · saved, not advertised").tag(agent.model).disabled(true)
+          }
+        }
+        Picker("Claude effort · advertised, unverified", selection: $agent.effort) {
+          Text("Runtime default").tag("")
+          ForEach(inspector.claude?.efforts ?? [], id: \.self) { Text($0).tag($0) }
+          if !agent.effort.isEmpty && !(inspector.claude?.efforts.contains(agent.effort) ?? false) {
+            Text(agent.effort + " · saved, not advertised").tag(agent.effort).disabled(true)
+          }
+        }
+        Text("Runtime default sends no flag. Saved unadvertised values must be reset before sending. CLI help does not guarantee account access or support for every model/effort combination.")
+          .font(.caption).foregroundStyle(.secondary)
+        if !agent.model.isEmpty || !agent.effort.isEmpty {
+          Button("Use runtime defaults") { agent.model = ""; agent.effort = ""; _ = save() }
+        }
       }
     }
     .onChange(of: agent.model) { _, _ in
-      if !efforts.contains(agent.effort) { agent.effort = "" }
+      if agent.runtime == .codex && !efforts.contains(agent.effort) { agent.effort = "" }
       _ = save()
     }
     .onChange(of: agent.effort) { _, _ in _ = save() }

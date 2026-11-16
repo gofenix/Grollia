@@ -15,6 +15,25 @@ import SwiftData
       throw RuntimeFailure("Pass a writable working directory")
     }
     let directory = CommandLine.arguments[1]
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "claude-controls" {
+      guard let binary = RuntimeDiscovery.find(.claude) else { throw RuntimeFailure("Claude unavailable") }
+      let inspector = RuntimeInspector()
+      inspector.refresh(runtime: .claude, override: binary, directory: directory)
+      for _ in 0..<150 where inspector.checking { try await Task.sleep(for: .milliseconds(100)) }
+      guard let capabilities = inspector.claude, capabilities.permits(model: "sonnet", effort: "low") else {
+        inspector.cancel(); throw RuntimeFailure("Selected aliases/effort not advertised by installed help")
+      }
+      let url = URL(filePath: directory).appending(path: ".build/claude-controls-\(UUID().uuidString).store")
+      let id = try await selectedClaudeTurn(url: url, directory: directory)
+      let container = try Persistence.makeContainer(at: url)
+      let thread = try requireThread(container)
+      guard thread.agent?.model == "sonnet", thread.agent?.effort == "low", thread.cliSessionID == id else {
+        throw RuntimeFailure("Selected controls did not persist")
+      }
+      print("CLAUDE CONTROLS VERIFIED model=sonnet effort=low session=\(id) store=\(url.path)")
+      print("One selected turn completed; selection and session preserved after store reopen. No second model call.")
+      return
+    }
     if CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "catalog" {
       let inspector = RuntimeInspector()
       inspector.refresh(runtime: .codex, override: "", directory: directory)
@@ -209,6 +228,22 @@ import SwiftData
     }
     return thread
   }
+  @MainActor static func selectedClaudeTurn(url: URL, directory: String) async throws -> String {
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    let agent = Agent(name: "Claude controls", runtime: .claude)
+    agent.model = "sonnet"; agent.effort = "low"
+    container.mainContext.insert(agent)
+    guard let thread = store.createThread(agent: agent) else { throw RuntimeFailure("Could not create selected Claude thread") }
+    thread.workingDirectory = directory
+    guard store.send("Reply with only HELLO-GROLLIA. Do not use tools.", in: thread) else { throw RuntimeFailure("Could not send") }
+    try await wait(store: store, thread: thread)
+    guard thread.orderedMessages.last?.text.contains("HELLO-GROLLIA") == true, let id = thread.cliSessionID else {
+      throw RuntimeFailure("Unexpected selected Claude reply")
+    }
+    return id
+  }
+
   @MainActor static func firstTurn(url: URL, directory: String, runtime: RuntimeKind) async throws
     -> String
   {

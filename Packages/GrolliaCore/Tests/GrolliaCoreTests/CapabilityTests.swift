@@ -16,7 +16,7 @@ import Testing
     for runtime in RuntimeKind.allCases {
       #expect(RuntimeCapabilities.controlReason(runtime, available: false).contains("unavailable"))
     }
-    #expect(RuntimeCapabilities.controlReason(.claude, available: true).contains("does not expose"))
+    #expect(RuntimeCapabilities.controlReason(.claude, available: true).contains("public --help"))
     #expect(RuntimeCapabilities.verification(.agy).contains("unverified"))
     #expect(RuntimeCapabilities.models([:]).isEmpty)
     #expect(RuntimeCapabilities.loginSummary(["requiresOpenaiAuth": true, "account": NSNull()]).contains("Login required"))

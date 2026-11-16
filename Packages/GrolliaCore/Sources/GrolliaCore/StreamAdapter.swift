@@ -12,7 +12,7 @@ import Observation
 extension CodexAdapter: RuntimeConnection {}
 
 public enum StreamProtocol {
-  public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String) -> [String]
+  public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String, model: String = "", effort: String = "") -> [String]
   {
     switch runtime {
     case .claude:
@@ -21,6 +21,8 @@ public enum StreamProtocol {
         "--include-partial-messages", "--permission-prompts", "host", "--permission-mode", "manual",
       ]
         + (sessionID.map { ["--resume", $0] } ?? [])
+        + (model.isEmpty ? [] : ["--model", model])
+        + (effort.isEmpty ? [] : ["--effort", effort])
     case .agy:
       return ["-p", prompt, "--output-format", "stream-json"]
         + (sessionID.map { ["--conversation", $0] } ?? [])
@@ -113,6 +115,9 @@ public enum StreamProtocol {
 /// Public JSON CLI protocols. These adapters require environment verification.
 @MainActor @Observable public final class StreamAdapter: RuntimeConnection {
   public private(set) var permissions: [PermissionRequest] = []
+  public var model = ""
+  public var effort = ""
+  private var helpProbe: ClaudeHelpProbe?
   private let runtime: RuntimeKind
   private let process = OwnedProcess()
   private var buffer = Data()
@@ -138,9 +143,35 @@ public enum StreamProtocol {
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     self.emit = emit
+    if runtime == .claude && (!model.isEmpty || !effort.isEmpty) {
+      let probe = ClaudeHelpProbe()
+      helpProbe = probe
+      try probe.start(binary: binary, directory: directory) { [weak self] result in
+        guard let self, !self.terminal else { return }
+        self.helpProbe = nil
+        do {
+          let capabilities = try result.get()
+          guard capabilities.permits(model: self.model, effort: self.effort) else {
+            self.fail("Saved Claude model/effort is not advertised by this CLI. Refresh settings or use Runtime default.")
+            return
+          }
+          try self.launch(binary: binary, directory: directory, sessionID: sessionID,
+            prompt: prompt, session: session, emit: emit)
+        } catch { self.fail("Could not validate Claude overrides using public help.") }
+      }
+    } else {
+      try launch(binary: binary, directory: directory, sessionID: sessionID, prompt: prompt, session: session, emit: emit)
+    }
+  }
+
+  private func launch(
+    binary: String, directory: String, sessionID: String?, prompt: String,
+    session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
+  ) throws {
+    self.emit = emit
     self.session = session
     self.sessionID = sessionID
-    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: sessionID, prompt: prompt)
+    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: sessionID, prompt: prompt, model: model, effort: effort)
     if runtime == .pi && sessionID == nil {
       let root = try FileManager.default.url(
         for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
@@ -311,6 +342,8 @@ public enum StreamProtocol {
   public func cancel() {
     timeout?.cancel()
     terminal = true
+    helpProbe?.cancel()
+    helpProbe = nil
     permissions = []
     process.stop()
   }

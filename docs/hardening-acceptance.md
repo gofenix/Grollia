@@ -230,3 +230,43 @@ xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
 ```
 
 No new dependency/schema fields. GUI/visual settings interaction and a real selected-model/effort chat remain unverified. No GUI action or approval research occurred. Claude/agy/Pi received no model probes this stage. Real tool/permission UI and first-party Subprocess deviation remain open. Next product integration gap is exposing Claude's documented model/effort controls with capability validation; availability is shown honestly but those overrides are deliberately not yet wired in its adapter.
+
+## Claude public model/effort controls (2026-11-16)
+
+### Implemented
+
+Manage agents and single-chat Thread settings now expose Claude model/effort selections obtained by running the selected installed binary's public `--help`. No catalog, account/config file, private endpoint or provider routing is used. Login remains CLI-owned and is explicitly **not checked** by help discovery. Missing/failed/empty help exposes only Runtime default; saved values outside the advertised choices are shown as unavailable and must be reset or replaced. Arbitrary new full model IDs are not offered even though help mentions them, because it does not enumerate them.
+
+Actual public surface inspected: `/Users/fenix/.local/bin/claude --help`, saved in ignored `.build/claude-controls-help.txt`:
+
+- `--model <model>` advertises example aliases **fable, opus, sonnet**. These exact aliases plus **Runtime default** are offered; they are not an account entitlement list.
+- `--effort <level>` advertises **low, medium, high, xhigh, max**. These exact levels plus **Runtime default** are offered. Help does not establish a per-model support matrix, so combinations remain explicitly unverified except the single live case below.
+- Existing public invocation remains `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompts host --permission-mode manual`, optional `--resume`, with optional `--model` and `--effort` passed as distinct argv entries. Runtime default omits its flag. No bypass/auto-approval flag or permission behavior was added.
+
+SessionStore now passes the existing Agent.model/effort fields to the Claude StreamAdapter. Before launching a turn with nonempty overrides, the adapter rechecks the same binary's bounded public help and rejects non-advertised values. This also protects saved legacy values or a thread executable override that differs from the settings discovery path. Help probing has a ten-second/1-MiB bound and owns its process group. Cancellation during help validation cannot launch a later background chat. Default/no-override turns retain their prior path. Existing context fingerprints already include both fields: changed settings rebuild an ambiguous continuation using labeled local context; unchanged successful resume sends only new input. No schema change or new dependency.
+
+### Evidence
+
+- `onlyPublicHelpOptionsAndDefaultsAreOffered`: exact aliases/levels, missing/no-enumeration help, default omission, selected argv and preserved resume/manual-host permission flags.
+- `actualSessionStoreFlagsResumeReopenAndSettingsChanges`: actual SessionStore + local executable protocol fixture, captures real process argv, persists fields and session, reopens SwiftData, confirms new-input-only resume, then changes effort and verifies fresh session/context rebuilding. Invalid selections do not pass capability validation.
+- `cancellingDuringHelpCannotLaunchBackgroundTurn`: local delayed-help process, cancel while help is active, no session/event/turn launch afterward. Existing permission identity/explicit acceptance/refusal and cancellation tests remain green.
+
+A single real harmless selected turn ran through the same SessionStore/StreamAdapter with existing CLI login:
+
+```sh
+Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" claude-controls \
+  > .build/claude-controls-live.log 2>&1
+```
+
+Exit 0. Help confirmed `sonnet` and `low`; the actual argv used `--model sonnet --effort low`. Reply contained `HELLO-GROLLIA`. Session **865eaa66-620e-42bc-a071-247186b44348** and both selections remained after closing the helper container and reopening `.build/claude-controls-CAE8800A-B21A-4558-8E79-CB725782CE15.store`. Exactly **one model turn** occurred; no second live resume call, no tools and no permission request. Any request would stop the probe without approval. Other aliases/efforts are help-advertised and fixture wired, not live verified. CLI acceptance does not independently prove provider-internal effort behavior or resolved alias identity.
+
+Final normal verification (exit 0, **46 tests / 6 suites**, full arm64 app build):
+
+```sh
+swift test --package-path Packages/GrolliaCore > .build/claude-controls-tests.log 2>&1
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build \
+  > .build/claude-controls-xcode.log 2>&1
+```
+
+GUI/visual selection and real tool/permission UI remain unverified; no GUI access or approval research occurred. Codex behavior/catalog, Markdown, tools, group members and scheduling retain regression coverage. No agy/Pi probe, installation, global/provider/proxy change or PRD edit. First-party Subprocess deviation remains open. Next concrete PRD gap: Claude identity instructions are persisted but not yet forwarded by the stream adapter; Codex instructions already are. That forwarding needs its own supported-flag and behavior acceptance.

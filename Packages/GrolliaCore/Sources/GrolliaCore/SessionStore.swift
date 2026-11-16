@@ -160,6 +160,10 @@ import SwiftData
       codex.model = thread.agent?.model ?? ""
       codex.effort = thread.agent?.effort ?? ""
     }
+    if let stream = adapter as? StreamAdapter, runtime == .claude {
+      stream.model = agent.model
+      stream.effort = agent.effort
+    }
     active[thread.id] = adapter
     started[thread.id] = .now
     let input =
