@@ -367,3 +367,22 @@ swift build --package-path .build/persona-acceptance \
 The three commands were executed once each and their outputs inspected before the next call. `.build/persona-normal-receipt.txt` contains the offline persisted results. The helper checks session/key invariants and stops on permissions/timeouts. Language/style judgments came from inspection of the actual replies. No extra provider call or marker probe was made.
 
 This commit changes only this acceptance document. Full app xcodebuild and Swift tests were not rerun for a documentation-only update. The ignored helper compiled the unchanged core package successfully. Prior full normal arm64 build and 49 tests at `11afe25` remain historical evidence for the identical product source. GUI, actual permission/tool UI, broad persona reliability and the root cause of the old marker refusal remain unverified. agy permission interoperability, Pi/omp availability and first-party Subprocess migration remain open full-plan gaps. No GUI access/research, auth/config inspection, system/provider/team changes, PRD edit or runtime installation occurred.
+
+## Official Subprocess lifecycle assessment (2026-11-16)
+
+The proposed decision is to retain the current production POSIX OwnedProcess pending engineering review. Migration remains an explicit open technical-plan deviation. Official **Swift Subprocess 1.0.2** was inspected at clean tag commit `dbe21bd7dfd4ffef8c32588918542a8abfa1b54c`. An ignored standalone harness built it successfully with normally resolved swift-system **1.9.0**. The production package/dependencies and runtime source were not modified.
+
+Public group/session isolation, asynchronous input writer/output sequence and group teardown APIs exist. The library already holds the leader zombie until its scoped body/monitor finish. A single bounded local experiment nevertheless showed a same-group descendant surviving a successful natural leader exit and `run` return despite configured group teardown. The child wrote a marker after return and exited itself within one second. No post-reap signal or unrelated-process kill occurred. The limitation concerns natural-exit cleanup coordinated with protected leader identity. A complete public scoped workaround has not been proven. Full pinned source references, exact configuration, dependency receipt and remaining obligations are in [the migration assessment](subprocess-migration-plan.md#evidence-assessment-on-2026-11-16).
+
+Current-stage evidence is recorded below.
+
+| Check | Result | Receipt |
+| --- | --- | --- |
+| Isolated official-library build and normal dependency fetch | Exit 0 | `.build/subprocess-assessment-build.log`, `.build/subprocess-assessment/Package.resolved` |
+| One short lifecycle experiment, no provider call | Exit 0, descendant marker absent at return and present afterward | `.build/subprocess-assessment-lifecycle.log` |
+| Retained ownership/leader-exit/backpressure/cancellation regressions | 3 tests passed, exit 0 | `.build/subprocess-retained-process-tests.log` |
+| Full app xcodebuild / all Swift tests | Not rerun for documentation-only changes | Prior full normal build and 49 tests at `11afe25` are historical evidence for the identical production source |
+| Codex/Claude live turns | **0 this stage** | Earlier receipts remain historical |
+| GUI | Pending app approval | No access/retry/research this stage |
+
+Targeted current command was `swift test --package-path Packages/GrolliaCore --filter 'cancellationOnlyTargetsOwnedProcessGroup|leaderExitCleansDescendantsAndLargeInputDoesNotBlock|cancellationStopsOwnedBackgroundWrites'`. The independent sentinel survived, owned descendants stopped, a blocked large write stayed cancellable and ongoing same-group writes ceased. Candidate first-party transport equivalence, complete output/queued-write lifecycle, rare PID reuse schedules and detached-daemon ownership remain pending. This document and the migration plan are the only tracked changes. No runtime migration or first-party production dependency claim is made.
