@@ -3,6 +3,7 @@ import Foundation
 public struct ClaudeCapabilities: Equatable, Sendable {
   public var models: [String]
   public var efforts: [String]
+  public var supportsAppendSystemPrompt: Bool = false
   public static func parse(help: String) -> Self {
     func section(_ flag: String) -> String {
       let lines = help.components(separatedBy: "\n")
@@ -13,7 +14,8 @@ public struct ClaudeCapabilities: Equatable, Sendable {
     let aliases = model.matches(of: /'([A-Za-z0-9_-]+)'/).map { String($0.1) }
     let effort = section("--effort")
     let values = effort.firstMatch(of: /\(([a-z, ]+)\)/)?.1.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
-    return Self(models: Array(NSOrderedSet(array: aliases)) as? [String] ?? [], efforts: values.filter { !$0.isEmpty })
+    return Self(models: Array(NSOrderedSet(array: aliases)) as? [String] ?? [], efforts: values.filter { !$0.isEmpty },
+      supportsAppendSystemPrompt: !section("--append-system-prompt").isEmpty)
   }
   public func permits(model: String, effort: String) -> Bool {
     (model.isEmpty || models.contains(model)) && (effort.isEmpty || efforts.contains(effort))

@@ -135,7 +135,10 @@ import SwiftData
     guard let agent = thread.agent else { return false }
     let key = SessionContext.key(
       agent, directory: thread.workingDirectory, binary: thread.binaryPath)
-    if let previous = thread.contextKey, previous != key {
+    // Old Claude sessions may have stored instructions without applying them.
+    let legacyClaudeInstructions = runtime == .claude && thread.contextKey == nil
+      && !agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    if (thread.contextKey != nil && thread.contextKey != key) || legacyClaudeInstructions {
       thread.cliSessionID = nil
       thread.contextCursor = -1
     }
@@ -161,6 +164,7 @@ import SwiftData
       codex.effort = thread.agent?.effort ?? ""
     }
     if let stream = adapter as? StreamAdapter, runtime == .claude {
+      stream.instructions = agent.instructions
       stream.model = agent.model
       stream.effort = agent.effort
     }

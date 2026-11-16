@@ -247,6 +247,13 @@ struct RuntimeSettingsView: View {
           Button("Use runtime defaults") { agent.model = ""; agent.effort = ""; _ = save() }
         }
       } else if agent.runtime == .claude {
+        if inspector.claude?.supportsAppendSystemPrompt == true {
+          Text("Saved instructions append to Claude's default system prompt on each turn, including resume. Changing instructions starts a fresh CLI session with local conversation context.")
+            .font(.caption).foregroundStyle(.secondary)
+        } else {
+          Text("Instruction support not confirmed. Refresh to check --append-system-prompt. Nonempty instructions block sending if the selected CLI does not advertise support.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
         Picker("Claude model · advertised, unverified", selection: $agent.model) {
           Text("Runtime default").tag("")
           ForEach(inspector.claude?.models ?? [], id: \.self) { Text($0).tag($0) }

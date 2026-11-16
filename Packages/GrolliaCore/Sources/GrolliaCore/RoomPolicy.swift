@@ -67,10 +67,13 @@ public enum TracePrivacy {
 
 public enum SessionContext {
   public static func key(_ agent: Agent, directory: String, binary: String) -> String {
-    let values = [
+    var values = [
       agent.id.uuidString, agent.name, agent.runtime.rawValue, agent.instructions,
       agent.domain, agent.model, agent.effort, directory, binary,
     ]
+    if agent.runtime == .claude && !agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      values.append("claude-append-instructions-v1")
+    }
     let data = try! JSONSerialization.data(withJSONObject: values)
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }

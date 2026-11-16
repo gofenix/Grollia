@@ -12,7 +12,7 @@ import Observation
 extension CodexAdapter: RuntimeConnection {}
 
 public enum StreamProtocol {
-  public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String, model: String = "", effort: String = "") -> [String]
+  public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String, model: String = "", effort: String = "", instructions: String = "") -> [String]
   {
     switch runtime {
     case .claude:
@@ -23,6 +23,7 @@ public enum StreamProtocol {
         + (sessionID.map { ["--resume", $0] } ?? [])
         + (model.isEmpty ? [] : ["--model", model])
         + (effort.isEmpty ? [] : ["--effort", effort])
+        + (instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : ["--append-system-prompt", instructions])
     case .agy:
       return ["-p", prompt, "--output-format", "stream-json"]
         + (sessionID.map { ["--conversation", $0] } ?? [])
@@ -115,6 +116,7 @@ public enum StreamProtocol {
 /// Public JSON CLI protocols. These adapters require environment verification.
 @MainActor @Observable public final class StreamAdapter: RuntimeConnection {
   public private(set) var permissions: [PermissionRequest] = []
+  public var instructions = ""
   public var model = ""
   public var effort = ""
   private var helpProbe: ClaudeHelpProbe?
@@ -143,7 +145,10 @@ public enum StreamProtocol {
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     self.emit = emit
-    if runtime == .claude && (!model.isEmpty || !effort.isEmpty) {
+    guard !instructions.contains("\0") else {
+      throw RuntimeFailure("Agent instructions contain an unsupported NUL character.")
+    }
+    if runtime == .claude && (!model.isEmpty || !effort.isEmpty || !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
       let probe = ClaudeHelpProbe()
       helpProbe = probe
       try probe.start(binary: binary, directory: directory) { [weak self] result in
@@ -151,6 +156,11 @@ public enum StreamProtocol {
         self.helpProbe = nil
         do {
           let capabilities = try result.get()
+          if !self.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !capabilities.supportsAppendSystemPrompt {
+            self.fail("This Claude CLI does not advertise --append-system-prompt. Agent instructions were not sent. Update the CLI or clear instructions to use its default persona.")
+            return
+          }
           guard capabilities.permits(model: self.model, effort: self.effort) else {
             self.fail("Saved Claude model/effort is not advertised by this CLI. Refresh settings or use Runtime default.")
             return
@@ -171,7 +181,7 @@ public enum StreamProtocol {
     self.emit = emit
     self.session = session
     self.sessionID = sessionID
-    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: sessionID, prompt: prompt, model: model, effort: effort)
+    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: sessionID, prompt: prompt, model: model, effort: effort, instructions: instructions)
     if runtime == .pi && sessionID == nil {
       let root = try FileManager.default.url(
         for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true

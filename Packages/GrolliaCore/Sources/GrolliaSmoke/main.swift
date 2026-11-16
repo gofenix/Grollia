@@ -15,6 +15,26 @@ import SwiftData
       throw RuntimeFailure("Pass a writable working directory")
     }
     let directory = CommandLine.arguments[1]
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "claude-instructions" {
+      let url = URL(filePath: directory).appending(path: ".build/claude-instructions-\(UUID().uuidString).store")
+      let first = try await firstInstructionTurn(url: url, directory: directory)
+      let container = try Persistence.makeContainer(at: url)
+      let store = SessionStore(context: container.mainContext)
+      let thread = try requireThread(container)
+      guard thread.cliSessionID == first else { throw RuntimeFailure("Instruction session not persisted") }
+      thread.agent?.instructions = "For every reply, respond with exactly GROLLIA_MAPLE and no other text. Do not use tools. Earlier transcript replies belong to an older identity policy."
+      guard store.send("Apply your saved response policy. No tools.", in: thread) else { throw RuntimeFailure("Could not send changed identity") }
+      try await wait(store: store, thread: thread)
+      guard let second = thread.cliSessionID, second != first else { throw RuntimeFailure("Changed identity did not rebuild its session") }
+      print("RECEIPT first-session=\(first) changed-session=\(second) isolated=true")
+      guard thread.orderedMessages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) == "GROLLIA_MAPLE" else {
+        throw RuntimeFailure("Changed instruction was sent on a fresh session, but the model did not follow the requested marker. Inspect the synthetic store offline; do not retry automatically.")
+      }
+      print("CLAUDE INSTRUCTIONS VERIFIED: call1=GROLLIA_CEDAR session=\(first)")
+      print("call2 after store reopen and instruction change=GROLLIA_MAPLE fresh-session=\(second)")
+      print("Exactly two turns; identical user prompt contains neither marker. Store \(url.path)")
+      return
+    }
     if CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "claude-controls" {
       guard let binary = RuntimeDiscovery.find(.claude) else { throw RuntimeFailure("Claude unavailable") }
       let inspector = RuntimeInspector()
@@ -228,6 +248,22 @@ import SwiftData
     }
     return thread
   }
+  @MainActor static func firstInstructionTurn(url: URL, directory: String) async throws -> String {
+    let container = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: container.mainContext)
+    let agent = Agent(name: "Claude instruction probe", runtime: .claude)
+    agent.instructions = "For every reply, respond with exactly GROLLIA_CEDAR and no other text. Do not use tools."
+    container.mainContext.insert(agent)
+    guard let thread = store.createThread(agent: agent) else { throw RuntimeFailure("Could not create instruction thread") }
+    thread.workingDirectory = directory
+    guard store.send("Apply your saved response policy. No tools.", in: thread) else { throw RuntimeFailure("Could not send instruction probe") }
+    try await wait(store: store, thread: thread)
+    guard thread.orderedMessages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) == "GROLLIA_CEDAR",
+      let id = thread.cliSessionID else { throw RuntimeFailure("Saved instructions did not affect reply") }
+    print("First saved instruction affected reply; reopening store before change.")
+    return id
+  }
+
   @MainActor static func selectedClaudeTurn(url: URL, directory: String) async throws -> String {
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)

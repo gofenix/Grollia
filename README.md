@@ -159,3 +159,11 @@ Codex 模型和 thinking 下拉仅显示该 CLI 返回的选项；Runtime defaul
 StreamAdapter 现在传递公开 `--model` / `--effort`，并在有 override 的 turn 启动前检查同一 binary 的 help。resume、stream-json、manual/host 权限交互沿用现有路径，不自动批准。更改设置沿用 context fingerprint 使下次会话重建。
 
 一次真实 `sonnet + low` 问候完成，随后重开 store，选项和 session 保留；未追加第二轮模型调用。其他组合仅为 help 公布、未逐项实测，不能保证账号权限或模型内部行为。46 项测试与正常 arm64 build 通过，GUI/权限 UI 仍未验收。详见 [Claude control acceptance](docs/hardening-acceptance.md#claude-public-modeleffort-controls-2026-11-16)。
+
+## Claude identity 指令
+
+保存的 Agent instructions 现在通过公开 `--append-system-prompt` 追加到 Claude 默认系统提示；空白值不传参数。有指令时先检查同一 CLI 的公开 help，缺少支持会明确失败，不再静默忽略。值按独立 argv 原样传递，不经过 shell；NUL 会被拒绝。指令属于用户设置，不是秘密存储渠道。
+
+指令不变时 resume 只发送新输入；修改/清空指令时新建 CLI session 并从本地历史重建。旧版“保存但未应用”指令的 Claude session 会在升级后首次使用时隔离重建。Codex 路径保持既有行为。
+
+本轮 49 项测试和正常 arm64 build 通过。两次真实调用中：首轮按保存指令返回标记；重开 store 后修改指令，第二轮确实使用新 session，但模型将变更策略视为疑似注入并拒绝返回新标记。因此指令变更后的行为遵从尚未验证通过，没有重复调用强求通过。GUI 未访问，详见 [instruction acceptance](docs/hardening-acceptance.md#claude-saved-instruction-forwarding-2026-11-16)。

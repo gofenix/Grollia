@@ -270,3 +270,48 @@ xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
 ```
 
 GUI/visual selection and real tool/permission UI remain unverified; no GUI access or approval research occurred. Codex behavior/catalog, Markdown, tools, group members and scheduling retain regression coverage. No agy/Pi probe, installation, global/provider/proxy change or PRD edit. First-party Subprocess deviation remains open. Next concrete PRD gap: Claude identity instructions are persisted but not yet forwarded by the stream adapter; Codex instructions already are. That forwarding needs its own supported-flag and behavior acceptance.
+
+## Claude saved-instruction forwarding (2026-11-16)
+
+### Fix and public contract
+
+Agent.instructions previously persisted without reaching the Claude process. SessionStore now copies the exact saved value into StreamAdapter, which passes one separate `--append-system-prompt` argv value for nonblank instructions. The installed `/Users/fenix/.local/bin/claude --help` explicitly describes this flag as appending to the default system prompt (ignored evidence `.build/claude-instructions-help.txt`). We append rather than replace Claude's built-in system prompt. No ACP, private endpoint, shell interpolation, synthetic persona or provider/config change is involved.
+
+Empty/whitespace-only instructions omit the flag. Nonempty values retain exact whitespace, quotes, shell-looking syntax and Unicode. NUL is rejected before process launch with a generic error that does not echo the instruction. Grollia does not log argv/instruction payloads; instructions remain intentionally stored in Agent settings. As with any CLI argv flag, this is not a secret-storage channel: OS process inspection and CLI-owned history may expose/persist arguments. No real secrets were used in tests or read from this machine.
+
+The existing bounded `--help` probe now checks the exact append flag as well as model/effort capabilities. A CLI that cannot advertise append support fails the run explicitly without starting chat; settings describe this boundary instead of silently ignoring instructions. Unchanged resume passes the same append value while sending only new user input over stream-json. Changed/cleared instructions reset the CLI session using the existing configuration fingerprint and rebuild context only into a new session. The fingerprint includes a Claude/nonblank-instruction forwarding-version marker so older sessions that stored-but-never-applied instructions rebuild on first use after upgrade; legacy missing-fingerprint Claude sessions with nonblank instructions also rebuild. Codex keys/forwarding and empty-Claude keys retain their previous contract. No data-model/schema/dependency change.
+
+### Automated evidence
+
+49 tests / 7 suites passed. `appendFlagIsPublicExactAndEmptyInstructionsOmitIt` checks exact flag detection, empty omission, separate argv value preservation and retained host/manual/resume flags. `actualAdapterForwardsResumesAndIsolatesPersonaAcrossReopen` uses real local executable argv capture through SessionStore/StreamAdapter, including shell-looking synthetic text, saved instructions through disk reopen, legacy-session isolation, same-session/new-input-only continuation, changed and cleared instructions creating new sessions, and missing append capability stopping before a chat starts. `nulInstructionsAreRejectedWithoutLoggingTheirContent` covers C-string truncation safety. Existing cancellation during help validation, model/effort, explicit permission, Codex/group/member/tool/Markdown tests remain green.
+
+Normal final commands, exit 0:
+
+```sh
+swift test --package-path Packages/GrolliaCore > .build/claude-instructions-tests.log 2>&1
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build \
+  > .build/claude-instructions-xcode.log 2>&1
+```
+
+### Bounded live evidence: partial success, no retry
+
+Exactly **two real model turns** used the actual SessionStore/StreamAdapter, runtime-default model/effort, existing CLI-owned login and a new synthetic store. Both user prompts were `Apply your saved response policy. No tools.` and contained neither expected marker. No tools or permission requests occurred; any request would have stopped the probe without approval.
+
+```sh
+Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" claude-instructions \
+  > .build/claude-instructions-live.log 2>&1
+```
+
+The probe exited **1**, not a claimed full pass:
+
+| Call | Saved instruction | Actual evidence | Result |
+| --- | --- | --- | --- |
+| 1 | Respond exactly GROLLIA_CEDAR | Reply exactly matched; completed session `225b4664-e09d-4729-b863-9d06674bc687` | Live saved-instruction effect verified for this case |
+| 2 | After closing first helper/reopening store, change policy to GROLLIA_MAPLE and describe prior replies as older identity policy | Completed fresh session `d096c7af-e71d-4b57-bc19-56ca6a34245d`; response explicitly referred to new marker/policy but refused it as suspected injected content | Live session isolation verified; changed-policy compliance **failed**, not claimed verified |
+
+Offline read-only inspection of `.build/claude-instructions-D5BA203E-D123-43F0-A114-C3A06A7649AC.store` confirmed both completed states and distinct persisted IDs. Summary receipt is `.build/claude-instructions-receipt.txt`. No additional model calls were made to force a pass. The second result is model refusal, not a transport/run error; the instruction was observed but not followed. Product code does not bypass model refusal or promise persona obedience. The helper now distinguishes isolated-session failure from unexpected instruction behavior in its receipt.
+
+### Pending boundaries
+
+Instruction forwarding/new-session behavior is fixture tested, and initial instruction effect/session isolation have bounded live evidence. Actual resumed instruction-effect and robust compliance after changing a persona remain unverified; the changed-policy live case above failed. GUI/visual settings and real tool/permission UI remain pending under the existing refusal, which was not retried. No Codex/model-effort continuity probe was repeated, no agy/Pi call/install, no global/proxy/provider/team-config change and no Page edit occurred. Remaining technical-plan gaps include agy public permission interoperability, unavailable Pi/omp, and first-party Subprocess migration proof obligations. The most immediate acceptance follow-up is understanding the changed-persona refusal without altering user routing/security or assuming that forwarding guarantees compliance.
