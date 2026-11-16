@@ -418,3 +418,36 @@ Two existing regressions were refreshed and passed, exit 0, using `swift test --
 This commit updates only this acceptance document. Full arm64 xcodebuild and all Swift tests were not rerun for documentation-only changes. The ignored harness compiled the unchanged actual core successfully. The prior full app build and 49 tests at `11afe25` remain historical evidence for the identical product source. No defect was identified requiring a business-code change.
 
 No live refusal, permission request, tool call or extra automatic reply occurred. The harness would stop and cancel only its owned run on a permission request. Exactly three CLI model turns were used, with no agy/Claude/Pi call, installation or global/config/provider change. GUI member-sheet interaction and visual layout remain unverified under the binding refusal. Removing a member that already has a real CLI session, rejoining, cancellation during membership-related real provider work, and broad semantic silence/deduplication remain fixture-only or unverified. Existing source-level process ownership limitations and the pending official Subprocess migration decision remain documented separately.
+
+## Live removal and rejoin of a member with continuation (2026-11-16)
+
+This stage completes the specific live rejoin gap recorded at `9678dd4`. It used a new synthetic `.build/rejoin-acceptance/room.store`, with three initial identities Atlas, Birch and Cedar. Only Cedar ran. Atlas and Birch kept the room above its two-member minimum during Cedar's absence. Product source remains the same as `11afe25`. No prior probe or user store was edited.
+
+The ignored standalone `.build/rejoin-acceptance` package imports actual GrolliaCore. It follows the same transparent capture approach as the preceding membership acceptance. SessionStore, RoomPolicy and a real CodexAdapter execute the turn. The wrapper captures only synthetic start input and requested resume ID, then forwards the actual adapter callbacks and cancellation. Model/effort use runtime defaults. Separate executable invocations reopen SwiftData between establishment, removal and rejoin. No fixture supplies a model response.
+
+### Exact bounded sequence
+
+| Stage | Observed behavior | Evidence |
+| --- | --- | --- |
+| Call 1, exact UUID mention of Cedar | Completed a normal Kyoto travel suggestion and established real CLI continuation | `.build/rejoin-live-call1.log`, `new-request-1.json` under the synthetic package directory |
+| Remove, zero model turns | `updateRoomMembers` removed Cedar's membership with its real session. UUID, name and default travel-domain routing all selected none. Sending the removed UUID mention with the new November information started zero adapters and added only the ordinary user message | `.build/rejoin-removal.log` |
+| Call 2, rejoin same identity and display name, exact UUID mention | Created a new membership with nil session/cursor -1. The actual adapter received `resume: null`. It obtained a distinct new CLI session, received original visible history and the November update, and completed a new two-stop Kyoto/November itinerary | `.build/rejoin-live-call2.log`, `rejoin-request-1.json` under the synthetic package directory |
+
+Exactly **two real Codex CLI model turns** occurred. All three stage commands exited 0. No permission request, refusal, tool step or retry occurred. The harness would stop and cancel only its owned run on any permission request without sending approval. The initial stage refuses an existing synthetic store, and later stages check the expected reply count to prevent repeating a completed model step.
+
+```sh
+swift build --package-path .build/rejoin-acceptance > .build/rejoin-live-build.log 2>&1
+.build/rejoin-acceptance/.build/debug/RejoinAcceptance "$PWD" new > .build/rejoin-live-call1.log 2>&1
+.build/rejoin-acceptance/.build/debug/RejoinAcceptance "$PWD" remove > .build/rejoin-removal.log 2>&1
+.build/rejoin-acceptance/.build/debug/RejoinAcceptance "$PWD" rejoin > .build/rejoin-live-call2.log 2>&1
+```
+
+Cedar's old membership was `D242DA49-EFE8-4DEE-AAA6-49EEC41AFF82` and its old CLI session was `01a1e366-6e85-7b93-93bd-c70c4fde8c57`. Rejoined membership `18FAE7E7-28E7-40EA-901C-F1F974953657` received new CLI session `01a1e368-56e5-7f63-a604-4cf896320aa9`. The same Agent UUID and display name were retained. The fresh input includes the original Kyoto user message, Cedar's old visible assistant reply, the removed-member user update containing November, and the newest itinerary request. The newest request alone contains neither Kyoto nor November.
+
+A final independent read-only SQLite check reopened the synthetic store. It confirmed two completed runs with distinct CLI IDs, five preserved messages, zero tool steps, a new Cedar membership pointing at the second session with cursor 4, and the unchanged original reply. The runtime harness also checked old message senderName Cedar, senderRuntime codex, senderAgentID and original Run.cliSessionID. Captured input explicitly includes that prior visible reply. Summary receipt is `.build/rejoin-live-receipt.json`. The old continuation remains attached to historical Run data. Removal forgets its room membership continuation and makes it unroutable. The external CLI-owned old thread is not deleted by membership removal.
+
+### Acceptance boundary
+
+The remove/rejoin path with an already real continuation now has bounded live evidence in addition to the earlier fixture coverage. No business defect was identified and this commit changes only this acceptance document. The ignored helper compiled the unchanged actual core successfully. Full normal arm64 app build and Swift tests were not rerun for documentation-only acceptance. The prior complete build and 49-test result at `11afe25` remain historical evidence for identical product source. Earlier member fixtures remain historical too.
+
+This is one successful two-turn scenario. GUI member-sheet interaction, cancellation during an actual provider turn, permission/tool UI and broader semantic behavior remain pending. The existing GUI refusal was respected. No agy/Pi exploration, install, global/team/provider/config change, unrelated process signal or PRD edit occurred. The official Subprocess deviation remains pending review under its separate assessment.
