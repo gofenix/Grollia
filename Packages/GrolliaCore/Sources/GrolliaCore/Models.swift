@@ -20,11 +20,15 @@ public struct FollowUp: Codable, Hashable, Sendable {
 }
 
 /// Normalized in-process events emitted by the local runtime adapters.
+public enum ToolOutcome: String, Codable, Sendable {
+  case running, success, failure, cancelled, unknown
+}
+
 public enum RuntimeEvent: Sendable {
   case text(String)
   case thinking(String)
   case toolUse(callID: String, name: String, summary: String)
-  case toolResult(callID: String, summary: String)
+  case toolResult(callID: String, summary: String, outcome: ToolOutcome = .unknown, duration: Double? = nil)
   case error(String)
   case done
   case followUps([FollowUp])
@@ -133,6 +137,14 @@ public enum RuntimeEvent: Sendable {
   @Attribute(.unique) public var id: UUID
   /// Scoped to a run: tool_use and tool_result share this call_id.
   public var startedAt: Date = Date.now
+  public var outcomeRaw: String?
+  public var finishedAt: Date?
+  public var observedStart: Bool = false
+  public var durationSource: String?
+  public var outcome: ToolOutcome {
+    get { outcomeRaw.flatMap(ToolOutcome.init(rawValue:)) ?? .unknown }
+    set { outcomeRaw = newValue.rawValue }
+  }
   public var callID: String
   public var name: String
   public var summary: String

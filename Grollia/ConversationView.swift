@@ -338,19 +338,41 @@ private struct ToolTraceView: View {
   let run: Run
   @State private var expanded = false
 
+  private func icon(_ outcome: ToolOutcome) -> String {
+    switch outcome {
+    case .running: "clock"
+    case .success: "checkmark.circle"
+    case .failure: "exclamationmark.circle"
+    case .cancelled: "stop.circle"
+    case .unknown: "questionmark.circle"
+    }
+  }
+
   var body: some View {
     DisclosureGroup(isExpanded: $expanded) {
       VStack(alignment: .leading, spacing: 16) {
         ForEach(run.orderedSteps) { step in
           VStack(alignment: .leading, spacing: 5) {
             HStack {
-              Label(step.name, systemImage: step.result == nil ? "clock" : "checkmark.circle").font(
+              Label(step.name, systemImage: icon(step.outcome)).font(
                 .system(size: 12, weight: .semibold))
               Spacer()
-              Text("\(step.duration, specifier: "%.1f")s").monospacedDigit()
+              Text(step.outcome.rawValue.capitalized)
+                .foregroundStyle(step.outcome == .failure ? Color.red : Color.secondary)
+              if let source = step.durationSource {
+                Text("\(step.duration, specifier: "%.1f")s · \(source)").monospacedDigit()
+              } else {
+                Text("Duration unavailable").foregroundStyle(.secondary)
+              }
             }
             Text(step.summary)
-            if let result = step.result { Text(result).foregroundStyle(.secondary) }
+            if let result = step.result {
+              Text(result).foregroundStyle(step.outcome == .failure ? Color.red : Color.secondary)
+                .textSelection(.enabled).lineLimit(8)
+              DisclosureGroup("Full sanitized result") {
+                ScrollView { Text(result).textSelection(.enabled) }.frame(maxHeight: 220)
+              }
+            }
             Text("call_id: \(step.callID)").font(.system(size: 10, design: .monospaced))
               .foregroundStyle(.secondary)
           }
@@ -361,6 +383,9 @@ private struct ToolTraceView: View {
       HStack(spacing: 8) {
         Image(systemName: "terminal")
         Text("\(run.steps.count) steps")
+        if run.steps.contains(where: { $0.outcome == .failure }) {
+          Text("· \(run.steps.filter { $0.outcome == .failure }.count) failed").foregroundStyle(.red)
+        }
         Text("·")
         Text("\(run.duration, specifier: "%.1f")s").monospacedDigit()
         Text(run.isDemo ? "· Sample activity" : "· Tool activity").foregroundStyle(.secondary)

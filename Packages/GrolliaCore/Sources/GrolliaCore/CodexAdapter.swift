@@ -68,13 +68,27 @@ public enum CodexProtocol {
         let type = item["type"] as? String,
         !["agentMessage", "userMessage", "reasoning"].contains(type)
       else { return [] }
-      let summary = item["command"] as? String ?? type
+      let summary = item["command"] as? String
+        ?? (item["changes"] as? [[String: Any]])?.compactMap { $0["path"] as? String }.joined(separator: "\n")
+        ?? item["tool"] as? String ?? type
       if method == "item/started" { return [.toolUse(callID: id, name: type, summary: summary)] }
-      return [
-        .toolResult(
-          callID: id,
-          summary: item["aggregatedOutput"] as? String ?? item["status"] as? String ?? "Completed")
-      ]
+      let status = item["status"] as? String
+      var outcome: ToolOutcome = .unknown
+      if ["commandExecution", "fileChange", "mcpToolCall"].contains(type) {
+        if status == "failed" { outcome = .failure }
+        if status == "declined" { outcome = .cancelled }
+        if status == "completed" { outcome = .success }
+      }
+      if type == "commandExecution", let code = item["exitCode"] as? Int, code != 0 {
+        outcome = .failure
+      }
+      if type == "mcpToolCall", item["error"] as? [String: Any] != nil { outcome = .failure }
+      let detail = item["aggregatedOutput"] as? String
+        ?? StreamProtocol.describe(item["error"] ?? item["result"] ?? item["status"])
+      let milliseconds = ["commandExecution", "mcpToolCall"].contains(type)
+        ? (item["durationMs"] as? NSNumber)?.doubleValue : nil
+      return [.toolResult(callID: id, summary: detail, outcome: outcome,
+        duration: milliseconds.map { $0 / 1000 })]
     case "error":
       if params["willRetry"] as? Bool == true { return [] }
       let error = params["error"] as? [String: Any]

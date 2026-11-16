@@ -92,7 +92,8 @@ public enum StreamProtocol {
             callID: id, name: block["name"] as? String ?? "Tool", summary: describe(block["input"]))
         }
         if block["type"] as? String == "tool_result", let id = block["tool_use_id"] as? String {
-          return .toolResult(callID: id, summary: describe(block["content"]))
+          return .toolResult(callID: id, summary: describe(block["content"]),
+            outcome: (block["is_error"] as? Bool).map { $0 ? .failure : .success } ?? .unknown)
         }
         return nil
       }

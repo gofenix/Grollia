@@ -129,3 +129,9 @@ Claude 本轮以 public stream-json、host permission prompts 和 manual permiss
 留任成员保留独立 session/cursor；新成员会看到已有可见群历史。移除保留历史回复和署名，但忘记该成员在本群的本地 continuation；以后重新加入会新建 session。其他群不受影响，群工作目录与草稿保持不变。每轮为现有 session 补充当前成员名单，消息仍按 cursor 增量发送。过期编辑器保存会被拒绝，需重新打开。
 
 本轮无模型调用；通过真实 SwiftData 磁盘重开与 SessionStore/fixture 集成验证，29 项测试及正常 arm64 app build 通过。新编辑界面尚未视觉验收，既有 GUI 拒绝未重试。详见 [membership acceptance](docs/hardening-acceptance.md#editable-room-membership-milestone-2026-11-16)。
+
+## 工具结果状态
+
+工具 trace 现在区分 Running / Success / Failure / Cancelled / Unknown。只有公开协议的明确结果会标成功，缺少 outcome、旧历史和不完整工具均不会假装成功。工具失败可被 assistant 恢复，不等于整轮失败。展开后按收到事件的先后展示摘要、结果和时长来源；错误内容沿用脱敏与长度限制。Stop 标记尚在运行的工具为 cancelled，正常结束/失败/重启缺少工具结果时为 unknown。
+
+Codex 使用公开 status、exitCode、MCP error、durationMs；Claude 使用显式 is_error。其余 adapter 的 outcome 未验证。本轮零模型调用，32 项测试、磁盘重开/旧合成 store 迁移与正常 arm64 build 通过；未做 GUI 或真实模型工具验收。详见 [tool outcome acceptance](docs/hardening-acceptance.md#explicit-tool-outcomes-2026-11-16)。

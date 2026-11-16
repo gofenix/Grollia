@@ -125,3 +125,33 @@ swift test --package-path Packages/GrolliaCore > .build/membership-tests.log 2>&
 ```
 
 This is a local development build and source sync, not a signed/notarized release. Existing data needs no migration. GUI and real model-triggered tool/permission acceptance remain pending; agy is unverified, Pi/omp unavailable and the POSIX transport deviation remains open under its migration plan. Next substantial chat usability gap: preserve explicit tool outcome/failure information through adapters/models into the chronological trace instead of treating any returned result as a success.
+
+## Explicit tool outcomes (2026-11-16)
+
+Tool traces now persist and render Running, Success, Failure, Cancelled and Unknown independently of run status. A recoverable tool failure can appear in a completed assistant reply. Trace disclosure stays closed initially, includes count/run duration and failure count, and expands in first-observed event order with command/file summaries, outcome, sanitized result and duration provenance. Results have an eight-line preview and an expandable bounded full result. A returned result or completed run alone never means tool success.
+
+Protocol sources consulted:
+
+- Installed Codex public generated schema, `.build/codex-schema/v2/ThreadItemsListResponse.json`: `CommandExecutionStatus` / `PatchApplyStatus` (`inProgress`, `completed`, `failed`, `declined`), `McpToolCallStatus`, command `exitCode/aggregatedOutput/durationMs`, file `changes[].path`, MCP `error.message/result/durationMs`. Known completed statuses map to success; nonzero command exit or MCP error overrides it with failure. Declined maps to cancelled, never success. Unknown item/status stays unknown. No new CLI flags or permission behavior.
+- Claude stream-json user message `content[]` tool-result blocks pair `tool_use_id` with assistant tool-use `id`. Explicit `is_error: true/false` maps to failure/success. Missing flag remains unknown. Public block contract: https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls . Pi/agy still emit unknown outcomes; no interoperability claim was added.
+
+Persistence adds optional outcome/finish/provenance fields and a defaulted observed-start flag. Legacy steps remain unknown even with a stored result; no historical success is invented. Runtime `durationMs` is preferred; otherwise a paired locally observed interval is labeled Observed. Orphan results have unavailable duration; restart interruption does not count app downtime. Start/result pairing is run-local. First terminal result wins against duplicates; a late start enriches an orphan's command/name without reopening it. Empty call IDs are ignored. Terminal run callbacks remain guarded. On stop, pending tools become cancelled; on error/end/restart without a result they become unknown. Explicit completed tool outcomes survive those run transitions. Sanitization/8192-character bounds apply to names, summaries and results before persistence.
+
+Evidence:
+
+- `publicProtocolOutcomesAreExplicit`: public-format command/file/MCP and Claude fixtures; contradictory exit/status, unsupported status/item, missing Claude outcome, duration conversion.
+- `pairedOutcomesPersistAndToolFailureCanRecover`: actual SessionStore + disk store reopen for both direct/group; first-observed ordering, duplicate start/result, result-before-start enrichment, recoverable failure, late post-completion event, incomplete and legacy outcomes, runtime duration and synthetic redaction.
+- `stopErrorAndRestartNeverInventSuccess`: pending tools on cancellation, failed run and startup recovery; late callbacks cannot overwrite outcomes.
+- All 32 Swift tests / 3 suites passed. Full normal arm64 app build passed. Logs: `.build/tool-outcomes-tests.log`, `.build/tool-outcomes-xcode.log`.
+- Additive migration was checked offline on a fresh SQLite backup of the historical synthetic group store, `.build/tool-outcomes-legacy.store`, using `GrolliaSmoke "$PWD" group-receipt "$PWD/.build/tool-outcomes-legacy.store"`; exit 0, receipt inspected in `.build/tool-outcomes-migration.log`. Original store unchanged. This checks old message/member/session preservation, while legacy tool semantics are tested synthetically.
+
+Final commands:
+
+```sh
+swift test --package-path Packages/GrolliaCore > .build/tool-outcomes-tests.log 2>&1
+xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build \
+  > .build/tool-outcomes-xcode.log 2>&1
+```
+
+Zero provider/model calls this stage. Tool outcome UI is NOT real-model or visually verified; GUI refusal remains binding and was not retried. Real permission UI, agy/Pi and first-party Subprocess remain incomplete. Next PRD usability gap: richer structured Markdown/code blocks (language/copy/table/list handling); existing renderer is intentionally lightweight. No PRD page was changed.

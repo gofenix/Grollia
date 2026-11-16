@@ -41,7 +41,7 @@ import Testing
     } else {
       Issue.record("Missing tool start")
     }
-    if case .toolResult("call-1", "/tmp") = CodexProtocol.events(
+    if case .toolResult("call-1", "/tmp", .unknown, nil) = CodexProtocol.events(
       method: "item/completed", params: ["item": item]
     ).first {
     } else {

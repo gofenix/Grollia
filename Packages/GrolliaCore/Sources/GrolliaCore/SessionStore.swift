@@ -61,6 +61,7 @@ import SwiftData
     // A process cannot survive app relaunch. Preserve partial output honestly.
     for run in try context.fetch(FetchDescriptor<Run>()) where run.status == .running {
       run.status = .failed
+      finishTools(run, cancelled: false, interrupted: true)
       run.errorMessage = "Run interrupted when Grollia closed."
       if let message = run.message, let thread = message.thread {
         invalidate(thread, reply: message)
@@ -83,6 +84,9 @@ import SwiftData
           }
         }
       }
+    }
+    for run in try context.fetch(FetchDescriptor<Run>()) {
+      finishTools(run, cancelled: run.status == .cancelled, interrupted: true)
     }
     for step in try context.fetch(FetchDescriptor<ToolStep>()) {
       step.name = TracePrivacy.redact(step.name)
@@ -196,28 +200,47 @@ import SwiftData
       }
     case .thinking(let delta): reply.thinking += delta
     case .toolUse(let id, let name, let summary):
-      if !run.steps.contains(where: { $0.callID == id }) {
-        run.steps.append(
-          ToolStep(
-            callID: id, name: TracePrivacy.redact(name), summary: TracePrivacy.redact(summary),
-            duration: 0, sequence: run.steps.count)
-        )
-      }
-    case .toolResult(let id, let summary):
+      guard !id.isEmpty else { break }
       if let step = run.steps.first(where: { $0.callID == id }) {
-        step.result = TracePrivacy.redact(summary)
-        step.duration = Date.now.timeIntervalSince(step.startedAt)
+        // A late start can enrich an orphan result, never reopen a finished step.
+        if !step.observedStart {
+          step.name = TracePrivacy.redact(name)
+          step.summary = TracePrivacy.redact(summary)
+          step.observedStart = true
+        }
       } else {
-        run.steps.append(
-          ToolStep(
-            callID: id, name: "Tool", summary: "Completed tool",
-            result: TracePrivacy.redact(summary), duration: 0,
-            sequence: run.steps.count))
+        let step = ToolStep(callID: id, name: TracePrivacy.redact(name),
+          summary: TracePrivacy.redact(summary), duration: 0, sequence: run.steps.count)
+        step.observedStart = true
+        step.outcome = .running
+        run.steps.append(step)
+      }
+    case .toolResult(let id, let summary, let outcome, let duration):
+      guard !id.isEmpty else { break }
+      let step: ToolStep
+      if let existing = run.steps.first(where: { $0.callID == id }) {
+        guard existing.finishedAt == nil else { break } // first terminal result wins
+        step = existing
+      } else {
+        step = ToolStep(callID: id, name: "Tool", summary: "Start event unavailable",
+          duration: 0, sequence: run.steps.count)
+        run.steps.append(step)
+      }
+      step.result = TracePrivacy.redact(summary)
+      step.outcome = outcome == .running ? .unknown : outcome
+      step.finishedAt = .now
+      if let duration, duration.isFinite, duration >= 0 {
+        step.duration = duration
+        step.durationSource = "Runtime"
+      } else if step.observedStart {
+        step.duration = max(0, Date.now.timeIntervalSince(step.startedAt))
+        step.durationSource = "Observed"
       }
     case .error(let message):
       silencePrefixes.removeValue(forKey: reply.id)
       run.errorMessage = TracePrivacy.redact(message)
       run.status = .failed
+      finishTools(run, cancelled: false)
       invalidate(thread, reply: reply)
       active.removeValue(forKey: thread.id)?.cancel()
       started.removeValue(forKey: thread.id)
@@ -240,6 +263,7 @@ import SwiftData
         reply.hidden = true
       }
       run.status = .completed
+      finishTools(run, cancelled: false)
       if thread.kind == .group {
         thread.members.first(where: { $0.agent?.id == reply.senderAgentID })?.cursor =
           reply.sequence
@@ -260,6 +284,7 @@ import SwiftData
     if let runs = try? context.fetch(FetchDescriptor<Run>()) {
       for run in runs where run.status == .running {
         run.status = .cancelled
+        finishTools(run, cancelled: true)
         if let reply = run.message, let thread = reply.thread { invalidate(thread, reply: reply) }
       }
     }
@@ -272,6 +297,7 @@ import SwiftData
     if let reply = thread.orderedMessages.last { silencePrefixes.removeValue(forKey: reply.id) }
     if let run = thread.orderedMessages.last?.run, run.status == .running {
       run.status = .cancelled
+      finishTools(run, cancelled: true)
       if let reply = run.message { invalidate(thread, reply: reply) }
       run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
     }
@@ -462,6 +488,17 @@ import SwiftData
       member.cursor = -1
     }
     save()
+  }
+
+  private func finishTools(_ run: Run, cancelled: Bool, interrupted: Bool = false) {
+    for step in run.steps where step.outcome == .running {
+      step.outcome = cancelled ? .cancelled : .unknown
+      step.finishedAt = .now
+      if step.observedStart && !interrupted {
+        step.duration = max(0, Date.now.timeIntervalSince(step.startedAt))
+        step.durationSource = "Observed"
+      }
+    }
   }
 
   private func invalidate(_ thread: ChatThread, reply: Message) {
