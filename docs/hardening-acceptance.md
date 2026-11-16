@@ -451,3 +451,36 @@ A final independent read-only SQLite check reopened the synthetic store. It conf
 The remove/rejoin path with an already real continuation now has bounded live evidence in addition to the earlier fixture coverage. No business defect was identified and this commit changes only this acceptance document. The ignored helper compiled the unchanged actual core successfully. Full normal arm64 app build and Swift tests were not rerun for documentation-only acceptance. The prior complete build and 49-test result at `11afe25` remain historical evidence for identical product source. Earlier member fixtures remain historical too.
 
 This is one successful two-turn scenario. GUI member-sheet interaction, cancellation during an actual provider turn, permission/tool UI and broader semantic behavior remain pending. The existing GUI refusal was respected. No agy/Pi exploration, install, global/team/provider/config change, unrelated process signal or PRD edit occurred. The official Subprocess deviation remains pending review under its separate assessment.
+
+## Live direct cancellation and fresh-session recovery (2026-11-16)
+
+Starting from `4485a40`, this acceptance used a new `.build/cancel-acceptance/chat.store` and the actual SessionStore / CodexAdapter. No prior probe or user store was changed. Exactly **two real Codex model turns** occurred, using runtime-default model/effort and existing CLI-owned login. Product source was unchanged. No permission request, refusal, model tool call or retry occurred.
+
+### Ownership and live sequence
+
+The ignored helper's transparent RuntimeConnection captures only synthetic prompt/resume values and forwards real adapter callbacks. Its executable override is a local shell wrapper that records its own PID, starts a same-group heartbeat writer and immediately execs the discovered `/opt/homebrew/bin/codex` with the adapter's unchanged `app-server --listen stdio://` arguments. The adapter's actual OwnedProcess creates this group atomically. The heartbeat is synthetic lifecycle instrumentation, separate from model tools. It inherits the owned group and writes only inside this new probe directory.
+
+1. A harmless text-only request asked for a long imaginary-garden guide. After 208 streamed characters, the helper confirmed run status `running`, an assigned real CLI session and an active SessionStore connection. Before cancelling it verified the wrapper leader PID/group was `26693`, the heartbeat writer PID was `26694` in that same group, and the helper/executor group was different (`26692`). Only `store.cancel(thread)` performed cancellation. No signal by process name or signal to a development/user session was used.
+2. The cancelled CLI session was `01a1e372-3850-7141-b290-f818185db1b5`. Its persisted Run remained `cancelled` with its historical CLI ID, and the thread's continuation ID was cleared. The 208-character partial reply was retained unchanged. The leader no longer existed. After two seconds to settle, heartbeat size was 670 bytes and remained unchanged for another two seconds. A subsequent normal-approved existence check using signal 0 confirmed the recorded group no longer existed. No signal is delivered by that existence check.
+3. A separate helper invocation reopened the store and first verified cancelled status and nil continuation. One short follow-up requested a summary of the preceding partial reply. Captured input had `resume: null` and began `Conversation context, including interrupted partial output:`. Its transcript labeled the prior assistant entry `(cancelled)` and included the original prompt, exact retained partial text and new request. New CLI session `01a1e373-52c4-7680-b1d0-5cf0774c4a40` completed a garden-topic summary. It did not resume the ambiguous cancelled session.
+
+The helper also injected synthetic late text, done, error and session-ID callbacks through the captured SessionStore callbacks after cancellation. They did not change the cancelled Run, partial text, error or cleared continuation. This is fixture evidence at the real store boundary. No naturally late provider event was observed or claimed. No approval response was synthesized or sent. Any product permission request would stop the owned run and fail this acceptance without approval.
+
+### Receipts and commands
+
+All commands below exited 0 after normal development approvals where required. The standalone helper build succeeded against unchanged GrolliaCore. The two stage commands each permit only the expected fresh/cancelled store state, preventing repetition of a completed model step.
+
+```sh
+swift build --package-path .build/cancel-acceptance > .build/cancel-live-build.log 2>&1
+.build/cancel-acceptance/.build/debug/CancelAcceptance cancel > .build/cancel-live-turn1.log 2>&1
+.build/cancel-acceptance/.build/debug/CancelAcceptance followup > .build/cancel-live-turn2.log 2>&1
+swift test --package-path Packages/GrolliaCore --filter 'directCancellationRebuildsContextAndRejectsLateEvents|cancellationOnlyTargetsOwnedProcessGroup|cancellationStopsOwnedBackgroundWrites' > .build/cancel-live-fixtures.log 2>&1
+```
+
+All three selected existing fixture tests passed. They cover unrelated owned-process isolation, stopped same-group writes and direct cancellation/context rebuilding with rejected late events. A final independent read-only SQLite inspection confirmed four preserved messages, the cancelled old run and completed fresh run with distinct CLI IDs, and zero tool steps. Combined receipt is `.build/cancel-live-receipt.json`. Captured inputs are `.build/cancel-acceptance/cancel-input.json` and `followup-input.json`. These ignored local artifacts contain only this synthetic conversation and process metadata.
+
+### Evidence boundary and remaining acceptance
+
+No product defect was identified. This commit changes only this document. Full normal arm64 xcodebuild and all Swift tests were not rerun for documentation-only acceptance. The helper build and three selected fixture tests are current evidence. The prior full build and 49-test run at `11afe25` remain historical evidence for identical product source.
+
+Live direct cancellation with partial text, same-group writer cleanup and fresh-session recovery now has one bounded successful example. Group cancellation during an actual model turn remains fixture-only. GUI Stop interaction, permission/tool UI and naturally late provider callbacks remain unverified. The binding GUI refusal was respected. Detached daemons that deliberately leave the owned process group remain outside the documented cleanup guarantee. Official Subprocess migration remains a pending reviewed technical-plan deviation. agy permission support and absent Pi/omp remain outside this stage. No development executor, unrelated Codex session or ChatGPT.app process was targeted.
