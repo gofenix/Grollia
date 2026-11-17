@@ -225,6 +225,15 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 
 `ToolSummaryTests` 新增 9 项覆盖字段优先级、路径压缩、换行压平、截断和空 payload。本轮 96 项 Swift 测试与正常 arm64 build 通过。
 
+## 实时状态回到回复里 (2026-11-17)
+
+输入框上方那条 `Running command · 4s` 改成回复自己的收尾行：运行中它显示阶段和已用时间，结束时在**同一个位置**变成 `Replied in 8s`，窗口里不会再有一条浮动日志行出现又消失。
+
+- `Grollia/ActivityView.swift`：`LiveStatusBar` → `LiveCaption`（11 pt，`✳ 阶段 · 已用秒`，`ElapsedLabel` 按尺寸参数化，侧栏用 10 pt）。侧栏的 `LiveStatusLine` 保留。
+- `Grollia/ConversationView.swift`：`MessageView` 取 `activity: LiveActivity?`（只有正在流式的那条回复有值），`statusCaption` 在 `.running` 分支渲染 `LiveCaption`，其余分支的 `Replied in Xs`/`Failed`/`Stopped` 统一 11 pt，与 trace 行同一字阶。
+- `Grollia/TimelineView.swift`：折叠标题只留 `N steps`（失败数红色）和运行中的 mini spinner，不再写 `Working`／`Finished` —— 整轮状态由那条 caption 说一次就够；折叠块也不再有整宽灰底，展开的行才落在一块浅色内嵌块里。
+- AX 实测（Claude Code 真实轮次，`/tmp/g_live`）：caption 在 x=2380（阅读列左缘），`Starting 0s → Running command 3s → Thinking 5s → Writing 8s`，每秒跳秒，结束后同槽位变 `Replied in 8s`；侧栏同步 `Claude Code, 14:55, Running command, 3s`。测试 97 项仍全绿。
+
 ## 统一 YOLO 与 Enter 发送 (2026-11-17)
 
 用户反馈两点：一是实际用起来 Multica 从不问权限，弹出来的 `Runtime requests permission` 面板还摊着一整块原始 JSON；二是 Return 键发不出消息。

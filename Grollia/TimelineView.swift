@@ -30,7 +30,7 @@ struct TimelineView: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 3) {
+    VStack(alignment: .leading, spacing: 4) {
       header
       if expanded {
         VStack(alignment: .leading, spacing: 1) {
@@ -38,15 +38,17 @@ struct TimelineView: View {
             TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
           }
         }
-        .padding(.leading, 9)
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
+        .padding(.leading, 3)
       }
     }
-    .padding(8)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
     .animation(.easeInOut(duration: 0.15), value: expanded)
   }
 
+  /// The count is the fold's own label; what the turn is doing right now belongs
+  /// to the live caption under the reply, so it is not repeated here.
   private var header: some View {
     Button {
       outerManual = !expanded
@@ -56,11 +58,11 @@ struct TimelineView: View {
         Text(rows.count == 1 ? "1 step" : "\(rows.count) steps")
           .font(.system(size: 11, weight: .medium))
         if failed > 0 { Text("\(failed) failed").foregroundStyle(.red) }
-        Text(isRunning ? "Working" : "Finished").foregroundStyle(.secondary)
         if isRunning { ProgressView().controlSize(.mini) }
         Spacer(minLength: 0)
       }
       .font(.system(size: 11))
+      .foregroundStyle(.secondary)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)

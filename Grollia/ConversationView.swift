@@ -148,7 +148,7 @@ struct ConversationView: View {
                 message: message,
                 agentName: byline(for: message),
                 avatar: message.role == .user ? nil : avatar(for: message),
-                stage: store.activity(for: message)?.stage
+                activity: store.activity(for: message)
               ) {
                 prompt in
                 follow = true
@@ -181,11 +181,7 @@ struct ConversationView: View {
           if follow { proxy.scrollTo("bottom", anchor: .bottom) }
         }
       }
-      if let activity = store.activity(for: thread) {
-        LiveStatusBar(activity: activity, showSender: thread.kind == .group)
-      }
-      ComposerView(thread: thread, store: store)
-    }
+      ComposerView(thread: thread, store: store)    }
     .background(Color(nsColor: .textBackgroundColor))
     .sheet(isPresented: $showMembers) {
       RoomMembersEditor(room: thread, store: store)
@@ -462,10 +458,12 @@ private struct MessageView: View {
   let message: Message
   let agentName: String
   let avatar: AvatarStyle?
-  let stage: RunStage?
+  /// Non-nil only for the reply that is streaming right now.
+  let activity: LiveActivity?
   let send: (String) -> Void
 
   private var isUser: Bool { message.role == .user }
+  private var stage: RunStage? { activity?.stage }
 
   var body: some View {
     VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
@@ -513,21 +511,26 @@ private struct MessageView: View {
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
   }
 
-  /// The live status line already shows a running turn, so this only speaks once.
+  /// One line for the run's state: the live stage while it streams, then the
+  /// finished caption in the same place, in the same type.
   @ViewBuilder private var statusCaption: some View {
     if let run = message.run, !run.isDemo {
       switch run.status {
       case .running:
-        EmptyView()
+        if let activity {
+          LiveCaption(activity: activity)
+        } else {
+          EmptyView()
+        }
       case .completed:
         Text(run.duration < 0.5 ? "Replied" : "Replied in \(formatElapsed(run.duration))")
-          .font(.caption).foregroundStyle(.secondary)
+          .font(.system(size: 11)).foregroundStyle(.secondary)
       case .failed:
-        Text("Failed").font(.caption).foregroundStyle(.red)
+        Text("Failed").font(.system(size: 11)).foregroundStyle(.red)
       case .cancelled:
-        Text("Stopped").font(.caption).foregroundStyle(.secondary)
+        Text("Stopped").font(.system(size: 11)).foregroundStyle(.secondary)
       case .unavailable:
-        Text("Unavailable").font(.caption).foregroundStyle(.secondary)
+        Text("Unavailable").font(.system(size: 11)).foregroundStyle(.secondary)
       }
     }
   }

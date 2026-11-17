@@ -1,41 +1,30 @@
 import GrolliaCore
 import SwiftUI
 
-/// The single line under the composer that answers "what is it doing right now".
+/// The one line that answers "what is it doing right now".
 ///
-/// It ticks once a second and disappears when the run ends, where the finished
-/// caption on the reply picks up the same elapsed format.
-struct LiveStatusBar: View {
+/// It sits in the caption slot of the reply that is streaming, so the stage it
+/// shows becomes the finished caption in place: nothing appears above the
+/// composer, and no bar has to slide away when the turn ends.
+struct LiveCaption: View {
   let activity: LiveActivity
-  var showSender = false
-
-  private var text: String {
-    let label = activity.stage.label
-    guard showSender, let sender = activity.sender, !sender.isEmpty else { return label }
-    return "\(sender) · \(label)"
-  }
 
   var body: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: 6) {
       indicator
-      Text(text).font(.caption)
-      ElapsedLabel(startedAt: activity.startedAt)
-      Spacer(minLength: 0)
+      Text(activity.stage.label).foregroundStyle(.secondary)
+      Text("·").foregroundStyle(.tertiary)
+      ElapsedLabel(startedAt: activity.startedAt, size: 11)
     }
-    // Same column as the composer and the reply text, so the line reads as part
-    // of the conversation instead of drifting to the window edge.
-    .frame(maxWidth: 720, alignment: .leading)
-    .frame(maxWidth: .infinity)
-    .padding(.horizontal, 32)
-    .padding(.bottom, 6)
+    .font(.system(size: 11))
     .accessibilityElement(children: .combine)
   }
 
   @ViewBuilder private var indicator: some View {
     if activity.stage == .waitingForApproval {
-      Image(systemName: "hand.raised.fill").foregroundStyle(.orange).font(.caption)
+      Image(systemName: "hand.raised.fill").foregroundStyle(.orange).font(.system(size: 9))
     } else {
-      ProgressView().controlSize(.small)
+      ProgressView().controlSize(.mini)
     }
   }
 }
@@ -53,7 +42,7 @@ struct LiveStatusLine: View {
         ProgressView().controlSize(.mini)
       }
       Text(text).font(.caption).lineLimit(1)
-      ElapsedLabel(startedAt: activity.startedAt).font(.caption2)
+      ElapsedLabel(startedAt: activity.startedAt, size: 10)
     }
     .accessibilityElement(children: .combine)
   }
@@ -68,11 +57,12 @@ struct LiveStatusLine: View {
 /// Elapsed time that re-renders every second without waking the whole timeline.
 private struct ElapsedLabel: View {
   let startedAt: Date
+  let size: CGFloat
 
   var body: some View {
     SwiftUI.TimelineView(.periodic(from: .now, by: 1)) { context in
       Text(formatElapsed(context.date.timeIntervalSince(startedAt)))
-        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+        .font(.system(size: size)).monospacedDigit().foregroundStyle(.secondary)
     }
   }
 }

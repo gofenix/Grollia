@@ -792,3 +792,26 @@ The screen was locked for most of the change (`CGSSessionScreenIsLocked = 1`, AX
 ### Not verified
 
 Screenshots remain unavailable on this host (`screencapture` reports `could not create image from display`), so every observation above is an Accessibility-tree read, not a captured frame. A Return typed into a sheet's text field was reasoned about from the key-window guard but not exercised. The permission panel and its `Request detail` disclosure were not re-observed after the YOLO change, because no verified runtime asks any more.
+
+## The live stage moved into the reply's caption slot (2026-11-17)
+
+The owner's screenshot marked the line `Running command 4s` floating above the composer and asked whether it was ugly. It was: three signals said the same thing (the fold's `Working` word, its spinner, and that line), the line sat 37 pt below the trace block with no container, and it vanished at the end of the turn, so the transcript jumped. The measurement that showed it was outside the reading column was `x = 596` against reply text at `x = 670` on the 2× capture.
+
+### What changed
+
+- `Grollia/ActivityView.swift`: `LiveStatusBar` is gone; `LiveCaption` renders `✳ stage · elapsed` at 11 pt in the reply's own caption slot. `ElapsedLabel` now takes its point size, so the sidebar copy (`LiveStatusLine`, 10 pt) no longer inherits the wrong font.
+- `Grollia/ConversationView.swift`: `MessageView` receives the live `LiveActivity` (only the streaming reply has one) and shows `LiveCaption` where `Replied in Xs` will appear; the finished captions (`Replied`/`Failed`/`Stopped`/`Unavailable`) all use the same 11 pt.
+- `Grollia/TimelineView.swift`: the fold header is `N steps` (+ failed count, + mini spinner while running) with no `Working`/`Finished` word, and the fold itself is a muted line instead of a full-width filled card; only the expanded rows sit on a light inset block.
+
+### Observed in the running app (Accessibility reads, no synthetic pointer)
+
+A real Claude turn was driven with posted key events and polled every 0.3 s with `/tmp/g_live`, which reports any element whose combined label contains a stage word:
+
+- `x = 2380, y = 852, AXBusyIndicator :: Starting, ·, 0s` — the caption appears at the reading column's left edge (reply text is also at `x = 2380`).
+- The same element ticked `Starting 1s → 2s`, then `Running command 3s`, `Thinking 5s`, `Writing 8s`, one second at a time, and the sidebar row read `Claude Code, 14:55, Running command, 3s` at the same time.
+- On completion the element disappeared and `Replied in 8s` appeared at `x = 2380, y = 831` — the same slot — with `ZRUN 33 completed 8.11 s`.
+- The fold header in that turn read `2 steps, 1 failed` with no state word.
+
+### Not verified
+
+The card-to-line change in the fold is a colour and shape change, which the Accessibility tree cannot report: screenshots are still unavailable here (`screencapture` reports `could not create image from display`), so whether the new fold reads better is left to the owner's eye. Nothing was checked with Pi·omp or agy.
