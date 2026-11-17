@@ -109,6 +109,71 @@ import Testing
     #expect(thread.orderedMessages.last?.run?.errorMessage?.contains("not advertised") == true)
     #expect(try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").count == 3)
   }
+  @Test func claudeAsksThisHostBeforeRunningATool() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "claude-permissions")
+    let argsFile = root.appending(path: "args")
+    // Mimics the real CLI contract: no can_use_tool control request is sent
+    // unless the host advertised --permission-prompt-tool stdio, and the tool
+    // result reflects the host verdict.
+    let script = """
+      #!/usr/bin/python3 -u
+      import sys,json
+      def send(x): print(json.dumps(x),flush=True)
+      if '--help' in sys.argv:
+          print("--model <model> Example 'sonnet'\\n--effort <level> Effort (low)")
+          sys.exit(0)
+      args=sys.argv[1:]
+      open(\(String(reflecting: argsFile.path)),'w').write(json.dumps(args))
+      sys.stdin.readline()
+      send({'type':'system','subtype':'init','session_id':'perm-session'})
+      send({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-1','name':'Bash','input':{'command':'ls'}}]}})
+      if '--permission-prompt-tool' not in args:
+          send({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-1','is_error':True,'content':'This command requires approval'}]}})
+          send({'type':'result','session_id':'perm-session','is_error':False,'result':'denied without asking'})
+          sys.exit(0)
+      send({'type':'control_request','request_id':'req-1','request':{'subtype':'can_use_tool','tool_name':'Bash','input':{'command':'ls'}}})
+      for line in sys.stdin:
+          reply=json.loads(line)
+          if reply.get('type')!='control_response': continue
+          verdict=reply['response']['response']['behavior']
+          assert reply['response']['request_id']=='req-1'
+          if verdict=='allow':
+              send({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-1','is_error':False,'content':'in.jsonl'}]}})
+          else:
+              send({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-1','is_error':True,'content':'User declined in Grollia'}]}})
+          send({'type':'result','session_id':'perm-session','is_error':False,'result':'tool finished'})
+          break
+      """
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    for approve in [false, true] {
+      let adapter = StreamAdapter(runtime: .claude)
+      var done = false
+      var failure = ""
+      try adapter.start(
+        binary: binary.path, directory: root.path, sessionID: nil, prompt: "list files",
+        session: { _ in },
+        emit: { event in
+          if case .done = event { done = true }
+          if case .error(let error) = event { failure = error }
+        })
+      defer { adapter.cancel() }
+      for _ in 0..<200 where adapter.permissions.isEmpty {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      let request = try #require(adapter.permissions.first, "Fixture failed: \(failure)")
+      #expect(request.method == "can_use_tool")
+      #expect(request.canApprove)
+      adapter.answer(request, approve: approve)
+      for _ in 0..<200 where !done && failure.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+      #expect(done, "\(failure)")
+      let args = try String(contentsOf: argsFile, encoding: .utf8)
+      #expect(args.contains("--permission-prompt-tool") && args.contains("stdio"))
+    }
+  }
   private func firstTurn(_ url: URL, binary: String, directory: String) async throws -> String {
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)

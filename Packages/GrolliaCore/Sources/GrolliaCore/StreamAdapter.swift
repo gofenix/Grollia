@@ -16,9 +16,14 @@ public enum StreamProtocol {
   {
     switch runtime {
     case .claude:
+      // --permission-prompt-tool stdio is what makes the CLI ask this host over
+      // stream-json instead of denying the tool call on its own. Without it the
+      // run reports "This command requires approval" and no prompt ever reaches
+      // Grollia. --permission-prompts host alone is not enough.
       return [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        "--include-partial-messages", "--permission-prompts", "host", "--permission-mode", "manual",
+        "--include-partial-messages", "--permission-prompts", "host", "--permission-prompt-tool",
+        "stdio", "--permission-mode", "manual",
       ]
         + (sessionID.map { ["--resume", $0] } ?? [])
         + (model.isEmpty ? [] : ["--model", model])

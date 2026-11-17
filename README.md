@@ -34,7 +34,7 @@ swift test --package-path Packages/GrolliaCore
 | Runtime | 实现 | 此环境的实测 |
 | --- | --- | --- |
 | Codex | app-server stdio JSON-RPC，initialize、account/read、thread/start/resume、turn/start、流事件与权限响应 | 本机真实两轮聊天通过；重开 SwiftData store 后使用同一 CLI thread id 继续，第二轮成功回忆首轮问候词 |
-| Claude Code | stream-json stdin/stdout、resume、partial deltas、工具调用与 control_request 权限响应 | text/resume 两轮与 store reopen 已验证；工具和权限 UI 未实测 |
+| Claude Code | stream-json stdin/stdout、resume、partial deltas、工具调用与 control_request 权限响应 | text/resume 两轮、store reopen、真实工具调用与权限面板 Decline/Approve once 均已实测 |
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
