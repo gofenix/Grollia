@@ -38,7 +38,7 @@ swift test --package-path Packages/GrolliaCore
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
-Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
+Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。真实 app 内也已用 Claude Code 复现同一面板（`Runtime requests permission` / `can_use_tool` / Decline / Approve once / Stop run），并完成一次批准执行与一次拒绝，时间线收为 `4 steps, 1 failed, Finished`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
 Codex 新会话使用 read-only sandbox、untrusted approval policy 和 user reviewer，权限弹窗只发送用户显式选择的一次性 accept/decline。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 

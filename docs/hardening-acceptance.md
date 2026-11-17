@@ -649,3 +649,21 @@ Turn two (`Think step by step: is 101 prime? Reply with one word.`, 15s) exposed
 Both runs finished without a Codex reasoning summary, which surfaced one defect the tests had missed: `item/started` opened an empty thinking segment that nothing ever filled, so empty placeholder rows were persisted. `SessionStore.pruneEmptyThinking` now drops empty thinking segments on completion, failure and cancellation, and an added test asserts a delivered summary survives the same path. The two placeholder rows written before the fix remain in the local store but are hidden by `traceRows`, which was re-checked by reopening the app.
 
 Not verified: the same live line under Claude streaming (its `thinking_delta` path is covered only by fixtures), Pi·omp/agy, an approved tool execution inside the app, Stop mid-run, and how the expanding row looks visually — the row's text and state were read from the Accessibility tree, not seen.
+
+## Claude tool permissions in the running app (2026-11-17)
+
+The Claude adapter had passed `--permission-prompts host` but not `--permission-prompt-tool stdio`. That combination made the CLI deny every tool itself: the transcript received `This command requires approval` as a tool result, and no `can_use_tool` request ever reached the app, so the Decline / Approve once panel never appeared. Adding the flag fixed it.
+
+Evidence, in three layers:
+
+- **Wire probe.** A python driver spoke the real stream-json protocol to `claude` 2.1.326 and counted `control_request` frames: `--permission-prompt-tool stdio` → 1 request; `--permission-prompts host` alone → 0; `--permission-prompt-tool stdio` with `--permission-mode auto` → 0 (auto approves internally). Environment variables such as `CLAUDE_CODE_ENTRYPOINT` made no difference.
+- **Fixture test.** `ClaudeControlsTests.claudeAsksThisHostBeforeRunningATool` runs a python CLI that reproduces the contract: without the flag it denies on its own and sends no control request; with it, it sends `can_use_tool` and answers the tool according to the host verdict. Removing the flag from `StreamProtocol.arguments` makes the test fail, so the regression is guarded.
+- **Real CLI through SessionStore.** A probe package drove the real binary with both verdicts. Decline produced a `Bash | failure | User declined in Grollia` row; Approve once produced `Bash | success | alpha.txt, beta.txt`. Both runs surfaced `Waiting for approval`, and both completed with `Replied in 4s`.
+
+Running-app evidence, captured from the Accessibility tree after the app was rebuilt and relaunched:
+
+- A real Claude Code turn (`Run ls in the working directory and list what you see.`) reached `Waiting for approval` with the header showing `Runtime requests permission`, the method `can_use_tool`, the full request detail, and the three buttons `Decline`, `Approve once`, `Stop run`.
+- The sidebar row mirrored the state: `Claude Code, 10:30, Waiting for approval, 1m 32s, claude · Chat verified`.
+- The first tool call in that turn was approved and executed: the persisted step reads `Bash | success | 2.16s` with real directory output. A second request was declined and persisted as `Bash | failure | 113.19s | User declined in Grollia`. The turn then closed with `4 steps, 1 failed, Finished` and the caption `Replied in 2m 2s`.
+
+Not verified: Pi·omp/agy permissions, Stop mid-run under Claude, and visual layout — the panel's text and button labels were read from the Accessibility tree, not seen on screen. Screenshots remain unavailable in this environment.
