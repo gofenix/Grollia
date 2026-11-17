@@ -209,3 +209,18 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 隐藏标题栏后 SwiftUI 仍会在侧栏上方浮一个无标签的方形侧栏开关。`.toolbar(removing: .sidebarToggle)` 对它无效，`.toolbarVisibility(.hidden, for: .windowToolbar)` 会把红绿灯一起删掉，直接 `removeItem` 会在下次校验时被加回；最终用 `SidebarToggleRemover`（`NSViewRepresentable` + 包装 `NSToolbarDelegate`，过滤 `com.apple.SwiftUI.navigationSplitView.toggleSidebar`）在 AppKit 层移除该项，红绿灯保持原位。
 
 新建 Bot 弹窗重做：标题 `Create New Bot` 带右上角关闭按钮，名字输入提到形状网格之前，所有形状都用当前颜色绘制、选中项加环，宽度 500 pt。本轮 87 项 Swift 测试与正常 arm64 build 通过。
+
+## 对齐修复与工具摘要 (2026-11-17)
+
+截图里最刺眼的一处是实时状态行：`Thinking 2s` 的左缘比回复正文左侧整整偏出 74 pt，因为它还带着 `LiveStatusBar` 自己的 `.padding(.horizontal, 28)`，而消息列是 720 pt 居中再加 32 pt gutter。现在状态行复用同一套约束（`maxWidth: 720` + 32 pt gutter），和正文、trace 块、composer 一条竖线对齐。
+
+时间线本身重写：不再用 `DisclosureGroup` 套一层 12 pt 填充的灰卡片，而是「一行灰色小字 + 折叠时用 1 pt 竖线悬挂行」。折叠箭头统一成 10 pt 宽的 `DisclosureChevron` 列，行详情再缩进 16 pt，所以「N steps / Thinking / Bash」和它们的展开内容落在同一条缩进栅格上，层级一眼可读。
+
+两个内容质量问题一并修掉：
+
+- 思考行原来 label 里显示 italic 预览、展开后又把同一段文本完整再贴一遍。现在只有文本长度超过 150 字才可展开，短思考就是一行灰字，展开不会重复自己。
+- 工具行原来直接把 runtime 的原始 JSON 摊在 label 上（`{"command":"ls /Users/bytedance","description":"List working directory contents"}`）。新增 `ToolSummary`（Core，`ToolSummary.swift`）把 payload 读成人话：按 `query` / `file_path` / `path` / `pattern` / `description` / `command` / `prompt` / `url` 的顺序取值，路径超过三段压成 `.../最后两段`，超长截断加省略号；`commandExecution` / `fileChange` / `mcpToolCall` 这类 runtime 内部类型名显示成 `Command` / `Edit` / `Tool`。原始 JSON 只在展开详情里以 pretty-printed 形式出现。
+
+另外：direct 会话的署名行不再重复 runtime（`Claude Code · claude` → `Claude Code`），群聊保留 runtime 因为同名 Bot 可能挂在两个 runtime 上；消息间距 32 → 24 pt，去掉消息区上方多余的分隔线；空态文案指向 Thread settings（工作目录字段已经搬进 sheet）。
+
+`ToolSummaryTests` 新增 9 项覆盖字段优先级、路径压缩、换行压平、截断和空 payload。本轮 96 项 Swift 测试与正常 arm64 build 通过。

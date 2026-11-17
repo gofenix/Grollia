@@ -22,8 +22,12 @@ struct LiveStatusBar: View {
       ElapsedLabel(startedAt: activity.startedAt)
       Spacer(minLength: 0)
     }
-    .padding(.horizontal, 28)
-    .padding(.bottom, 8)
+    // Same column as the composer and the reply text, so the line reads as part
+    // of the conversation instead of drifting to the window edge.
+    .frame(maxWidth: 720, alignment: .leading)
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 32)
+    .padding(.bottom, 6)
     .accessibilityElement(children: .combine)
   }
 

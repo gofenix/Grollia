@@ -21,6 +21,18 @@ struct ConversationView: View {
     return thread.agent?.avatarStyle
   }
 
+  /// A direct reply already sits under the bot it belongs to, so repeating the
+  /// runtime next to the name only adds noise. A room needs it: the same name can
+  /// exist on two runtimes, and the reader has to know which one answered.
+  private func byline(for message: Message) -> String {
+    guard let sender = message.senderName, !sender.isEmpty else {
+      return thread.agent?.name ?? "Assistant"
+    }
+    guard thread.kind == .group else { return sender }
+    guard let runtime = message.senderRuntime, !runtime.isEmpty else { return sender }
+    return "\(sender) · \(runtime)"
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
@@ -107,17 +119,16 @@ struct ConversationView: View {
             .help("Stop replies and restore archived rooms before editing members")
         }.padding(.horizontal, 28).padding(.bottom, 8)
       }
-      Divider()
       ScrollViewReader { proxy in
         ScrollView {
-          VStack(alignment: .leading, spacing: 32) {
+          VStack(alignment: .leading, spacing: 24) {
             if thread.messages.isEmpty {
               VStack(alignment: .leading, spacing: 12) {
                 Text("A fresh conversation").font(.title2.weight(.semibold))
                 Text(
                   thread.kind == .group
                     ? "Mention members above to choose exact identities, or send without a mention for one relevant responder. Manage members to add, remove or reorder identities."
-                    : "Write a message to \(thread.agent?.name ?? "your assistant"). Choose a working directory above, then send to start a local CLI session."
+                    : "Write a message to \(thread.agent?.name ?? "your assistant") to start a local CLI session. Set its working directory and CLI path under Thread settings."
                 )
                 .foregroundStyle(.secondary)
               }.padding(.vertical, 50)
@@ -125,9 +136,7 @@ struct ConversationView: View {
             ForEach(thread.orderedMessages.filter { !$0.hidden }) { message in
               MessageView(
                 message: message,
-                agentName: message.senderName.map {
-                  "\($0) · \(message.senderRuntime ?? "runtime")"
-                } ?? thread.agent?.name ?? "Assistant",
+                agentName: byline(for: message),
                 avatar: message.role == .user ? nil : avatar(for: message),
                 stage: store.activity(for: message)?.stage
               ) {
@@ -141,7 +150,7 @@ struct ConversationView: View {
           }
           .frame(maxWidth: 720, alignment: .leading)
           .frame(maxWidth: .infinity, alignment: .center)
-          .padding(.horizontal, 32).padding(.vertical, 30)
+          .padding(.horizontal, 32).padding(.top, 18).padding(.bottom, 26)
         }
         .defaultScrollAnchor(.bottom)
         // Follow the stream from the bottom, but never fight a reader who scrolled up.

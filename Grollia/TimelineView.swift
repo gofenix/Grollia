@@ -4,8 +4,15 @@ import SwiftUI
 /// One agent turn's reasoning and tool calls as a single timeline.
 ///
 /// Rows are collapsed by default. Only the row that is running right now expands
-/// on its own and collapses again when it finishes, and the outer frame follows
+/// on its own and collapses again when it finishes, and the outer fold follows
 /// the same rule for the whole turn.
+///
+/// The fold is a plain line of muted text with the rows hung underneath a hairline
+/// rule. A filled card would fight the reply text for attention and, in a narrow
+/// column, make the indentation impossible to read.
+///
+/// Rows use a hand-rolled disclosure rather than `DisclosureGroup`, which reserves
+/// its own wide chevron gutter and then indents the expanded body a second time.
 struct TimelineView: View {
   let rows: [TraceRow]
   let isRunning: Bool
@@ -23,29 +30,40 @@ struct TimelineView: View {
   }
 
   var body: some View {
-    DisclosureGroup(
-      isExpanded: Binding(get: { expanded }, set: { outerManual = $0 })
-    ) {
-      VStack(alignment: .leading, spacing: 2) {
-        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-          TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
+    VStack(alignment: .leading, spacing: 3) {
+      header
+      if expanded {
+        VStack(alignment: .leading, spacing: 1) {
+          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
+          }
         }
+        .padding(.leading, 9)
       }
-      .padding(.top, 10)
-      .padding(.leading, 2)
+    }
+    .padding(8)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+    .animation(.easeInOut(duration: 0.15), value: expanded)
+  }
+
+  private var header: some View {
+    Button {
+      outerManual = !expanded
     } label: {
-      HStack(spacing: 8) {
-        Image(systemName: "terminal")
+      HStack(spacing: 6) {
+        DisclosureChevron(expanded: expanded)
         Text(rows.count == 1 ? "1 step" : "\(rows.count) steps")
+          .font(.system(size: 11, weight: .medium))
         if failed > 0 { Text("\(failed) failed").foregroundStyle(.red) }
         Text(isRunning ? "Working" : "Finished").foregroundStyle(.secondary)
         if isRunning { ProgressView().controlSize(.mini) }
+        Spacer(minLength: 0)
       }
-      .font(.caption)
+      .font(.system(size: 11))
+      .contentShape(Rectangle())
     }
-    .padding(12)
-    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-    .animation(.easeInOut(duration: 0.15), value: expanded)
+    .buttonStyle(.plain)
   }
 
   /// While a turn streams, exactly one row can be live: the running tool call, or
@@ -55,6 +73,21 @@ struct TimelineView: View {
     case .tool(_, _, _, _, let outcome, _, _, _, _): return outcome == .running
     case .thinking: return index == rows.count - 1 && stage == .thinking
     }
+  }
+}
+
+/// The single chevron column shared by the fold and every row, so the whole
+/// timeline reads as one indent grid.
+private struct DisclosureChevron: View {
+  let expanded: Bool
+
+  var body: some View {
+    Image(systemName: "chevron.right")
+      .font(.system(size: 8, weight: .semibold))
+      .foregroundStyle(.tertiary)
+      .rotationEffect(.degrees(expanded ? 90 : 0))
+      .frame(width: 10, alignment: .leading)
+      .animation(.easeInOut(duration: 0.15), value: expanded)
   }
 }
 
@@ -75,47 +108,77 @@ private struct TraceRowView: View {
     }
   }
 
-  private func preview(_ text: String, limit: Int) -> String {
-    let flat = text.replacingOccurrences(of: "\n", with: " ")
-    return flat.count > limit ? String(flat.prefix(limit)) + "…" : flat
+  private func flattened(_ text: String) -> String {
+    text.replacingOccurrences(of: "\n", with: " ")
   }
 
   var body: some View {
-    DisclosureGroup(isExpanded: Binding(get: { expanded }, set: { manual = $0 })) {
-      detail.padding(.top, 8).padding(.leading, 20)
-    } label: {
-      label.lineLimit(1)
+    VStack(alignment: .leading, spacing: 0) {
+      Button {
+        guard isExpandable else { return }
+        manual = !expanded
+      } label: {
+        HStack(spacing: 6) {
+          DisclosureChevron(expanded: expanded && isExpandable)
+            .opacity(isExpandable ? 1 : 0)
+          label
+          Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      if expanded && isExpandable {
+        detail
+          .padding(.leading, 16)
+          .padding(.top, 5)
+          .padding(.bottom, 3)
+      }
     }
+    .padding(.vertical, 2)
     .animation(.easeInOut(duration: 0.15), value: expanded)
-    .padding(.vertical, 3)
+  }
+
+  /// A short reasoning block already reads in full on its own line, so opening it
+  /// would print the same sentence twice.
+  private var isExpandable: Bool {
+    switch row {
+    case .thinking(_, let text, _): return flattened(text).count > 150
+    case .tool: return true
+    }
   }
 
   @ViewBuilder private var label: some View {
     switch row {
     case .thinking(_, let text, let isLegacy):
       HStack(spacing: 6) {
-        Image(systemName: "brain").foregroundStyle(.secondary)
+        Image(systemName: "brain").font(.system(size: 10)).foregroundStyle(.tertiary)
         Text(isLegacy ? "Earlier reasoning" : "Thinking")
-          .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-        if text.isEmpty {
-          Text("Thinking").font(.system(size: 11)).italic().foregroundStyle(.secondary)
-        } else {
-          Text(preview(text, limit: 150))
-            .font(.system(size: 11)).italic().foregroundStyle(.secondary)
+          .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+        if !text.isEmpty {
+          Text(flattened(text))
+            .font(.system(size: 11)).italic().foregroundStyle(.secondary).lineLimit(1)
         }
-        if isActive && text.isEmpty { ProgressView().controlSize(.mini) }
+        if isActive { ProgressView().controlSize(.mini) }
       }
-    case .tool(_, _, let name, let summary, let outcome, let duration, let source, _, let callID):
-      HStack(spacing: 8) {
-        Label(name, systemImage: icon(outcome)).font(.system(size: 12, weight: .semibold))
-        Text(preview(summary, limit: 120)).font(.caption).foregroundStyle(.secondary)
-        Spacer(minLength: 8)
-        if let source {
-          Text("\(duration, specifier: "%.1f")s · \(source)").font(.caption).monospacedDigit()
-            .foregroundStyle(.secondary)
+    case .tool(_, _, let name, let summary, let outcome, let duration, _, _, let callID):
+      HStack(spacing: 7) {
+        Image(systemName: icon(outcome))
+          .font(.system(size: 10))
+          .foregroundStyle(outcome == .failure ? Color.red : Color.secondary)
+        Text(ToolSummary.displayName(name))
+          .font(.system(size: 11, weight: .medium))
+        let line = ToolSummary.line(summary, limit: 90)
+        if !line.isEmpty {
+          Text(line).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
         }
-        if outcome == .failure { Text("Failed").font(.caption).foregroundStyle(.red) }
-        if outcome == .running { ProgressView().controlSize(.mini) }
+        if outcome == .failure {
+          Text("Failed").font(.system(size: 10)).foregroundStyle(.red)
+        } else if outcome == .running {
+          ProgressView().controlSize(.mini)
+        } else if duration > 0.05 {
+          Text("\(duration, specifier: "%.1f")s")
+            .font(.system(size: 10)).monospacedDigit().foregroundStyle(.tertiary)
+        }
       }
       .help("call_id: \(callID)")
     }
@@ -124,27 +187,55 @@ private struct TraceRowView: View {
   @ViewBuilder private var detail: some View {
     switch row {
     case .thinking(_, let text, _):
-      if !text.isEmpty {
-        Text(text).font(.caption).textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
+      Text(text)
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
     case .tool(_, _, _, let summary, let outcome, _, _, let result, let callID):
       VStack(alignment: .leading, spacing: 6) {
-        Text(summary).font(.caption).textSelection(.enabled)
-        if let result {
+        if let payload = prettyPayload(summary) {
+          Text(payload)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+        }
+        if let result, !result.isEmpty {
           Text(result)
-            .font(.caption)
+            .font(.system(size: 11))
             .foregroundStyle(outcome == .failure ? Color.red : Color.secondary)
             .textSelection(.enabled).lineLimit(8)
-          DisclosureGroup("Full sanitized result") {
-            ScrollView { Text(result).textSelection(.enabled) }.frame(maxHeight: 220)
+          if result.count > 400 {
+            DisclosureGroup("Full result") {
+              ScrollView { Text(result).textSelection(.enabled) }.frame(maxHeight: 220)
+            }
+            .font(.system(size: 11))
           }
-          .font(.caption)
         }
-        Text("call_id: \(callID)").font(.system(size: 10, design: .monospaced))
-          .foregroundStyle(.secondary)
+        Text("call_id: \(callID)")
+          .font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
+  }
+
+  /// The expanded body shows the raw call, so the line above can be checked
+  /// against what the CLI actually sent.
+  private func prettyPayload(_ summary: String) -> String? {
+    let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+      let object = try? JSONSerialization.jsonObject(with: data)
+    else { return trimmed }
+    guard
+      let pretty = try? JSONSerialization.data(
+        withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+    else { return trimmed }
+    return String(data: pretty, encoding: .utf8) ?? trimmed
   }
 }

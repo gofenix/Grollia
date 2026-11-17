@@ -12,6 +12,8 @@ Apple system fonts for native legibility and CJK fallback. Body 14–15 pt, repl
 ## Components
 Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 8 pt for embedded details, 16 pt for the user bubble, capsule for the composer and send button. Every roster row leads with one 26 pt mark — a bot avatar or a room glyph in the same circle — so the list reads as one column of identities. The window hides its title bar; the conversation menu (ellipsis) carries settings, bot editing, member editing and archive, and the roster toggle is removed rather than left floating over the sidebar. Each bot has a shape + colour mark (`AvatarShape` × `AvatarColor`) shown in the sidebar, the conversation header, the reply byline and the bot editor; an unset mark is derived from the name with FNV-1a so it never changes between launches. Follow-ups are text actions with full prompt in help text. The send button disables for blank input.
 
+The trace block shares the reading column: the step summary line, every row and the live status line all start at the same left edge as the reply text, never at the window gutter. One 10 pt chevron column carries every disclosure, and row detail sits one 16 pt step inside it, so the whole timeline reads as one indentation grid. A row shows a human summary — the command, the file, the pattern — never the runtime's raw JSON payload, which belongs in the expanded detail.
+
 ## Layout
 Sidebar ideal 270 pt. Conversation reading column max 720 pt with 32 pt outer gutters. Minimum window 820 × 620 pt. Persistent composer below a scrolling transcript.
 
@@ -22,7 +24,7 @@ Background steps and subtle native fills distinguish controls. No floating messa
 Thread settings open in a sheet, never as an inline disclosure: an inline disclosure could grow the detail column's minimum height, and `.windowResizability(.contentMinSize)` then persisted a split view taller than any display, which reopened the window off-screen and painted an empty window.
 
 ## Guardrails
-Use plain text for user input. Use Markdown only for assistant content. Keep trace rows collapsed by default; only the step running right now auto-expands, and it collapses when it finishes. Show the live stage and elapsed time in one line, and keep it in lockstep with the finished caption. Label sample activity explicitly. Do not imply a runtime ran when it did not. Keep icon-only actions labeled for accessibility.
+Use plain text for user input. Use Markdown only for assistant content. Keep trace rows collapsed by default; only the step running right now auto-expands, and it collapses when it finishes. Show the live stage and elapsed time in one line, and keep it in lockstep with the finished caption. Keep every trace row and the live status line on the reading column's left edge. Collapse a row only when expanding it reveals something new: a thinking row whose whole text already fits on one line is not expandable. Label sample activity explicitly. Do not imply a runtime ran when it did not. Keep icon-only actions labeled for accessibility.
 
 ## Responsive behavior
 NavigationSplitView handles sidebar visibility. Long content wraps; fenced code scrolls horizontally. Follow-up actions switch to a vertical stack when space is tight. Respect native appearance and accessibility settings; no custom animation.

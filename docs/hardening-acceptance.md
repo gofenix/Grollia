@@ -735,3 +735,27 @@ The working fix is `SidebarToggleRemover` in `Grollia/WorkspaceView.swift`: an `
 - Earlier in this milestone the accessibility tree confirmed the New Bot sheet geometry (`AXSheet 500 × 493`, `Create New Bot`, `Close`, name field above the 16 shape buttons, `Runtime` pop-up, `Cancel` / `Create`), the reply caption sitting at the reply's left edge instead of the far right, and the user bubble hugging the right edge.
 
 Not verified: the unified roster and the hidden title bar were **not** seen in a running app. The screen was locked (`CGSSessionScreenIsLocked = 1`) for this whole round, and while locked the accessibility API returns only the menu bar for every app, so no row list, geometry or live turn could be read. The removal of the sidebar toggle, the `…` menu contents and the single-list ordering are therefore code- and test-level claims only. Screenshots remain unavailable in this environment regardless of lock state (`screencapture` reports `could not create image from display`).
+
+## Trace alignment, one indentation grid, and human tool summaries (2026-11-17)
+
+### What was wrong
+A screenshot at 2× showed the detail column's reading area from x 670 to 2109, and three things did not line up with it:
+
+- The live status line (`Thinking 2s`) started at x 596, 74 pt left of the reply text, because `LiveStatusBar` still carried its own `.padding(.horizontal, 28)` while the transcript is a 720 pt column centred with 32 pt gutters.
+- Inside the trace block the levels were unreadable: the `N steps` header sat at 719, a thinking row's label at 719, its expanded detail at 740 — the detail was only 21 px inside the label, so it read as the same level.
+- A thinking row showed its italic preview in the collapsed label and then the identical full text again when expanded. A short thought therefore appeared twice.
+- A tool row's label printed the runtime's raw payload verbatim: `Bash  {"command":"ls /Users/bytedance","description":"List working directory contents"}`.
+
+### What changed
+- `Grollia/ActivityView.swift`: `LiveStatusBar` now uses `.frame(maxWidth: 720, alignment: .leading).frame(maxWidth: .infinity).padding(.horizontal, 32)`, the same constraints as the transcript and the composer, so the live line shares the reading column's left edge.
+- `Grollia/TimelineView.swift` was rewritten without `DisclosureGroup`. The block is a plain 11 pt summary line plus, when open, rows hanging off a 1 pt vertical rule. Every disclosure uses one `DisclosureChevron` occupying a fixed 10 pt column, and a row's detail is inset a further 16 pt, so header, row labels and details sit on one grid.
+- `isExpandable` for a thinking row is `flattened(text).count > 150`; a shorter thought is a single line of grey text and cannot expand, which removes the duplicate.
+- `Packages/GrolliaCore/Sources/GrolliaCore/ToolSummary.swift` is new. `ToolSummary.line(_:limit:)` reads a JSON payload as a sentence: first present of `query`, `file_path`, `path`, `pattern`, `description`, `command`, `prompt`, `url`, with `file_path` / `path` shortened to `.../last/two` beyond three segments; otherwise the first string value under 120 characters. Newlines are flattened and over-long lines get an ellipsis. `ToolSummary.displayName(_:)` maps `commandExecution` → `Command`, `fileChange` → `Edit`, `mcpToolCall` → `Tool`. The raw payload survives only in the expanded detail, pretty-printed with sorted keys.
+- `Grollia/ConversationView.swift`: the redundant divider above the transcript is gone, message spacing is 24 pt, the stale empty-state copy now points at Thread settings, and `byline(for:)` drops the runtime suffix in a direct conversation (keeping it in a room, where the same bot name can exist on two runtimes).
+
+### Verification
+- `swift test --package-path Packages/GrolliaCore` = **96 tests / 12 suites passing**. New `ToolSummaryTests.swift` covers field precedence (`description` wins over `command`), the command-only fallback, path shortening, short paths left whole, newline flattening, empty payload, truncation with an ellipsis, the short-string fallback, and the runtime item type names.
+- `xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build` = **BUILD SUCCEEDED** (product timestamp 12:40).
+- Payload shapes were taken from the real store (`ZTOOLSTEP.ZSUMMARY`), which contains exactly `{"command":"ls /Users/bytedance","description":"List working directory contents"}` and `/bin/zsh -lc 'rtk ls'`.
+
+Not verified: none of this was seen on screen. The screen stayed locked for the whole round (`CGSSessionScreenIsLocked = 1`), and while locked `kAXWindowsAttribute` returns the application element itself for every app, so no window, row or geometry could be read; `screencapture` reports `could not create image from display` regardless. The new build was launched (pid 88856) but the alignment and the rewritten trace block are code- and test-level claims until someone looks at the running window.
