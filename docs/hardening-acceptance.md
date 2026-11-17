@@ -815,3 +815,23 @@ A real Claude turn was driven with posted key events and polled every 0.3 s with
 ### Not verified
 
 The card-to-line change in the fold is a colour and shape change, which the Accessibility tree cannot report: screenshots are still unavailable here (`screencapture` reports `could not create image from display`), so whether the new fold reads better is left to the owner's eye. Nothing was checked with Pi·omp or agy.
+
+## Hover actions on every message (2026-11-17)
+
+The reference the owner sent shows a message that grows a small icon row on hover: a reaction, a retry arrow and an ellipsis menu holding `Copy` and `Copy request ID`. Grollia got the same shape without reactions (those need a persisted model of their own):
+
+- `Copy message` copies the message text — for a reply that is the Markdown source.
+- `Run this prompt again` appears only where the answer did not stand: a failed reply, a stopped one, or the newest reply in the conversation. It re-sends that turn's user prompt as a new turn instead of rewriting history, because the CLI session has already moved on.
+- The ellipsis menu holds `Copy message ID`, `Copy run ID` and, when the run has one, `Copy CLI session ID`.
+
+### Implementation
+
+`Grollia/MessageActions.swift` is a new file (registered in `project.pbxproj` at four places). `MessageView` owns `@State hovering` and applies `.onHover` to the whole message row, so the actions answer anywhere in the reading column, not only over the text. The bar is laid out unconditionally and switched by `opacity` plus `allowsHitTesting`, so revealing it cannot move the text under the pointer.
+
+### Observed (Accessibility reads)
+
+A throwaway build with the bar forced visible measured it: assistant bars ended at `x = 3100` (the reading column's right edge) on the caption row, user bars sat at `x = 2533…2572` just left of the bubble, and the newest reply carried all three controls (`Copy message` at `x = 3042`, `Run this prompt again` at `x = 3061`, `Message identifiers` at `x = 3080`) while older replies carried two. Pressing the ellipsis through Accessibility opened a menu with exactly `Copy message ID`, `Copy run ID`, `Copy CLI session ID`. The shipped build exposes none of those elements to Accessibility while the pointer is away, which is the hidden state.
+
+### Not verified
+
+The hover itself was never exercised: moving the pointer is off limits on this host (the owner asked for no synthetic pointer motion), so reveal-on-hover is verified only through the forced-visible build's geometry, and no screenshot of the hover state exists (`screencapture` still reports `could not create image from display`). Reactions were not built.

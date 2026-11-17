@@ -225,6 +225,16 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 
 `ToolSummaryTests` 新增 9 项覆盖字段优先级、路径压缩、换行压平、截断和空 payload。本轮 96 项 Swift 测试与正常 arm64 build 通过。
 
+## 消息悬停操作 (2026-11-17)
+
+鼠标悬到任一条消息上，右侧浮出三个不带背景的灰色图标（用户消息在气泡左侧，助手消息在回复收尾行的右端）：
+
+- `Copy message`：复制消息原文（助手消息即 Markdown 源）。
+- `Run this prompt again`：只在回答没站住时出现 —— 失败、被停止，或这是对话里最新的一条回复；重发的是那一轮的用户提示，作为新一轮消息追加，不重写历史（CLI 会话已经往前走）。
+- `Message identifiers` 菜单：`Copy message ID` / `Copy run ID` / `Copy CLI session ID`（没有 session id 时不显示该项）。
+
+实现：`Grollia/MessageActions.swift`（新文件，pbxproj 四处登记）+ `MessageView` 的 `@State hovering` 与 `.onHover`。动作条即使在隐藏时也占着固定宽度（`opacity` 切换，不用 `if`），所以鼠标移上去文字不会跳动；`allowsHitTesting(hovering)` 保证看不见时点不到。牛仔测试：强制可见的构建里 AX 量到助手动作条右缘 3100（=阅读列右缘）、用户动作条 2533–2572（气泡左侧），菜单项三项齐全；正常构建里 AX 不再暴露这些元素，说明隐藏态生效。
+
 ## 实时状态回到回复里 (2026-11-17)
 
 输入框上方那条 `Running command · 4s` 改成回复自己的收尾行：运行中它显示阶段和已用时间，结束时在**同一个位置**变成 `Replied in 8s`，窗口里不会再有一条浮动日志行出现又消失。

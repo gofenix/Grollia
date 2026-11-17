@@ -34,6 +34,28 @@ struct ConversationView: View {
     return "\(sender) · \(runtime)"
   }
 
+  /// Re-running a prompt only makes sense where the answer did not stand: a reply
+  /// that failed, one the reader stopped, or the newest reply in the conversation.
+  /// Replaying it appends the same prompt as a fresh turn rather than rewriting
+  /// history, because the CLI session has already moved on.
+  private func retryAction(for message: Message) -> (() -> Void)? {
+    guard message.role == .assistant, !store.isBusy(thread), !thread.archived else { return nil }
+    let visible = thread.orderedMessages.filter { !$0.hidden }
+    guard let index = visible.firstIndex(where: { $0.id == message.id }), index > 0 else {
+      return nil
+    }
+    let status = message.run?.status
+    let retryable = status == .failed || status == .cancelled || index == visible.count - 1
+    guard retryable,
+      let prompt = visible[..<index].last(where: { $0.role == .user })?.text,
+      !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return nil }
+    return {
+      follow = true
+      store.send(prompt, in: thread)
+    }
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
@@ -148,7 +170,8 @@ struct ConversationView: View {
                 message: message,
                 agentName: byline(for: message),
                 avatar: message.role == .user ? nil : avatar(for: message),
-                activity: store.activity(for: message)
+                activity: store.activity(for: message),
+                retry: retryAction(for: message)
               ) {
                 prompt in
                 follow = true
@@ -460,7 +483,11 @@ private struct MessageView: View {
   let avatar: AvatarStyle?
   /// Non-nil only for the reply that is streaming right now.
   let activity: LiveActivity?
+  /// Set when this message's prompt can be run again.
+  let retry: (() -> Void)?
   let send: (String) -> Void
+
+  @State private var hovering = false
 
   private var isUser: Bool { message.role == .user }
   private var stage: RunStage? { activity?.stage }
@@ -468,11 +495,15 @@ private struct MessageView: View {
   var body: some View {
     VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
       if isUser {
-        Text(message.text)
-          .font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
-          .padding(.horizontal, 14).padding(.vertical, 10)
-          .background(Color.grolliaGreen.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
-          .frame(maxWidth: 520, alignment: .trailing)
+        HStack(alignment: .center, spacing: 8) {
+          Spacer(minLength: 0)
+          actions
+          Text(message.text)
+            .font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Color.grolliaGreen.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+            .frame(maxWidth: 520, alignment: .trailing)
+        }
       } else {
         HStack(spacing: 9) {
           if let avatar {
@@ -504,11 +535,22 @@ private struct MessageView: View {
               VStack(alignment: .leading, spacing: 8) { chips }
             }
           }
+          Spacer(minLength: 8)
+          actions
         }
         .padding(.top, 2)
       }
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+    .onHover { hovering = $0 }
+  }
+
+  /// The bar holds its width while hidden, so hovering never shifts the text.
+  private var actions: some View {
+    MessageActions(message: message, retry: retry)
+      .opacity(hovering ? 1 : 0)
+      .allowsHitTesting(hovering)
+      .animation(.easeOut(duration: 0.12), value: hovering)
   }
 
   /// One line for the run's state: the live stage while it streams, then the
