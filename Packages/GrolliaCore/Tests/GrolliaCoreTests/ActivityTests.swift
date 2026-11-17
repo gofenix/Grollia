@@ -7,10 +7,14 @@ import Testing
 /// A connection that never emits: the run stays live so activity can be inspected.
 @MainActor private final class HoldingConnection: RuntimeConnection {
   var permissions: [PermissionRequest] = []
+  var acceptsSteering = false
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {}
+  func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
+    throw RuntimeFailure("Holding connection does not steer")
+  }
   func answer(_ request: PermissionRequest, approve: Bool) {}
   func cancel() {}
 }

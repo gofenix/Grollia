@@ -3,9 +3,17 @@ import Observation
 
 @MainActor public protocol RuntimeConnection: AnyObject {
   var permissions: [PermissionRequest] { get }
+  /// Whether the running turn accepts more input without being restarted.
+  var acceptsSteering: Bool { get }
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void) throws
+  /// Adds input to the turn that is already running.
+  ///
+  /// This is not a queue: the runtime hands the words to the model mid-turn, so
+  /// a reader can correct course or add a thought the way they would with a
+  /// colleague. Events for the rest of the turn arrive through `emit`.
+  func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws
   func answer(_ request: PermissionRequest, approve: Bool)
   func cancel()
 }
@@ -144,6 +152,16 @@ public enum StreamProtocol {
   init(runtime: RuntimeKind, deadline: Duration) {
     self.runtime = runtime
     self.deadline = deadline
+  }
+
+  /// Only Claude keeps stdin open in a shape the model reads mid-turn; the other
+  /// adapters either close stdin or never read it again.
+  public var acceptsSteering: Bool { runtime == .claude && !terminal }
+
+  public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard acceptsSteering else { throw RuntimeFailure("This runtime cannot accept new input mid-turn.") }
+    self.emit = emit
+    try send(["type": "user", "message": ["role": "user", "content": prompt]])
   }
 
   public func start(

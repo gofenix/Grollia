@@ -478,15 +478,19 @@ private struct ComposerView: View {
   let store: SessionStore
   @FocusState.Binding var composing: Bool
 
-  /// Return is the send key, so an empty draft, a busy run or an archived thread
-  /// keeps the message instead of swallowing it.
+  /// Return is the send key. A running turn does not swallow the message: while
+  /// the bot is working, Return hands the words to that same turn.
   private var canSend: Bool {
     !thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !store.isBusy(thread) && !thread.archived
+      && !thread.archived
+      && (!store.isBusy(thread) || store.canSteer(thread))
   }
 
   private func sendDraft() {
     guard canSend else { return }
+    // Steering first: the running turn takes the words, and an ordinary send is
+    // the fallback when this runtime cannot accept them mid-turn.
+    if store.isBusy(thread), store.steer(thread.draft, in: thread) { return }
     store.send(thread.draft, in: thread)
   }
 
@@ -527,7 +531,10 @@ private struct ComposerView: View {
         .disabled(!canSend)
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityLabel("Send message")
-        .help("Send message (Return, ⇧Return for a new line)")
+        .help(
+          store.canSteer(thread)
+            ? "Send into the running turn (Return, ⇧Return for a new line)"
+            : "Send message (Return, ⇧Return for a new line)")
       }
       .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 6)
       .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 21))
@@ -563,6 +570,14 @@ private struct MessageView: View {
       if isUser {
         HStack(alignment: .center, spacing: 8) {
           Spacer(minLength: 0)
+          // The bot's own prompt must never read as something the reader typed.
+          if message.isProactive {
+            Text("On its own")
+              .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+              .padding(.horizontal, 6).padding(.vertical, 2)
+              .background(.primary.opacity(0.06), in: Capsule())
+              .help("\(agentName) started this turn unprompted.")
+          }
           actions
           Text(message.text)
             .font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
@@ -586,11 +601,29 @@ private struct MessageView: View {
         if let error = message.run?.errorMessage {
           Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
         }
-        let rows = message.traceRows
-        if !rows.isEmpty {
-          TimelineView(rows: rows, isRunning: message.run?.status == .running, stage: stage)
+        // A turn that narrated, acted, then reported reads as several chat
+        // bubbles; each carries the reasoning and tool rows that produced it.
+        // A turn that only spoke once renders exactly as before.
+        let bubbles = message.bubbles
+        let running = message.run?.status == .running
+        if bubbles.count > 1 {
+          VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(bubbles.enumerated()), id: \.element.id) { index, bubble in
+              ReplyBubbleView(
+                bubble: bubble,
+                isLast: index == bubbles.count - 1,
+                isRunning: running,
+                stage: stage
+              )
+            }
+          }
+        } else {
+          let rows = message.traceRows
+          if !rows.isEmpty {
+            TimelineView(rows: rows, isRunning: running, stage: stage)
+          }
+          MarkdownView(source: message.text)
         }
-        MarkdownView(source: message.text)
         // The caption belongs to the reply, so it sits under it instead of
         // floating at the far edge of the byline.
         HStack(spacing: 10) {
@@ -656,6 +689,29 @@ private struct MessageView: View {
       }
       .buttonStyle(.bordered).controlSize(.regular)
       .help(followUp.prompt)
+    }
+  }
+}
+
+/// One spoken stretch of a reply: the trace that led to it, then the words.
+///
+/// The rows sit above the text because that is the order they happened in: the
+/// model thought and acted, then said this. Only the newest bubble owns the
+/// live stage, so a finished bubble never shows a spinner.
+private struct ReplyBubbleView: View {
+  let bubble: ReplyBubble
+  let isLast: Bool
+  let isRunning: Bool
+  let stage: RunStage?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if !bubble.rows.isEmpty {
+        TimelineView(rows: bubble.rows, isRunning: isRunning && isLast, stage: stage)
+      }
+      if !bubble.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        MarkdownView(source: bubble.text)
+      }
     }
   }
 }

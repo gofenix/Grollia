@@ -17,9 +17,13 @@ import Testing
 
 @MainActor private final class Fixture: RuntimeConnection {
   var permissions: [PermissionRequest] = []
+  var acceptsSteering = false
   let recorder: Recorder
   var task: Task<Void, Never>?
   init(recorder: Recorder) { self.recorder = recorder }
+  func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
+    throw RuntimeFailure("Fixture does not steer")
+  }
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
@@ -280,8 +284,13 @@ import Testing
     #expect(other.members.allSatisfy { $0.sessionID == nil && $0.cursor == -1 })
     let direct = try #require(store.createThread(agent: a))
     direct.cliSessionID = "codex-thread"
+    // Point at a missing CLI so the send stops before launching: this test only
+    // asserts the stale session is retired, not that a turn runs.
+    direct.binaryPath = "/nonexistent/claude"
     a.runtime = .claude
     #expect(!store.send("Do not resume another runtime", in: direct))
+    #expect(store.errorMessage?.contains("different runtime") != true)
+    #expect(direct.cliSessionID == nil)
   }
 
   @Test func defaultRoomUsesOneResponderAndQueuedEditsStop() async throws {

@@ -207,11 +207,13 @@ import SwiftData
     guard !text.isEmpty, !thread.archived, !isBusy(thread) else { return false }
     if thread.kind == .group { return sendGroup(text, in: thread) }
     let runtime = thread.agent?.runtime ?? .codex
-    guard thread.cliSessionID == nil || (thread.sessionRuntime ?? "codex") == runtime.rawValue
-    else {
-      errorMessage =
-        "This thread belongs to a different runtime. Create a new conversation for this agent."
-      return false
+    // Changing a bot's runtime leaves a CLI session that the new runtime cannot
+    // resume. Retire it and let the turn carry the local transcript instead of
+    // blocking the send behind a "different runtime" dialog.
+    let sessionRuntime = thread.sessionRuntime ?? RuntimeKind.codex.rawValue
+    if thread.cliSessionID != nil, sessionRuntime != runtime.rawValue {
+      thread.cliSessionID = nil
+      thread.contextCursor = -1
     }
 
     guard let binary = RuntimeDiscovery.find(runtime, override: thread.binaryPath) else {
@@ -293,16 +295,23 @@ import SwiftData
     run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
     switch event {
     case .text(let delta):
-      if thread.kind == .group && reply.text.isEmpty {
+      // A room member and an unprompted check-in both need a way to say nothing;
+      // an ordinary direct reply never uses the marker, so it stays literal there.
+      let mayStaySilent = thread.kind == .group || thread.orderedMessages.contains {
+        $0.isProactive
+      }
+      if mayStaySilent && reply.text.isEmpty {
         let pending = (silencePrefixes[reply.id] ?? "") + delta
         if "GROLLIA_SILENT".hasPrefix(pending.trimmingCharacters(in: .whitespacesAndNewlines)) {
           silencePrefixes[reply.id] = pending
         } else {
           silencePrefixes.removeValue(forKey: reply.id)
           reply.text = pending
+          appendText(pending, to: run)
         }
       } else {
         reply.text += delta
+        appendText(delta, to: run)
       }
       if !delta.isEmpty { stages[reply.id] = .writing }
     case .thinking(let delta):
@@ -367,8 +376,17 @@ import SwiftData
       started.removeValue(forKey: thread.id)
     case .done:
       if let pending = silencePrefixes.removeValue(forKey: reply.id) {
+        // Silence means the whole turn never happened: hide both the answer and
+        // the prompt the bot wrote to itself, so the transcript shows nothing.
         if RoomPolicy.normalized(pending) == "grollia_silent" {
           reply.hidden = true
+          if thread.kind == .direct,
+            let prompt = thread.orderedMessages.last(where: {
+              $0.role == .user && $0.isProactive
+            })
+          {
+            prompt.hidden = true
+          }
         } else {
           reply.text = pending
         }
@@ -436,6 +454,105 @@ import SwiftData
 
   public func isBusy(_ thread: ChatThread) -> Bool {
     active[thread.id] != nil || groupTasks[thread.id] != nil
+  }
+
+  /// Whether the running turn of this thread can take more input right now.
+  ///
+  /// A personal bot should never make the reader wait: while it works, another
+  /// message joins the same turn instead of being refused or queued behind it.
+  public func canSteer(_ thread: ChatThread) -> Bool {
+    thread.kind == .direct && !thread.archived && active[thread.id]?.acceptsSteering == true
+  }
+
+  /// Adds a message to the turn that is already running.
+  ///
+  /// The words reach the model mid-turn, so a correction lands before it finishes
+  /// the thought instead of starting a second one. Returns false when there is
+  /// nothing to steer, and the caller falls back to an ordinary send.
+  @discardableResult public func steer(_ prompt: String, in thread: ChatThread) -> Bool {
+    let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, thread.kind == .direct, !thread.archived,
+      let adapter = active[thread.id], adapter.acceptsSteering,
+      let reply = thread.orderedMessages.last(where: { $0.run?.status == .running }),
+      let run = reply.run
+    else { return false }
+    // The reader's words are their own message in the transcript, so the record
+    // stays honest even though the runtime saw them inside the same turn.
+    let sequence = (thread.messages.map(\.sequence).max() ?? -1) + 1
+    let user = Message(role: .user, text: text, sequence: sequence)
+    thread.messages.append(user)
+    thread.updatedAt = .now
+    thread.draft = ""
+    guard save() else { return false }
+    do {
+      try adapter.steer(text) { [weak self] event in
+        self?.apply(event, reply: reply, thread: thread)
+      }
+      stages[reply.id] = .thinking
+      run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
+      return true
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  /// Whether this bot has been quiet long enough to speak on its own.
+  ///
+  /// Initiative is off unless the owner sets a delay, because an agent that
+  /// interrupts unprompted is worse than one that waits. When it is on, the bot
+  /// must be idle, its thread must have history to reason about, and the quiet
+  /// period must have passed since the last message *or* the last unprompted turn
+  /// — otherwise one burst of initiative would feed itself.
+  public func shouldSpeakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
+    guard thread.kind == .direct, !thread.archived, let agent = thread.agent,
+      agent.proactiveMinutes > 0, !isBusy(thread)
+    else { return false }
+    let quiet = TimeInterval(agent.proactiveMinutes * 60)
+    guard now.timeIntervalSince(thread.updatedAt) >= quiet else { return false }
+    if let last = agent.lastProactiveAt, now.timeIntervalSince(last) < quiet { return false }
+    // Nothing to reason about yet: a fresh conversation waits for the reader.
+    return thread.orderedMessages.contains { $0.role == .user && !$0.hidden }
+  }
+
+  /// Starts a turn the reader did not ask for.
+  ///
+  /// The prompt is the bot's own instructions plus the conversation so far, so it
+  /// can decide whether there is anything worth saying. An empty or silent answer
+  /// leaves the transcript untouched rather than posting "nothing to add".
+  @discardableResult public func speakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
+    guard shouldSpeakUp(thread, now: now), let agent = thread.agent else { return false }
+    let context = SessionContext.transcript(thread.orderedMessages.filter { !$0.hidden })
+    let prompt = """
+      This is an unprompted moment: the reader has been quiet for a while and you \
+      are checking in on your own initiative, as a colleague would.
+
+      Your saved instructions:
+      \(agent.instructions.isEmpty ? "(none)" : agent.instructions)
+
+      The conversation so far:
+      \(context)
+
+      If there is something genuinely useful to add — a follow-up you promised, a \
+      risk you noticed, a next step worth taking — say it in one short message. \
+      If there is nothing worth interrupting for, reply exactly GROLLIA_SILENT.
+      """
+    agent.lastProactiveAt = now
+    guard send(prompt, in: thread) else { return false }
+    // The unprompted turn is marked so the transcript can label it honestly.
+    thread.orderedMessages.last(where: { $0.role == .user })?.isProactive = true
+    return save()
+  }
+
+  /// Lets every bot that opted in check whether it has something to say.
+  ///
+  /// Called on a slow tick. It is deliberately cheap and silent: bots that never
+  /// asked for initiative, or whose conversation is not quiet yet, cost one guard.
+  public func checkInitiative(now: Date = .now) {
+    guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
+    for thread in threads where shouldSpeakUp(thread, now: now) {
+      speakUp(thread, now: now)
+    }
   }
 
   /// What the running reply of this thread is doing right now, or nil when idle.
@@ -646,6 +763,19 @@ import SwiftData
       return
     }
     let segment = TraceSegment(kind: .thinking, sequence: run.segments.count, text: delta)
+    run.segments.append(segment)
+  }
+
+  /// Spoken text joins the same segment stream so the reply can be split into
+  /// bubbles later. Consecutive deltas fill one segment; a tool call in between
+  /// starts the next one, exactly like the reasoning rows.
+  private func appendText(_ delta: String, to run: Run) {
+    let ordered = run.orderedSegments
+    if let last = ordered.last, last.kind == .text {
+      last.text += delta
+      return
+    }
+    let segment = TraceSegment(kind: .text, sequence: run.segments.count, text: delta)
     run.segments.append(segment)
   }
 

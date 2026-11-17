@@ -72,7 +72,7 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 
 ## Group/session milestone
 
-新建菜单提供 Manage agents 和 New group room。可新增/编辑 identity 的姓名、instructions、domain keywords、默认工作目录与 runtime。Model ID 与 thinking effort ID 仅为 Codex 启用，使用已安装 app-server public schema 的 `turn/start.model` 和 `turn/start.effort`；空值沿用 runtime 默认，填写的 ID 由 CLI 校验。自定义值尚未实测供应商兼容性。切换既有 direct thread 的 runtime 后拒绝跨 runtime 恢复，需新建会话。
+新建菜单提供 Manage agents 和 New group room。可新增/编辑 identity 的姓名、instructions、domain keywords、默认工作目录与 runtime。Model ID 与 thinking effort ID 仅为 Codex 启用，使用已安装 app-server public schema 的 `turn/start.model` 和 `turn/start.effort`；空值沿用 runtime 默认，填写的 ID 由 CLI 校验。自定义值尚未实测供应商兼容性。切换既有 direct thread 的 runtime 会作废旧 CLI session（新 runtime 无法 resume 旧 session），下一次发送带着本地对话上下文重新开一个 session，不弹窗拦截。
 
 群创建选择至少两个独立 Codex identity，可共用同一个安装的 codex。每个 `RoomMember` 持有独立 CLI session ID 和 context cursor，room 间也分离。新输入只提供该 member cursor 后的可见 room context，成功后推进到其回复序号。中断时清除该 member 的不确定 CLI session 并重置 cursor，下一次新建 session 从 room context 重建。默认使用 room 工作目录，初值来自第一个成员，可在 Thread settings 编辑。
 
@@ -269,3 +269,38 @@ Enter 发送：多行 `TextField` 里 Return 会被 AppKit 的 field editor 变�
 - 引用格式由 `QuotedText.blockquote` 统一处理：首尾空白丢掉、空行保留 `> `、末尾补一个空行，方便紧跟正文（5 项单元测试）。
 - 实现：`SelectionQuote.swift` 里的 `SelectionWatcher` 每 0.1 秒读一次当前 `NSTextInteraction` 视图的 `accessibilitySelectedText()`/`accessibilitySelectedTextRange()`，用选区矩形把胶囊定位到转写列里；没读到选区时 ⌘L 会退回「让响应链执行 copy、读完剪贴板再原样写回」的方式取文本。
 - 限制：真实鼠标拖选无法在没有指针事件的情况下自动验证，胶囊位置与插入行为已用注入选区的临时构建验证过（胶囊出现在选区上方 42 pt、宽度 118 pt；插入后输入框内容为 `> …` 且原有草稿被保留）。
+
+## 像同事一样对话：steer、多气泡与主动性 (2026-11-17)
+
+目标是把 Grollia 做成一个能当 IM 用的 personal agent：bot 像同事一样回消息，可以每条都响应，也可以在回答过程中接收你补的话，一次说好几段，必要时自己开口。
+
+**先实测了 CLI 能力**（真实 Claude Code 2.1.326，`/tmp/claude-steer-probe/`）：
+
+- turn 运行中向 stdin 写第二条 user message，工具会跑完，模型按新指令回复，整轮只产生一个 result —— 是**追加**，不是打断。
+- 同一个 `result` 之后继续写消息，同进程会再跑一轮。所以跨轮不必重启进程。
+- `control_request{interrupt}` 能立刻停掉正在跑的工具（`sleep 20` 在 6.02s 被终止）。
+- 一个 turn 内确实会产生多条独立 assistant 文本：`我先统计该文件的行数。` → `Bash wc -l` → `共有 3 行。`
+- Codex 侧是原生 RPC：`turn/steer`（要求 `expectedTurnId` 前置条件）和 `turn/interrupt`。
+
+**1. 运行中可以补话（steer）**
+
+`RuntimeConnection` 新增 `acceptsSteering` 和 `steer(_:emit:)`。Claude 走已有的 stream-json stdin；Codex 走原生 `turn/steer`，并记录 `activeTurnID` 作为前置条件，保证输入不会落到已经结束的 turn 上。`SessionStore.steer` 把你补的话作为**独立一条 user 消息**写进转录（记录诚实），同时把文字送进正在运行的 turn。输入框在运行中不再禁用：按 Return 是 steer，不是被吞掉。
+
+**2. 一次回好几条（气泡）**
+
+`TraceSegment` 新增 `.text` 类型，文字和思考/工具进同一条段流。`Message.bubbles` 按**工具调用**切分气泡：模型叙述 → 调工具 → 再汇报，就是两个气泡，工具行挂在它促成的那个气泡下面。**思考不切分**——停下来想不属于“新的一条消息”，否则一句回复会碎成一堆片段。只有一个气泡时渲染路径与原来完全一致。
+
+**3. 主动性**
+
+`Agent.proactiveMinutes`（默认 0 = 关闭）。开启后，`shouldSpeakUp` 要求：会话空闲超过阈值、有历史可推理、且距上次主动发言也超过阈值（否则一次主动会喂出下一次）。`speakUp` 让 bot 带着自己的 instructions 和对话上下文自问一次，没话说就回 `GROLLIA_SILENT`，此时**自问的 prompt 和空回复一起隐藏**，转录不留痕迹。主动消息在 UI 上带 `On its own` 标记，绝不会被误读成你说的话。
+
+**验证**：`swift test` 113 项 / 14 suites 全绿；arm64 app 构建通过。真实 Claude CLI 对 store 副本（`/tmp/grollia-verify/`，原始数据未动）跑通三条：
+
+```
+STEER ACCEPTED true / STEER RESULT status=completed text=SECOND / MESSAGES added=3
+BUBBLES count=1 rows=2
+PROACTIVE default off=true → opted in 16min quiet → shouldSpeakUp=true
+PROACTIVE marked=1 hidden=[true] / visible 5 -> 5
+```
+
+**未验证**：真实鼠标拖选触发的气泡视觉、主动性在长时间真实使用中的节奏是否合适、Codex `turn/steer` 尚未跑真实 CLI 探针（协议来自 `codex app-server generate-json-schema` 的公开 schema）。

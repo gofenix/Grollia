@@ -492,6 +492,21 @@ struct AgentEditor: View {
       TextField("Domain keywords (general accepts all)", text: $agent.domain)
       TextField("Instructions", text: $agent.instructions, axis: .vertical).lineLimit(2...6)
       TextField("Default working directory", text: $agent.defaultWorkdir)
+      HStack(spacing: 8) {
+        Text("Speaks up after").font(.system(size: 12)).foregroundStyle(.secondary)
+        Picker("Speaks up after", selection: $agent.proactiveMinutes) {
+          Text("Never").tag(0)
+          Text("15 min quiet").tag(15)
+          Text("1 hour quiet").tag(60)
+          Text("1 day quiet").tag(1440)
+        }
+        .labelsHidden().fixedSize()
+        Spacer()
+      }
+      Text(
+        "Off by default. When set, the bot may start its own turn after the conversation has been quiet that long, and it stays silent unless it has something useful to add. An unprompted message is marked in the transcript."
+      )
+      .font(.caption).foregroundStyle(.secondary)
       RuntimeSettingsView(agent: agent, directory: agent.defaultWorkdir) { store.save() }
       Divider()
     }

@@ -32,6 +32,15 @@ struct GrolliaApp: App {
           ) { _ in
             store.cancelAll()
           }
+          .task {
+            // A slow tick is enough: initiative is measured in minutes, and the
+            // check itself is cheap and does nothing unless a bot opted in.
+            while !Task.isCancelled {
+              try? await Task.sleep(for: .seconds(30))
+              guard !Task.isCancelled else { break }
+              store.checkInitiative()
+            }
+          }
           .modelContainer(container)
       } else {
         ContentUnavailableView(

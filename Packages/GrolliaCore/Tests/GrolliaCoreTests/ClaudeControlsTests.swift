@@ -109,6 +109,112 @@ import Testing
     #expect(thread.orderedMessages.last?.run?.errorMessage?.contains("not advertised") == true)
     #expect(try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").count == 3)
   }
+  @Test func switchingRuntimeRetiresTheOldSessionInsteadOfBlockingTheSend() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "claude-fixture")
+    let receipt = root.appending(path: "receipt")
+    let script = """
+      #!/usr/bin/python3
+      import sys,json,uuid
+      if '--help' in sys.argv:
+          print(\(String(reflecting: Self.help)))
+          sys.exit(0)
+      args=sys.argv[1:]
+      prompt=json.loads(sys.stdin.readline())['message']['content']
+      with open(\(String(reflecting: receipt.path)),'a') as f:
+          f.write(json.dumps({'args':args,'prompt':prompt})+'\\n')
+      print(json.dumps({'type':'result','session_id':str(uuid.uuid4()),'is_error':False,'result':'HELLO'}),flush=True)
+      """
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let agent = Agent(name: "Scout", runtime: .claude)
+    container.mainContext.insert(agent)
+    let thread = try #require(store.createThread(agent: agent))
+    thread.binaryPath = binary.path
+    thread.workingDirectory = root.path
+    // A bot edited from Codex to Claude keeps the Codex session id.
+    thread.cliSessionID = "codex-legacy-session"
+    thread.sessionRuntime = RuntimeKind.codex.rawValue
+    thread.messages.append(Message(role: .user, text: "earlier question", sequence: 0))
+    let earlierReply = Message(role: .assistant, text: "earlier answer", sequence: 1)
+    earlierReply.run = Run(status: .completed)
+    thread.messages.append(earlierReply)
+
+    #expect(store.send("after the switch", in: thread))
+    #expect(store.errorMessage == nil)
+    try await wait(store, thread)
+    let row = try #require(
+      String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").first.map {
+        try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+      })
+    let args = try #require(row["args"] as? [String])
+    #expect(!args.contains("--resume"))
+    #expect(!args.contains("codex-legacy-session"))
+    let prompt = try #require(row["prompt"] as? String)
+    #expect(prompt.contains("earlier question") && prompt.contains("earlier answer"))
+    #expect(thread.sessionRuntime == RuntimeKind.claude.rawValue)
+  }
+
+  @Test func aSecondMessageJoinsTheRunningTurn() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "claude-steer")
+    let receipt = root.appending(path: "receipt")
+    // Mirrors the real CLI: it reads stdin continuously and keeps the turn open
+    // until it has seen both messages, then answers once.
+    let script = """
+      #!/usr/bin/python3 -u
+      import sys,json,uuid
+      if '--help' in sys.argv:
+          print(\(String(reflecting: Self.help)))
+          sys.exit(0)
+      seen=[]
+      for _ in range(2):
+          line=sys.stdin.readline()
+          if not line: break
+          seen.append(json.loads(line)['message']['content'])
+      with open(\(String(reflecting: receipt.path)),'w') as f:
+          f.write(json.dumps(seen))
+      print(json.dumps({'type':'result','session_id':str(uuid.uuid4()),'is_error':False,'result':'joined '+str(len(seen))}),flush=True)
+      """
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let agent = Agent(name: "Colleague", runtime: .claude)
+    container.mainContext.insert(agent)
+    let thread = try #require(store.createThread(agent: agent))
+    thread.binaryPath = binary.path
+    thread.workingDirectory = root.path
+
+    #expect(store.send("first thought", in: thread))
+    // The adapter is live but has not finished, so a second message can join it.
+    for _ in 0..<200 where !store.canSteer(thread) {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(store.canSteer(thread))
+    #expect(store.steer("actually, second thought", in: thread))
+    try await wait(store, thread)
+
+    let seen = try #require(
+      try JSONSerialization.jsonObject(with: Data(contentsOf: receipt)) as? [String])
+    #expect(seen.count == 2)
+    #expect(seen[0] == "first thought")
+    #expect(seen[1] == "actually, second thought")
+    // Both messages are in the transcript, in the order they were written.
+    let users = thread.orderedMessages.filter { $0.role == .user }.map(\.text)
+    #expect(users == ["first thought", "actually, second thought"])
+    // The reply is the assistant message, not the reader's second line.
+    let reply = try #require(thread.orderedMessages.last(where: { $0.role == .assistant }))
+    #expect(reply.text.contains("joined 2"))
+    #expect(reply.run?.status == .completed)
+  }
+
   @Test func claudeRunsToolsWithoutAskingForApproval() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -225,6 +331,10 @@ import Testing
   private func wait(_ store: SessionStore, _ thread: ChatThread, success: Bool = true) async throws {
     for _ in 0..<300 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
     #expect(!store.isBusy(thread))
-    #expect(thread.orderedMessages.last?.run?.status == (success ? .completed : .failed))
+    // Steering appends the reader's message after the reply, so the newest
+    // assistant message is the one whose outcome this waits for.
+    #expect(
+      thread.orderedMessages.last(where: { $0.role == .assistant })?.run?.status
+        == (success ? .completed : .failed))
   }
 }

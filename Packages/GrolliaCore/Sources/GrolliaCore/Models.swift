@@ -53,8 +53,12 @@ public enum ToolOutcome: String, Codable, Sendable {
 }
 
 /// Chronological trace kinds. Thinking and tool work interleave in one timeline.
+///
+/// `text` marks where the model spoke. A tool call ends one spoken stretch and
+/// the next text opens another, which is what lets one turn read as several
+/// chat messages instead of one long document.
 public enum TraceKind: String, Codable, Sendable {
-  case thinking, tool
+  case thinking, tool, text
 }
 
 /// One row of the interleaved reasoning/tool timeline owned by a Run.
@@ -101,6 +105,23 @@ public enum TraceRow: Identifiable, Sendable {
   }
 }
 
+/// One spoken stretch of a reply, with the trace that produced it.
+///
+/// A turn reads as several chat messages rather than one document: the model
+/// narrates, acts, then reports, and each spoken stretch is a bubble. The rows
+/// attached to a bubble are the reasoning and tool calls that led to it, so the
+/// causality stays visible without repeating the whole turn under every bubble.
+public struct ReplyBubble: Identifiable, Sendable {
+  public let id: UUID
+  public let text: String
+  public let rows: [TraceRow]
+  public init(id: UUID, text: String, rows: [TraceRow]) {
+    self.id = id
+    self.text = text
+    self.rows = rows
+  }
+}
+
 public enum RuntimeEvent: Sendable {
   case text(String)
   case thinking(String)
@@ -127,6 +148,12 @@ public enum RuntimeEvent: Sendable {
   public var avatarColor: String = ""
   /// The Bot's one long-lived conversation. Nil until seeded or created.
   public var botThreadID: UUID?
+  /// Minutes of quiet before this Bot may speak on its own. Zero keeps it quiet,
+  /// which is the default: a colleague who interrupts unprompted is worse than
+  /// one who waits.
+  public var proactiveMinutes: Int = 0
+  /// The last time this Bot started a turn nobody asked for.
+  public var lastProactiveAt: Date?
   @Relationship(deleteRule: .nullify, inverse: \ChatThread.agent)
   public var threads: [ChatThread] = []
   public init(name: String, runtime: RuntimeKind) {
@@ -184,6 +211,9 @@ public enum RuntimeEvent: Sendable {
   public var senderRuntime: String?
   public var senderAgentID: UUID?
   public var thinking: String = ""
+  /// A prompt the Bot wrote to itself. The transcript says so, because a reader
+  /// must never mistake the app's initiative for their own words.
+  public var isProactive: Bool = false
   public var followUps: [FollowUp]
   public var thread: ChatThread?
   @Relationship(deleteRule: .cascade, inverse: \Run.message)
@@ -203,6 +233,7 @@ public enum RuntimeEvent: Sendable {
   ///
   /// Runs written before trace segments existed have no ordering information, so
   /// they fall back to one thinking block followed by the ordered tool steps.
+  /// Spoken text is not a trace row: it renders as a bubble instead.
   public var traceRows: [TraceRow] {
     guard let run else { return [] }
     if !run.segments.isEmpty {
@@ -212,18 +243,7 @@ public enum RuntimeEvent: Sendable {
       // to empty is hidden so finished turns never show a blank row.
       let liveThinkingID = run.status == .running ? ordered.last?.id : nil
       return ordered.compactMap { segment in
-        switch segment.kind {
-        case .thinking:
-          let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-          guard !text.isEmpty || segment.id == liveThinkingID else { return nil }
-          return .thinking(id: segment.id, text: segment.text, isLegacy: false)
-        case .tool:
-          guard let step = segment.step else { return nil }
-          return .tool(
-            id: segment.id, stepID: step.id, name: step.name, summary: step.summary,
-            outcome: step.outcome, duration: step.duration,
-            durationSource: step.durationSource, result: step.result, callID: step.callID)
-        }
+        traceRow(segment, liveThinkingID: liveThinkingID)
       }
     }
     var rows: [TraceRow] = []
@@ -238,6 +258,91 @@ public enum RuntimeEvent: Sendable {
           durationSource: step.durationSource, result: step.result, callID: step.callID)
       })
     return rows
+  }
+
+  private func traceRow(_ segment: TraceSegment, liveThinkingID: UUID?) -> TraceRow? {
+    switch segment.kind {
+    case .thinking:
+      let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty || segment.id == liveThinkingID else { return nil }
+      return .thinking(id: segment.id, text: segment.text, isLegacy: false)
+    case .tool:
+      guard let step = segment.step else { return nil }
+      return .tool(
+        id: segment.id, stepID: step.id, name: step.name, summary: step.summary,
+        outcome: step.outcome, duration: step.duration,
+        durationSource: step.durationSource, result: step.result, callID: step.callID)
+    case .text:
+      return nil
+    }
+  }
+
+  /// The reply split into chat-sized bubbles.
+  ///
+  /// A turn that narrates, acts, then reports speaks in several stretches. Each
+  /// stretch is one bubble carrying the reasoning and tool rows that led to it,
+  /// which is what makes a single turn read like a colleague messaging you
+  /// several times instead of one long document.
+  ///
+  /// Only a tool call closes a bubble. Pausing to think does not: the reasoning
+  /// belongs to the sentence it produced, and splitting there would turn one
+  /// reply into a stack of fragments.
+  public var bubbles: [ReplyBubble] {
+    guard let run, run.segments.contains(where: { $0.kind == .text }) else {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return [] }
+      return [ReplyBubble(id: id, text: text, rows: traceRows)]
+    }
+    let liveThinkingID = run.status == .running ? run.orderedSegments.last?.id : nil
+    var bubbles: [ReplyBubble] = []
+    var pendingRows: [TraceRow] = []
+    var openID: UUID?
+    var openText = ""
+    var openRows: [TraceRow] = []
+    for segment in run.orderedSegments {
+      switch segment.kind {
+      case .text:
+        if openID == nil {
+          openID = segment.id
+          openText = segment.text
+          openRows = pendingRows
+          pendingRows = []
+        } else {
+          openText += segment.text
+        }
+      case .thinking:
+        guard let row = traceRow(segment, liveThinkingID: liveThinkingID) else { continue }
+        if openID == nil { pendingRows.append(row) } else { openRows.append(row) }
+      case .tool:
+        // A tool call ends the spoken stretch it followed.
+        closeBubble(&bubbles, openID: &openID, openText: &openText, openRows: &openRows)
+        if let row = traceRow(segment, liveThinkingID: liveThinkingID) { pendingRows.append(row) }
+      }
+    }
+    closeBubble(&bubbles, openID: &openID, openText: &openText, openRows: &openRows)
+    // Rows after the last bubble are work in progress: they belong under the tail.
+    if !pendingRows.isEmpty {
+      if let last = bubbles.last {
+        bubbles[bubbles.count - 1] = ReplyBubble(
+          id: last.id, text: last.text, rows: last.rows + pendingRows)
+      } else {
+        bubbles.append(ReplyBubble(id: id, text: "", rows: pendingRows))
+      }
+    }
+    return bubbles
+  }
+
+  private func closeBubble(
+    _ bubbles: inout [ReplyBubble], openID: inout UUID?, openText: inout String,
+    openRows: inout [TraceRow]
+  ) {
+    guard let id = openID else { return }
+    if !openText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      bubbles.append(ReplyBubble(id: id, text: openText, rows: openRows))
+    }
+    openID = nil
+    openText = ""
+    openRows = []
   }
 }
 

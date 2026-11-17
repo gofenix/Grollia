@@ -118,6 +118,10 @@ public enum CodexProtocol {
   private var timeout: Task<Void, Never>?
   private var emit: (RuntimeEvent) -> Void = { _ in }
   private var session: (String) -> Void = { _ in }
+  /// The turn that is running right now. `turn/steer` requires it as a
+  /// precondition so input can never land on a turn that already finished.
+  private var activeTurnID: String?
+  private var nextRequestID = 5
 
   public var model = ""
   public var effort = ""
@@ -271,9 +275,33 @@ public enum CodexProtocol {
       try request(
         4, "turn/start",
         CodexProtocol.turnRequest(sessionID: id, prompt: prompt, model: model, effort: effort))
-    case 4: timeout?.cancel()
+    case 4:
+      timeout?.cancel()
+      if let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String {
+        activeTurnID = id
+      }
     default: break
     }
+  }
+
+  public var acceptsSteering: Bool { !terminal && activeTurnID != nil }
+
+  /// Adds input to the turn that is already running, through Codex's own
+  /// `turn/steer`. `expectedTurnId` is the precondition that keeps the words
+  /// attached to the turn the reader was answering.
+  public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard let turnID = activeTurnID else {
+      throw RuntimeFailure("No running turn to steer.")
+    }
+    self.emit = emit
+    let id = nextRequestID
+    nextRequestID += 1
+    try request(
+      id, "turn/steer",
+      [
+        "threadId": sessionID ?? "", "expectedTurnId": turnID,
+        "input": [["type": "text", "text": prompt, "text_elements": []]],
+      ])
   }
   /// Reasoning items, kept out of the stateless protocol mapper because the CLI
   /// repeats a summary block verbatim when a turn resumes after an approval.

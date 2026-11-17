@@ -93,6 +93,71 @@ import Testing
     }
   }
 
+  @Test func oneTurnSplitsIntoBubblesAtEachToolCall() throws {
+    let (container, _, reply, thread) = try makeRun()
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    // The shape the real CLI produced: narrate, act, report.
+    store.apply(.text("我先统计该文件的行数。"), reply: reply, thread: thread)
+    store.apply(.toolUse(callID: "c1", name: "Bash", summary: "wc -l a.txt"), reply: reply, thread: thread)
+    store.apply(.toolResult(callID: "c1", summary: "3", outcome: .success), reply: reply, thread: thread)
+    store.apply(.text("这个文件共有 3 行。"), reply: reply, thread: thread)
+
+    let bubbles = reply.bubbles
+    #expect(bubbles.count == 2)
+    #expect(bubbles[0].text == "我先统计该文件的行数。")
+    #expect(bubbles[1].text == "这个文件共有 3 行。")
+    // Rows lead to the words they produced and render above them, so the command
+    // that answered the question sits on the bubble that reports its result.
+    #expect(bubbles[0].rows.isEmpty)
+    #expect(bubbles[1].rows.count == 1)
+  }
+
+  @Test func thinkingDoesNotSplitABubble() throws {
+    let (container, _, reply, thread) = try makeRun()
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    store.apply(.text("First half. "), reply: reply, thread: thread)
+    store.apply(.thinking("Pausing to reconsider."), reply: reply, thread: thread)
+    store.apply(.text("Second half."), reply: reply, thread: thread)
+
+    // Pausing to think is not a new message to the reader.
+    let bubbles = reply.bubbles
+    #expect(bubbles.count == 1)
+    #expect(bubbles[0].text == "First half. Second half.")
+    #expect(bubbles[0].rows.count == 1)
+  }
+
+  @Test func aSingleSpokenStretchStaysOneBubble() throws {
+    let (container, _, reply, thread) = try makeRun()
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    store.apply(.thinking("Considering."), reply: reply, thread: thread)
+    store.apply(.text("Just one answer."), reply: reply, thread: thread)
+
+    let bubbles = reply.bubbles
+    #expect(bubbles.count == 1)
+    #expect(bubbles[0].text == "Just one answer.")
+    // The reasoning that led to the only bubble stays attached to it.
+    #expect(bubbles[0].rows.count == 1)
+  }
+
+  @Test func proactiveSilenceHidesBothThePromptAndTheReply() throws {
+    let (container, _, reply, thread) = try makeRun()
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    let prompt = Message(role: .user, text: "check in", sequence: -1)
+    prompt.isProactive = true
+    thread.messages.append(prompt)
+    store.apply(.text("GROLLIA_"), reply: reply, thread: thread)
+    store.apply(.text("SILENT"), reply: reply, thread: thread)
+    store.apply(.done, reply: reply, thread: thread)
+    // A check-in with nothing to say must not appear at all.
+    #expect(reply.hidden)
+    #expect(prompt.hidden)
+    #expect(thread.orderedMessages.filter { !$0.hidden }.isEmpty)
+  }
+
   @Test func legacyRunsWithoutSegmentsFallBackToSingleThinkingBlock() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     let agent = Agent(name: "A", runtime: .codex)
