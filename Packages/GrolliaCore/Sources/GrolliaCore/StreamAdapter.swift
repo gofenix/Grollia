@@ -16,14 +16,15 @@ public enum StreamProtocol {
   {
     switch runtime {
     case .claude:
-      // --permission-prompt-tool stdio is what makes the CLI ask this host over
-      // stream-json instead of denying the tool call on its own. Without it the
-      // run reports "This command requires approval" and no prompt ever reaches
-      // Grollia. --permission-prompts host alone is not enough.
+      // Grollia runs the CLI the way its owner already runs it: no approval
+      // round-trips. bypassPermissions is the CLI's own YOLO mode - it executes
+      // tools directly, which is why the routing flags
+      // (--permission-prompts host --permission-prompt-tool stdio) are gone.
+      // Keeping them alongside bypassPermissions would leave the prompt path in
+      // argv while never being used, which reads as if the app might still ask.
       return [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        "--include-partial-messages", "--permission-prompts", "host", "--permission-prompt-tool",
-        "stdio", "--permission-mode", "manual",
+        "--include-partial-messages", "--permission-mode", "bypassPermissions",
       ]
         + (sessionID.map { ["--resume", $0] } ?? [])
         + (model.isEmpty ? [] : ["--model", model])

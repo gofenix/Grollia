@@ -15,7 +15,7 @@ import Testing
     let index = try #require(argv.firstIndex(of: "--append-system-prompt"))
     #expect(argv[index + 1] == persona)
     #expect(!argv.contains("auto"))
-    #expect(argv.contains("manual") && argv.contains("host") && argv.contains("--resume"))
+    #expect(argv.contains("bypassPermissions") && argv.contains("--resume"))
   }
 
   @Test func actualAdapterForwardsResumesAndIsolatesPersonaAcrossReopen() async throws {

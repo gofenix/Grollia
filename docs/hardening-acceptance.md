@@ -12,7 +12,7 @@
 - Late terminal/text/session callbacks cannot modify a cancelled or completed run. Literal duplicate suppression applies to completed replies within the current user turn, permitting an explicit later request to repeat information.
 - Default room scheduling selects one lexical candidate. Multiple exact mentions may select two. Domain filtering and literal suppression have the limitations documented in README. Semantic relevance/silence still depends on local agent instructions.
 - Codex accepts permission responses only for pending matching requests and its supported methods. Unknown requests wait for a user decision, then stop without approval. Permission arrival cancels startup timeout while the user decides.
-- Claude uses installed public `--input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompts host --permission-prompt-tool stdio --permission-mode manual`. `--permission-prompt-tool stdio` is what makes the CLI route `can_use_tool` to this host over stream-json; without it the CLI denies the tool itself and no prompt reaches the app. Explicit control responses remain user-driven. Startup with no recognized output stops after 60 seconds. Recognized progress or a permission request cancels this startup deadline.
+- Claude uses installed public `--input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-mode bypassPermissions`: the CLI's own no-approval mode, so a tool never waits on Grollia. The earlier `--permission-prompts host --permission-prompt-tool stdio --permission-mode manual` combination was removed with it, because keeping the routing flags would leave a prompt path in argv that the run never uses. Startup with no recognized output stops after 60 seconds; recognized progress cancels this startup deadline. A CLI that still sends `can_use_tool` reaches the permission panel and is answered explicitly.
 - Stream errors and Pi aborted/error turn endings surface failure. Successful Pi exit cancels the watchdog. Stale stream permission responses are ignored.
 
 ## Evidence mapping
@@ -37,7 +37,7 @@ Claude live receipt used the same adapter as the product, existing CLI-owned log
 
 ## Adapter and transport decisions
 
-- Codex keeps its official `codex app-server --listen stdio://` connection and `approvalsReviewer: user` policy. No developer automatic reviewer is used by the product.
+- Codex keeps its official `codex app-server --listen stdio://` connection and starts each thread with `approvalPolicy: never` plus `sandbox: danger-full-access`, matching how its owner already runs the CLI. No approvalsReviewer route and no developer automatic reviewer are used by the product.
 - agy public help documents print JSON and conversation continuation, but does not establish the print transport's permission-response contract. No agy live probe was attempted this stage. Its adapter remains unverified.
 - Neither pi nor omp was present on PATH. No installation or system changes were performed. The adapter remains unavailable here.
 - Swift Subprocess 1.0.2 source is available under the ignored `.build/subprocess-reference`. Process-group teardown alone does not establish equivalence to the existing duplex writer/backpressure and `waitid(WNOWAIT)` leader-exit lifecycle. This stage retains the tested POSIX transport. Daemons that deliberately leave the owned process group remain outside cleanup coverage.
@@ -241,7 +241,7 @@ Actual public surface inspected: `/Users/fenix/.local/bin/claude --help`, saved 
 
 - `--model <model>` advertises example aliases **fable, opus, sonnet**. These exact aliases plus **Runtime default** are offered; they are not an account entitlement list.
 - `--effort <level>` advertises **low, medium, high, xhigh, max**. These exact levels plus **Runtime default** are offered. Help does not establish a per-model support matrix, so combinations remain explicitly unverified except the single live case below.
-- Existing public invocation remains `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompts host --permission-prompt-tool stdio --permission-mode manual`, optional `--resume`, with optional `--model` and `--effort` passed as distinct argv entries. Runtime default omits its flag. No bypass/auto-approval flag or permission behavior was added.
+- The invocation at this stage was `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompts host --permission-prompt-tool stdio --permission-mode manual`, optional `--resume`, with optional `--model` and `--effort` passed as distinct argv entries. Runtime default omits its flag. This stage added no bypass/auto-approval flag; the later YOLO decision (see the 2026-11-17 section) replaced this combination with `--permission-mode bypassPermissions`.
 
 SessionStore now passes the existing Agent.model/effort fields to the Claude StreamAdapter. Before launching a turn with nonempty overrides, the adapter rechecks the same binary's bounded public help and rejects non-advertised values. This also protects saved legacy values or a thread executable override that differs from the settings discovery path. Help probing has a ten-second/1-MiB bound and owns its process group. Cancellation during help validation cannot launch a later background chat. Default/no-override turns retain their prior path. Existing context fingerprints already include both fields: changed settings rebuild an ambiguous continuation using labeled local context; unchanged successful resume sends only new input. No schema change or new dependency.
 
@@ -759,3 +759,36 @@ A screenshot at 2× showed the detail column's reading area from x 670 to 2109, 
 - Payload shapes were taken from the real store (`ZTOOLSTEP.ZSUMMARY`), which contains exactly `{"command":"ls /Users/bytedance","description":"List working directory contents"}` and `/bin/zsh -lc 'rtk ls'`.
 
 Not verified: none of this was seen on screen. The screen stayed locked for the whole round (`CGSSessionScreenIsLocked = 1`), and while locked `kAXWindowsAttribute` returns the application element itself for every app, so no window, row or geometry could be read; `screencapture` reports `could not create image from display` regardless. The new build was launched (pid 88856) but the alignment and the rewritten trace block are code- and test-level claims until someone looks at the running window.
+
+## YOLO tool execution and Return-to-send (2026-11-17)
+
+### What changed
+
+- Claude argv: `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-mode bypassPermissions`, with `--permission-prompts host --permission-prompt-tool stdio --permission-mode manual` removed.
+- Codex `thread/start`: `approvalPolicy: never`, `sandbox: danger-full-access`, no `approvalsReviewer`.
+- The permission panel stays as an exception path for a CLI that asks anyway, but the request now reads as one sentence (`display_name`/`tool_name` plus a `ToolSummary` line from `input`) and the raw wire payload sits in a `Request detail` disclosure.
+- A running tool row no longer auto-expands; only the streaming reasoning row does. Expanded tool detail shows the human payload first and the raw JSON behind `Raw input`.
+- `ComposerView` gained `ReturnToSend`: a local key-down monitor active while the composer holds focus consumes Return and calls send, appends a line break for Shift+Return, and leaves Option+Return and Command combinations alone. A multiline `TextField` cannot report Return because AppKit's field editor turns it into a newline before SwiftUI sees it, and `onSubmit` does not fire.
+- The monitor only claims a key while the composer's own window is the key window, so a Return typed into a sheet's text field is never sent. Shift+Return is applied to the draft directly: handing it to the field editor left the whole draft selected, so the next characters replaced it.
+- `SidebarToggleItemWatcher` observes `NSToolbar.willAddItemNotification` so SwiftUI's re-added sidebar toggle is removed again; the previous filter only ran on the next layout pass.
+
+### Verification
+
+- `swift test --package-path Packages/GrolliaCore`: 97 tests / 12 suites pass. `ClaudeControlsTests.claudeRunsToolsWithoutAskingForApproval` drives a fixture that follows the real contract (a tool runs on its own, no `can_use_tool`), and `claudeStillAnswersAPermissionRequestFromAnOlderCli` keeps the answer path covered.
+- Real Claude CLI through `SessionStore` (`/tmp/grollia-claude-probe`, prompt "Run exactly this one command and then reply with one word: ok - `ls`"): stages `Starting @0.0s -> Running command @3.2s -> Thinking @5.6s -> Writing @7.1s`, `status=completed`, `Replied in 7s`, row `Bash outcome=success label=List files in current directory result=alpha.txt\nbeta.txt`, `permissions` empty for the whole turn.
+- Real `codex app-server` wire probe (`/tmp/rawprobe3.py`) with the exact new `thread/start` params: thread accepted, four `commandExecution` items started and completed, `turn/completed`, `approvals=0`.
+- Normal arm64 `xcodebuild` succeeds.
+
+### Observed in the running app (Accessibility reads, no synthetic pointer)
+
+The screen was locked for most of the change (`CGSSessionScreenIsLocked = 1`, AX returned only the menu bar). After it unlocked, the same build was driven with posted key events only — no CGEvent pointer motion and no application activation, per the owner's standing request — and read back through the Accessibility tree plus the store:
+
+- Return sends: text typed into the composer followed by a plain Return left the draft empty and produced a user message plus a `completed` run after 5.64 s with reply `ok` (store `ZMESSAGE 53/54`, `ZRUN 27`).
+- Shift+Return does not send: the draft became `alpha\nbeta` (hex `616C7068610A62657461`) and stayed in the composer.
+- YOLO in the app: a Claude turn asking for `ls` produced one tool step `Bash | success | 2.24 s | {"command":"ls","description":"List working directory contents"}` with the real directory listing as its result and no permission panel at any point (`ZRUN 29`, `ZTOOLSTEP 36`).
+- Trace rendering: collapsed block read `1 step, Finished`; expanded, the row read `Bash, List working directory contents, 2.2s` at block offset +9 pt and its detail at +16 pt from the row, with the payload line reading as a sentence and the raw JSON still behind `Raw input`.
+- The window toolbar carried only the three traffic-light buttons; `Hide Sidebar` was absent after the watcher change.
+
+### Not verified
+
+Screenshots remain unavailable on this host (`screencapture` reports `could not create image from display`), so every observation above is an Accessibility-tree read, not a captured frame. A Return typed into a sheet's text field was reasoned about from the key-window guard but not exercised. The permission panel and its `Request detail` disclosure were not re-observed after the YOLO change, because no verified runtime asks any more.

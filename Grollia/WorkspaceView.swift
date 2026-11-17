@@ -219,7 +219,7 @@ struct WorkspaceView: View {
         TextField("Working directory", text: $newBotWorkdir)
           .textFieldStyle(.roundedBorder).font(.system(size: 12))
         Text(
-          "A bot keeps one conversation that grows over time. Grollia drives the local CLI you already use; Codex and Claude are verified."
+          "A bot keeps one conversation that grows over time. Grollia drives the local CLI you already use, and tools run without an approval prompt. Codex and Claude are verified."
         )
         .font(.caption).foregroundStyle(.secondary)
         HStack {
@@ -388,6 +388,14 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
         toolbar, Unmanaged.passUnretained(toolbar).toOpaque(), proxy, .OBJC_ASSOCIATION_RETAIN)
       toolbar.delegate = proxy
     }
+    removeHiddenItems(from: toolbar)
+    // Hiding the identifiers is not enough on its own: SwiftUI rebuilds the
+    // toolbar on some layout changes and puts its toggle back, so watch for the
+    // item returning instead of relying on the next layout pass.
+    SidebarToggleItemWatcher.install(on: toolbar)
+  }
+
+  @MainActor static func removeHiddenItems(from toolbar: NSToolbar) {
     for index in toolbar.items.indices.reversed()
     where toolbar.items[index].itemIdentifier.rawValue == hidden {
       toolbar.removeItem(at: index)
@@ -421,6 +429,33 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
     wrapped?.responds(to: selector) == true ? wrapped : super.forwardingTarget(for: selector)
   }
 }
+
+/// Removes SwiftUI's sidebar toggle again whenever the toolbar re-adds it.
+@MainActor private final class SidebarToggleItemWatcher: NSObject {
+  private let toolbar: NSToolbar
+
+  static func install(on toolbar: NSToolbar) {
+    guard objc_getAssociatedObject(toolbar, &watcherKey) == nil else { return }
+    guard let watcher = SidebarToggleItemWatcher(toolbar: toolbar) else { return }
+    objc_setAssociatedObject(toolbar, &watcherKey, watcher, .OBJC_ASSOCIATION_RETAIN)
+  }
+
+  private init?(toolbar: NSToolbar) {
+    self.toolbar = toolbar
+    super.init()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(itemWillBeAdded(_:)), name: NSToolbar.willAddItemNotification,
+      object: toolbar)
+  }
+
+  @objc private func itemWillBeAdded(_ notification: Notification) {
+    MainActor.assumeIsolated {
+      SidebarToggleFilteringDelegate.removeHiddenItems(from: toolbar)
+    }
+  }
+}
+
+private nonisolated(unsafe) var watcherKey: UInt8 = 0
 
 struct AgentEditor: View {
   @Bindable var agent: Agent

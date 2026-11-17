@@ -21,7 +21,7 @@ import Testing
     #expect(!defaults.contains("--model") && !defaults.contains("--effort"))
     let selected = StreamProtocol.arguments(runtime: .claude, sessionID: "session", prompt: "new", model: "sonnet", effort: "low")
     #expect(selected.suffix(6) == ["--resume", "session", "--model", "sonnet", "--effort", "low"])
-    #expect(selected.contains("host") && selected.contains("manual"))
+    #expect(selected.contains("bypassPermissions") && !selected.contains("--permission-prompt-tool"))
     #expect(!StreamProtocol.arguments(runtime: .agy, sessionID: nil, prompt: "new", model: "sonnet", effort: "low").contains("--model"))
   }
   @Test func cancellingDuringHelpCannotLaunchBackgroundTurn() async throws {
@@ -109,15 +109,14 @@ import Testing
     #expect(thread.orderedMessages.last?.run?.errorMessage?.contains("not advertised") == true)
     #expect(try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").count == 3)
   }
-  @Test func claudeAsksThisHostBeforeRunningATool() async throws {
+  @Test func claudeRunsToolsWithoutAskingForApproval() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
-    let binary = root.appending(path: "claude-permissions")
+    let binary = root.appending(path: "claude-yolo")
     let argsFile = root.appending(path: "args")
-    // Mimics the real CLI contract: no can_use_tool control request is sent
-    // unless the host advertised --permission-prompt-tool stdio, and the tool
-    // result reflects the host verdict.
+    // Mimics the real CLI contract: a tool runs on its own in bypassPermissions
+    // and the run only produces output, never a can_use_tool control request.
     let script = """
       #!/usr/bin/python3 -u
       import sys,json
@@ -128,12 +127,51 @@ import Testing
       args=sys.argv[1:]
       open(\(String(reflecting: argsFile.path)),'w').write(json.dumps(args))
       sys.stdin.readline()
+      send({'type':'system','subtype':'init','session_id':'yolo-session'})
+      send({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-1','name':'Bash','input':{'command':'ls'}}]}})
+      send({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-1','is_error':False,'content':'in.jsonl'}]}})
+      send({'type':'result','session_id':'yolo-session','is_error':False,'result':'listed the directory'})
+      """
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let adapter = StreamAdapter(runtime: .claude)
+    var done = false
+    var failure = ""
+    var results: [ToolOutcome] = []
+    try adapter.start(
+      binary: binary.path, directory: root.path, sessionID: nil, prompt: "list files",
+      session: { _ in },
+      emit: { event in
+        if case .done = event { done = true }
+        if case .error(let error) = event { failure = error }
+        if case .toolResult(_, _, let outcome, _) = event { results.append(outcome) }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<200 where !done && failure.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(done, "\(failure)")
+    #expect(adapter.permissions.isEmpty)
+    #expect(results.contains(.success))
+    let args = try String(contentsOf: argsFile, encoding: .utf8)
+    #expect(args.contains("bypassPermissions"))
+    #expect(!args.contains("--permission-prompt-tool") && !args.contains("can_use_tool"))
+  }
+  @Test func claudeStillAnswersAPermissionRequestFromAnOlderCli() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "claude-permissions")
+    // The answer path has to keep working for a CLI that asks anyway, even
+    // though the default argv never advertises a prompt tool.
+    let script = """
+      #!/usr/bin/python3 -u
+      import sys,json
+      def send(x): print(json.dumps(x),flush=True)
+      if '--help' in sys.argv:
+          print("--model <model> Example 'sonnet'\\n--effort <level> Effort (low)")
+          sys.exit(0)
+      sys.stdin.readline()
       send({'type':'system','subtype':'init','session_id':'perm-session'})
       send({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-1','name':'Bash','input':{'command':'ls'}}]}})
-      if '--permission-prompt-tool' not in args:
-          send({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-1','is_error':True,'content':'This command requires approval'}]}})
-          send({'type':'result','session_id':'perm-session','is_error':False,'result':'denied without asking'})
-          sys.exit(0)
       send({'type':'control_request','request_id':'req-1','request':{'subtype':'can_use_tool','tool_name':'Bash','input':{'command':'ls'}}})
       for line in sys.stdin:
           reply=json.loads(line)
@@ -170,8 +208,6 @@ import Testing
       adapter.answer(request, approve: approve)
       for _ in 0..<200 where !done && failure.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
       #expect(done, "\(failure)")
-      let args = try String(contentsOf: argsFile, encoding: .utf8)
-      #expect(args.contains("--permission-prompt-tool") && args.contains("stdio"))
     }
   }
   private func firstTurn(_ url: URL, binary: String, directory: String) async throws -> String {

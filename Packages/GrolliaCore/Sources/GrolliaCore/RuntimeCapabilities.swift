@@ -10,7 +10,7 @@ public enum RuntimeCapabilities {
   public static func verification(_ runtime: RuntimeKind) -> String {
     switch runtime {
     case .codex: "Codex · text/resume and group chat historically verified"
-    case .claude: "Claude · text/resume, tool calls and permission panel verified"
+    case .claude: "Claude · text/resume and tool calls verified; tools run without an approval prompt"
     case .pi: "Pi/omp · adapter unverified"
     case .agy: "agy · adapter unverified; print permission contract unresolved"
     }

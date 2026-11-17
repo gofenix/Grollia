@@ -70,7 +70,9 @@ struct TimelineView: View {
   /// the trailing reasoning block the model is still writing into.
   private func isCurrent(_ row: TraceRow, at index: Int) -> Bool {
     switch row {
-    case .tool(_, _, _, _, let outcome, _, _, _, _): return outcome == .running
+    // A running tool already says what it is doing on its own line, and opening
+    // it only prints the raw JSON payload while it is still filling in.
+    case .tool: return false
     case .thinking: return index == rows.count - 1 && stage == .thinking
     }
   }
@@ -196,14 +198,21 @@ private struct TraceRowView: View {
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
     case .tool(_, _, _, let summary, let outcome, _, _, let result, let callID):
       VStack(alignment: .leading, spacing: 6) {
-        if let payload = prettyPayload(summary) {
-          Text(payload)
-            .font(.system(size: 11, design: .monospaced))
+        // The payload reads as a sentence; the raw JSON is one disclosure away so
+        // it can never dominate the reply.
+        let human = ToolSummary.line(summary, limit: 400)
+        if !human.isEmpty {
+          Text(human)
+            .font(.system(size: 11))
             .foregroundStyle(.secondary)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+        }
+        if let raw = prettyPayload(summary), raw != human {
+          DisclosureGroup("Raw input") {
+            ScrollView { Text(raw).textSelection(.enabled) }.frame(maxHeight: 200)
+          }
+          .font(.system(size: 11))
         }
         if let result, !result.isEmpty {
           Text(result)

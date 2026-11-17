@@ -12,7 +12,9 @@ import Testing
     #expect(method == "thread/resume")
     #expect(parameters["threadId"] as? String == "persisted-thread")
     #expect(parameters["history"] == nil)
-    #expect(parameters["approvalPolicy"] as? String == "untrusted")
+    // YOLO: the bot never routes a command back to this host for approval.
+    #expect(parameters["approvalPolicy"] as? String == "never")
+    #expect(parameters["sandbox"] as? String == "danger-full-access")
     let turn = CodexProtocol.turnRequest(sessionID: "persisted-thread", prompt: "Second message")
     let input = try #require(turn["input"] as? [[String: Any]])
     #expect(input.count == 1)
@@ -328,8 +330,8 @@ import Testing
       ["type": "turn_end", "message": ["stopReason": "aborted"]], runtime: .pi)
     if case .error = pi.first {} else { Issue.record("Pi abort was ignored") }
     let args = StreamProtocol.arguments(runtime: .claude, sessionID: "s", prompt: "hello")
-    #expect(args.contains("manual") && args.contains("host"))
-    #expect(!args.contains("bypassPermissions"))
+    #expect(args.contains("bypassPermissions"))
+    #expect(!args.contains("--permission-prompt-tool"))
   }
 
   @Test func hungStreamRuntimeTerminatesWithoutClaimingSuccess() async throws {

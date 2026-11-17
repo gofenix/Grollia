@@ -1,3 +1,4 @@
+import AppKit
 import GrolliaCore
 import SwiftData
 import SwiftUI
@@ -89,10 +90,19 @@ struct ConversationView: View {
             )
             .font(.caption).foregroundStyle(.secondary)
           }
-          ScrollView {
-            Text(request.detail).textSelection(.enabled).font(
-              .system(size: 12, design: .monospaced))
-          }.frame(maxHeight: 160)
+          // Only reachable when a CLI asks on its own; the normal turn runs in the
+          // CLI's own no-approval mode. The request reads as a sentence first, and
+          // the wire payload stays behind one disclosure so it cannot dominate the
+          // conversation.
+          if let line = permissionLine(request.detail) {
+            Text(line).font(.system(size: 12)).foregroundStyle(.secondary)
+          }
+          DisclosureGroup("Request detail") {
+            ScrollView {
+              Text(request.detail).textSelection(.enabled).font(
+                .system(size: 11, design: .monospaced))
+            }.frame(maxHeight: 140)
+          }.font(.caption)
           HStack {
             Button("Decline") { adapter.answer(request, approve: false) }
             if request.canApprove {
@@ -209,10 +219,29 @@ struct ConversationView: View {
         .background(.primary.opacity(0.06), in: Capsule())
         .help(
           verified
-            ? "\(runtime.rawValue.capitalized) chat, resume, tools and the permission panel are verified."
+            ? "\(runtime.rawValue.capitalized) chat, resume and tool calls are verified. Commands run without an approval prompt."
             : "\(runtime.rawValue.capitalized) is an unverified adapter.")
     }
   }
+}
+
+/// Reads a permission request as one sentence: the tool and what it would do.
+private func permissionLine(_ detail: String) -> String? {
+  guard let data = detail.data(using: .utf8),
+    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+  else { return nil }
+  let name =
+    object["display_name"] as? String ?? object["tool_name"] as? String
+    ?? object["displayName"] as? String
+  var line = name ?? ""
+  if let input = object["input"], JSONSerialization.isValidJSONObject(input),
+    let payload = try? JSONSerialization.data(withJSONObject: input),
+    let text = String(data: payload, encoding: .utf8)
+  {
+    let described = ToolSummary.line(text, limit: 160)
+    if !described.isEmpty { line = line.isEmpty ? described : "\(line) · \(described)" }
+  }
+  return line.isEmpty ? nil : line
 }
 
 /// Settings live in a sheet so opening them can never resize the window.
@@ -237,7 +266,7 @@ private struct ThreadSettingsSheet: View {
         ) { store.save() }
       }
       Text(
-        "Model and thinking follow bot settings. Codex and Claude chat, session resume, tool calls and the permission panel are verified. Pi·omp and agy adapters remain unverified."
+        "Model and thinking follow bot settings. Codex and Claude chat, session resume and tool calls are verified; commands run without an approval prompt. Pi·omp and agy adapters remain unverified."
       )
       .font(.caption).foregroundStyle(.secondary)
       HStack {
@@ -362,6 +391,19 @@ private struct RoomMembersEditor: View {
 private struct ComposerView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
+  @FocusState private var composing: Bool
+
+  /// Return is the send key, so an empty draft, a busy run or an archived thread
+  /// keeps the message instead of swallowing it.
+  private var canSend: Bool {
+    !thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !store.isBusy(thread) && !thread.archived
+  }
+
+  private func sendDraft() {
+    guard canSend else { return }
+    store.send(thread.draft, in: thread)
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -372,6 +414,12 @@ private struct ComposerView: View {
         )
         .textFieldStyle(.plain).lineLimit(1...8)
         .font(.system(size: 14)).padding(.vertical, 7).padding(.leading, 4)
+        .focused($composing)
+        .background(
+          ReturnToSend(
+            isActive: composing, canSend: canSend, send: sendDraft,
+            lineBreak: { thread.draft += "\n" })
+        )
         .accessibilityLabel("Message")
         if store.isBusy(thread) {
           Button {
@@ -385,19 +433,16 @@ private struct ComposerView: View {
           .help("Stop run")
         }
         Button {
-          store.send(thread.draft, in: thread)
+          sendDraft()
         } label: {
           Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
             .frame(width: 26, height: 26)
         }
         .buttonStyle(.borderedProminent).buttonBorderShape(.circle).tint(.grolliaGreen)
-        .disabled(
-          thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || store.isBusy(thread) || thread.archived
-        )
+        .disabled(!canSend)
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityLabel("Send message")
-        .help("Send message (⌘Return)")
+        .help("Send message (Return, ⇧Return for a new line)")
       }
       .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 6)
       .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 21))
@@ -500,6 +545,81 @@ private struct MessageView: View {
       }
       .buttonStyle(.bordered).controlSize(.regular)
       .help(followUp.prompt)
+    }
+  }
+}
+
+/// Sends on Return.
+///
+/// A multiline `TextField` cannot report Return: AppKit's field editor turns the
+/// key into a newline before SwiftUI sees it, and `onSubmit` never fires. A local
+/// key-down monitor runs before the event reaches the field editor, so it can
+/// claim Return and Shift+Return; every other key stays untouched.
+private struct ReturnToSend: NSViewRepresentable {
+  var isActive: Bool
+  var canSend: Bool
+  var send: () -> Void
+  var lineBreak: () -> Void
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeNSView(context: Context) -> NSView {
+    context.coordinator.start()
+    return NSView(frame: .zero)
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {
+    context.coordinator.host = view
+    context.coordinator.isActive = isActive
+    context.coordinator.canSend = canSend
+    context.coordinator.send = send
+    context.coordinator.lineBreak = lineBreak
+  }
+
+  static func dismantleNSView(_ view: NSView, coordinator: Coordinator) { coordinator.stop() }
+
+  @MainActor final class Coordinator {
+    weak var host: NSView?
+    var isActive = false
+    var canSend = false
+    var send: () -> Void = {}
+    var lineBreak: () -> Void = {}
+    private var monitor: Any?
+
+    func start() {
+      guard monitor == nil else { return }
+      monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        guard let self else { return event }
+        return MainActor.assumeIsolated { self.claims(event) } ? nil : event
+      }
+    }
+
+    func stop() {
+      if let monitor { NSEvent.removeMonitor(monitor) }
+      monitor = nil
+    }
+
+    /// `true` when this Return press was consumed by the composer.
+    private func claims(_ event: NSEvent) -> Bool {
+      guard isActive, let window = host?.window else { return false }
+      // A local monitor sees keys for every window in the app. Focus state can lag
+      // one runloop behind a sheet, so also require that the composer's window is
+      // still the key one; otherwise Return in a sheet's text field would send.
+      if let key = NSApp.keyWindow, key !== window { return false }
+      guard event.keyCode == 36 || event.keyCode == 76 else { return false }
+      // Command combinations belong to the menu bar, and Option+Return is the
+      // field editor's own line break.
+      if event.modifierFlags.contains(.command) { return false }
+      if event.modifierFlags.contains(.option) { return false }
+      if event.modifierFlags.contains(.shift) {
+        // Shift+Return must insert a line break. Leaving it to the field editor
+        // left the whole draft selected, so the break is applied to the draft.
+        if !event.isARepeat { lineBreak() }
+        return true
+      }
+      if event.isARepeat { return true }
+      if canSend { send() }
+      return true
     }
   }
 }

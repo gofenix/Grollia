@@ -22,8 +22,8 @@ swift test --package-path Packages/GrolliaCore
 
 1. 侧栏顶栏是一个搜索框加 `+` 菜单（或 ⌘N）：**New Bot…** 填名字、选形状与颜色、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开；自己的消息显示为右对齐气泡，回复仍是左对齐文档。
 2. 会话头部的滑杆按钮打开 Thread settings（sheet），可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
-3. 输入消息并按 ⌘Return。实际输出会流入文档式消息；思考与每个工具调用各占一行，运行中的行自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
-4. Codex 和 Claude 的可识别权限请求会在会话上方等待用户批准或拒绝。未知请求显示细节并允许停止，不能批准。
+3. 输入消息并按 Return（⇧Return 换行）。实际输出会流入文档式消息；思考与每个工具调用各占一行，正在流式输出的那一行思考自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
+4. Codex 和 Claude 默认在 CLI 自己的免批准模式下运行（Claude `--permission-mode bypassPermissions`，Codex `approvalPolicy: never` + `danger-full-access`），工具直接执行。若某个 CLI 仍然主动请求权限，会话上方会以一句话加可展开细节的形式等待用户批准或拒绝；未知请求只能停止，不能批准。
 
 运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Grollia 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
 
@@ -224,3 +224,22 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 另外：direct 会话的署名行不再重复 runtime（`Claude Code · claude` → `Claude Code`），群聊保留 runtime 因为同名 Bot 可能挂在两个 runtime 上；消息间距 32 → 24 pt，去掉消息区上方多余的分隔线；空态文案指向 Thread settings（工作目录字段已经搬进 sheet）。
 
 `ToolSummaryTests` 新增 9 项覆盖字段优先级、路径压缩、换行压平、截断和空 payload。本轮 96 项 Swift 测试与正常 arm64 build 通过。
+
+## 统一 YOLO 与 Enter 发送 (2026-11-17)
+
+用户反馈两点：一是实际用起来 Multica 从不问权限，弹出来的 `Runtime requests permission` 面板还摊着一整块原始 JSON；二是 Return 键发不出消息。
+
+现在两个已验收的 runtime 都在 CLI 自己的免批准模式下启动，Grollia 不再参与工具授权：
+
+- Claude：argv 改为 `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-mode bypassPermissions`，同时去掉 `--permission-prompts host --permission-prompt-tool stdio`。保留它们会让 argv 看起来仍可能询问，而实际永远不会问。真实 CLI 探针确认 `bypassPermissions` 下工具直接执行、零 `control_request`。
+- Codex：`thread/start` 从 `approvalPolicy: untrusted` + `read-only` 改为 `approvalPolicy: never` + `sandbox: danger-full-access`，`approvalsReviewer` 一并去掉。真实 `codex app-server` 握手探针确认命令直接执行、零 `requestApproval`、turn 正常 completed。
+
+权限面板保留为异常路径：万一某个 CLI 仍然主动请求，仍可 Decline / Approve once / Stop run，但请求详情现在先读成一句话（工具名 + 输入摘要，复用 `ToolSummary`），原始 wire JSON 收进 `Request detail` 折叠里。
+
+运行中的工具行不再自动展开：它在自己那一行已经写清「命令 + 人话摘要 + 计时」，展开只会把还没填完的原始 JSON 摊到回复中间。只有正在流式输出的思考行会自动展开。展开工具详情时，payload 先按人话显示，原始 JSON 收进 `Raw input` 折叠。
+
+Enter 发送：多行 `TextField` 里 Return 会被 AppKit 的 field editor 变成换行，`onSubmit` 也不会触发，所以新增 `ReturnToSend`（`NSViewRepresentable`）在焦点位于输入框时挂一个本地 key-down monitor，抢在文本视图之前消费 Return。⇧Return 由该 monitor 直接往 draft 追加换行（交给 field editor 会把整段文字变成全选），⌥Return 保留 AppKit 自己的换行，⌘ 组合交给菜单。monitor 还要求输入框所在窗口仍是 key window，避免 sheet 里的文本框按 Return 被当成发送。发送按钮的 help 文案改为 `Send message (Return, ⇧Return for a new line)`。
+
+侧栏左上那个浮动方块回归也一并修掉：SwiftUI 在工具栏重建时会把 `com.apple.SwiftUI.navigationSplitView.toggleSidebar` 加回来，原来的过滤只在下一次 layout 时生效。新增 `SidebarToggleItemWatcher` 监听 `NSToolbar.willAddItemNotification`，一旦该项被重新插入就立刻移除。
+
+验证：`swift test` 97 项全绿；真实 Claude CLI 经 `SessionStore` 跑一轮 `ls`，零权限提示、`Bash` 成功、run completed（`Replied in 7s`）；真实 `codex app-server` wire 探针 `approvals=0`、命令 items 正常 completed。真实 app 内也已验收（Accessibility 只读读数 + store 复核）：输入文字后按普通 Return 即发出，store 新增 user 消息与一条 5.64s 完成的 run；⇧Return 只把换行写进 draft（`alpha\nbeta`），不发送；YOLO 轮次里 `Bash` 直接执行成功（`List working directory contents`、2.24s、真实目录输出），全程没有权限面板；trace 收起时只有一行 `1 step, Finished`，展开后行为 `Bash, List working directory contents, 2.2s`，原始 JSON 收在 `Raw input` 里；工具栏里 `Hide Sidebar` 不再出现。

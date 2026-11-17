@@ -42,8 +42,11 @@ public enum CodexProtocol {
   public static func threadRequest(sessionID: String?, directory: String) -> (String, [String: Any])
   {
     var params: [String: Any] = [
-      "cwd": directory, "approvalPolicy": "untrusted", "approvalsReviewer": "user",
-      "sandbox": "read-only",
+      "cwd": directory,
+      // YOLO by default: the bot runs tools the way the CLI's owner already runs
+      // them, with no approval round-trip. "untrusted" + read-only sandbox sent
+      // every command to the permission panel and blocked writes.
+      "approvalPolicy": "never", "sandbox": "danger-full-access",
     ]
     if let sessionID { params["threadId"] = sessionID }
     return (sessionID == nil ? "thread/start" : "thread/resume", params)
