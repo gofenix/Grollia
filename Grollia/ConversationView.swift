@@ -23,47 +23,32 @@ struct ConversationView: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      HStack(spacing: 12) {
-        if let bot {
-          AvatarView(style: bot.avatarStyle, size: 34)
-        } else {
-          Image(systemName: "text.alignleft").font(.system(size: 22))
-            .foregroundStyle(Color.grolliaGreen).frame(width: 34)
-        }
-        VStack(alignment: .leading, spacing: 2) {
-          if thread.kind == .group {
-            TextField("Room title", text: $thread.title).textFieldStyle(.plain).font(.headline)
-              .onSubmit { store.rename(thread, to: thread.title) }
-          } else {
-            // A bot keeps its name even when a legacy home thread still carries
-            // the first message as its title.
-            Text(bot?.name ?? thread.title).font(.headline).lineLimit(1)
-          }
-          Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        }
+      HStack(spacing: 10) {
         Spacer()
         if bot != nil { statusBadge }
-        Button {
-          showSettings = true
-        } label: {
-          Image(systemName: "slider.horizontal.3").font(.system(size: 13))
-            .frame(width: 26, height: 22)
-        }
-        .buttonStyle(.borderless)
-        .accessibilityLabel("Thread settings")
-        .help("Thread settings")
-        if bot != nil {
-          Button {
-            editingBot = true
-          } label: {
-            Image(systemName: "pencil").font(.system(size: 13)).frame(width: 26, height: 22)
+        Menu {
+          Button("Thread settings…") { showSettings = true }
+          if bot != nil {
+            Button("Edit bot…") { editingBot = true }
           }
-          .buttonStyle(.borderless)
-          .accessibilityLabel("Edit bot")
-          .help("Edit bot")
+          if thread.kind == .group {
+            Button("Manage members…") { showMembers = true }
+              .disabled(store.isBusy(thread) || thread.archived)
+          }
+          Divider()
+          Button(thread.archived ? "Restore conversation" : "Archive conversation") {
+            store.archive(thread, archived: !thread.archived)
+          }
+        } label: {
+          Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold))
+            .frame(width: 26, height: 22)
+            .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("Conversation menu")
+        .help("Conversation menu")
       }
-      .padding(.horizontal, 24).padding(.vertical, 14)
+      .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 4)
       .sheet(isPresented: $editingBot) {
         if let agent = thread.agent {
           VStack(alignment: .leading, spacing: 14) {
@@ -202,17 +187,6 @@ struct ConversationView: View {
     )
   }
 
-  private var subtitle: String {
-    if thread.kind == .group {
-      let names = thread.members.sorted { $0.position < $1.position }
-        .compactMap { $0.agent?.name }
-      return names.isEmpty ? "Room" : names.joined(separator: " · ")
-    }
-    let directory = thread.workingDirectory
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    return directory == home ? "~" : (directory as NSString).abbreviatingWithTildeInPath
-  }
-
   /// One badge only: a running turn speaks through the live status line instead.
   @ViewBuilder private var statusBadge: some View {
     if store.isBusy(thread) {
@@ -241,6 +215,11 @@ private struct ThreadSettingsSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Thread settings").font(.title2)
+      if thread.kind == .group {
+        TextField("Room title", text: $thread.title)
+          .textFieldStyle(.roundedBorder).font(.system(size: 14))
+          .onSubmit { store.rename(thread, to: thread.title) }
+      }
       TextField("Working directory", text: $thread.workingDirectory)
       TextField("CLI path (automatic when empty)", text: $thread.binaryPath)
       if let agent = thread.agent, thread.kind == .direct {
@@ -454,8 +433,6 @@ private struct MessageView: View {
           if message.run?.isDemo == true {
             Text("STATIC SAMPLE").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
           }
-          Spacer()
-          statusCaption
         }
         if let error = message.run?.errorMessage {
           Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
@@ -465,13 +442,18 @@ private struct MessageView: View {
           TimelineView(rows: rows, isRunning: message.run?.status == .running, stage: stage)
         }
         MarkdownView(source: message.text)
-        if !message.followUps.isEmpty && message.run?.isDemo != true {
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { chips }
-            VStack(alignment: .leading, spacing: 8) { chips }
+        // The caption belongs to the reply, so it sits under it instead of
+        // floating at the far edge of the byline.
+        HStack(spacing: 10) {
+          statusCaption
+          if !message.followUps.isEmpty && message.run?.isDemo != true {
+            ViewThatFits(in: .horizontal) {
+              HStack(spacing: 8) { chips }
+              VStack(alignment: .leading, spacing: 8) { chips }
+            }
           }
-          .padding(.top, 2)
         }
+        .padding(.top, 2)
       }
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)

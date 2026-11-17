@@ -51,18 +51,8 @@ struct WorkspaceView: View {
     showNewBot = true
   }
 
-  private var bots: [Agent] { store.bots(agents, query: search) }
-  private var rooms: [ChatThread] {
-    store.search(threads.filter { $0.kind == .group }, query: search, archived: showArchived)
-  }
-  private var older: [ChatThread] {
-    store.olderConversations(threads, bots: agents)
-      .filter { $0.archived == showArchived }
-      .filter {
-        search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)
-          || $0.messages.contains { $0.text.localizedCaseInsensitiveContains(search) }
-      }
-      .sorted { $0.updatedAt > $1.updatedAt }
+  private var roster: [RosterEntry] {
+    store.roster(threads, bots: agents, query: search, archived: showArchived)
   }
 
   var body: some View {
@@ -71,7 +61,7 @@ struct WorkspaceView: View {
         HStack(spacing: 6) {
           Image(systemName: "magnifyingglass").font(.system(size: 13, weight: .medium))
             .foregroundStyle(.secondary)
-          TextField("Search bots and rooms", text: $search)
+          TextField("Search", text: $search)
             .textFieldStyle(.plain).font(.system(size: 13))
           Menu {
             Button("New Bot…") { startNewBot() }.keyboardShortcut("n", modifiers: .command)
@@ -92,65 +82,53 @@ struct WorkspaceView: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
-        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 8)
+        .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
 
         List(selection: $selection) {
-          if !showArchived {
-            ForEach(bots) { bot in
-              if let thread = home(bot) {
-                BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
-                  .contextMenu {
-                    Button("Edit bot") { editing = bot }
+          ForEach(roster) { entry in
+            switch entry {
+            case .bot(let bot, let thread):
+              // A bot always keeps one live conversation, so it is not archived
+              // from the roster; only its settings are editable here.
+              BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
+                .contextMenu {
+                  Button("Edit bot") { editing = bot }
+                }
+            case .thread(let thread):
+              ThreadRow(thread: thread, store: store).tag(thread.id)
+                .contextMenu {
+                  Button(thread.archived ? "Restore" : "Archive") {
+                    store.archive(thread, archived: !thread.archived)
                   }
-              } else {
-                BotRow(bot: bot, thread: nil, store: store)
-              }
-            }
-          }
-          if !rooms.isEmpty {
-            Section("Rooms") {
-              ForEach(rooms) { thread in
-                ThreadRow(thread: thread, store: store).tag(thread.id)
-                  .contextMenu {
-                    Button(thread.archived ? "Restore" : "Archive") {
-                      store.archive(thread, archived: !thread.archived)
-                    }
-                  }
-              }
-            }
-          }
-          if !older.isEmpty {
-            Section(showArchived ? "Archived" : "Older conversations") {
-              ForEach(older) { thread in
-                ThreadRow(thread: thread, store: store).tag(thread.id)
-                  .contextMenu {
-                    Button(thread.archived ? "Restore" : "Archive") {
-                      store.archive(thread, archived: !thread.archived)
-                    }
-                  }
-              }
+                }
             }
           }
         }
         .listStyle(.sidebar)
-        if bots.isEmpty && rooms.isEmpty && older.isEmpty {
+        if roster.isEmpty {
           Text(
             showArchived
-              ? "No archived conversations" : "No matching bots or rooms. Create a bot from the menu."
+              ? "No archived conversations" : "Nothing matches that search."
           )
           .font(.caption).foregroundStyle(.secondary).padding()
         }
       }
+      // The window's safe area already keeps the column clear of the traffic
+      // lights, so the search row needs no inset of its own.
       .navigationSplitViewColumnWidth(min: 245, ideal: 270, max: 340)
     } detail: {
       if let thread = selectedThread {
         ConversationView(thread: thread, store: store).id(thread.id)
       } else {
         ContentUnavailableView(
-          "Choose a bot", systemImage: "text.alignleft",
-          description: Text("Create a bot to begin, or open a room."))
+          "Choose a conversation", systemImage: "text.alignleft",
+          description: Text("Create a bot from the menu, or open a room."))
       }
     }
+    // With the title bar hidden the sidebar toggle floats over the roster as an
+    // unlabelled square. SwiftUI will not remove that default item, so drop it
+    // through AppKit; the traffic lights stay where they are.
+    .background(SidebarToggleRemover())
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
         Text("Choose Bots").font(.headline)
@@ -199,18 +177,44 @@ struct WorkspaceView: View {
       }.padding(24).frame(width: 540, height: 580)
     }
     .sheet(isPresented: $showNewBot) {
-      VStack(alignment: .leading, spacing: 14) {
-        Text("Create new bot").font(.title2.weight(.semibold))
-        AvatarPicker(shape: $newBotShape, color: $newBotColor)
-        TextField("Name your bot", text: $newBotName)
-          .textFieldStyle(.roundedBorder).font(.system(size: 14))
-          .onSubmit { createBot() }
-        Picker("Runtime", selection: $newBotRuntime) {
-          ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-            Text(runtime == .codex || runtime == .claude
-              ? runtime.rawValue.capitalized
-              : runtime.rawValue + " · Unverified").tag(runtime)
+      VStack(alignment: .leading, spacing: 16) {
+        HStack {
+          Text("Create New Bot").font(.title3.weight(.semibold))
+          Spacer()
+          Button {
+            showNewBot = false
+          } label: {
+            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+              .frame(width: 22, height: 22)
+              .background(Color.primary.opacity(0.06), in: Circle())
           }
+          .buttonStyle(.plain)
+          .keyboardShortcut(.cancelAction)
+          .accessibilityLabel("Close")
+          .help("Close")
+        }
+        // Name first, then the mark, so the sheet follows the order a person
+        // actually decides in.
+        TextField("Name your bot", text: $newBotName)
+          .textFieldStyle(.plain).font(.system(size: 15))
+          .padding(.horizontal, 12).padding(.vertical, 9)
+          .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+          .overlay(
+            RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.1), lineWidth: 1)
+          )
+          .onSubmit { createBot() }
+        AvatarPicker(shape: $newBotShape, color: $newBotColor)
+        HStack(spacing: 8) {
+          Text("Runtime").font(.system(size: 12)).foregroundStyle(.secondary)
+            .frame(width: 58, alignment: .leading)
+          Picker("Runtime", selection: $newBotRuntime) {
+            ForEach(RuntimeKind.allCases, id: \.self) { runtime in
+              Text(runtime == .codex || runtime == .claude
+                ? runtime.rawValue.capitalized
+                : runtime.rawValue + " · Unverified").tag(runtime)
+            }
+          }
+          .labelsHidden()
         }
         TextField("Working directory", text: $newBotWorkdir)
           .textFieldStyle(.roundedBorder).font(.system(size: 12))
@@ -225,7 +229,7 @@ struct WorkspaceView: View {
             .keyboardShortcut(.defaultAction)
             .disabled(newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-      }.padding(24).frame(width: 460)
+      }.padding(24).frame(width: 500)
     }
     .sheet(item: $editing) { bot in
       VStack(alignment: .leading, spacing: 14) {
@@ -244,7 +248,7 @@ struct WorkspaceView: View {
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
       repairBotHomes()
-      if selection == nil { selection = bots.compactMap(home).first?.id }
+      if selection == nil { selection = roster.first?.id }
     }
     .alert(
       "Local storage",
@@ -266,21 +270,22 @@ private struct BotRow: View {
   private var verified: Bool { bot.runtime == .codex || bot.runtime == .claude }
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
-      AvatarView(style: bot.avatarStyle, size: 28)
-      VStack(alignment: .leading, spacing: 2) {
+      AvatarView(style: bot.avatarStyle, size: 26)
+        .padding(.top, 1)
+      VStack(alignment: .leading, spacing: 1) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Text(bot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+          Text(bot.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
           Spacer(minLength: 4)
           if let thread {
             Text(thread.updatedAt, style: .time).font(.system(size: 10))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(.tertiary)
           }
         }
         if let activity = thread.flatMap({ store.activity(for: $0) }) {
           LiveStatusLine(activity: activity)
         } else {
           Text(thread?.preview ?? "Start a conversation")
-            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
         }
         // The header already carries the verified badge; only warn here.
         if !verified {
@@ -289,7 +294,7 @@ private struct BotRow: View {
         }
       }
     }
-    .padding(.vertical, 6)
+    .padding(.vertical, 5)
     .accessibilityElement(children: .combine)
   }
 }
@@ -299,34 +304,122 @@ private struct ThreadRow: View {
   let store: SessionStore
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
-      Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 17))
-        .foregroundStyle(.secondary).frame(width: 28)
-      VStack(alignment: .leading, spacing: 3) {
+      // A room has no avatar of its own, so it gets the same footprint as a bot
+      // avatar rather than a bare glyph, keeping one column of marks in the list.
+      Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 12))
+        .foregroundStyle(Color.grolliaGreen)
+        .frame(width: 26, height: 26)
+        .background(Color.grolliaGreen.opacity(0.14), in: Circle())
+        .padding(.top, 1)
+      VStack(alignment: .leading, spacing: 1) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Text(thread.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+          Text(thread.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
           Spacer(minLength: 4)
-          Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
+          Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.tertiary)
         }
         if let activity = store.activity(for: thread) {
           LiveStatusLine(activity: activity, showSender: thread.kind == .group)
         } else {
-          Text(thread.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+          Text(thread.preview).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
         }
         Text(
           thread.kind == .group
             ? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.name }
               .joined(separator: " · ")
             : thread.agent?.name ?? "Assistant"
-        ).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+        ).font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
       }
     }
-    .padding(.vertical, 7)
+    .padding(.vertical, 5)
     .accessibilityElement(children: .combine)
   }
 }
 
 extension Color {
   static let grolliaGreen = Color(red: 0.23, green: 0.43, blue: 0.32)
+}
+
+/// Drops the automatic sidebar toggle from the window toolbar.
+///
+/// SwiftUI keeps injecting that item for a `NavigationSplitView`, and
+/// `.toolbar(removing: .sidebarToggle)` does not reach it once the title bar is
+/// hidden. Hiding the whole toolbar is worse: it also hides the traffic lights.
+/// Removing the item directly does not stick either, because the toolbar asks
+/// its delegate for the default identifiers again on the next validation pass.
+/// So this wraps the delegate and filters that one identifier out.
+private struct SidebarToggleRemover: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSView {
+    // `layout()` re-installs the filter, so it survives the toolbar being rebuilt
+    // when a sheet opens or the split view reconfigures.
+    SidebarToggleHostingView(frame: .zero)
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {
+    DispatchQueue.main.async { SidebarToggleFilteringDelegate.install(on: view.window) }
+  }
+}
+
+private final class SidebarToggleHostingView: NSView {
+  override func layout() {
+    super.layout()
+    SidebarToggleFilteringDelegate.install(on: window)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    SidebarToggleFilteringDelegate.install(on: window)
+  }
+}
+
+private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate {
+  private static let hidden = "com.apple.SwiftUI.navigationSplitView.toggleSidebar"
+  private weak var wrapped: NSToolbarDelegate?
+
+  init?(wrapping delegate: NSToolbarDelegate?) {
+    guard let delegate, !(delegate is SidebarToggleFilteringDelegate) else { return nil }
+    wrapped = delegate
+  }
+
+  @MainActor static func install(on window: NSWindow?) {
+    guard let toolbar = window?.toolbar else { return }
+    if !(toolbar.delegate is SidebarToggleFilteringDelegate) {
+      guard let proxy = SidebarToggleFilteringDelegate(wrapping: toolbar.delegate) else { return }
+      objc_setAssociatedObject(
+        toolbar, Unmanaged.passUnretained(toolbar).toOpaque(), proxy, .OBJC_ASSOCIATION_RETAIN)
+      toolbar.delegate = proxy
+    }
+    for index in toolbar.items.indices.reversed()
+    where toolbar.items[index].itemIdentifier.rawValue == hidden {
+      toolbar.removeItem(at: index)
+    }
+  }
+
+  private func keep(_ ids: [NSToolbarItem.Identifier]?) -> [NSToolbarItem.Identifier] {
+    (ids ?? []).filter { $0.rawValue != Self.hidden }
+  }
+
+  @MainActor func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+    keep(wrapped?.toolbarDefaultItemIdentifiers?(toolbar))
+  }
+
+  @MainActor func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+    keep(wrapped?.toolbarAllowedItemIdentifiers?(toolbar))
+  }
+
+  @MainActor func toolbar(
+    _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+    willBeInsertedIntoToolbar flag: Bool
+  ) -> NSToolbarItem? {
+    wrapped?.toolbar?(toolbar, itemForItemIdentifier: identifier, willBeInsertedIntoToolbar: flag)
+  }
+
+  override func responds(to selector: Selector!) -> Bool {
+    super.responds(to: selector) || (wrapped?.responds(to: selector) ?? false)
+  }
+
+  override func forwardingTarget(for selector: Selector!) -> Any? {
+    wrapped?.responds(to: selector) == true ? wrapped : super.forwardingTarget(for: selector)
+  }
 }
 
 struct AgentEditor: View {

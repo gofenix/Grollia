@@ -1,7 +1,7 @@
 # Grollia UI direction
 
 ## Theme
-A quiet native reading workspace modelled on a bot roster. Each bot owns one long-running conversation. The user's own message is a compact right-aligned bubble; every reply is a document on the left with no bubble. The static sample is clearly labelled.
+A quiet native reading workspace modelled on a bot roster. Each bot owns one long-running conversation, and a group room is just another entry in that same roster — the sidebar is one list, not a bot section plus a room section. The user's own message is a compact right-aligned bubble; every reply is a document on the left with no bubble. The static sample is clearly labelled.
 
 ## Palette
 Use adaptive AppKit textBackgroundColor for the conversation, native sidebar material, controlBackgroundColor for the composer, primary/secondary text, and a restrained green accent (RGB 0.23, 0.43, 0.32). Bot avatars use the fixed palette in `Avatar.swift`; the accent is no longer the only colour in the app. No decorative backgrounds or gradients.
@@ -10,7 +10,7 @@ Use adaptive AppKit textBackgroundColor for the conversation, native sidebar mat
 Apple system fonts for native legibility and CJK fallback. Body 14–15 pt, reply headings 23 pt semibold, section headings 16 pt semibold, labels 12–13 pt. Timings use tabular figures. Code uses the system monospaced face.
 
 ## Components
-Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 8 pt for embedded details, 16 pt for the user bubble, capsule for the composer and send button. Each bot has a shape + colour mark (`AvatarShape` × `AvatarColor`) shown in the sidebar, the conversation header, the reply byline and the bot editor; an unset mark is derived from the name with FNV-1a so it never changes between launches. Follow-ups are text actions with full prompt in help text. The send button disables for blank input.
+Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 8 pt for embedded details, 16 pt for the user bubble, capsule for the composer and send button. Every roster row leads with one 26 pt mark — a bot avatar or a room glyph in the same circle — so the list reads as one column of identities. The window hides its title bar; the conversation menu (ellipsis) carries settings, bot editing, member editing and archive, and the roster toggle is removed rather than left floating over the sidebar. Each bot has a shape + colour mark (`AvatarShape` × `AvatarColor`) shown in the sidebar, the conversation header, the reply byline and the bot editor; an unset mark is derived from the name with FNV-1a so it never changes between launches. Follow-ups are text actions with full prompt in help text. The send button disables for blank input.
 
 ## Layout
 Sidebar ideal 270 pt. Conversation reading column max 720 pt with 32 pt outer gutters. Minimum window 820 × 620 pt. Persistent composer below a scrolling transcript.
@@ -28,4 +28,4 @@ Use plain text for user input. Use Markdown only for assistant content. Keep tra
 NavigationSplitView handles sidebar visibility. Long content wraps; fenced code scrolls horizontally. Follow-up actions switch to a vertical stack when space is tight. Respect native appearance and accessibility settings; no custom animation.
 
 ## Future component guide
-Use the existing primary/secondary foreground roles, 8 pt embedded detail radius and 12 pt composer radius. Keep new reply content within the 720 pt column. Use the green accent for the user bubble and primary actions, and give each bot its own avatar colour. Expose runtime status as text; never repeat the same status in two places on the same screen.
+Use the existing primary/secondary foreground roles, 8 pt embedded detail radius and 12 pt composer radius. Keep new reply content within the 720 pt column. Use the green accent for the user bubble, the room glyph and primary actions, and give each bot its own avatar colour. Expose runtime status as text; never repeat the same status in two places on the same screen. Keep one roster: do not reintroduce per-kind sections for bots, rooms or history.

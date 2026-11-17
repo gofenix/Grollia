@@ -156,19 +156,33 @@ import SwiftData
     return thread
   }
 
-  /// Unclaimed direct threads are the pre-roster history; rooms stay separate.
-  public func olderConversations(_ threads: [ChatThread], bots: [Agent]) -> [ChatThread] {
-    let claimed = Set(bots.compactMap(\.botThreadID))
-    return threads.filter { $0.kind == .direct && !claimed.contains($0.id) }
+  /// One roster, newest first. A bot's own conversation and a room are the same
+  /// kind of row, so they share one ordering rather than separate sections.
+  public func roster(_ threads: [ChatThread], bots: [Agent], query: String, archived: Bool)
+    -> [RosterEntry]
+  {
+    let claimed = Dictionary(
+      uniqueKeysWithValues: bots.compactMap { bot in bot.botThreadID.map { ($0, bot) } })
+    return threads.filter { $0.archived == archived }
+      .compactMap { thread in
+        let bot = claimed[thread.id]
+        guard matches(thread, bot: bot, query: query) else { return nil }
+        return bot.map { RosterEntry.bot($0, thread) } ?? .thread(thread)
+      }
+      .sorted { $0.thread.updatedAt > $1.thread.updatedAt }
   }
 
-  public func bots(_ bots: [Agent], query: String) -> [Agent] {
-    guard !query.isEmpty else { return bots }
-    return bots.filter { bot in
-      bot.name.localizedCaseInsensitiveContains(query)
+  private func matches(_ thread: ChatThread, bot: Agent?, query: String) -> Bool {
+    guard !query.isEmpty else { return true }
+    if let bot {
+      return bot.name.localizedCaseInsensitiveContains(query)
         || bot.domain.localizedCaseInsensitiveContains(query)
         || bot.instructions.localizedCaseInsensitiveContains(query)
+        || thread.title.localizedCaseInsensitiveContains(query)
+        || thread.messages.contains { $0.text.localizedCaseInsensitiveContains(query) }
     }
+    return thread.title.localizedCaseInsensitiveContains(query)
+      || thread.messages.contains { $0.text.localizedCaseInsensitiveContains(query) }
   }
 
   private func assignMissingBotThreads() throws {

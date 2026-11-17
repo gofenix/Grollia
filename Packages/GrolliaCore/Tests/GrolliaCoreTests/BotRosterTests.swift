@@ -87,9 +87,9 @@ import Testing
     #expect(agent.botThreadID == newer.id)
     let threads = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
     let bots = try container.mainContext.fetch(FetchDescriptor<Agent>())
-    let older_ = store.olderConversations(threads, bots: bots)
-    #expect(older_.contains { $0.id == older.id })
-    #expect(!older_.contains { $0.id == newer.id })
+    let roster = store.roster(threads, bots: bots, query: "", archived: false)
+    #expect(roster.contains { $0.id == older.id && $0.bot == nil })
+    #expect(roster.contains { $0.id == newer.id && $0.bot?.id == agent.id })
   }
 
   @Test func seedingIsIdempotentForBotThreads() throws {
@@ -105,18 +105,58 @@ import Testing
     #expect(try container.mainContext.fetchCount(FetchDescriptor<ChatThread>()) == firstCount)
   }
 
-  @Test func botsAreSearchableByNameDomainAndInstructions() throws {
+  @Test func rosterMixesBotsAndRoomsInOneOrdering() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Reviewer", runtime: .codex, workdir: "/tmp"))
+    let home = try #require(store.homeThread(for: bot))
+    home.updatedAt = Date(timeIntervalSince1970: 100)
+    let other = try #require(store.createBot(name: "Writer", runtime: .codex, workdir: "/tmp"))
+    // A freshly created bot's own conversation is stamped now, so pull it behind
+    // the fixtures to make the ordering assertion meaningful.
+    try #require(store.homeThread(for: other)).updatedAt = Date(timeIntervalSince1970: 50)
+    let room = try #require(
+      store.createRoom(title: "Release room", agents: [bot, other]))
+    room.updatedAt = Date(timeIntervalSince1970: 200)
+    let threads = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
+
+    let roster = store.roster(threads, bots: [bot, other], query: "", archived: false)
+    #expect(roster.count == 3)
+    #expect(roster.map(\.id) == [room.id, home.id, store.homeThread(for: other)?.id])
+    #expect(roster.first?.bot == nil)
+    #expect(roster.dropFirst().allSatisfy { $0.bot != nil })
+  }
+
+  @Test func rosterSearchMatchesBotNameAndRoomTitle() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     let store = SessionStore(context: container.mainContext)
     let reviewer = try #require(store.createBot(name: "Reviewer", runtime: .codex, workdir: "/tmp"))
-    reviewer.domain = "code review"
-    let writer = try #require(store.createBot(name: "Writer", runtime: .claude, workdir: "/tmp"))
-    writer.instructions = "Draft release notes"
-    let all = [reviewer, writer]
-    #expect(store.bots(all, query: "").count == 2)
-    #expect(store.bots(all, query: "review").map(\.name) == ["Reviewer"])
-    #expect(store.bots(all, query: "release").map(\.name) == ["Writer"])
-    #expect(store.bots(all, query: "nothing").isEmpty)
+    let writer = try #require(store.createBot(name: "Writer", runtime: .codex, workdir: "/tmp"))
+    writer.domain = "release notes"
+    let room = try #require(store.createRoom(title: "Release room", agents: [reviewer, writer]))
+    let threads = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
+    let bots = [reviewer, writer]
+
+    // A bot is matched by its own name and its domain, a room by its title.
+    #expect(store.roster(threads, bots: bots, query: "review", archived: false).count == 1)
+    // Writer's domain and the room title both say "release"; Reviewer's row does not.
+    let release = store.roster(threads, bots: bots, query: "release", archived: false)
+    #expect(release.count == 2)
+    #expect(release.contains { $0.bot?.id == writer.id })
+    #expect(release.contains { $0.id == room.id })
+    #expect(store.roster(threads, bots: bots, query: "nothing", archived: false).isEmpty)
+  }
+
+  @Test func rosterKeepsArchivedOutOfTheLiveList() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Reviewer", runtime: .codex, workdir: "/tmp"))
+    let home = try #require(store.homeThread(for: bot))
+    store.archive(home, archived: true)
+    let threads = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
+
+    #expect(store.roster(threads, bots: [bot], query: "", archived: false).isEmpty)
+    #expect(store.roster(threads, bots: [bot], query: "", archived: true).map(\.id) == [home.id])
   }
 
   @Test func homeThreadsSurviveReopen() throws {

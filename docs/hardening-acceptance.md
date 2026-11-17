@@ -709,3 +709,29 @@ Real-app evidence, read from the Accessibility tree (screenshots remain unavaila
 - The live line, permission panel and approved tool execution were re-observed under Claude in the previous section's turn and still work after this layout change.
 
 Not verified: the visual result itself (colour, spacing, bubble shape) was inferred from accessibility frames and text, not seen; dark appearance was not exercised; Pi·omp and agy keep their unverified adapters.
+
+## Unified roster and the title-bar-less window (2026-11-17)
+
+### What changed
+- The sidebar stopped splitting into `Bots` / `Rooms` / `Older conversations`. Every row is now a `RosterEntry`: `.bot(Agent, ChatThread)` when the thread is a bot's own long-running conversation, `.thread(ChatThread)` for a room or leftover history. One ordering, newest first.
+- `SessionStore.roster(_:bots:query:archived:)` in `Packages/GrolliaCore/Sources/GrolliaCore/SessionStore.swift` owns the filtering and sorting so it is testable without the app. `RosterEntry` lives in `Models.swift` with `id`, `thread` and `bot` accessors.
+- Both row kinds lead with one 26 pt mark: `AvatarView` for a bot, a green `bubble.left.and.bubble.right.fill` in the same circle for a room, so the list reads as one column of identities.
+- `GrolliaApp.swift` adds `.windowStyle(.hiddenTitleBar)`; the default window title ("Grollia") is no longer drawn.
+- The conversation header is gone. A single `…` menu in the top-right carries `Thread settings…`, `Edit bot…`, `Manage members…` and archive/restore. Bot identity moved to each reply's byline; runtime status stays in the `Verified` badge and the `Replied in 12s` caption.
+- `Create New Bot` sheet: title plus a top-right close button, name field above the shape grid, every shape drawn in the current colour with a ring on the selected one, width 500 pt.
+
+### Removing the floating sidebar toggle
+`HiddenTitleBarWindowStyle` leaves SwiftUI's default sidebar toggle floating as an unlabelled square above the roster. Three attempts failed before the AppKit route worked:
+
+1. `.toolbar(removing: .sidebarToggle)` is a **View** modifier, not a Scene modifier — on the `WindowGroup` it does not compile; on `NavigationSplitView` it compiles but the item stays.
+2. `.toolbarVisibility(.hidden, for: .windowToolbar)` removes the whole toolbar, including the traffic lights (`AXCloseButton` / `AXMinimizeButton` / `AXFullScreenButton` all disappear). Rolled back.
+3. `toolbar.removeItem` is undone on SwiftUI's next validation pass.
+
+The working fix is `SidebarToggleRemover` in `Grollia/WorkspaceView.swift`: an `NSViewRepresentable` whose backing `NSView` installs a `SidebarToggleFilteringDelegate` from `layout()` and `viewDidMoveToWindow()`. The delegate wraps the existing `NSToolbarDelegate`, keeps it alive with `objc_setAssociatedObject`, filters `com.apple.SwiftUI.navigationSplitView.toggleSidebar` out of both the default and allowed identifier lists, and forwards everything else via `responds(to:)` / `forwardingTarget(for:)`. In Swift 6 the delegate methods need `@MainActor` or the `toolbar` / `delegate` accesses warn. Verified through the accessibility tree: `Hide Sidebar` is gone while the close/minimise buttons remain.
+
+### Verification
+- `swift test --package-path Packages/GrolliaCore` = **87 tests / 11 suites passing**. New: `rosterMixesBotsAndRoomsInOneOrdering`, `rosterSearchMatchesBotNameAndRoomTitle`, `rosterKeepsArchivedOutOfTheLiveList`.
+- `xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build` = **BUILD SUCCEEDED**.
+- Earlier in this milestone the accessibility tree confirmed the New Bot sheet geometry (`AXSheet 500 × 493`, `Create New Bot`, `Close`, name field above the 16 shape buttons, `Runtime` pop-up, `Cancel` / `Create`), the reply caption sitting at the reply's left edge instead of the far right, and the user bubble hugging the right edge.
+
+Not verified: the unified roster and the hidden title bar were **not** seen in a running app. The screen was locked (`CGSSessionScreenIsLocked = 1`) for this whole round, and while locked the accessibility API returns only the menu bar for every app, so no row list, geometry or live turn could be read. The removal of the sidebar toggle, the `…` menu contents and the single-list ordering are therefore code- and test-level claims only. Screenshots remain unavailable in this environment regardless of lock state (`screencapture` reports `could not create image from display`).

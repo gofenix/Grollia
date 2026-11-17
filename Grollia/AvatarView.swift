@@ -29,26 +29,33 @@ struct AvatarPicker: View {
   /// Zero hides the preview; the editor already shows the mark next to the name.
   var previewSize: CGFloat = 64
 
-  private let columns = Array(repeating: GridItem(.fixed(34), spacing: 8), count: 8)
+  private let columns = Array(repeating: GridItem(.fixed(36), spacing: 6), count: 8)
 
   var body: some View {
-    VStack(spacing: 16) {
+    VStack(spacing: 18) {
       if previewSize > 0 {
         AvatarView(style: AvatarStyle(shape: shape, color: color), size: previewSize)
           .frame(maxWidth: .infinity)
       }
 
-      LazyVGrid(columns: columns, spacing: 8) {
+      LazyVGrid(columns: columns, spacing: 6) {
         ForEach(AvatarShape.allCases, id: \.self) { option in
           Button {
             shape = option
           } label: {
+            // Every shape is drawn in the chosen colour, so the grid reads as a
+            // set of candidates for this bot rather than a row of grey icons.
             Image(systemName: option.symbol)
-              .font(.system(size: 15))
-              .foregroundStyle(option == shape ? Color.white : Color.secondary)
-              .frame(width: 30, height: 30)
+              .font(.system(size: 17))
+              .foregroundStyle(Color(color))
+              .frame(width: 32, height: 32)
               .background(
-                Circle().fill(option == shape ? Color(color) : Color.primary.opacity(0.07)))
+                Circle().fill(Color.primary.opacity(option == shape ? 0.1 : 0))
+              )
+              .overlay(
+                Circle().stroke(
+                  option == shape ? Color.primary.opacity(0.45) : Color.clear, lineWidth: 1.5)
+              )
           }
           .buttonStyle(.plain)
           .help(option.label)
@@ -56,14 +63,14 @@ struct AvatarPicker: View {
         }
       }
 
-      HStack(spacing: 8) {
+      HStack(spacing: 7) {
         ForEach(AvatarColor.allCases, id: \.self) { option in
           Button {
             color = option
           } label: {
             Circle()
               .fill(Color(option))
-              .frame(width: 22, height: 22)
+              .frame(width: 24, height: 24)
               .overlay(
                 Circle().stroke(
                   option == color ? Color.primary.opacity(0.55) : Color.clear, lineWidth: 2)

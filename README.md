@@ -199,3 +199,13 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 `Thread settings` 从内联 disclosure 改为 sheet。内联展开会把 detail 列的最小高度撑大，而 `.windowResizability(.contentMinSize)` 会把它传导成窗口最小尺寸，macOS 随后持久化了一个比任何显示器都高的 split view（实测列高 10367.5），下次启动把窗口恢复到屏幕外并画成空白——侧栏只剩渐变、detail 全白。现在 sheet 不参与窗口尺寸计算，窗口改用 `.automatic`，真实下限由 `frame(minWidth: 820, minHeight: 620)` 保证。连开连关三次后窗口仍停在 `241 134 1120 820`，split 列保持 `270 / 850`。
 
 本轮 85 项 Swift 测试与正常 arm64 build 通过，新增头像解析与建 Bot 落库的覆盖。真实 app 内用 `+` → `New Bot…` 建了 `Scout`（Hexagon + Orchid），`ZAGENT` 落库 `Scout|hexagon|orchid`，旧 agent 的头像列保持空串并由名字派生；几何读数确认用户气泡贴右缘（x=1078）、回复贴左缘（x=576）。视觉外观本身仍未目视确认，截图在本环境不可用。详见 [avatar and layout acceptance](docs/hardening-acceptance.md#bot-avatars-user-bubbles-and-the-grok-style-roster-2026-11-17)。
+
+## 统一名册与无标题栏窗口 (2026-11-17)
+
+侧栏不再分 **Bots / Rooms / Older conversations** 三段。一个 Bot 的长期会话、一个群聊房间、一条遗留会话都是同一份名册里的一行，按最后更新时间统一排序：Bot 行以头像开头，房间行以同样的 26 pt 圆形标记（绿色气泡图标）开头，因此列表读起来是一列身份而不是几个分区。搜索覆盖 Bot 的名字/domain/instructions 与房间标题、消息正文；`Show archived` 仍在 `+` 菜单里，切换后同一份名册显示归档行。排序与筛选逻辑从 app 移到 Core 的 `SessionStore.roster(_:bots:query:archived:)`，返回 `RosterEntry`（`.bot(Agent, ChatThread)` / `.thread(ChatThread)`），由 3 项新测试覆盖混合排序、搜索和归档隔离。
+
+窗口改为 `.hiddenTitleBar`：标题栏里原本画着窗口名 "Grollia"，与名册式界面无关，现在不再显示。会话头部整体删除，改为右上角一个 `…` 菜单，内含 `Thread settings…` / `Edit bot…` / `Manage members…` / 归档或恢复；Bot 身份交给每条回复的署名行，运行状态交给 `Verified` 徽标与 `Replied in 12s` 文案，同一屏不再重复写两遍。
+
+隐藏标题栏后 SwiftUI 仍会在侧栏上方浮一个无标签的方形侧栏开关。`.toolbar(removing: .sidebarToggle)` 对它无效，`.toolbarVisibility(.hidden, for: .windowToolbar)` 会把红绿灯一起删掉，直接 `removeItem` 会在下次校验时被加回；最终用 `SidebarToggleRemover`（`NSViewRepresentable` + 包装 `NSToolbarDelegate`，过滤 `com.apple.SwiftUI.navigationSplitView.toggleSidebar`）在 AppKit 层移除该项，红绿灯保持原位。
+
+新建 Bot 弹窗重做：标题 `Create New Bot` 带右上角关闭按钮，名字输入提到形状网格之前，所有形状都用当前颜色绘制、选中项加环，宽度 500 pt。本轮 87 项 Swift 测试与正常 arm64 build 通过。

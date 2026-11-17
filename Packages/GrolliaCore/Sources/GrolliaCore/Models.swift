@@ -4,6 +4,34 @@ import SwiftData
 public enum RuntimeKind: String, Codable, CaseIterable, Sendable {
   case codex, claude, pi, agy
 }
+
+/// A single roster row. A bot row carries the bot and its own long-running
+/// conversation; a plain thread row is a room or leftover history.
+public enum RosterEntry: Identifiable {
+  case bot(Agent, ChatThread)
+  case thread(ChatThread)
+
+  public var id: UUID {
+    switch self {
+    case .bot(_, let thread): return thread.id
+    case .thread(let thread): return thread.id
+    }
+  }
+
+  public var thread: ChatThread {
+    switch self {
+    case .bot(_, let thread): return thread
+    case .thread(let thread): return thread
+    }
+  }
+
+  public var bot: Agent? {
+    switch self {
+    case .bot(let bot, _): return bot
+    case .thread: return nil
+    }
+  }
+}
 public enum ThreadKind: String, Codable, Sendable { case direct, group }
 public enum MessageRole: String, Codable, Sendable { case user, assistant }
 public enum RunStatus: String, Codable, Sendable {

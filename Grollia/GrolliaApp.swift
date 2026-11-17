@@ -46,5 +46,9 @@ struct GrolliaApp: App {
     // height past the screen, which macOS then persisted as a split view taller
     // than any display. The explicit frame minimum below is enough.
     .windowResizability(.automatic)
+    // The roster carries the identity, so the window does not need a title bar
+    // band of its own; the sidebar keeps its top inset clear for the traffic
+    // lights instead of drawing a second row of chrome above the search field.
+    .windowStyle(.hiddenTitleBar)
   }
 }
