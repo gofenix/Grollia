@@ -38,7 +38,7 @@ swift test --package-path Packages/GrolliaCore
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
-Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled，**批准后真正执行命令的成功路径仍未验收**。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
+Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
 Codex 新会话使用 read-only sandbox、untrusted approval policy 和 user reviewer，权限弹窗只发送用户显式选择的一次性 accept/decline。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 
@@ -112,7 +112,7 @@ GUI 的原拒绝仍然有效，本轮未访问 GUI、截图或 UI scripting。�
 
 中断/取消后清除不确定 continuation，保留 partial output，下一次新建 CLI session 从聊天 context 重建。成功 resumed direct turn 仍只发送新 prompt。identity/instructions/domain/runtime/model/effort/有效 workdir/CLI override 的 fingerprint 变化会使相关 session 重建；排队期间修改成员配置则停止队列并提示重发。默认 workdir 仅影响新会话，已有会话使用自身设置。
 
-Claude 本轮以 public stream-json、host permission prompts 和 manual permission mode 完成两轮真实聊天及 store reopen，session ID `9984775d-de68-4f40-a40b-540974e15010` 保持一致。仅 text/resume 已验证，tools/permission UI 待验收。agy 因 print permission response contract 不明确，本轮未做 live probe；Pi/omp 未安装。其他历史状态以上述最新结果为准。
+Claude 本轮以 public stream-json、host permission prompts 和 manual permission mode 完成两轮真实聊天及 store reopen，session ID `9984775d-de68-4f40-a40b-540974e15010` 保持一致。后续补入 `--permission-prompt-tool stdio` 后，真实 CLI 的 `can_use_tool` 已能到达宿主：Decline 与 Approve once 两条路径均验收通过。agy 因 print permission response contract 不明确，本轮未做 live probe；Pi/omp 未安装。其他历史状态以上述最新结果为准。
 
 详细验收清单、精确命令、回归测试和剩余 GUI 批准路径见 [hardening acceptance](docs/hardening-acceptance.md)。本轮继续保留已测 POSIX transport。
 
