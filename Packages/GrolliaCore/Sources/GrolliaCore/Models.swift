@@ -76,6 +76,8 @@ public enum TraceRow: Identifiable, Sendable {
 public enum RuntimeEvent: Sendable {
   case text(String)
   case thinking(String)
+  /// A reasoning block began without any text yet; the CLI may fill it later.
+  case thinkingStarted
   case toolUse(callID: String, name: String, summary: String)
   case toolResult(callID: String, summary: String, outcome: ToolOutcome = .unknown, duration: Double? = nil)
   case error(String)
@@ -170,11 +172,17 @@ public enum RuntimeEvent: Sendable {
   public var traceRows: [TraceRow] {
     guard let run else { return [] }
     if !run.segments.isEmpty {
-      return run.segments.sorted { $0.sequence < $1.sequence }.compactMap { segment in
+      let ordered = run.orderedSegments
+      // A reasoning block the model is still writing into stays visible while it
+      // runs, even before its first character arrives; everything else that trims
+      // to empty is hidden so finished turns never show a blank row.
+      let liveThinkingID = run.status == .running ? ordered.last?.id : nil
+      return ordered.compactMap { segment in
         switch segment.kind {
         case .thinking:
           let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-          return text.isEmpty ? nil : .thinking(id: segment.id, text: segment.text, isLegacy: false)
+          guard !text.isEmpty || segment.id == liveThinkingID else { return nil }
+          return .thinking(id: segment.id, text: segment.text, isLegacy: false)
         case .tool:
           guard let step = segment.step else { return nil }
           return .tool(

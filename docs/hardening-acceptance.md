@@ -590,3 +590,62 @@ Real-app evidence (screenshots remain unavailable; Accessibility tree and SQLite
 - Historical messages opened from the migrated store rendered as a single collapsed `1 step · Finished` block, confirming the legacy fallback.
 
 Not verified: the approved path where the tool actually executes, per-row visual layout, Claude/Pi/agy under the new timeline, and Stop mid-run. The pending helper process from the earlier tool-read probe is untouched by this stage.
+
+## Live run activity and visible reasoning (2026-11-17)
+
+The bot roster milestone made runs inspectable after the fact but silent while they executed: the timeline showed a static `Working` label, no elapsed time, and no reasoning text at all. Codex was the reason for the last part — `turn/start` carried no reasoning summary request, so the CLI returned `summary: []` and the assistant's thinking never reached the client.
+
+### Wire evidence
+
+Raw `codex app-server` probes (`codex-cli 0.169.0`) against a real `gpt-6.1-sol` turn:
+
+- Without `summary`, the reasoning item reports `item/started summary=[]` and `item/completed summary=[]`. No other reasoning method is emitted.
+- With `summary: "auto"`, `item/started` still reports `summary=[]` and `item/completed` reports one block, for example `summary=["**Checking directory contents**"]`.
+- There is no `item/reasoning/summaryTextDelta` on this build: the summary arrives whole when the item completes, while assistant text streams in 1-3 character `item/agentMessage/delta` chunks.
+- A turn resumed after an approval resends the same block. The first end-to-end store run produced a doubled row (`**Comparing 391 and 399****Comparing 391 and 399**`), which is why dedupe is part of the change rather than a cosmetic detail.
+
+### Core changes
+
+- `turnRequest` now always sends `summary: "auto"`, and `CodexAdapter` owns reasoning state: `item/started` for a reasoning item emits `thinkingStarted` (the store opens an empty live row), `item/completed` emits only the not-yet-seen suffix of the joined `summary` array, and `item/reasoning/*Delta` accumulates into the same bookkeeping. `CodexProtocol.events` is stateless again and no longer maps reasoning items, so one item cannot be appended twice.
+- New `Packages/GrolliaCore/Sources/GrolliaCore/Activity.swift`: `ToolActivity` (`runningCommand`, `readingFiles`, `searchingCode`, `makingEdits`, `searchingWeb`, `usingTool`, `working`) with `classify(name:summary:)`, `RunStage` (`starting`, `thinking`, `writing`, `waitingForApproval`, `tool(_)`), `LiveActivity(stage:startedAt:sender:)` and `formatElapsed` (`47s`, `3m 12s`, `3m`).
+- `SessionStore` keeps a per-reply stage map updated from the event stream: text delta → `writing`, thinking → `thinking`, tool call → `tool(classify)`, tool result → back to `thinking`, errors and completion clear it. `activity(for:)` reports `waitingForApproval` whenever the live connection holds a pending permission, regardless of the stored stage, and returns `nil` for finished runs.
+- `Message.traceRows` keeps an empty thinking segment only when it is the last segment of a running run, so the live row appears and disappears without leaving a blank artifact behind.
+
+### App changes
+
+- New `Grollia/ActivityView.swift`: `LiveStatusBar` (spinner or `hand.raised.fill` in orange while waiting for approval, `[sender · ]stage · elapsed` with a one-second `SwiftUI.TimelineView(.periodic(from: .now, by: 1))` — fully qualified because the app target shadows the name) above the composer, and `LiveStatusLine` for sidebar rows.
+- `TimelineView` takes an optional `stage`; a thinking row is current only when it is the last row and the stage is `thinking`, and an empty current row renders `Thinking` with a mini spinner. `ConversationView` passes `store.activity(for: message)?.stage`.
+- Finished captions replaced the raw status word: `Replied in 12s` (or `Replied` under half a second), red `Failed`, `Stopped`, `Unavailable`; a running reply shows nothing.
+- Streaming now follows the bottom: `.onScrollGeometryChange` turns follow off when the view is more than 80 points above the bottom and back on at the bottom, `onChange` of a count/text fingerprint scrolls only while following, and sending re-arms follow.
+- `DESIGN.md` guardrail extended with "Show the live stage and elapsed time in one line, and keep it in lockstep with the finished caption." Sidebar previews for a running bot or room are replaced by `LiveStatusLine`.
+
+### Verification
+
+`swift test --package-path Packages/GrolliaCore` passed 73 tests in 10 suites, including the new `ActivityTests` and rewritten `CodexAdapter` reasoning tests; `xcodebuild` succeeded.
+
+A headless probe drove the real `SessionStore` and `CodexAdapter` against `/opt/homebrew/bin/codex` in `/tmp/grollia-live-work`, approving each permission request:
+
+- Observed stage sequence over one turn: `Starting @0.0s → Writing @7.4s → Waiting for approval @8.7s → Thinking @8.8s → Waiting for approval @16.4s → Thinking @16.5s → Writing @21.2s`.
+- Two approvals; the run completed in 21.42s with caption `Replied in 21s`.
+- Persisted rows interleaved `tool(commandExecution)`, `thinking` (`**Listing files**`), `tool(commandExecution)`; after the dedupe fix the thinking row contained one copy of the summary.
+- A repeated run without a model-generated summary showed no thinking row at all rather than a blank one, and the probe's assertion for that case was relaxed accordingly: the summary depends on the model, the plumbing does not.
+
+### Real-app evidence
+
+Screenshots remain unavailable, and the user asked to stop synthetic pointer and activation events (`能不能不要和我抢鼠标啊`). Input was therefore injected as keyboard events posted to the app process only, with the sidebar row selected through the outline's selected-rows attribute and Send pressed as a single accessibility action: no pointer movement, no window activation. Two real Codex turns were captured from the Accessibility tree.
+
+Turn one (`Think step by step: is 97 prime? Reply with one word.`, 10s):
+
+- `Thinking` appeared at T+8.0s together with `Working`, and `Replied in 10s` at T+10.4s; the sidebar row changed to `Yes`.
+- The live line was absent before the first stage arrived and after completion, as designed.
+
+Turn two (`Think step by step: is 101 prime? Reply with one word.`, 15s) exposed the timer and every transition:
+
+- T+0.2s `Starting, 0s`, then one tick per second (`Starting, 1s` … `Starting, 8s`).
+- T+9.5s `Thinking, 9s` with the timeline showing `1 step, Working` and a `Thinking` row.
+- T+15.3s `Writing, 15s`, T+15.5s the live line vanished and the caption read `Replied in 15s`.
+- The sidebar bot row showed the same `Starting, Ns` / `Thinking, Ns` text, so the roster and the transcript stayed in lockstep.
+
+Both runs finished without a Codex reasoning summary, which surfaced one defect the tests had missed: `item/started` opened an empty thinking segment that nothing ever filled, so empty placeholder rows were persisted. `SessionStore.pruneEmptyThinking` now drops empty thinking segments on completion, failure and cancellation, and an added test asserts a delivered summary survives the same path. The two placeholder rows written before the fix remain in the local store but are hidden by `traceRows`, which was re-checked by reopening the app.
+
+Not verified: the same live line under Claude streaming (its `thinking_delta` path is covered only by fixtures), Pi·omp/agy, an approved tool execution inside the app, Stop mid-run, and how the expanding row looks visually — the row's text and state were read from the Accessibility tree, not seen.

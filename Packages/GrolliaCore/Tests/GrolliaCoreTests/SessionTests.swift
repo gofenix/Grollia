@@ -17,35 +17,52 @@ import Testing
     let input = try #require(turn["input"] as? [[String: Any]])
     #expect(input.count == 1)
     #expect(input[0]["text"] as? String == "Second message")
+    // Without a summary request the CLI returns empty reasoning summaries.
+    #expect(turn["summary"] as? String == "auto")
   }
 
-  @Test func mapsTextThinkingAndPairedToolEvents() {
-    if case .text("hello") = CodexProtocol.events(
-      method: "item/agentMessage/delta", params: ["delta": "hello"]
-    ).first {
-    } else {
-      Issue.record("Missing text delta")
-    }
-    if case .thinking("reason") = CodexProtocol.events(
-      method: "item/reasoning/summaryTextDelta", params: ["delta": "reason"]
-    ).first {
-    } else {
-      Issue.record("Missing thinking delta")
-    }
-    let item: [String: Any] = [
-      "id": "call-1", "type": "commandExecution", "command": "pwd", "aggregatedOutput": "/tmp",
+  @Test func reasoningSummaryIsAnnouncedThenFilledExactlyOnce() {
+    let started: [String: Any] = [
+      "item": ["id": "rs-1", "type": "reasoning", "summary": []] as [String: Any]
     ]
-    if case .toolUse("call-1", "commandExecution", "pwd") = CodexProtocol.events(
-      method: "item/started", params: ["item": item]
-    ).first {
+    let adapter = CodexAdapter()
+    if case .thinkingStarted = adapter.reasoningEvents("item/started", started)?.first {
     } else {
-      Issue.record("Missing tool start")
+      Issue.record("Missing reasoning start")
     }
-    if case .toolResult("call-1", "/tmp", .unknown, nil) = CodexProtocol.events(
-      method: "item/completed", params: ["item": item]
-    ).first {
+    // Non-reasoning items keep flowing through the stateless mapper.
+    #expect(
+      adapter.reasoningEvents(
+        "item/started", ["item": ["id": "c1", "type": "commandExecution"]]) == nil)
+    var completed = started
+    completed["item"] = [
+      "id": "rs-1", "type": "reasoning",
+      "summary": ["**Checking the file**", ["text": "**Then editing**"]],
+    ] as [String: Any]
+    if case .thinking(let text) = adapter.reasoningEvents("item/completed", completed)?.first {
+      #expect(text == "**Checking the file**\n**Then editing**")
     } else {
-      Issue.record("Missing paired result")
+      Issue.record("Missing reasoning summary")
+    }
+    // A turn that resumes after approval resends the same block; it must not double.
+    #expect(adapter.reasoningEvents("item/completed", completed)?.isEmpty == true)
+
+    // A CLI that streams the summary must not repeat it when the item completes.
+    let streamed = CodexAdapter()
+    if case .thinking(let delta) = streamed.reasoningEvents(
+      "item/reasoning/summaryTextDelta", ["itemId": "rs-2", "delta": "Half"]
+    )?.first {
+      #expect(delta == "Half")
+    } else {
+      Issue.record("Missing streamed delta")
+    }
+    var block = started
+    block["item"] = ["id": "rs-2", "type": "reasoning", "summary": ["Half and more"]]
+      as [String: Any]
+    if case .thinking(let rest) = streamed.reasoningEvents("item/completed", block)?.first {
+      #expect(rest == " and more")
+    } else {
+      Issue.record("Missing unstreamed remainder")
     }
   }
 

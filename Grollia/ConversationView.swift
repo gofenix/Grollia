@@ -7,6 +7,7 @@ struct ConversationView: View {
   let store: SessionStore
   @State private var showMembers = false
   @State private var editingBot = false
+  @State private var follow = true
 
   var body: some View {
     VStack(spacing: 0) {
@@ -128,9 +129,11 @@ struct ConversationView: View {
                 message: message,
                 agentName: message.senderName.map {
                   "\($0) · \(message.senderRuntime ?? "runtime")"
-                } ?? thread.agent?.name ?? "Assistant"
+                } ?? thread.agent?.name ?? "Assistant",
+                stage: store.activity(for: message)?.stage
               ) {
                 prompt in
+                follow = true
                 store.send(prompt, in: thread)
               }
               .id(message.id)
@@ -142,7 +145,27 @@ struct ConversationView: View {
           .padding(.horizontal, 32).padding(.vertical, 30)
         }
         .defaultScrollAnchor(.top)
-        .onChange(of: thread.messages.count) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+        .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+        // Follow the stream from the bottom, but never fight a reader who scrolled up.
+        .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
+          ScrollMetrics(
+            height: geometry.contentSize.height, offset: geometry.contentOffset.y,
+            viewport: geometry.containerSize.height)
+        } action: { old, new in
+          // Growing content moves the bottom away without any user input; only a
+          // reader who scrolls up (offset shrinks) should pause following.
+          if new.atBottom {
+            follow = true
+          } else if new.offset < old.offset {
+            follow = false
+          }
+        }
+        .onChange(of: scrollSignal) { _, _ in
+          if follow { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+      }
+      if let activity = store.activity(for: thread) {
+        LiveStatusBar(activity: activity, showSender: thread.kind == .group)
       }
       ComposerView(thread: thread, store: store)
     }
@@ -151,6 +174,36 @@ struct ConversationView: View {
       RoomMembersEditor(room: thread, store: store)
     }
   }
+
+  /// Changes whenever the visible tail of the conversation grows, including the
+  /// streaming text and trace rows that do not add a message.
+  private var scrollSignal: ScrollSignal {
+    let visible = thread.orderedMessages.filter { !$0.hidden }
+    let last = visible.last
+    return ScrollSignal(
+      count: visible.count,
+      text: last?.text.count ?? 0,
+      thinking: last?.thinking.count ?? 0,
+      segments: last?.run?.segments.count ?? 0,
+      steps: last?.run?.steps.count ?? 0
+    )
+  }
+}
+
+private struct ScrollSignal: Equatable {
+  let count: Int
+  let text: Int
+  let thinking: Int
+  let segments: Int
+  let steps: Int
+}
+
+private struct ScrollMetrics: Equatable {
+  let height: CGFloat
+  let offset: CGFloat
+  let viewport: CGFloat
+
+  var atBottom: Bool { height - offset - viewport < 80 }
 }
 
 /// A draft roster: cancelling the sheet never mutates SwiftData or CLI sessions.
@@ -299,6 +352,7 @@ private struct ComposerView: View {
 private struct MessageView: View {
   let message: Message
   let agentName: String
+  let stage: RunStage?
   let send: (String) -> Void
 
   var body: some View {
@@ -314,15 +368,14 @@ private struct MessageView: View {
         Spacer()
         Text(message.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
       }
-      if let run = message.run, !run.isDemo {
-        Text(run.status.rawValue.capitalized).font(.caption).foregroundStyle(.secondary)
-      }
+      statusCaption
       if let error = message.run?.errorMessage {
         Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
       }
       let rows = message.traceRows
       if !rows.isEmpty {
-        TimelineView(rows: rows, isRunning: message.run?.status == .running)
+        TimelineView(
+          rows: rows, isRunning: message.run?.status == .running, stage: stage)
       }
       if message.role == .assistant {
         MarkdownView(source: message.text)
@@ -338,6 +391,25 @@ private struct MessageView: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  /// The live status line already shows a running turn, so this only speaks once.
+  @ViewBuilder private var statusCaption: some View {
+    if let run = message.run, !run.isDemo {
+      switch run.status {
+      case .running:
+        EmptyView()
+      case .completed:
+        Text(run.duration < 0.5 ? "Replied" : "Replied in \(formatElapsed(run.duration))")
+          .font(.caption).foregroundStyle(.secondary)
+      case .failed:
+        Text("Failed").font(.caption).foregroundStyle(.red)
+      case .cancelled:
+        Text("Stopped").font(.caption).foregroundStyle(.secondary)
+      case .unavailable:
+        Text("Unavailable").font(.caption).foregroundStyle(.secondary)
+      }
+    }
   }
 
   @ViewBuilder private var chips: some View {

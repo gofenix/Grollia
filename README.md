@@ -22,7 +22,7 @@ swift test --package-path Packages/GrolliaCore
 
 1. 侧栏 `+` 菜单（或 ⌘N）选择 **New Bot…**，填名字、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开。
 2. 展开 Thread settings 可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
-3. 输入消息并按 ⌘Return。实际输出会流入文档式消息；思考与每个工具调用各占一行，运行中的行自动展开，结束后自动收起。
+3. 输入消息并按 ⌘Return。实际输出会流入文档式消息；思考与每个工具调用各占一行，运行中的行自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
 4. Codex 和 Claude 的可识别权限请求会在会话上方等待用户批准或拒绝。未知请求显示细节并允许停止，不能批准。
 
 运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Grollia 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
@@ -177,3 +177,15 @@ trace 不再是单块折叠：每段思考与每个工具调用各占一行，�
 实现上 `TraceSegment` 是新 SwiftData 模型（thinking / tool 两类，各自按 sequence 排序），`Message.traceRows` 从 segments 派生渲染行；`ToolStep` 仍独立计数，避免与工具顺序耦合。
 
 本轮 65 项 Swift 测试与正常 arm64 build 通过，并在真实 app 中用真实 Codex 走了一次工具请求：权限面板出现、选择 Decline 后工具状态为 cancelled、外框收为 Finished，`ZTRACESEGMENT` 持久化 `tool` 段。批准后真正执行命令的路径仍未验收。旧 store 在迁移后正常打开且历史行回退为折叠块。详见 [bot roster acceptance](docs/hardening-acceptance.md#bot-roster-and-per-step-trace-2026-11-16)。
+
+## 实时活动与可见思考 (2026-11-17)
+
+运行期间输入框上方只有一行状态：`Starting` → `Thinking` / `Writing` / `Running command` / `Reading files` / `Searching code` / `Making edits` / `Searching the web` / `Using a tool`，权限请求待决时变为橙色的 `Waiting for approval`。行尾的秒数每秒跳动，超过一分钟后显示 `1m 05s`。群聊里前面加上发送者名字，侧栏对应 Bot 或房间的预览行同步显示同一行状态，而不是停留在旧预览文字。结束时这一行消失，再无歧义地由回复下方的 `Replied in 12s` 接手（失败为红色 `Failed`，中断为 `Stopped`，不足半秒只写 `Replied`）。
+
+Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘要，CLI 返回的 reasoning item 摘要始终为空数组，所以界面上永远看不到模型在想什么——这不是渲染问题。现在 reasoning item 开始时会立刻出现一行空白的 `Thinking`（带 spinner），摘要到达后填入该行。Codex 只在 item 完成时整块下发摘要，因此思考是按块出现而非逐字流；Claude 走 stream-json 的 `thinking_delta`，是逐字流。
+
+思考与工具交错成一条时间线。只有正在跑的那一步自动展开：工具行在结果到达时收起，思考行在下一个事件（工具调用或正文）开始时收起，整轮结束时外框收起。读者手动展开/收起过的行保持手动状态，不再被自动规则抢回。
+
+阅读位置也会跟随：内容增长时自动滚到底部；手动上滚后不再抢回，滚回底部即恢复跟随。
+
+`Activity.swift` 把工具名映射为固定动作用词（Codex 的 `commandExecution`/`fileChange`/`mcpToolCall` 与 Claude 的 `Bash`/`Read`/`Grep`/`Edit` 等），未知名字回退到 `Working`，映射只是展示层，不是与 CLI 的契约。本轮 75 项 Swift 测试与正常 arm64 build 通过，新增活动阶段、权限优先、空思考行可见性、摘要合并与 elapsed 格式的测试覆盖。详见 [live activity acceptance](docs/hardening-acceptance.md#live-run-activity-and-visible-reasoning-2026-11-17)。

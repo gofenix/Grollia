@@ -50,6 +50,8 @@ import SwiftData
   public var groupTasks: [UUID: Task<Void, Never>] = [:]
   private var silencePrefixes: [UUID: String] = [:]
   private var started: [UUID: Date] = [:]
+  /// Live stage per running reply. Ephemeral: a relaunch cannot resume a run.
+  private var stages: [UUID: RunStage] = [:]
 
   public func seedIfNeeded() throws {
     if try context.fetchCount(FetchDescriptor<Agent>()) == 0 {
@@ -279,11 +281,17 @@ import SwiftData
       } else {
         reply.text += delta
       }
+      if !delta.isEmpty { stages[reply.id] = .writing }
     case .thinking(let delta):
       reply.thinking += delta
       appendThinking(delta, to: run)
+      stages[reply.id] = .thinking
+    case .thinkingStarted:
+      startThinking(run)
+      stages[reply.id] = .thinking
     case .toolUse(let id, let name, let summary):
       guard !id.isEmpty else { break }
+      stages[reply.id] = .tool(ToolActivity.classify(name: name, summary: summary))
       if let step = run.steps.first(where: { $0.callID == id }) {
         // A late start can enrich an orphan result, never reopen a finished step.
         if !step.observedStart {
@@ -321,11 +329,16 @@ import SwiftData
         step.duration = max(0, Date.now.timeIntervalSince(step.startedAt))
         step.durationSource = "Observed"
       }
+      // The tool came back; the model is digesting it, not still running the command.
+      stages[reply.id] = .thinking
     case .error(let message):
       silencePrefixes.removeValue(forKey: reply.id)
+      stages.removeValue(forKey: reply.id)
+      run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
       run.errorMessage = TracePrivacy.redact(message)
       run.status = .failed
       finishTools(run, cancelled: false)
+      pruneEmptyThinking(run)
       invalidate(thread, reply: reply)
       active.removeValue(forKey: thread.id)?.cancel()
       started.removeValue(forKey: thread.id)
@@ -348,7 +361,10 @@ import SwiftData
         reply.hidden = true
       }
       run.status = .completed
+      run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
+      stages.removeValue(forKey: reply.id)
       finishTools(run, cancelled: false)
+      pruneEmptyThinking(run)
       if thread.kind == .group {
         thread.members.first(where: { $0.agent?.id == reply.senderAgentID })?.cursor =
           reply.sequence
@@ -366,6 +382,7 @@ import SwiftData
     for task in groupTasks.values { task.cancel() }
     for adapter in active.values { adapter.cancel() }
     active.removeAll()
+    stages.removeAll()
     if let runs = try? context.fetch(FetchDescriptor<Run>()) {
       for run in runs where run.status == .running {
         run.status = .cancelled
@@ -379,10 +396,14 @@ import SwiftData
   public func cancel(_ thread: ChatThread) {
     groupTasks[thread.id]?.cancel()
     active.removeValue(forKey: thread.id)?.cancel()
-    if let reply = thread.orderedMessages.last { silencePrefixes.removeValue(forKey: reply.id) }
+    if let reply = thread.orderedMessages.last {
+      silencePrefixes.removeValue(forKey: reply.id)
+      stages.removeValue(forKey: reply.id)
+    }
     if let run = thread.orderedMessages.last?.run, run.status == .running {
       run.status = .cancelled
       finishTools(run, cancelled: true)
+      pruneEmptyThinking(run)
       if let reply = run.message { invalidate(thread, reply: reply) }
       run.duration = Date.now.timeIntervalSince(started[thread.id] ?? .now)
     }
@@ -392,6 +413,23 @@ import SwiftData
 
   public func isBusy(_ thread: ChatThread) -> Bool {
     active[thread.id] != nil || groupTasks[thread.id] != nil
+  }
+
+  /// What the running reply of this thread is doing right now, or nil when idle.
+  public func activity(for thread: ChatThread) -> LiveActivity? {
+    guard let reply = thread.orderedMessages.last(where: { $0.run?.status == .running })
+    else { return nil }
+    return activity(for: reply)
+  }
+
+  /// Reads `stages` and the adapter's pending request so SwiftUI tracks both.
+  public func activity(for reply: Message) -> LiveActivity? {
+    guard let run = reply.run, run.status == .running else { return nil }
+    var stage = stages[reply.id] ?? .starting
+    if let id = reply.thread?.id, active[id]?.permissions.first != nil {
+      stage = .waitingForApproval
+    }
+    return LiveActivity(stage: stage, startedAt: reply.createdAt, sender: reply.senderName)
   }
 
   public func createRoom(title: String, agents: [Agent]) -> ChatThread? {
@@ -585,6 +623,27 @@ import SwiftData
       return
     }
     let segment = TraceSegment(kind: .thinking, sequence: run.segments.count, text: delta)
+    run.segments.append(segment)
+  }
+
+  /// Opens an empty reasoning row so the timeline can show "Thinking" before any
+  /// text arrives; the following `.thinking` deltas fill the same row.
+  /// The live thinking row is an empty placeholder until the runtime reports a
+  /// summary. Codex can finish a reasoning item without one, so the placeholder
+  /// is dropped when the run stops instead of persisting an empty row.
+  private func pruneEmptyThinking(_ run: Run) {
+    let empty = run.segments.filter {
+      $0.kind == .thinking && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    guard !empty.isEmpty else { return }
+    let ids = Set(empty.map(\.id))
+    run.segments.removeAll { ids.contains($0.id) }
+    for segment in empty { context.delete(segment) }
+  }
+
+  private func startThinking(_ run: Run) {
+    if let last = run.orderedSegments.last, last.kind == .thinking { return }
+    let segment = TraceSegment(kind: .thinking, sequence: run.segments.count, text: "")
     run.segments.append(segment)
   }
 

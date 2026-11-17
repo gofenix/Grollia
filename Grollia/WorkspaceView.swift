@@ -88,19 +88,19 @@ struct WorkspaceView: View {
             Section("Bots") {
               ForEach(bots) { bot in
                 if let thread = home(bot) {
-                  BotRow(bot: bot, thread: thread).tag(thread.id)
+                  BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
                     .contextMenu {
                       Button("Edit bot") { editing = bot }
                     }
                 } else {
-                  BotRow(bot: bot, thread: nil)
+                  BotRow(bot: bot, thread: nil, store: store)
                 }
               }
             }
           }
           Section("Rooms") {
             ForEach(rooms) { thread in
-              ThreadRow(thread: thread).tag(thread.id)
+              ThreadRow(thread: thread, store: store).tag(thread.id)
                 .contextMenu {
                   Button(thread.archived ? "Restore" : "Archive") {
                     store.archive(thread, archived: !thread.archived)
@@ -111,7 +111,7 @@ struct WorkspaceView: View {
           if !older.isEmpty {
             Section("Older conversations") {
               ForEach(older) { thread in
-                ThreadRow(thread: thread).tag(thread.id)
+                ThreadRow(thread: thread, store: store).tag(thread.id)
                   .contextMenu {
                     Button(thread.archived ? "Restore" : "Archive") {
                       store.archive(thread, archived: !thread.archived)
@@ -204,6 +204,8 @@ struct WorkspaceView: View {
         TextField("Working directory", text: $newBotWorkdir)
         Text("A bot keeps one conversation that grows over time. Name it for the job, not for a single request.")
           .font(.caption).foregroundStyle(.secondary)
+        Text("Grollia drives the CLI you already use. Codex and Claude are verified for chat; Pi·omp and agy are unverified adapters.")
+          .font(.caption).foregroundStyle(.secondary)
         HStack {
           Button("Cancel") { showNewBot = false }
           Button("Create") { createBot() }
@@ -246,6 +248,7 @@ struct WorkspaceView: View {
 private struct BotRow: View {
   let bot: Agent
   let thread: ChatThread?
+  let store: SessionStore
   private var verified: String {
     bot.runtime == .codex || bot.runtime == .claude ? "Chat verified" : "Unverified"
   }
@@ -258,8 +261,12 @@ private struct BotRow: View {
           Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
         }
       }
-      Text(thread?.preview ?? "Start a conversation")
-        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+      if let activity = thread.flatMap({ store.activity(for: $0) }) {
+        LiveStatusLine(activity: activity)
+      } else {
+        Text(thread?.preview ?? "Start a conversation")
+          .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+      }
       Text("\(bot.runtime == .codex ? "Codex" : bot.runtime.rawValue) · \(verified)")
         .font(.system(size: 10)).foregroundStyle(.secondary)
     }
@@ -270,6 +277,7 @@ private struct BotRow: View {
 
 private struct ThreadRow: View {
   let thread: ChatThread
+  let store: SessionStore
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(alignment: .firstTextBaseline) {
@@ -283,7 +291,11 @@ private struct ThreadRow: View {
             .joined(separator: ", ")
           : thread.agent?.name ?? "Assistant"
       ).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-      Text(thread.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+      if let activity = store.activity(for: thread) {
+        LiveStatusLine(activity: activity, showSender: thread.kind == .group)
+      } else {
+        Text(thread.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+      }
     }
     .padding(.vertical, 9)
     .accessibilityElement(children: .combine)

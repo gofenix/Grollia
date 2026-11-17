@@ -53,6 +53,9 @@ public enum CodexProtocol {
   ) -> [String: Any] {
     var params: [String: Any] = [
       "threadId": sessionID, "input": [["type": "text", "text": prompt, "text_elements": []]],
+      // Without this the server emits reasoning items with an empty summary, so the
+      // app can never show what the model is thinking about.
+      "summary": "auto",
     ]
     if !model.isEmpty { params["model"] = model }
     if !effort.isEmpty { params["effort"] = effort }
@@ -62,8 +65,9 @@ public enum CodexProtocol {
     let delta = params["delta"] as? String ?? ""
     switch method {
     case "item/agentMessage/delta": return [.text(delta)]
-    case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta": return [.thinking(delta)]
     case "item/started", "item/completed":
+      // Reasoning is stateful (it must not repeat a summary the CLI resends), so
+      // the adapter owns it in `reasoningEvents`.
       guard let item = params["item"] as? [String: Any], let id = item["id"] as? String,
         let type = item["type"] as? String,
         !["agentMessage", "userMessage", "reasoning"].contains(type)
@@ -107,6 +111,7 @@ public enum CodexProtocol {
   private var sessionID: String?
   private var terminal = false
   private var itemText: [String: String] = [:]
+  private var reasoningSeen: [String: String] = [:]
   private var timeout: Task<Void, Never>?
   private var emit: (RuntimeEvent) -> Void = { _ in }
   private var session: (String) -> Void = { _ in }
@@ -125,6 +130,7 @@ public enum CodexProtocol {
     self.sessionID = sessionID
     self.session = session
     self.emit = emit
+    reasoningSeen = [:]
     try process.start(
       binary: binary, arguments: ["app-server", "--listen", "stdio://"], directory: directory,
       receive: { [weak self] in self?.receive($0) },
@@ -216,7 +222,11 @@ public enum CodexProtocol {
         let partial = itemText[id] ?? ""
         if text.hasPrefix(partial) { emit(.text(String(text.dropFirst(partial.count)))) }
       }
-      for event in CodexProtocol.events(method: method, params: params) { emit(event) }
+      if let reasoning = reasoningEvents(method, params) {
+        for event in reasoning { emit(event) }
+      } else {
+        for event in CodexProtocol.events(method: method, params: params) { emit(event) }
+      }
       if method == "turn/completed" {
         let turn = params["turn"] as? [String: Any] ?? [:]
         if turn["status"] as? String == "completed" {
@@ -262,6 +272,35 @@ public enum CodexProtocol {
     default: break
     }
   }
+  /// Reasoning items, kept out of the stateless protocol mapper because the CLI
+  /// repeats a summary block verbatim when a turn resumes after an approval.
+  /// Only the not-yet-emitted suffix is returned, so one item is one row.
+  func reasoningEvents(_ method: String, _ params: [String: Any]) -> [RuntimeEvent]? {
+    if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+      let id = params["itemId"] as? String ?? ""
+      let delta = params["delta"] as? String ?? ""
+      guard !delta.isEmpty else { return [] }
+      reasoningSeen[id, default: ""] += delta
+      return [.thinking(delta)]
+    }
+    guard method == "item/started" || method == "item/completed",
+      let item = params["item"] as? [String: Any], item["type"] as? String == "reasoning"
+    else { return nil }
+    // The summary only lands on completion; announce the row as soon as it opens.
+    guard method == "item/completed" else { return [.thinkingStarted] }
+    let id = item["id"] as? String ?? ""
+    let summary = (item["summary"] as? [Any] ?? []).compactMap { element in
+      (element as? String) ?? (element as? [String: Any])?["text"] as? String
+    }
+    .joined(separator: "\n")
+    let seen = reasoningSeen[id] ?? ""
+    guard !summary.isEmpty else { return [] }
+    reasoningSeen[id] = summary
+    guard summary.hasPrefix(seen) else { return [.thinking(summary)] }
+    let rest = String(summary.dropFirst(seen.count))
+    return rest.isEmpty ? [] : [.thinking(rest)]
+  }
+
   public func answer(_ request: PermissionRequest, approve: Bool) {
     guard !terminal,
       permissions.contains(where: { $0.matches(request) })

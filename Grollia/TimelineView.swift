@@ -9,6 +9,7 @@ import SwiftUI
 struct TimelineView: View {
   let rows: [TraceRow]
   let isRunning: Bool
+  var stage: RunStage?
   @State private var outerManual: Bool?
 
   private var expanded: Bool { outerManual ?? isRunning }
@@ -52,7 +53,7 @@ struct TimelineView: View {
   private func isCurrent(_ row: TraceRow, at index: Int) -> Bool {
     switch row {
     case .tool(_, _, _, _, let outcome, _, _, _, _): return outcome == .running
-    case .thinking: return index == rows.count - 1
+    case .thinking: return index == rows.count - 1 && stage == .thinking
     }
   }
 }
@@ -96,8 +97,13 @@ private struct TraceRowView: View {
         Image(systemName: "brain").foregroundStyle(.secondary)
         Text(isLegacy ? "Earlier reasoning" : "Thinking")
           .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-        Text(preview(text, limit: 150))
-          .font(.system(size: 11)).italic().foregroundStyle(.secondary)
+        if text.isEmpty {
+          Text("Thinking").font(.system(size: 11)).italic().foregroundStyle(.secondary)
+        } else {
+          Text(preview(text, limit: 150))
+            .font(.system(size: 11)).italic().foregroundStyle(.secondary)
+        }
+        if isActive && text.isEmpty { ProgressView().controlSize(.mini) }
       }
     case .tool(_, _, let name, let summary, let outcome, let duration, let source, _, let callID):
       HStack(spacing: 8) {
@@ -118,7 +124,10 @@ private struct TraceRowView: View {
   @ViewBuilder private var detail: some View {
     switch row {
     case .thinking(_, let text, _):
-      Text(text).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+      if !text.isEmpty {
+        Text(text).font(.caption).textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
     case .tool(_, _, _, let summary, let outcome, _, _, let result, let callID):
       VStack(alignment: .leading, spacing: 6) {
         Text(summary).font(.caption).textSelection(.enabled)
