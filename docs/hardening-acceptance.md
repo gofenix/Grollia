@@ -835,3 +835,19 @@ A throwaway build with the bar forced visible measured it: assistant bars ended 
 ### Not verified
 
 The hover itself was never exercised: moving the pointer is off limits on this host (the owner asked for no synthetic pointer motion), so reveal-on-hover is verified only through the forced-visible build's geometry, and no screenshot of the hover state exists (`screencapture` still reports `could not create image from display`). Reactions were not built.
+
+## Quoting a selection into the draft (2026-11-17)
+
+### What changed
+- New `Grollia/SelectionQuote.swift`: `QuoteSelection` (text + rect + container), `SelectionWatcher` (`NSViewRepresentable` polling every 0.1 s), `WatcherView` (walks the window's view tree for the SwiftUI `…TextInteraction…` view and reads `accessibilitySelectedText()` / `accessibilitySelectedTextRange()`, converting the selection frame into the transcript's coordinate space), and `AddToChatPill` (capsule, `Add to chat` + `⌘L` key cap).
+- `Grollia/ConversationView.swift` holds `@State quote`, floats the pill in an overlay above the selection, and inserts through `quoteIntoDraft(_:)`; `⌘L` is a hidden command button that calls `quoteSelection()`, which prefers the watched selection and otherwise asks the responder chain to copy, reads the string, restores the pasteboard items, and quotes that.
+- New `Packages/GrolliaCore/Sources/GrolliaCore/QuotedText.swift` (`QuotedText.blockquote`) with `QuotedTextTests.swift` (5 tests: one line, several lines, blank line, surrounding whitespace, empty selection).
+
+### Verification
+- `swift test --package-path Packages/GrolliaCore` → 102 tests / 13 suites pass; `xcodebuild … build` → BUILD SUCCEEDED.
+- Injected a selection through a temporary `GROLLIA_FAKE_QUOTE` hook (removed before commit): the pill rendered at window x 950, y 800 for a selection rect at content y 120, i.e. 42 pt above the selection and inside the reading column; pressing it by `AXPress` changed the composer value to `> 示例引用文本` in front of the existing draft text.
+- Posting `⌘L` to the process (`CGEvent.postToPid`, no pointer) produced the same insertion, confirming the shortcut path; with no selection the same key is a no-op and leaves the draft untouched.
+
+### Not verified
+- A real pointer drag-selection was never observed: the harness may not move or click the pointer in this workspace, and SwiftUI's text selection cannot be forged (calling `setAccessibilitySelectedTextRange:` leaves `accessibilitySelectedText()` empty). The watcher's read of a genuine selection therefore still needs one manual check by the app's owner.
+- Emoji reactions from the reference UI are not implemented; only quote, copy, retry and the id menu exist.

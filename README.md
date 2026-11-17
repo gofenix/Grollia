@@ -262,3 +262,10 @@ Enter 发送：多行 `TextField` 里 Return 会被 AppKit 的 field editor 变�
 侧栏左上那个浮动方块回归也一并修掉：SwiftUI 在工具栏重建时会把 `com.apple.SwiftUI.navigationSplitView.toggleSidebar` 加回来，原来的过滤只在下一次 layout 时生效。新增 `SidebarToggleItemWatcher` 监听 `NSToolbar.willAddItemNotification`，一旦该项被重新插入就立刻移除。
 
 验证：`swift test` 97 项全绿；真实 Claude CLI 经 `SessionStore` 跑一轮 `ls`，零权限提示、`Bash` 成功、run completed（`Replied in 7s`）；真实 `codex app-server` wire 探针 `approvals=0`、命令 items 正常 completed。真实 app 内也已验收（Accessibility 只读读数 + store 复核）：输入文字后按普通 Return 即发出，store 新增 user 消息与一条 5.64s 完成的 run；⇧Return 只把换行写进 draft（`alpha\nbeta`），不发送；YOLO 轮次里 `Bash` 直接执行成功（`List working directory contents`、2.24s、真实目录输出），全程没有权限面板；trace 收起时只有一行 `1 step, Finished`，展开后行为 `Bash, List working directory contents, 2.2s`，原始 JSON 收在 `Raw input` 里；工具栏里 `Hide Sidebar` 不再出现。
+
+## 选中消息文字并引用 (2026-11-17)
+
+- 在任意消息或回复里选中文字，选区上方会浮出一个小胶囊 `Add to chat`（右侧带 `⌘L` 提示）。点它或按 ⌘L，选区会以 Markdown 引用（每行 `> `）的形式放到输入框最前面，光标回到输入框，接着写自己的话即可。
+- 引用格式由 `QuotedText.blockquote` 统一处理：首尾空白丢掉、空行保留 `> `、末尾补一个空行，方便紧跟正文（5 项单元测试）。
+- 实现：`SelectionQuote.swift` 里的 `SelectionWatcher` 每 0.1 秒读一次当前 `NSTextInteraction` 视图的 `accessibilitySelectedText()`/`accessibilitySelectedTextRange()`，用选区矩形把胶囊定位到转写列里；没读到选区时 ⌘L 会退回「让响应链执行 copy、读完剪贴板再原样写回」的方式取文本。
+- 限制：真实鼠标拖选无法在没有指针事件的情况下自动验证，胶囊位置与插入行为已用注入选区的临时构建验证过（胶囊出现在选区上方 42 pt、宽度 118 pt；插入后输入框内容为 `> …` 且原有草稿被保留）。

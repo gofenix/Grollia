@@ -14,6 +14,8 @@ Native menus, list selection, buttons, disclosure, and text fields preserve keyb
 
 Every message carries the same hover actions: copy it, run its prompt again where the answer did not stand (failed, stopped, or the newest reply), and a menu holding the message id, the run id and the CLI session id. The bar keeps its width while invisible so hovering never moves the text, and it has no background of its own — three muted glyphs, not a chip competing with the reply.
 
+Selecting text inside a reply floats one small `Add to chat` pill above the selection, and ⌘L does the same from the keyboard. The selection lands at the top of the draft as a Markdown blockquote, so the reader's own sentence reads underneath the quoted words; the composer takes focus back with the caret after the quote.
+
 The trace fold is a line of muted text, not a filled card: a chevron, the step count and, while the turn runs, a small spinner. The rows hang underneath in a lightly inset block. The fold shares the reading column with the reply text, one 10 pt chevron column carries every disclosure, and row detail sits one 16 pt step inside it, so the whole timeline reads as one indentation grid. A row shows a human summary — the command, the file, the pattern — never the runtime's raw JSON payload, which belongs in the expanded detail behind its own disclosure.
 
 ## Layout

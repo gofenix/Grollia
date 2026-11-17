@@ -11,6 +11,9 @@ struct ConversationView: View {
   @State private var editingBot = false
   @State private var showSettings = false
   @State private var follow = true
+  /// The span the reader has selected in the transcript, offered as a quote.
+  @State private var quote: QuoteSelection?
+  @FocusState private var composing: Bool
 
   private var bot: Agent? { thread.kind == .direct ? thread.agent : nil }
 
@@ -184,6 +187,17 @@ struct ConversationView: View {
           .frame(maxWidth: 720, alignment: .leading)
           .frame(maxWidth: .infinity, alignment: .center)
           .padding(.horizontal, 32).padding(.top, 18).padding(.bottom, 26)
+          // The selection lives in AppKit views the transcript does not own, so
+          // it is watched here and offered as a quote over the selected text.
+          .background(SelectionWatcher { quote = $0 })
+          .overlay(alignment: .topLeading) {
+            if let quote {
+              AddToChatPill { quoteIntoDraft(quote) }
+                .offset(x: pillOffset(for: quote), y: max(0, quote.rect.minY - 42))
+                .transition(.opacity)
+            }
+          }
+          .animation(.easeOut(duration: 0.12), value: quote)
         }
         .defaultScrollAnchor(.bottom)
         // Follow the stream from the bottom, but never fight a reader who scrolled up.
@@ -204,11 +218,63 @@ struct ConversationView: View {
           if follow { proxy.scrollTo("bottom", anchor: .bottom) }
         }
       }
-      ComposerView(thread: thread, store: store)    }
+      ComposerView(thread: thread, store: store, composing: $composing)
+    }
     .background(Color(nsColor: .textBackgroundColor))
+    .background(
+      Button("Quote selection") { quoteSelection() }
+        .keyboardShortcut("l", modifiers: .command)
+        .opacity(0)
+        .accessibilityHidden(true)
+        .frame(width: 0, height: 0)
+    )
     .sheet(isPresented: $showMembers) {
       RoomMembersEditor(room: thread, store: store)
     }
+  }
+
+  /// Keeps the pill near the selected text without letting it leave the column.
+  private func pillOffset(for selection: QuoteSelection) -> CGFloat {
+    let halfPill: CGFloat = 58
+    let width = max(selection.container.width, 240)
+    let centred = selection.rect.midX - halfPill
+    return min(max(centred, 0), width - halfPill * 2)
+  }
+
+  /// ⌘L quotes what the reader selected. When the watcher has not seen the
+  /// selection yet, fall back to asking the responder chain for a copy and putting
+  /// the pasteboard back exactly as it was.
+  private func quoteSelection() {
+    if let quote {
+      quoteIntoDraft(quote)
+      return
+    }
+    let pasteboard = NSPasteboard.general
+    let saved = pasteboard.pasteboardItems?.map { item -> NSPasteboardItem in
+      let copy = NSPasteboardItem()
+      for type in item.types {
+        if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+      }
+      return copy
+    }
+    guard NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil),
+      let text = pasteboard.string(forType: .string),
+      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return }
+    pasteboard.clearContents()
+    if let saved { pasteboard.writeObjects(saved) }
+    quoteIntoDraft(QuoteSelection(text: text, rect: .zero, container: .zero))
+  }
+
+  /// Quotes the selection into the draft as a Markdown blockquote and puts the
+  /// caret back in the composer, so the reader can add their own sentence.
+  private func quoteIntoDraft(_ selection: QuoteSelection) {
+    let quoted = QuotedText.blockquote(selection.text)
+    guard !quoted.isEmpty else { return }
+    thread.draft = quoted + thread.draft
+    _ = store.save()
+    quote = nil
+    composing = true
   }
 
   /// Changes whenever the visible tail of the conversation grows, including the
@@ -410,7 +476,7 @@ private struct RoomMembersEditor: View {
 private struct ComposerView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
-  @FocusState private var composing: Bool
+  @FocusState.Binding var composing: Bool
 
   /// Return is the send key, so an empty draft, a busy run or an archived thread
   /// keeps the message instead of swallowing it.
