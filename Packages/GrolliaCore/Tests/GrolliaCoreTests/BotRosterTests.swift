@@ -36,6 +36,27 @@ import Testing
     #expect(bot.defaultWorkdir == FileManager.default.homeDirectoryForCurrentUser.path)
   }
 
+  @Test func createBotKeepsTheChosenAvatar() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(
+      store.createBot(
+        name: "Reviewer", runtime: .claude, workdir: "", shape: .hexagon, color: .orchid))
+    #expect(bot.avatarShape == "hexagon")
+    #expect(bot.avatarColor == "orchid")
+    #expect(bot.avatarStyle.shape == .hexagon)
+    #expect(bot.avatarStyle.color == .orchid)
+  }
+
+  @Test func botWithoutAChosenAvatarDerivesAStableOne() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Reviewer", runtime: .codex, workdir: ""))
+    #expect(bot.avatarShape.isEmpty)
+    let first = bot.avatarStyle
+    #expect(bot.avatarStyle == first)
+  }
+
   @Test func archivingHomeThreadRepairsANewOne() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     let store = SessionStore(context: container.mainContext)

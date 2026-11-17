@@ -115,7 +115,10 @@ import SwiftData
 
   /// Creates a Bot and its one long-lived conversation in a single save.
   @discardableResult
-  public func createBot(name: String, runtime: RuntimeKind, workdir: String) -> Agent? {
+  public func createBot(
+    name: String, runtime: RuntimeKind, workdir: String,
+    shape: AvatarShape? = nil, color: AvatarColor? = nil
+  ) -> Agent? {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       errorMessage = "Give the bot a name."
@@ -125,6 +128,8 @@ import SwiftData
     let bot = Agent(name: String(trimmed.prefix(60)), runtime: runtime)
     bot.defaultWorkdir = directory.isEmpty
       ? FileManager.default.homeDirectoryForCurrentUser.path : directory
+    bot.avatarShape = shape?.rawValue ?? ""
+    bot.avatarColor = color?.rawValue ?? ""
     context.insert(bot)
     let thread = ChatThread(title: bot.name, agent: bot)
     thread.workingDirectory = bot.defaultWorkdir
@@ -227,7 +232,11 @@ import SwiftData
     reply.senderAgentID = thread.agent?.id
     reply.run = run
     thread.messages.append(contentsOf: [user, reply])
-    if sequence == 0 { thread.title = String(text.prefix(60)) }
+    // A Bot's home conversation keeps the bot name as its title; only ad-hoc
+    // threads and rooms borrow their first message.
+    if sequence == 0, thread.agent?.botThreadID != thread.id {
+      thread.title = String(text.prefix(60))
+    }
     thread.updatedAt = .now
     thread.draft = ""
     guard save() else { return false }

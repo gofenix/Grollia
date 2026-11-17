@@ -94,6 +94,9 @@ public enum RuntimeEvent: Sendable {
   public var domain: String = "general"
   public var defaultWorkdir: String = FileManager.default.homeDirectoryForCurrentUser.path
   public var runtime: RuntimeKind
+  /// Chosen avatar mark. Empty means "derive it from the name".
+  public var avatarShape: String = ""
+  public var avatarColor: String = ""
   /// The Bot's one long-lived conversation. Nil until seeded or created.
   public var botThreadID: UUID?
   @Relationship(deleteRule: .nullify, inverse: \ChatThread.agent)
@@ -102,6 +105,9 @@ public enum RuntimeEvent: Sendable {
     id = UUID()
     self.name = name
     self.runtime = runtime
+  }
+  public var avatarStyle: AvatarStyle {
+    AvatarStyle.resolve(name: name, shape: avatarShape, color: avatarColor)
   }
 }
 

@@ -5,41 +5,65 @@ import SwiftUI
 struct ConversationView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
+  @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var showMembers = false
   @State private var editingBot = false
+  @State private var showSettings = false
   @State private var follow = true
+
+  private var bot: Agent? { thread.kind == .direct ? thread.agent : nil }
+
+  /// A room reply keeps its own sender's mark; a direct reply uses the bot's.
+  private func avatar(for message: Message) -> AvatarStyle? {
+    if let id = message.senderAgentID, let agent = agents.first(where: { $0.id == id }) {
+      return agent.avatarStyle
+    }
+    return thread.agent?.avatarStyle
+  }
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 12) {
-        Image(systemName: "text.alignleft").foregroundStyle(Color.grolliaGreen)
-        VStack(alignment: .leading, spacing: 3) {
+        if let bot {
+          AvatarView(style: bot.avatarStyle, size: 34)
+        } else {
+          Image(systemName: "text.alignleft").font(.system(size: 22))
+            .foregroundStyle(Color.grolliaGreen).frame(width: 34)
+        }
+        VStack(alignment: .leading, spacing: 2) {
           if thread.kind == .group {
             TextField("Room title", text: $thread.title).textFieldStyle(.plain).font(.headline)
               .onSubmit { store.rename(thread, to: thread.title) }
           } else {
-            Text(thread.agent?.name ?? thread.title).font(.headline).lineLimit(1)
+            // A bot keeps its name even when a legacy home thread still carries
+            // the first message as its title.
+            Text(bot?.name ?? thread.title).font(.headline).lineLimit(1)
           }
-          Text(
-            thread.kind == .group
-              ? "Group · \(thread.members.count) identities"
-              : "Bot · one long-running conversation"
-          )
-          .font(.caption).foregroundStyle(.secondary)
+          Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         Spacer()
-        if thread.agent != nil && thread.kind == .direct {
-          Button("Edit bot") { editingBot = true }.font(.caption)
+        if bot != nil { statusBadge }
+        Button {
+          showSettings = true
+        } label: {
+          Image(systemName: "slider.horizontal.3").font(.system(size: 13))
+            .frame(width: 26, height: 22)
         }
-        Text(
-          !store.isBusy(thread)
-            ? (thread.kind == .group ? "Codex room · Local CLI" : thread.agent?.runtime == .codex
-              ? "Codex · Local CLI"
-              : (thread.agent?.runtime == .claude
-                ? "Claude · Chat verified" : "Unverified adapter")) : "Running"
-        ).font(.caption).foregroundStyle(.secondary)
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Thread settings")
+        .help("Thread settings")
+        if bot != nil {
+          Button {
+            editingBot = true
+          } label: {
+            Image(systemName: "pencil").font(.system(size: 13)).frame(width: 26, height: 22)
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("Edit bot")
+          .help("Edit bot")
+        }
       }
-      .padding(.horizontal, 28).padding(.vertical, 18)
+      .padding(.horizontal, 24).padding(.vertical, 14)
       .sheet(isPresented: $editingBot) {
         if let agent = thread.agent {
           VStack(alignment: .leading, spacing: 14) {
@@ -52,23 +76,12 @@ struct ConversationView: View {
                 editingBot = false
               }
             }
-          }.padding(24).frame(width: 520)
+          }.padding(24).frame(width: 560)
         }
       }
-      DisclosureGroup("Thread settings") {
-        VStack(alignment: .leading) {
-          TextField("Working directory", text: $thread.workingDirectory)
-          TextField("CLI path (automatic when empty)", text: $thread.binaryPath)
-          if let agent = thread.agent, thread.kind == .direct {
-            RuntimeSettingsView(agent: agent, override: thread.binaryPath,
-              directory: thread.workingDirectory) { store.save() }
-          }
-          Text(
-            "Model and thinking follow agent settings. Codex chat and session resume are verified. Codex uses a read-only sandbox and asks you for permission. Claude text chat and resume are verified. Other adapters and live tool/permission UI remain unverified."
-          )
-          .font(.caption).foregroundStyle(.secondary)
-        }.padding(12).disabled(store.isBusy(thread))
-      }.padding(.horizontal, 28).padding(.bottom, 8)
+      .sheet(isPresented: $showSettings) {
+        ThreadSettingsSheet(thread: thread, store: store)
+      }
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
         VStack(alignment: .leading) {
           Text("Runtime requests permission").font(.headline)
@@ -130,6 +143,7 @@ struct ConversationView: View {
                 agentName: message.senderName.map {
                   "\($0) · \(message.senderRuntime ?? "runtime")"
                 } ?? thread.agent?.name ?? "Assistant",
+                avatar: message.role == .user ? nil : avatar(for: message),
                 stage: store.activity(for: message)?.stage
               ) {
                 prompt in
@@ -144,8 +158,7 @@ struct ConversationView: View {
           .frame(maxWidth: .infinity, alignment: .center)
           .padding(.horizontal, 32).padding(.vertical, 30)
         }
-        .defaultScrollAnchor(.top)
-        .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+        .defaultScrollAnchor(.bottom)
         // Follow the stream from the bottom, but never fight a reader who scrolled up.
         .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
           ScrollMetrics(
@@ -187,6 +200,65 @@ struct ConversationView: View {
       segments: last?.run?.segments.count ?? 0,
       steps: last?.run?.steps.count ?? 0
     )
+  }
+
+  private var subtitle: String {
+    if thread.kind == .group {
+      let names = thread.members.sorted { $0.position < $1.position }
+        .compactMap { $0.agent?.name }
+      return names.isEmpty ? "Room" : names.joined(separator: " · ")
+    }
+    let directory = thread.workingDirectory
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return directory == home ? "~" : (directory as NSString).abbreviatingWithTildeInPath
+  }
+
+  /// One badge only: a running turn speaks through the live status line instead.
+  @ViewBuilder private var statusBadge: some View {
+    if store.isBusy(thread) {
+      EmptyView()
+    } else if let runtime = bot?.runtime {
+      let verified = runtime == .codex || runtime == .claude
+      Text(verified ? "Verified" : "Unverified")
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(verified ? Color.secondary : Color.orange)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(.primary.opacity(0.06), in: Capsule())
+        .help(
+          verified
+            ? "\(runtime.rawValue.capitalized) chat, resume, tools and the permission panel are verified."
+            : "\(runtime.rawValue.capitalized) is an unverified adapter.")
+    }
+  }
+}
+
+/// Settings live in a sheet so opening them can never resize the window.
+private struct ThreadSettingsSheet: View {
+  @Bindable var thread: ChatThread
+  let store: SessionStore
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Thread settings").font(.title2)
+      TextField("Working directory", text: $thread.workingDirectory)
+      TextField("CLI path (automatic when empty)", text: $thread.binaryPath)
+      if let agent = thread.agent, thread.kind == .direct {
+        RuntimeSettingsView(
+          agent: agent, override: thread.binaryPath, directory: thread.workingDirectory
+        ) { store.save() }
+      }
+      Text(
+        "Model and thinking follow bot settings. Codex and Claude chat, session resume, tool calls and the permission panel are verified. Pi·omp and agy adapters remain unverified."
+      )
+      .font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Spacer()
+        Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(24).frame(width: 560)
+    .disabled(store.isBusy(thread))
   }
 }
 
@@ -304,44 +376,48 @@ private struct ComposerView: View {
   let store: SessionStore
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      VStack(spacing: 8) {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(alignment: .bottom, spacing: 10) {
         TextField(
-          thread.kind == .group ? "Message room…" : "Message \(thread.agent?.name ?? "assistant")…",
+          thread.kind == .group ? "Message room…" : "Message \(thread.agent?.name ?? thread.title)…",
           text: $thread.draft, axis: .vertical
         )
-        .textFieldStyle(.plain).lineLimit(2...6)
-        .font(.system(size: 14)).padding(.top, 3)
+        .textFieldStyle(.plain).lineLimit(1...8)
+        .font(.system(size: 14)).padding(.vertical, 7).padding(.leading, 4)
         .accessibilityLabel("Message")
-        HStack {
-          Text("Local history · ⌘Return to send").font(.caption).foregroundStyle(.secondary)
-          Spacer()
-          if store.isBusy(thread) { Button("Stop") { store.cancel(thread) } }
+        if store.isBusy(thread) {
           Button {
-            store.send(thread.draft, in: thread)
+            store.cancel(thread)
           } label: {
-            Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold))
-              .frame(width: 32, height: 28)
+            Image(systemName: "stop.fill").font(.system(size: 11, weight: .semibold))
+              .frame(width: 26, height: 26)
           }
-          .buttonStyle(.borderedProminent).tint(.grolliaGreen)
-          .disabled(
-            thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              || store.isBusy(thread) || thread.archived
-          )
-          .keyboardShortcut(.return, modifiers: .command)
-          .accessibilityLabel("Send message")
-          .help("Send message (⌘Return)")
+          .buttonStyle(.borderless).foregroundStyle(.secondary)
+          .accessibilityLabel("Stop run")
+          .help("Stop run")
         }
+        Button {
+          store.send(thread.draft, in: thread)
+        } label: {
+          Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
+            .frame(width: 26, height: 26)
+        }
+        .buttonStyle(.borderedProminent).buttonBorderShape(.circle).tint(.grolliaGreen)
+        .disabled(
+          thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || store.isBusy(thread) || thread.archived
+        )
+        .keyboardShortcut(.return, modifiers: .command)
+        .accessibilityLabel("Send message")
+        .help("Send message (⌘Return)")
       }
-      .padding(14)
-      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-      .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.14), lineWidth: 1))
-      Text("The local CLI connects to its configured provider.").font(.system(size: 11))
-        .foregroundStyle(.secondary)
+      .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 6)
+      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 21))
+      .overlay(RoundedRectangle(cornerRadius: 21).stroke(.primary.opacity(0.12), lineWidth: 1))
     }
     .frame(maxWidth: 720)
     .frame(maxWidth: .infinity)
-    .padding(.horizontal, 32).padding(.top, 12).padding(.bottom, 18)
+    .padding(.horizontal, 32).padding(.top, 10).padding(.bottom, 16)
     .onChange(of: thread.title) { _, _ in store.save() }
     .onChange(of: thread.draft) { _, _ in store.save() }
     .onChange(of: thread.workingDirectory) { _, _ in store.save() }
@@ -352,45 +428,53 @@ private struct ComposerView: View {
 private struct MessageView: View {
   let message: Message
   let agentName: String
+  let avatar: AvatarStyle?
   let stage: RunStage?
   let send: (String) -> Void
 
+  private var isUser: Bool { message.role == .user }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HStack(spacing: 9) {
-        Image(systemName: message.role == .user ? "person.crop.circle" : "asterisk.circle.fill")
-          .font(.system(size: 20)).foregroundStyle(
-            message.role == .user ? Color.secondary : .grolliaGreen)
-        Text(message.role == .user ? "You" : agentName).font(.system(size: 13, weight: .semibold))
-        if message.run?.isDemo == true {
-          Text("STATIC SAMPLE").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
-        }
-        Spacer()
-        Text(message.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
-      }
-      statusCaption
-      if let error = message.run?.errorMessage {
-        Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-      }
-      let rows = message.traceRows
-      if !rows.isEmpty {
-        TimelineView(
-          rows: rows, isRunning: message.run?.status == .running, stage: stage)
-      }
-      if message.role == .assistant {
-        MarkdownView(source: message.text)
+    VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
+      if isUser {
+        Text(message.text)
+          .font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
+          .padding(.horizontal, 14).padding(.vertical, 10)
+          .background(Color.grolliaGreen.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+          .frame(maxWidth: 520, alignment: .trailing)
       } else {
-        Text(message.text).font(.system(size: 15)).lineSpacing(5).textSelection(.enabled)
-      }
-      if !message.followUps.isEmpty && message.run?.isDemo != true {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) { chips }
-          VStack(alignment: .leading, spacing: 8) { chips }
+        HStack(spacing: 9) {
+          if let avatar {
+            AvatarView(style: avatar, size: 20)
+          } else {
+            Image(systemName: "asterisk.circle.fill").font(.system(size: 18))
+              .foregroundStyle(Color.grolliaGreen)
+          }
+          Text(agentName).font(.system(size: 12, weight: .semibold))
+          if message.run?.isDemo == true {
+            Text("STATIC SAMPLE").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+          }
+          Spacer()
+          statusCaption
         }
-        .padding(.top, 2)
+        if let error = message.run?.errorMessage {
+          Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+        }
+        let rows = message.traceRows
+        if !rows.isEmpty {
+          TimelineView(rows: rows, isRunning: message.run?.status == .running, stage: stage)
+        }
+        MarkdownView(source: message.text)
+        if !message.followUps.isEmpty && message.run?.isDemo != true {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { chips }
+            VStack(alignment: .leading, spacing: 8) { chips }
+          }
+          .padding(.top, 2)
+        }
       }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
   }
 
   /// The live status line already shows a running turn, so this only speaks once.

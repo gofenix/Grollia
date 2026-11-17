@@ -1,22 +1,25 @@
 # Grollia UI direction
 
 ## Theme
-A quiet native reading workspace. Replies are documents, with one left alignment and no chat bubbles. The static sample is clearly labeled.
+A quiet native reading workspace modelled on a bot roster. Each bot owns one long-running conversation. The user's own message is a compact right-aligned bubble; every reply is a document on the left with no bubble. The static sample is clearly labelled.
 
 ## Palette
-Use adaptive AppKit textBackgroundColor for the conversation, native sidebar material, controlBackgroundColor for the composer, primary/secondary text, and a restrained green accent (RGB 0.23, 0.43, 0.32). No decorative backgrounds.
+Use adaptive AppKit textBackgroundColor for the conversation, native sidebar material, controlBackgroundColor for the composer, primary/secondary text, and a restrained green accent (RGB 0.23, 0.43, 0.32). Bot avatars use the fixed palette in `Avatar.swift`; the accent is no longer the only colour in the app. No decorative backgrounds or gradients.
 
 ## Typography
 Apple system fonts for native legibility and CJK fallback. Body 14–15 pt, reply headings 23 pt semibold, section headings 16 pt semibold, labels 12–13 pt. Timings use tabular figures. Code uses the system monospaced face.
 
 ## Components
-Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 8 pt for embedded details, 12 pt for composer. Follow-ups are text actions with full prompt in help text. The send button disables for blank input.
+Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 8 pt for embedded details, 16 pt for the user bubble, capsule for the composer and send button. Each bot has a shape + colour mark (`AvatarShape` × `AvatarColor`) shown in the sidebar, the conversation header, the reply byline and the bot editor; an unset mark is derived from the name with FNV-1a so it never changes between launches. Follow-ups are text actions with full prompt in help text. The send button disables for blank input.
 
 ## Layout
 Sidebar ideal 270 pt. Conversation reading column max 720 pt with 32 pt outer gutters. Minimum window 820 × 620 pt. Persistent composer below a scrolling transcript.
 
 ## Depth
 Background steps and subtle native fills distinguish controls. No floating message cards, decorative shadows, or gradients.
+
+## Window behaviour
+Thread settings open in a sheet, never as an inline disclosure: an inline disclosure could grow the detail column's minimum height, and `.windowResizability(.contentMinSize)` then persisted a split view taller than any display, which reopened the window off-screen and painted an empty window.
 
 ## Guardrails
 Use plain text for user input. Use Markdown only for assistant content. Keep trace rows collapsed by default; only the step running right now auto-expands, and it collapses when it finishes. Show the live stage and elapsed time in one line, and keep it in lockstep with the finished caption. Label sample activity explicitly. Do not imply a runtime ran when it did not. Keep icon-only actions labeled for accessibility.
@@ -25,4 +28,4 @@ Use plain text for user input. Use Markdown only for assistant content. Keep tra
 NavigationSplitView handles sidebar visibility. Long content wraps; fenced code scrolls horizontally. Follow-up actions switch to a vertical stack when space is tight. Respect native appearance and accessibility settings; no custom animation.
 
 ## Future component guide
-Use the existing primary/secondary foreground roles, 8 pt embedded detail radius and 12 pt composer radius. Keep new reply content within the 720 pt column. Use the green accent only for agent identity or primary actions, and expose runtime status as text.
+Use the existing primary/secondary foreground roles, 8 pt embedded detail radius and 12 pt composer radius. Keep new reply content within the 720 pt column. Use the green accent for the user bubble and primary actions, and give each bot its own avatar colour. Expose runtime status as text; never repeat the same status in two places on the same screen.

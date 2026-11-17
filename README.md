@@ -20,8 +20,8 @@ swift test --package-path Packages/GrolliaCore
 
 ## 使用
 
-1. 侧栏 `+` 菜单（或 ⌘N）选择 **New Bot…**，填名字、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开。
-2. 展开 Thread settings 可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
+1. 侧栏顶栏是一个搜索框加 `+` 菜单（或 ⌘N）：**New Bot…** 填名字、选形状与颜色、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开；自己的消息显示为右对齐气泡，回复仍是左对齐文档。
+2. 会话头部的滑杆按钮打开 Thread settings（sheet），可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
 3. 输入消息并按 ⌘Return。实际输出会流入文档式消息；思考与每个工具调用各占一行，运行中的行自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
 4. Codex 和 Claude 的可识别权限请求会在会话上方等待用户批准或拒绝。未知请求显示细节并允许停止，不能批准。
 
@@ -189,3 +189,13 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 阅读位置也会跟随：内容增长时自动滚到底部；手动上滚后不再抢回，滚回底部即恢复跟随。
 
 `Activity.swift` 把工具名映射为固定动作用词（Codex 的 `commandExecution`/`fileChange`/`mcpToolCall` 与 Claude 的 `Bash`/`Read`/`Grep`/`Edit` 等），未知名字回退到 `Working`，映射只是展示层，不是与 CLI 的契约。本轮 75 项 Swift 测试与正常 arm64 build 通过，新增活动阶段、权限优先、空思考行可见性、摘要合并与 elapsed 格式的测试覆盖。详见 [live activity acceptance](docs/hardening-acceptance.md#live-run-activity-and-visible-reasoning-2026-11-17)。
+
+## Bot 头像、用户气泡与名册式界面 (2026-11-17)
+
+每个 Bot 现在有形状 + 颜色组成的身份标记：16 种形状、12 种固定色值，显示在侧栏行、会话头部、回复的署名行和 Bot 编辑器里。新建 Bot 时可以自选，未选或旧数据由名字派生（FNV-1a，跨重启稳定），因此升级不需要重写任何行。`Avatar.swift` 是这套标记的唯一来源。
+
+侧栏顶栏收成一行：圆角搜索框加右侧 `+` 菜单，`Show archived` 移进菜单，两行占位不再存在。已验证的 runtime 不再在每行重复 `Chat verified`，只有未验证的 adapter 用橙色提示；会话头部只保留一个 `Verified` / `Unverified` 徽标。自己的消息变成右对齐的 16 pt 气泡，回复仍是左对齐文档；输入框是一个胶囊，只留 placeholder、发送按钮和运行时的 `Stop run`。
+
+`Thread settings` 从内联 disclosure 改为 sheet。内联展开会把 detail 列的最小高度撑大，而 `.windowResizability(.contentMinSize)` 会把它传导成窗口最小尺寸，macOS 随后持久化了一个比任何显示器都高的 split view（实测列高 10367.5），下次启动把窗口恢复到屏幕外并画成空白——侧栏只剩渐变、detail 全白。现在 sheet 不参与窗口尺寸计算，窗口改用 `.automatic`，真实下限由 `frame(minWidth: 820, minHeight: 620)` 保证。连开连关三次后窗口仍停在 `241 134 1120 820`，split 列保持 `270 / 850`。
+
+本轮 85 项 Swift 测试与正常 arm64 build 通过，新增头像解析与建 Bot 落库的覆盖。真实 app 内用 `+` → `New Bot…` 建了 `Scout`（Hexagon + Orchid），`ZAGENT` 落库 `Scout|hexagon|orchid`，旧 agent 的头像列保持空串并由名字派生；几何读数确认用户气泡贴右缘（x=1078）、回复贴左缘（x=576）。视觉外观本身仍未目视确认，截图在本环境不可用。详见 [avatar and layout acceptance](docs/hardening-acceptance.md#bot-avatars-user-bubbles-and-the-grok-style-roster-2026-11-17)。

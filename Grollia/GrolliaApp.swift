@@ -42,6 +42,9 @@ struct GrolliaApp: App {
       }
     }
     .defaultSize(width: 1120, height: 820)
-    .windowResizability(.contentMinSize)
+    // `.contentMinSize` let a tall detail column push the window's own minimum
+    // height past the screen, which macOS then persisted as a split view taller
+    // than any display. The explicit frame minimum below is enough.
+    .windowResizability(.automatic)
   }
 }

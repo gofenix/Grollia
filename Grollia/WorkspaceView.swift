@@ -15,6 +15,8 @@ struct WorkspaceView: View {
   @State private var newBotName = ""
   @State private var newBotRuntime: RuntimeKind = .codex
   @State private var newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
+  @State private var newBotShape: AvatarShape = .circle
+  @State private var newBotColor: AvatarColor = .moss
   @State private var chosen: Set<UUID> = []
   @State private var editing: Agent?
 
@@ -28,7 +30,8 @@ struct WorkspaceView: View {
 
   private func createBot() {
     guard let bot = store.createBot(
-      name: newBotName, runtime: newBotRuntime, workdir: newBotWorkdir) else { return }
+      name: newBotName, runtime: newBotRuntime, workdir: newBotWorkdir,
+      shape: newBotShape, color: newBotColor) else { return }
     showNewBot = false
     if let thread = store.homeThread(for: bot) { selection = thread.id }
   }
@@ -42,6 +45,9 @@ struct WorkspaceView: View {
     newBotName = ""
     newBotRuntime = .codex
     newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
+    let mark = AvatarStyle.resolve(name: "", shape: "", color: "")
+    newBotShape = mark.shape
+    newBotColor = mark.color
     showNewBot = true
   }
 
@@ -62,54 +68,59 @@ struct WorkspaceView: View {
   var body: some View {
     NavigationSplitView {
       VStack(spacing: 0) {
-        HStack {
-          Text("Grollia").font(.title2.weight(.semibold))
-          Spacer()
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass").font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.secondary)
+          TextField("Search bots and rooms", text: $search)
+            .textFieldStyle(.plain).font(.system(size: 13))
           Menu {
             Button("New Bot…") { startNewBot() }.keyboardShortcut("n", modifiers: .command)
             Button("New group room") { showRoom = true }
             Divider()
             Button("Manage Bots") { showAgents = true }
+            Button(showArchived ? "Hide archived" : "Show archived") {
+              showArchived.toggle()
+            }
           } label: {
-            Image(systemName: "plus").frame(width: 32, height: 32)
+            Image(systemName: "plus").font(.system(size: 14, weight: .medium))
+              .frame(width: 26, height: 26)
           }
-          .menuStyle(.borderlessButton)
+          .menuStyle(.borderlessButton).menuIndicator(.hidden)
           .fixedSize()
           .accessibilityLabel("New Bot")
           .help("New Bot (⌘N)")
         }
-        .padding(.horizontal, 18).padding(.vertical, 16)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 8)
 
-        TextField("Search bots and rooms", text: $search).textFieldStyle(.roundedBorder)
-          .padding(.horizontal)
-        Toggle("Archived", isOn: $showArchived).padding(.horizontal)
         List(selection: $selection) {
           if !showArchived {
-            Section("Bots") {
-              ForEach(bots) { bot in
-                if let thread = home(bot) {
-                  BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
-                    .contextMenu {
-                      Button("Edit bot") { editing = bot }
-                    }
-                } else {
-                  BotRow(bot: bot, thread: nil, store: store)
-                }
+            ForEach(bots) { bot in
+              if let thread = home(bot) {
+                BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
+                  .contextMenu {
+                    Button("Edit bot") { editing = bot }
+                  }
+              } else {
+                BotRow(bot: bot, thread: nil, store: store)
               }
             }
           }
-          Section("Rooms") {
-            ForEach(rooms) { thread in
-              ThreadRow(thread: thread, store: store).tag(thread.id)
-                .contextMenu {
-                  Button(thread.archived ? "Restore" : "Archive") {
-                    store.archive(thread, archived: !thread.archived)
+          if !rooms.isEmpty {
+            Section("Rooms") {
+              ForEach(rooms) { thread in
+                ThreadRow(thread: thread, store: store).tag(thread.id)
+                  .contextMenu {
+                    Button(thread.archived ? "Restore" : "Archive") {
+                      store.archive(thread, archived: !thread.archived)
+                    }
                   }
-                }
+              }
             }
           }
           if !older.isEmpty {
-            Section("Older conversations") {
+            Section(showArchived ? "Archived" : "Older conversations") {
               ForEach(older) { thread in
                 ThreadRow(thread: thread, store: store).tag(thread.id)
                   .contextMenu {
@@ -122,10 +133,6 @@ struct WorkspaceView: View {
           }
         }
         .listStyle(.sidebar)
-        Spacer(minLength: 0)
-        Label("Local workspace", systemImage: "internaldrive")
-          .font(.caption).foregroundStyle(.secondary)
-          .padding(20)
         if bots.isEmpty && rooms.isEmpty && older.isEmpty {
           Text(
             showArchived
@@ -193,22 +200,29 @@ struct WorkspaceView: View {
     }
     .sheet(isPresented: $showNewBot) {
       VStack(alignment: .leading, spacing: 14) {
-        Text("New Bot").font(.title2)
-        TextField("Name", text: $newBotName)
+        Text("Create new bot").font(.title2.weight(.semibold))
+        AvatarPicker(shape: $newBotShape, color: $newBotColor)
+        TextField("Name your bot", text: $newBotName)
+          .textFieldStyle(.roundedBorder).font(.system(size: 14))
           .onSubmit { createBot() }
         Picker("Runtime", selection: $newBotRuntime) {
           ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-            Text(runtime == .codex ? "Codex" : runtime.rawValue + " · Unverified").tag(runtime)
+            Text(runtime == .codex || runtime == .claude
+              ? runtime.rawValue.capitalized
+              : runtime.rawValue + " · Unverified").tag(runtime)
           }
         }
         TextField("Working directory", text: $newBotWorkdir)
-        Text("A bot keeps one conversation that grows over time. Name it for the job, not for a single request.")
-          .font(.caption).foregroundStyle(.secondary)
-        Text("Grollia drives the CLI you already use. Codex and Claude are verified for chat; Pi·omp and agy are unverified adapters.")
-          .font(.caption).foregroundStyle(.secondary)
+          .textFieldStyle(.roundedBorder).font(.system(size: 12))
+        Text(
+          "A bot keeps one conversation that grows over time. Grollia drives the local CLI you already use; Codex and Claude are verified."
+        )
+        .font(.caption).foregroundStyle(.secondary)
         HStack {
-          Button("Cancel") { showNewBot = false }
+          Button("Cancel") { showNewBot = false }.keyboardShortcut(.cancelAction)
+          Spacer()
           Button("Create") { createBot() }
+            .keyboardShortcut(.defaultAction)
             .disabled(newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       }.padding(24).frame(width: 460)
@@ -249,28 +263,33 @@ private struct BotRow: View {
   let bot: Agent
   let thread: ChatThread?
   let store: SessionStore
-  private var verified: String {
-    bot.runtime == .codex || bot.runtime == .claude ? "Chat verified" : "Unverified"
-  }
+  private var verified: Bool { bot.runtime == .codex || bot.runtime == .claude }
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(alignment: .firstTextBaseline) {
-        Text(bot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-        Spacer(minLength: 8)
-        if let thread {
-          Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
+    HStack(alignment: .top, spacing: 10) {
+      AvatarView(style: bot.avatarStyle, size: 28)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text(bot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+          Spacer(minLength: 4)
+          if let thread {
+            Text(thread.updatedAt, style: .time).font(.system(size: 10))
+              .foregroundStyle(.secondary)
+          }
+        }
+        if let activity = thread.flatMap({ store.activity(for: $0) }) {
+          LiveStatusLine(activity: activity)
+        } else {
+          Text(thread?.preview ?? "Start a conversation")
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        // The header already carries the verified badge; only warn here.
+        if !verified {
+          Text("\(bot.runtime.rawValue.capitalized) · Unverified")
+            .font(.system(size: 10)).foregroundStyle(.orange).lineLimit(1)
         }
       }
-      if let activity = thread.flatMap({ store.activity(for: $0) }) {
-        LiveStatusLine(activity: activity)
-      } else {
-        Text(thread?.preview ?? "Start a conversation")
-          .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-      }
-      Text("\(bot.runtime == .codex ? "Codex" : bot.runtime.rawValue) · \(verified)")
-        .font(.system(size: 10)).foregroundStyle(.secondary)
     }
-    .padding(.vertical, 9)
+    .padding(.vertical, 6)
     .accessibilityElement(children: .combine)
   }
 }
@@ -279,25 +298,29 @@ private struct ThreadRow: View {
   let thread: ChatThread
   let store: SessionStore
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(alignment: .firstTextBaseline) {
-        Text(thread.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-        Spacer(minLength: 8)
-        Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
-      }
-      Text(
-        thread.kind == .group
-          ? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.name }
-            .joined(separator: ", ")
-          : thread.agent?.name ?? "Assistant"
-      ).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-      if let activity = store.activity(for: thread) {
-        LiveStatusLine(activity: activity, showSender: thread.kind == .group)
-      } else {
-        Text(thread.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 17))
+        .foregroundStyle(.secondary).frame(width: 28)
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text(thread.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+          Spacer(minLength: 4)
+          Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.secondary)
+        }
+        if let activity = store.activity(for: thread) {
+          LiveStatusLine(activity: activity, showSender: thread.kind == .group)
+        } else {
+          Text(thread.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        }
+        Text(
+          thread.kind == .group
+            ? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.name }
+              .joined(separator: " · ")
+            : thread.agent?.name ?? "Assistant"
+        ).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
       }
     }
-    .padding(.vertical, 9)
+    .padding(.vertical, 7)
     .accessibilityElement(children: .combine)
   }
 }
@@ -309,14 +332,35 @@ extension Color {
 struct AgentEditor: View {
   @Bindable var agent: Agent
   let store: SessionStore
+  private var style: Binding<AvatarStyle> {
+    Binding(
+      get: { agent.avatarStyle },
+      set: { newValue in
+        agent.avatarShape = newValue.shape.rawValue
+        agent.avatarColor = newValue.color.rawValue
+        _ = store.save()
+      })
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      TextField("Name", text: $agent.name)
-      Picker("Runtime", selection: $agent.runtime) {
-        ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-          Text(runtime == .codex ? "Codex" : runtime.rawValue + " · Unverified").tag(runtime)
+      HStack(alignment: .top, spacing: 16) {
+        AvatarView(style: agent.avatarStyle, size: 44)
+        VStack(alignment: .leading, spacing: 8) {
+          TextField("Name", text: $agent.name)
+          Picker("Runtime", selection: $agent.runtime) {
+            ForEach(RuntimeKind.allCases, id: \.self) { runtime in
+              Text(runtime == .codex || runtime == .claude
+                ? runtime.rawValue.capitalized
+                : runtime.rawValue + " · Unverified").tag(runtime)
+            }
+          }
         }
       }
+      AvatarPicker(
+        shape: Binding(get: { style.wrappedValue.shape }, set: { style.wrappedValue.shape = $0 }),
+        color: Binding(get: { style.wrappedValue.color }, set: { style.wrappedValue.color = $0 }),
+        previewSize: 0
+      )
       TextField("Domain keywords (general accepts all)", text: $agent.domain)
       TextField("Instructions", text: $agent.instructions, axis: .vertical).lineLimit(2...6)
       TextField("Default working directory", text: $agent.defaultWorkdir)

@@ -667,3 +667,45 @@ Running-app evidence, captured from the Accessibility tree after the app was reb
 - The first tool call in that turn was approved and executed: the persisted step reads `Bash | success | 2.16s` with real directory output. A second request was declined and persisted as `Bash | failure | 113.19s | User declined in Grollia`. The turn then closed with `4 steps, 1 failed, Finished` and the caption `Replied in 2m 2s`.
 
 Not verified: Pi·omp/agy permissions, Stop mid-run under Claude, and visual layout — the panel's text and button labels were read from the Accessibility tree, not seen on screen. Screenshots remain unavailable in this environment.
+
+## Bot avatars, user bubbles and the Grok-style roster (2026-11-17)
+
+The previous milestone made the roster and the trace timeline behave correctly, but the surface still read as a generic developer tool: a text-only sidebar with a section header per group, a three-line composer, a duplicated runtime status, and a `Thread settings` disclosure that could break the window. This milestone aligns the surface with the bot-roster reference while keeping the local-CLI architecture.
+
+### Avatar model
+
+- New `Packages/GrolliaCore/Sources/GrolliaCore/Avatar.swift`: `AvatarShape` (16 cases, each with an SF Symbol) × `AvatarColor` (12 fixed RGB triples), combined in `AvatarStyle`, plus `AvatarStyle.resolve(name:shape:color:)`.
+- `Agent` gained `avatarShape` and `avatarColor` string columns defaulting to `""`, which is a lightweight SwiftData migration: rows written before this change stay valid and simply derive their mark.
+- An unset or unknown value is derived from the lowercased name with FNV-1a. `Hasher` was rejected on purpose: it is seeded per process, so every restart would repaint the roster. The fingerprint is case-insensitive, so renaming only the capitalisation keeps the mark.
+- `SessionStore.createBot` takes optional `shape`/`color` and persists them in the same save that creates the bot and its home conversation.
+
+### Roster and conversation layout
+
+- The sidebar top bar is now a single rounded search field with the `+` menu on the right; `Show archived` moved into that menu, so the two full-width rows are gone. Bot rows carry the avatar, name, time, one preview line and the live status line while running.
+- Verified runtimes no longer repeat `Codex · Chat verified` in every row; only unverified adapters warn, in orange. The conversation header carries a single `Verified` / `Unverified` badge.
+- The conversation header shows the avatar, the bot name, the working directory (`~` when it is home) and two icon buttons (`Thread settings`, `Edit bot`) instead of a text button plus a second status string.
+- The user's own message is a right-aligned 16 pt bubble in the accent colour; replies stay left-aligned documents with a byline avatar. `DESIGN.md` was rewritten to state that split explicitly, since it replaced the previous "no chat bubbles" rule.
+- The composer is one capsule: placeholder, send button, and `Stop run` while busy. The `Local history · ⌘Return to send` and provider captions were removed.
+
+### The blank-window bug
+
+Opening `Thread settings` (an inline `DisclosureGroup` in the detail column) could leave the app with no window at all: the sidebar kept only its gradient, the detail column was empty white.
+
+- The persisted split view had `SidebarNavigationSplitView` column heights of `10367.5` and `10198.5`, far taller than any attached display (the tallest is 2048). `defaults read com.gofenix.Grollia` still held those frames after the window had disappeared, and `CGWindowList` reported the window `onscreen=false` at `X 3648, Y -726`.
+- Cause: an inline disclosure grows the detail column's minimum height, and `.windowResizability(.contentMinSize)` propagates that into the window's minimum size; macOS then persisted a window/split geometry that cannot be satisfied on any display, so the next launch restored it off-screen and drew nothing.
+- Fix: Thread settings moved into a sheet (it can no longer influence the window's minimum size) and `.windowResizability(.contentMinSize)` became `.automatic`, with the existing `frame(minWidth: 820, minHeight: 620)` keeping the real minimum. `DESIGN.md` gained a `## Window behaviour` section recording the constraint.
+- Re-checked by opening and closing the sheet three times: the window stayed at `241 134 1120 820`, and the split columns stayed `270 / 850` at height `820`.
+
+### Verification
+
+`swift test --package-path Packages/GrolliaCore` passed 85 tests in 11 suites, including the new `AvatarTests` (7 cases: distinct symbols, stored value wins, derived value is stable, unknown value falls back, partial choice keeps the other half, fingerprint stability and case sensitivity, palette range) and two new `BotRosterTests` cases for a chosen and a derived mark. `xcodebuild` succeeded.
+
+Real-app evidence, read from the Accessibility tree (screenshots remain unavailable in this environment):
+
+- The sidebar renders `Search bots and rooms` + `Add`, then rows of `Name, time, preview` with no section headers for bots; `Rooms` and `Older conversations` sections appear only when they have rows.
+- Creating a bot through `+` → `New Bot…`: the sheet shows `Create new bot`, 16 shape buttons (`Circle` … `Flame`), 12 colour buttons (`Moss` … `Cocoa`), `Name your bot`, the runtime picker, `Working directory`, and `Cancel`/`Create`. Typing `Scout`, choosing `Hexagon` and `Orchid`, then `Create` opened its conversation immediately with `A fresh conversation` and `Message Scout…`, and `ZAGENT` persisted `Scout|hexagon|orchid` while every pre-existing agent kept empty avatar columns.
+- Geometry confirms the bubble split: the user's text starts at x=1078 (right edge of the 720 pt column), the reply starts at x=576 (left edge), in a window at x=241 width 1120.
+- A real Claude Code turn (`Reply with exactly one word: ok`) completed with `Replied in 3s`, the reply text `ok` persisted as message 46 / run 23, and the sidebar preview updated.
+- The live line, permission panel and approved tool execution were re-observed under Claude in the previous section's turn and still work after this layout change.
+
+Not verified: the visual result itself (colour, spacing, bubble shape) was inferred from accessibility frames and text, not seen; dark appearance was not exercised; Pi·omp and agy keep their unverified adapters.
