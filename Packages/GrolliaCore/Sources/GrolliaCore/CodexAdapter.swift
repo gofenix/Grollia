@@ -130,8 +130,14 @@ public enum CodexProtocol {
 
   public func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
+    // Codex's app-server takes a localImage item, but nothing here has proven it
+    // end to end. Refusing beats letting a screenshot vanish from the turn.
+    guard images.isEmpty else {
+      throw RuntimeFailure("Codex cannot receive images yet. Send without them or switch this bot to Claude.")
+    }
     self.prompt = prompt
     self.directory = directory
     self.sessionID = sessionID

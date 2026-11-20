@@ -1,0 +1,115 @@
+import Foundation
+import UniformTypeIdentifiers
+
+/// Where attachments live on disk, and how a pending one gets there.
+///
+/// Files sit beside the SwiftData store so a backup of the library is a backup
+/// of everything the reader attached. Nothing here reads the bytes back into the
+/// transcript; a turn asks for them one at a time.
+public enum AttachmentStore {
+  public static var root: URL {
+    (try? FileManager.default.url(
+      for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+    ).appending(path: "Grollia/Attachments", directoryHint: .isDirectory))
+      ?? URL(filePath: NSTemporaryDirectory()).appending(path: "Grollia/Attachments")
+  }
+
+  /// One image ready to travel inside a turn.
+  public struct Image: Sendable, Equatable {
+    public let mediaType: String
+    public let data: Data
+    public init(mediaType: String, data: Data) {
+      self.mediaType = mediaType
+      self.data = data
+    }
+  }
+
+  /// A file the reader picked but has not sent yet.
+  public struct Pending: Identifiable, Equatable {
+    public let id = UUID()
+    public let filename: String
+    public let mimeType: String
+    public let data: Data
+    public init(filename: String, mimeType: String, data: Data) {
+      self.filename = filename
+      self.mimeType = mimeType
+      self.data = data
+    }
+    public var isImage: Bool { mimeType.hasPrefix("image/") }
+    public var byteCount: Int { data.count }
+  }
+
+  /// Reads a file the reader picked into memory. Large files are refused rather
+  /// than truncated: half a PDF in a prompt is worse than a clear error.
+  public static func pending(at url: URL, limit: Int = 24 * 1024 * 1024) throws -> Pending {
+    let values = try url.resourceValues(forKeys: [.fileSizeKey])
+    if let size = values.fileSize, size > limit {
+      throw RuntimeFailure("\(url.lastPathComponent) is larger than 24 MB.")
+    }
+    let data = try Data(contentsOf: url)
+    let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+      ?? "application/octet-stream"
+    return Pending(filename: url.lastPathComponent, mimeType: type, data: data)
+  }
+
+  /// Writes the bytes under a fresh directory and returns the stored record.
+  /// A failure leaves nothing behind, so a rejected send cannot accumulate files.
+  public static func store(_ pending: Pending) throws -> Attachment {
+    let directory = UUID().uuidString.lowercased()
+    let destination = root.appending(path: directory, directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+    let file = destination.appending(path: pending.filename)
+    do {
+      try pending.data.write(to: file, options: .atomic)
+    } catch {
+      try? FileManager.default.removeItem(at: destination)
+      throw error
+    }
+    return Attachment(
+      filename: pending.filename, mimeType: pending.mimeType,
+      relativePath: "\(directory)/\(pending.filename)", byteCount: pending.data.count)
+  }
+
+  public static func remove(_ attachment: Attachment) {
+    let directory = root.appending(
+      path: (attachment.relativePath as NSString).deletingLastPathComponent,
+      directoryHint: .isDirectory)
+    try? FileManager.default.removeItem(at: directory)
+  }
+
+  /// The images in a turn, read from disk. A file that vanished is skipped rather
+  /// than failing the whole send.
+  public static func images(of attachments: [Attachment]) -> [Image] {
+    attachments.filter(\.isImage).compactMap { attachment in
+      guard let data = try? Data(contentsOf: attachment.url) else { return nil }
+      return Image(mediaType: attachment.mimeType, data: data)
+    }
+  }
+
+  /// Where a non-image attachment should be for the CLI to open it. The file is
+  /// copied into the bot's own working directory so a path in the prompt stays
+  /// valid for as long as the conversation does. The copy stays on disk: loading
+  /// every attached file into memory here would hold a second full copy while the
+  /// turn is prepared.
+  public static func handoff(
+    _ attachments: [Attachment], to directory: String, turn: UUID
+  ) -> [String] {
+    let files = attachments.filter { !$0.isImage }
+    guard !files.isEmpty else { return [] }
+    let destination = URL(filePath: directory)
+      .appending(path: ".grollia-attachments/\(turn.uuidString.lowercased())", directoryHint: .isDirectory)
+    guard (try? FileManager.default.createDirectory(
+      at: destination, withIntermediateDirectories: true)) != nil
+    else { return files.map(\.url.path) }
+    return files.compactMap { attachment in
+      let target = destination.appending(path: attachment.filename)
+      if FileManager.default.fileExists(atPath: target.path) {
+        try? FileManager.default.removeItem(at: target)
+      }
+      guard (try? FileManager.default.copyItem(at: attachment.url, to: target)) != nil else {
+        return nil
+      }
+      return target.path
+    }
+  }
+}

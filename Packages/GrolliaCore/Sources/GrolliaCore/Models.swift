@@ -34,8 +34,15 @@ public enum RosterEntry: Identifiable {
 }
 public enum ThreadKind: String, Codable, Sendable { case direct, group }
 public enum MessageRole: String, Codable, Sendable { case user, assistant }
+public enum MessageKind: String, Codable, Sendable {
+  case chat, workerTask, workerResult, workerFailure, handoff
+}
 public enum RunStatus: String, Codable, Sendable {
   case completed, unavailable, running, failed, cancelled
+}
+
+public enum MessageDelivery: String, Codable, Sendable {
+  case pending, handled, failed
 }
 
 public struct FollowUp: Codable, Hashable, Sendable {
@@ -124,6 +131,7 @@ public struct ReplyBubble: Identifiable, Sendable {
 
 public enum RuntimeEvent: Sendable {
   case text(String)
+  case replaceTextTail(partial: String, final: String)
   case thinking(String)
   /// A reasoning block began without any text yet; the CLI may fill it later.
   case thinkingStarted
@@ -174,6 +182,8 @@ public enum RuntimeEvent: Sendable {
   public var createdAt: Date
   public var updatedAt: Date
   public var archived: Bool = false
+  public var hasUnreadTaskUpdate: Bool?
+  public var hasUnreadTaskFailure: Bool?
   @Relationship(deleteRule: .cascade, inverse: \RoomMember.room)
   public var members: [RoomMember] = []
   public var draft: String = ""
@@ -195,9 +205,18 @@ public enum RuntimeEvent: Sendable {
     updatedAt = at
   }
   public var orderedMessages: [Message] { messages.sorted { $0.sequence < $1.sequence } }
+  /// The last readable message as one line of prose, with its Markdown syntax
+  /// dropped: a roster row shows a sentence, not the source that produced it.
+  ///
+  /// Empty worker cards (a stopped retry with no body yet) are skipped so the
+  /// sidebar keeps showing the previous result instead of "Start a conversation".
   public var preview: String {
-    orderedMessages.last(where: { !$0.hidden })?.text.replacingOccurrences(of: "\n", with: " ")
-      ?? "Start a conversation"
+    for message in orderedMessages.reversed()
+    where !message.hidden && !(message.isWorkerTask && message.run?.status == .running) {
+      let plain = ReplyMarkdown.preview(message.displayReplyText)
+      if !plain.isEmpty { return plain }
+    }
+    return "Start a conversation"
   }
 }
 @Model public final class Message {
@@ -214,7 +233,23 @@ public enum RuntimeEvent: Sendable {
   /// A prompt the Bot wrote to itself. The transcript says so, because a reader
   /// must never mistake the app's initiative for their own words.
   public var isProactive: Bool = false
+  /// The message this one quotes, either in a reader reply or a task result.
+  public var replyToID: UUID?
+  /// The background task this reply carries the result of, if any.
+  ///
+  /// Work the bot dispatched runs outside the conversation, so its result
+  /// arrives as its own message rather than as part of the reply that started
+  /// it. This is what lets the transcript say "the thing you asked for earlier".
+  public var dispatchedTask: String?
+  public var delivery: MessageDelivery?
+  public var sourceMessageIDs: [UUID]?
+  public var previousWorkerID: UUID?
+  public var requiresWorkerConfirmation: Bool?
+  public var kindRaw: String?
+  public var workerTaskID: UUID?
   public var followUps: [FollowUp]
+  @Relationship(deleteRule: .cascade, inverse: \Attachment.message)
+  public var attachments: [Attachment] = []
   public var thread: ChatThread?
   @Relationship(deleteRule: .cascade, inverse: \Run.message)
   public var run: Run?
@@ -227,6 +262,87 @@ public enum RuntimeEvent: Sendable {
     self.sequence = sequence
     createdAt = at
     self.followUps = followUps
+  }
+
+  /// The message this one answers, when the reader pointed at one.
+  public var quotedMessage: Message? {
+    guard let replyToID else { return nil }
+    return thread?.messages.first { $0.id == replyToID }
+  }
+  public var kind: MessageKind {
+    get {
+      if let kindRaw, let parsed = MessageKind(rawValue: kindRaw) { return parsed }
+      if dispatchedTask != nil { return .workerTask }
+      if role == .assistant && replyToID != nil && run == nil { return .workerResult }
+      return .chat
+    }
+    set { kindRaw = newValue.rawValue }
+  }
+  public var isWorkerTask: Bool { kind == .workerTask }
+  public var isWorkerResult: Bool { kind == .workerResult || kind == .workerFailure }
+  public var isWorkerFailure: Bool { kind == .workerFailure }
+  /// Whether this background worker is still queued or running and belongs in
+  /// the live status capsule rather than in the message transcript.
+  public var isInFlightWorker: Bool {
+    isWorkerTask && (run == nil || run?.status == .running)
+  }
+  public var displayReplyText: String {
+    if isWorkerTask && run?.status == .completed {
+      let trimmed = workerCompletionText.trimmingCharacters(in: .newlines)
+      return trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : trimmed
+    }
+    return text
+  }
+  /// Resolves the originating worker task card from either the card itself or
+  /// its promoted trailing outcome message.
+  public var workerTask: Message? {
+    if isWorkerTask { return self }
+    let targetID = workerTaskID ?? (isWorkerResult ? replyToID : nil)
+    return targetID.flatMap { id in
+      thread?.messages.first { $0.id == id && $0.isWorkerTask }
+    }
+  }
+  public var quotePreviewText: String {
+    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
+    if let dispatchedTask,
+      !dispatchedTask.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return dispatchedTask
+    }
+    if let error = run?.errorMessage,
+      !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return error
+    }
+    return ""
+  }
+  /// Text of the worker's final non-empty spoken stretch. Earlier bubbles stay
+  /// on the task card when the answer is promoted to the end of the chat.
+  public var workerCompletionText: String {
+    guard let run, run.segments.contains(where: { $0.kind == .text }) else { return text }
+    return bubbles.last(where: {
+      !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    })?.text ?? ""
+  }
+  /// Bubbles shown on the original task card once its final spoken answer has
+  /// been promoted elsewhere, keeping narration and tool traces intact.
+  public var workerProgressBubbles: [ReplyBubble] {
+    var result = bubbles
+    guard let promotedIndex = result.lastIndex(where: {
+      !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }) else {
+      return result
+    }
+    let promoted = result[promotedIndex]
+    if promoted.rows.isEmpty {
+      result.remove(at: promotedIndex)
+    } else {
+      result[promotedIndex] = ReplyBubble(id: promoted.id, text: "", rows: promoted.rows)
+    }
+    return result
+  }
+  public var orderedAttachments: [Attachment] {
+    attachments.sorted { $0.createdAt < $1.createdAt }
   }
 
   /// Interleaved reasoning/tool rows for this reply.
@@ -352,6 +468,7 @@ public enum RuntimeEvent: Sendable {
   public var status: RunStatus
   public var duration: Double
   public var cliSessionID: String?
+  public var reportedToSessionID: String?
   public var isDemo: Bool
   public var message: Message?
   @Relationship(deleteRule: .cascade, inverse: \ToolStep.run)
@@ -414,4 +531,30 @@ public enum RuntimeEvent: Sendable {
     self.agent = agent
     self.position = position
   }
+}
+
+/// A file the reader attached to a message.
+///
+/// The bytes live beside the store, not inside it: a transcript that grows with
+/// every screenshot stops being a transcript. `relativePath` is resolved against
+/// `AttachmentStore.root`, so moving the library does not orphan the files.
+@Model public final class Attachment {
+  @Attribute(.unique) public var id: UUID
+  public var filename: String
+  public var mimeType: String
+  public var relativePath: String
+  public var byteCount: Int
+  public var createdAt: Date
+  public var message: Message?
+  public init(filename: String, mimeType: String, relativePath: String, byteCount: Int) {
+    id = UUID()
+    self.filename = filename
+    self.mimeType = mimeType
+    self.relativePath = relativePath
+    self.byteCount = byteCount
+    createdAt = .now
+  }
+  /// Images travel inside the turn; everything else is handed over as a path.
+  public var isImage: Bool { mimeType.hasPrefix("image/") }
+  public var url: URL { AttachmentStore.root.appending(path: relativePath) }
 }

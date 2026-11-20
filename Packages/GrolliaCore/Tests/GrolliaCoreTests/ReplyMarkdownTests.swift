@@ -1,117 +1,166 @@
 import Foundation
-import SwiftData
 import Testing
+
 @testable import GrolliaCore
 
+/// Markdown itself is rendered by `MarkdownView`; what stays ours is which
+/// links a reply may open.
 @MainActor struct ReplyMarkdownTests {
-  @Test func codePayloadIsExactAndFenceBoundariesAreRespected() {
-    let payload = "  let x = \"<&|`>\"\r\n\r\n\tprint(x)\r\n"
-    #expect(ReplyMarkdown.parse("```swift extra\r\n" + payload + "```\r\n") == [
-      .code(language: "swift", text: payload, closed: true)
-    ])
-    #expect(ReplyMarkdown.parse("```\nx\n````\n") == [.code(language: nil, text: "x\n", closed: true)])
-    #expect(ReplyMarkdown.parse("~~~python\nx\n~~~\n") == [.code(language: "python", text: "x\n", closed: true)])
-    #expect(ReplyMarkdown.parse("```\n") == [.code(language: nil, text: "", closed: false)])
-    #expect(ReplyMarkdown.parse("````sh\n```\nx\n````\nafter") == [
-      .code(language: "sh", text: "```\nx\n", closed: true), .paragraph("after")
-    ])
-    #expect(ReplyMarkdown.parse("```\nx\n```not a close") == [
-      .code(language: nil, text: "x\n```not a close", closed: false)
-    ])
-    let long = String(repeating: "字<& ", count: 10_000)
-    #expect(ReplyMarkdown.parse("```text\n" + long) == [.code(language: "text", text: long, closed: false)])
+  @Test func ordinaryWebAndMailLinksAreAllowed() throws {
+    #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "https://example.com"))))
+    #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "http://example.com/a/b"))))
+    #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "mailto:someone@example.com"))))
   }
 
-  @Test func fenceDelimitersAndExactCopyWhitespace() {
-    #expect(ReplyMarkdown.parse("```\r\n\t  <x>&`\r\n\r\n```\r\n") == [
-      .code(language: nil, text: "\t  <x>&`\r\n\r\n", closed: true)
-    ])
-    #expect(ReplyMarkdown.parse("~~~~python extra\n```\n  print(1)\n~~~~~") == [
-      .code(language: "python", text: "```\n  print(1)\n", closed: true)
-    ])
-    #expect(ReplyMarkdown.parse("````swift\n```\ntext\n````") == [
-      .code(language: "swift", text: "```\ntext\n", closed: true)
-    ])
-    #expect(ReplyMarkdown.parse("```\n```") == [.code(language: nil, text: "", closed: true)])
-  }
-
-  @Test func nestedMixedListsAndParagraphBoundaries() throws {
-    let parsed = ReplyMarkdown.parse("# Title\n\nintro **bold**\nnext line\n\n1. first\n   - nested\n     continuation\n   + other\n2) second\n\nafter\n> quote\n> next")
-    #expect(parsed.count == 5)
-    #expect(parsed[0] == .heading(level: 1, text: "Title"))
-    #expect(parsed[1] == .paragraph("intro **bold**\nnext line"))
-    guard case .list(let items) = parsed[2] else { Issue.record("Missing list"); return }
-    #expect(items.map(\.marker) == ["1.", "-", "+", "2)"])
-    #expect(items.map(\.indent) == [0, 3, 3, 0])
-    #expect(items[1].text == "nested\ncontinuation")
-    #expect(parsed[3] == .paragraph("after"))
-    #expect(parsed[4] == .quote("quote\nnext"))
-    #expect(ReplyMarkdown.parse("-not a list\n1234567890. too long") == [.paragraph("-not a list\n1234567890. too long")])
-  }
-
-  @Test func tablesAlignPreserveEscapesAndRejectMalformedRows() {
-    let parsed = ReplyMarkdown.parse("| Left | Middle | Right |\n| :--- | :---: | ---: |\n| a\\|b | `x|y` | end |\n|short|row|\nafter")
-    #expect(parsed == [
-      .table(headers: ["Left", "Middle", "Right"], alignment: [.left, .center, .right],
-        rows: [["a\\|b", "`x|y`", "end"]]),
-      .paragraph("|short|row|\nafter")
-    ])
-    #expect(ReplyMarkdown.parse("| H |\n| --- |") == [.table(headers: ["H"], alignment: [.left], rows: [])])
-    #expect(ReplyMarkdown.parse("| |\n| --- |\n| |") == [.table(headers: [""], alignment: [.left], rows: [[""]])])
-    for malformed in ["| A | B |\n| --- |", "| A |\n| -- |", "|\n|", "A | B\nwords | words"] {
-      #expect(ReplyMarkdown.parse(malformed) == [.paragraph(malformed)])
+  /// A model writes the `href`; the reply must not be able to launch anything
+  /// the app has no business launching.
+  @Test func everyOtherSchemeIsRefused() throws {
+    for target in [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "ssh://host",
+      "x-grollia://run?cmd=rm",
+    ] {
+      #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: target))), "\(target)")
     }
-    #expect(ReplyMarkdown.parse("A | B\n--- | ---\nx | ``a|`b``") == [
-      .table(headers: ["A", "B"], alignment: [.left, .left], rows: [["x", "``a|`b``"]])
-    ])
   }
 
-  @Test func unsafeMarkupIsLiteralAndLinksAreRestricted() throws {
-    for text in ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "hello <b>world</b>"] {
-      let rendered = ReplyMarkdown.inline(text)
-      #expect(String(rendered.characters) == text)
-      #expect(rendered.runs.allSatisfy { $0.link == nil })
-    }
-    for target in ["javascript:alert", "file:///etc/passwd", "data:text/html,hello", "grollia://action", "/relative"] {
-      let inline = ReplyMarkdown.inline("[link](\(target))")
-      #expect(inline.runs.allSatisfy { $0.link == nil })
-      #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: target))))
-    }
-    let inline = ReplyMarkdown.inline("**bold** and *emphasis* and `code` [site](https://example.com)")
-    #expect(String(inline.characters) == "bold and emphasis and code site")
-    #expect(inline.runs.contains { $0.link?.absoluteString == "https://example.com" })
-    #expect(inline.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+  /// A web URL with no host cannot be opened, so it is not allowed either.
+  @Test func aSchemeWithoutAHostIsRefused() throws {
+    #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: "https://"))))
+    #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: "http:///path"))))
+  }
+}
+
+/// The roster shows the last message as a sentence, so its markup must not leak
+/// into the sidebar as literal characters.
+@MainActor struct ReplyPreviewTests {
+  @Test func headingsAndEmphasisLoseTheirMarks() {
+    #expect(ReplyMarkdown.preview("## 短答 Rust 是**设计最严谨**的") == "短答 Rust 是设计最严谨的")
+    #expect(ReplyMarkdown.preview("### Title") == "Title")
+    #expect(ReplyMarkdown.preview("__bold__ and _italic_ and ~~gone~~") == "bold and italic and gone")
   }
 
-  @Test func streamedReplyAndReopenPreserveRawMarkdownAndCodeCopyPayload() throws {
-    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let url = directory.appending(path: "reply.store")
-    let source = "## Answer\n\n```swift\n  print(\"hello\")\n```\n\n| A | B |\n| --- | ---: |\n| x | 2 |"
-    try persist(source, at: url)
-    let container = try Persistence.makeContainer(at: url)
-    let reply = try #require(container.mainContext.fetch(FetchDescriptor<Message>()).last)
-    #expect(reply.text == source)
-    #expect(ReplyMarkdown.parse(reply.text) == ReplyMarkdown.parse(source))
-    guard case .code(_, let copyPayload, true) = ReplyMarkdown.parse(reply.text)[1] else {
-      Issue.record("Missing persisted code"); return
-    }
-    #expect(copyPayload == "  print(\"hello\")\n")
+  @Test func inlineCodeKeepsItsText() {
+    #expect(ReplyMarkdown.preview("run `wc -l` first") == "run wc -l first")
   }
-  private func persist(_ source: String, at url: URL) throws {
-    let container = try Persistence.makeContainer(at: url)
-    let store = SessionStore(context: container.mainContext)
+
+  @Test func listAndQuoteMarksAreDropped() {
+    #expect(ReplyMarkdown.preview("- first\n- second") == "first second")
+    #expect(ReplyMarkdown.preview("1. one\n2. two") == "one two")
+    #expect(ReplyMarkdown.preview("> quoted words") == "quoted words")
+  }
+
+  @Test func linksKeepTheirLabel() {
+    #expect(
+      ReplyMarkdown.preview("see [the docs](https://example.com/a) now") == "see the docs now")
+    #expect(
+      ReplyMarkdown.preview("![diagram](https://example.com/i.png)") == "diagram")
+  }
+
+  @Test func aFenceShowsItsCodeRatherThanItsFences() {
+    #expect(ReplyMarkdown.preview("```swift\nlet x = 1\n```") == "let x = 1")
+  }
+
+  @Test func escapesBecomeTheirCharacter() {
+    #expect(ReplyMarkdown.preview(#"a \*literal\* star"#) == "a *literal* star")
+  }
+
+  /// A preview is one line: newlines and runs of spaces collapse.
+  @Test func whitespaceCollapsesToOneLine() {
+    #expect(ReplyMarkdown.preview("a\n\n  b\t c") == "a b c")
+  }
+
+  @Test func longTextIsTruncatedWithAnEllipsis() {
+    let long = String(repeating: "word ", count: 100)
+    let preview = ReplyMarkdown.preview(long, limit: 20)
+    #expect(preview.hasSuffix("…"))
+    #expect(preview.count <= 21)
+  }
+
+  @Test func plainTextIsUnchanged() {
+    #expect(ReplyMarkdown.preview("只是普通的一句话。") == "只是普通的一句话。")
+  }
+}
+
+/// The roster shows prose, not structure: a code fragment or a table read as a
+/// run-on line says nothing a reader can use to tell conversations apart.
+@MainActor struct ReplyPreviewStructureTests {
+  @Test func aCodeBlockDoesNotBecomeThePreview() {
+    let reply = """
+      Here is the loader:
+
+      ```rust
+      fn load(id: &str) -> Result<Config, Error> {
+        let raw = fs::read_to_string(id)?;
+        Ok(serde_json::from_str(&raw)?)
+      }
+      ```
+
+      It propagates errors with `?`.
+      """
+    let preview = ReplyMarkdown.preview(reply)
+    #expect(!preview.contains("fn load"))
+    #expect(!preview.contains("serde_json"))
+    #expect(preview.contains("Here is the loader"))
+  }
+
+  @Test func aTableDoesNotLeakItsDelimiterRow() {
+    let reply = """
+      2026-11-25（周三）会议清单
+
+      | 时间 | 会议 | 状态 |
+      | --- | --- | --- |
+      | 10:30-11:00 | 定期沟通 | 已接受 |
+
+      注意两处冲突。
+      """
+    let preview = ReplyMarkdown.preview(reply)
+    #expect(!preview.contains("---"))
+    #expect(!preview.contains("|"))
+    #expect(preview.contains("会议清单"))
+  }
+
+  /// A reply that is nothing but code still needs a preview: an empty roster
+  /// line would look like a conversation with no messages.
+  @Test func aMessageOfOnlyCodeStillShowsItsCode() {
+    let preview = ReplyMarkdown.preview("```swift\nlet x = 1\n```")
+    #expect(!preview.isEmpty)
+    #expect(preview.contains("let x = 1"))
+  }
+
+  @Test func proseSurvivesUntouched() {
+    #expect(ReplyMarkdown.preview("就是一句普通的话。") == "就是一句普通的话。")
+  }
+
+  /// An empty worker card must not wipe the sidebar: the roster skips empty
+  /// visible messages and keeps the previous readable result.
+  @Test func threadPreviewSkipsEmptyVisibleMessages() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    defer { withExtendedLifetime(container) {} }
     let agent = Agent(name: "A", runtime: .codex)
     container.mainContext.insert(agent)
-    let thread = try #require(store.createThread(agent: agent))
-    let reply = Message(role: .assistant, text: "", sequence: 0)
-    reply.run = Run(status: .running)
-    thread.messages.append(reply)
-    let boundary = source.index(source.startIndex, offsetBy: source.count / 2)
-    for fragment in [String(source[..<boundary]), String(source[boundary...])] {
-      store.apply(.text(fragment), reply: reply, thread: thread)
-    }
-    store.apply(.done, reply: reply, thread: thread)
-    #expect(store.save())
+    let thread = ChatThread(title: "T", agent: agent)
+    container.mainContext.insert(thread)
+    let done = Message(role: .assistant, text: "结果是 42", sequence: 0)
+    done.dispatchedTask = "查一下"
+    let empty = Message(role: .assistant, text: "", sequence: 1)
+    empty.dispatchedTask = "查一下"
+    empty.previousWorkerID = done.id
+    thread.messages = [done, empty]
+    #expect(thread.preview == "结果是 42")
+  }
+
+  @Test func threadPreviewFallsBackWhenNothingReadable() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    defer { withExtendedLifetime(container) {} }
+    let agent = Agent(name: "A", runtime: .codex)
+    container.mainContext.insert(agent)
+    let thread = ChatThread(title: "T", agent: agent)
+    container.mainContext.insert(thread)
+    let empty = Message(role: .assistant, text: "", sequence: 0)
+    thread.messages = [empty]
+    #expect(thread.preview == "Start a conversation")
   }
 }

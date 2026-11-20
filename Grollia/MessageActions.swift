@@ -14,13 +14,20 @@ struct MessageActions: View {
   /// Present only when re-sending this message's prompt makes sense: the reply
   /// failed, it was stopped, or it is the newest one in the conversation.
   var retry: (() -> Void)?
+  /// Points the composer at this message so the next turn answers it.
+  var reply: (() -> Void)?
+  /// Overrides `message.text` when copying (e.g. a task card whose final answer moved).
+  var copyText: String? = nil
 
   @State private var copied = false
 
   var body: some View {
     HStack(spacing: 1) {
+      if let reply {
+        icon("arrowshape.turn.up.left", "Reply to this message") { reply() }
+      }
       icon(copied ? "checkmark" : "square.on.square", copied ? "Copied" : "Copy message") {
-        copy(message.text)
+        copy(copyText ?? message.text)
       }
       if let retry {
         icon("arrow.clockwise", "Run this prompt again") { retry() }
@@ -41,14 +48,14 @@ struct MessageActions: View {
       }
     } label: {
       Image(systemName: "ellipsis")
-        .font(.system(size: 10, weight: .medium))
+        .font(.system(size: 10.5, weight: .medium))
         .frame(width: 18, height: 16)
         .contentShape(Rectangle())
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
     .fixedSize()
-    .foregroundStyle(.secondary)
+    .foregroundStyle(Theme.Palette.textSecondary)
     .help("Message identifiers")
     .accessibilityLabel("Message identifiers")
   }
@@ -57,13 +64,9 @@ struct MessageActions: View {
     _ symbol: String, _ title: String, _ action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10, weight: .medium))
-        .frame(width: 18, height: 16)
-        .contentShape(Rectangle())
+      MessageActionGlyph(symbol: symbol, title: title)
     }
     .buttonStyle(.plain)
-    .foregroundStyle(.secondary)
     .help(title)
     .accessibilityLabel(title)
   }
@@ -78,5 +81,24 @@ struct MessageActions: View {
       try? await Task.sleep(for: .seconds(1.2))
       copied = false
     }
+  }
+}
+
+/// One glyph in the hover bar. It brightens under the pointer and never draws a
+/// background of its own, so the bar stays three muted marks.
+private struct MessageActionGlyph: View {
+  let symbol: String
+  let title: String
+  @State private var hovering = false
+
+  var body: some View {
+    Image(systemName: symbol)
+      .font(.system(size: 10.5, weight: .medium))
+      .foregroundStyle(hovering ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+      .frame(width: 18, height: 16)
+      .contentShape(Rectangle())
+      .onHover { hovering = $0 }
+      .gAnimation(Theme.Motion.ease(0.1), value: hovering)
+      .accessibilityLabel(title)
   }
 }

@@ -8,17 +8,26 @@ struct AvatarView: View {
 
   var body: some View {
     Image(systemName: style.shape.symbol)
-      .font(.system(size: size * 0.92))
-      .foregroundStyle(Color(style.color))
+      .font(.system(size: size * 0.50, weight: .medium))
+      .foregroundStyle(Theme.Palette.avatar(style.color))
       .frame(width: size, height: size)
+      .background(Theme.Palette.avatarWash(style.color), in: Circle())
+      .overlay(
+        Circle().strokeBorder(Theme.Palette.avatar(style.color).opacity(0.14), lineWidth: 1))
       .accessibilityHidden(true)
   }
 }
 
 extension Color {
   init(_ color: AvatarColor) {
+    self.init(nsColor: NSColor(color))
+  }
+}
+
+extension NSColor {
+  convenience init(_ color: AvatarColor) {
     let rgb = color.rgb
-    self.init(red: rgb.red, green: rgb.green, blue: rgb.blue)
+    self.init(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
   }
 }
 
@@ -47,14 +56,14 @@ struct AvatarPicker: View {
             // set of candidates for this bot rather than a row of grey icons.
             Image(systemName: option.symbol)
               .font(.system(size: 17))
-              .foregroundStyle(Color(color))
+              .foregroundStyle(Theme.Palette.avatar(color))
               .frame(width: 32, height: 32)
               .background(
-                Circle().fill(Color.primary.opacity(option == shape ? 0.1 : 0))
+                Circle().fill(option == shape ? Theme.Palette.surfaceRaised : .clear)
               )
               .overlay(
-                Circle().stroke(
-                  option == shape ? Color.primary.opacity(0.45) : Color.clear, lineWidth: 1.5)
+                Circle().strokeBorder(
+                  option == shape ? Theme.Palette.hairlineStrong : .clear, lineWidth: 1.5)
               )
           }
           .buttonStyle(.plain)
@@ -69,11 +78,12 @@ struct AvatarPicker: View {
             color = option
           } label: {
             Circle()
-              .fill(Color(option))
+              .fill(Theme.Palette.avatar(option))
               .frame(width: 24, height: 24)
               .overlay(
-                Circle().stroke(
-                  option == color ? Color.primary.opacity(0.55) : Color.clear, lineWidth: 2)
+                Circle().strokeBorder(
+                  option == color ? Theme.Palette.textPrimary : .clear, lineWidth: 2)
+                  .padding(-3)
               )
           }
           .buttonStyle(.plain)

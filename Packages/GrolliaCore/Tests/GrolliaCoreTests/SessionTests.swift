@@ -168,7 +168,8 @@ import Testing
     #expect(thread.cliSessionID == nil)
     let message = try #require(thread.messages.first)
     #expect(message.text.hasPrefix("Partial streamed answer"))
-    #expect(message.run?.status == .failed)
+    // Interrupted, not failed: the app closed, nothing went wrong.
+    #expect(message.run?.status == .cancelled)
   }
 
   private func writeInterruptedRun(_ url: URL) throws {
@@ -223,7 +224,7 @@ import Testing
       var done = false
       var failure = ""
       try adapter.start(
-        binary: executable.path, directory: directory.path, sessionID: sessionID, prompt: "hello",
+        binary: executable.path, directory: directory.path, sessionID: sessionID, prompt: "hello", images: [],
         session: { sessionID = $0 },
         emit: { event in
           if case .text(let delta) = event { text += delta }
@@ -296,7 +297,7 @@ import Testing
     var failed = false
     var done = false
     try adapter.start(
-      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture", images: [],
       session: { _ in },
       emit: { event in
         if case .error = event { failed = true }
@@ -345,7 +346,131 @@ import Testing
     var failed = false
     var done = false
     try adapter.start(
-      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture", images: [],
+      session: { _ in },
+      emit: { event in
+        if case .error = event { failed = true }
+        if case .done = event { done = true }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<150 where !failed { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(failed && !done)
+  }
+
+  /// Router used an absolute 30s cutoff. Progress must restart the idle window,
+  /// otherwise a cold start that spends most of the window booting still dies
+  /// mid-reply and the UI stays on Starting until the hard fail.
+  @Test func routerIdleTimeoutRestartsOnProgress() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "router-progress")
+    try #"""
+    #!/usr/bin/python3 -u
+    import sys,json,time,threading
+    def send(x):
+        print(json.dumps(x),flush=True)
+    # Drain stdin off-thread: the adapter writes the prompt asynchronously.
+    threading.Thread(target=sys.stdin.readline, daemon=True).start()
+    # Idle is long enough for interpreter startup; each gap is shorter than idle,
+    # but the gaps together exceed it, so only renewal keeps the turn alive.
+    send({'type':'system','subtype':'init','session_id':'router-session','tools':[]})
+    time.sleep(0.8)
+    send({'type':'stream_event','event':{'type':'content_block_delta','delta':{'type':'text_delta','text':'你'}}})
+    time.sleep(0.8)
+    send({'type':'assistant','message':{'role':'assistant','content':[{'type':'text','text':'你好'}]}})
+    send({'type':'result','session_id':'router-session','is_error':False,'result':'你好'})
+    # Hold the process open briefly so the result path can finish before exit.
+    time.sleep(0.2)
+    """#.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = StreamAdapter(
+      runtime: .claude, deadline: .seconds(60), routerIdleDeadline: .milliseconds(1500))
+    adapter.isRouter = true
+    var text = ""
+    var failed = ""
+    var done = false
+    try adapter.start(
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "你好", images: [],
+      session: { _ in },
+      emit: { event in
+        if case .text(let delta) = event { text += delta }
+        if case .error(let message) = event { failed = message }
+        if case .done = event { done = true }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<400 where !done && failed.isEmpty {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(failed.isEmpty, "\(failed)")
+    #expect(done)
+    #expect(text.contains("你好"))
+  }
+
+  /// A long tool emits nothing until it finishes. Arming the idle window at
+  /// tool_use would kill real Scout workers (Bash 84s, WebFetch 70s) with the
+  /// "no recognized output within 60 seconds" error minutes later.
+  @Test func inFlightToolSuspendsIdleTimeout() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "long-tool")
+    try #"""
+    #!/usr/bin/python3 -u
+    import sys,json,time,threading
+    def send(x): print(json.dumps(x),flush=True)
+    threading.Thread(target=sys.stdin.readline, daemon=True).start()
+    # Emit tool_use immediately so the idle window is suspended before startup lag
+    # can burn it. Silence after that exceeds the deadline on purpose.
+    send({'type':'system','subtype':'init','session_id':'tool-session','tools':[]})
+    send({'type':'assistant','message':{'role':'assistant','content':[
+      {'type':'tool_use','id':'tool-1','name':'Bash','input':{'command':'sleep 2'}}]}})
+    # Longer than the idle deadline; only an open tool_use may suspend the timer.
+    time.sleep(2.0)
+    send({'type':'user','message':{'role':'user','content':[
+      {'type':'tool_result','tool_use_id':'tool-1','is_error':False,'content':'done'}]}})
+    send({'type':'stream_event','event':{'type':'content_block_delta','delta':{'type':'text_delta','text':'写好了'}}})
+    send({'type':'result','session_id':'tool-session','is_error':False,'result':'写好了'})
+    time.sleep(0.2)
+    """#.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    // Long enough for Python startup to emit tool_use; shorter than the tool silence.
+    let adapter = StreamAdapter(runtime: .claude, deadline: .milliseconds(1500))
+    adapter.isWorker = true
+    var text = ""
+    var failed = ""
+    var done = false
+    try adapter.start(
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "写指南", images: [],
+      session: { _ in },
+      emit: { event in
+        if case .text(let delta) = event { text += delta }
+        if case .error(let message) = event { failed = message }
+        if case .done = event { done = true }
+      })
+    defer { adapter.cancel() }
+    for _ in 0..<400 where !done && failed.isEmpty {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(failed.isEmpty, "\(failed)")
+    #expect(done)
+    #expect(text.contains("写好了"))
+  }
+
+  @Test func routerStillFailsWhenProgressNeverArrives() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "router-hang")
+    try "#!/bin/sh\nsleep 10\n".write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = StreamAdapter(
+      runtime: .claude, deadline: .seconds(60), routerIdleDeadline: .milliseconds(50))
+    adapter.isRouter = true
+    var failed = false
+    var done = false
+    try adapter.start(
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "你好", images: [],
       session: { _ in },
       emit: { event in
         if case .error = event { failed = true }
@@ -393,7 +518,7 @@ import Testing
     var done = false
     var failure = ""
     try adapter.start(
-      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+      binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture", images: [],
       session: { _ in },
       emit: { event in
         if case .text(let delta) = event { text += delta }
@@ -475,7 +600,7 @@ import Testing
       var failed = false
       var done = false
       try adapter.start(
-        binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture",
+        binary: executable.path, directory: root.path, sessionID: nil, prompt: "fixture", images: [],
         session: { _ in },
         emit: { event in
           if case .error = event { failed = true }

@@ -13,12 +13,34 @@ struct WorkspaceView: View {
   @State private var showRoom = false
   @State private var showNewBot = false
   @State private var newBotName = ""
-  @State private var newBotRuntime: RuntimeKind = .codex
+  /// Pi is the default because it costs about a tenth of what a Claude process
+  /// does while keeping the same resident-conversation behaviour: one process,
+  /// many turns, steering and images included.
+  @State private var newBotRuntime: RuntimeKind = .pi
   @State private var newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
   @State private var newBotShape: AvatarShape = .circle
   @State private var newBotColor: AvatarColor = .moss
   @State private var chosen: Set<UUID> = []
   @State private var editing: Agent?
+  /// The roster's visibility, owned here rather than left to SwiftUI.
+  ///
+  /// The window drops the system's sidebar toggle (see `SidebarToggleRemover`),
+  /// so without an explicit binding a collapsed roster would have no way back:
+  /// the split view remembers the collapse and nothing on screen reopens it.
+  @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  @State private var searchOpen = false
+  @FocusState private var searching: Bool
+  /// The reader's own colour, used for their message bubbles.
+  ///
+  /// Stored in the app's defaults rather than the model: it is a preference about
+  /// this installation, not a fact about any conversation, and every thread reads
+  /// the same value.
+  @AppStorage("readerColor") private var readerColorName = "graphite"
+  @State private var showReaderColor = false
+
+  private var readerColor: AvatarColor? {
+    AvatarColor(rawValue: readerColorName)
+  }
 
   init(store: SessionStore) { _store = State(initialValue: store) }
 
@@ -43,7 +65,7 @@ struct WorkspaceView: View {
 
   private func startNewBot() {
     newBotName = ""
-    newBotRuntime = .codex
+    newBotRuntime = .pi
     newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
     let mark = AvatarStyle.resolve(name: "", shape: "", color: "")
     newBotShape = mark.shape
@@ -55,47 +77,197 @@ struct WorkspaceView: View {
     store.roster(threads, bots: agents, query: search, archived: showArchived)
   }
 
-  var body: some View {
-    NavigationSplitView {
-      VStack(spacing: 0) {
+  /// Search stays a button until it is wanted: a permanent field would spend the
+  /// roster's top row on a control that is idle almost all the time.
+  private var rosterHeader: some View {
+    HStack(spacing: 8) {
+      if searchOpen {
         HStack(spacing: 6) {
-          Image(systemName: "magnifyingglass").font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.secondary)
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.Palette.textTertiary)
           TextField("Search", text: $search)
-            .textFieldStyle(.plain).font(.system(size: 13))
-          Menu {
-            Button("New Bot…") { startNewBot() }.keyboardShortcut("n", modifiers: .command)
-            Button("New group room") { showRoom = true }
-            Divider()
-            Button("Manage Bots") { showAgents = true }
-            Button(showArchived ? "Hide archived" : "Show archived") {
-              showArchived.toggle()
-            }
+            .textFieldStyle(.plain).font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .focused($searching)
+            .onSubmit { closeSearch() }
+          Button {
+            closeSearch()
           } label: {
-            Image(systemName: "plus").font(.system(size: 14, weight: .medium))
-              .frame(width: 26, height: 26)
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+              .foregroundStyle(Theme.Palette.textTertiary)
+              .frame(width: 16, height: 16)
           }
-          .menuStyle(.borderlessButton).menuIndicator(.hidden)
-          .fixedSize()
-          .accessibilityLabel("New Bot")
-          .help("New Bot (⌘N)")
+          .buttonStyle(PressableButtonStyle())
+          .accessibilityLabel("Close search")
+          .help("Close search")
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
-        .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .background(Theme.Palette.surface, in: Capsule())
+        .gHairlineBorder(999)
+        .transition(.opacity.combined(with: .move(edge: .trailing)))
+      } else {
+        CircleGlyphButton(symbol: "magnifyingglass", label: "Search") {
+          withAnimation(Theme.Motion.ease(Theme.Motion.standard)) { searchOpen = true }
+          searching = true
+        }
+      }
+      Spacer(minLength: 0)
+      Menu {
+        Button("New Bot…") { startNewBot() }.keyboardShortcut("n", modifiers: .command)
+        Button("New group room") { showRoom = true }
+        Divider()
+        Button("Manage Bots") { showAgents = true }
+        Button(showArchived ? "Hide archived" : "Show archived") {
+          showArchived.toggle()
+        }
+      } label: {
+        CircleGlyphLabel(symbol: "plus")
+      }
+      .menuStyle(.borderlessButton).menuIndicator(.hidden)
+      .fixedSize()
+      .accessibilityLabel("New Bot")
+      .help("New Bot (⌘N)")
+    }
+    .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
+    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+  }
 
+  private func closeSearch() {
+    search = ""
+    searching = false
+    withAnimation(Theme.Motion.ease(Theme.Motion.standard)) { searchOpen = false }
+  }
+
+  /// The foot of the roster: who is signed in, and the way into the bot list.
+  ///
+  /// It is the one place in the window that is not a conversation, which is why
+  /// it sits apart on its own hairline instead of flowing with the rows.
+  private var rosterFooter: some View {
+    VStack(spacing: 0) {
+      Hairline()
+      HStack(spacing: 9) {
+        // The reader's own mark, in the colour their messages use. Clicking it
+        // is how that colour changes: the choice belongs to the person, not to a
+        // bot, so it does not live in the bot editor.
+        Button {
+          showReaderColor.toggle()
+        } label: {
+          Image(systemName: "person.fill")
+            .font(.system(size: 11))
+            .foregroundStyle(
+              readerColor == nil ? Theme.Palette.textSecondary : Theme.Palette.readerBubble(readerColor)
+            )
+            .frame(width: 24, height: 24)
+            .background(Theme.Palette.surfaceRaised, in: Circle())
+            .overlay(
+              Circle().strokeBorder(
+                readerColor == nil
+                  ? Theme.Palette.hairline
+                  : Theme.Palette.readerBubble(readerColor).opacity(0.28),
+                lineWidth: 1))
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("Your colour")
+        .help("Your colour")
+        .popover(isPresented: $showReaderColor, arrowEdge: .top) {
+          readerColorPicker
+        }
+        VStack(alignment: .leading, spacing: 1) {
+          Text(NSFullUserName()).font(Theme.Typography.metaMedium)
+            .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+          Text("Local workspace").font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+        }
+        Spacer(minLength: 4)
+        Button {
+          showAgents = true
+        } label: {
+          Image(systemName: "square.grid.2x2").font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("Manage Bots")
+        .help("Manage Bots")
+      }
+      .padding(.horizontal, 12).padding(.vertical, 9)
+    }
+    .background(Theme.Palette.sidebar)
+  }
+
+  /// Graphite default plus the twelve muted hues, shown as the bubble they produce:
+  /// picking a colour here is picking how your own messages look.
+  private var readerColorPicker: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Your colour").font(Theme.Typography.metaMedium)
+        .foregroundStyle(Theme.Palette.textPrimary)
+      LazyVGrid(columns: Array(repeating: GridItem(.fixed(28), spacing: 8), count: 7), spacing: 8) {
+        Button {
+          readerColorName = "graphite"
+        } label: {
+          Circle()
+            .fill(Theme.Palette.readerBubble(nil))
+            .frame(width: 28, height: 28)
+            .overlay(
+              Circle()
+                .strokeBorder(
+                  readerColor == nil ? Theme.Palette.textPrimary : .clear, lineWidth: 2)
+                .padding(-3)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("Graphite (Default)")
+        .accessibilityLabel("Graphite")
+        ForEach(AvatarColor.allCases, id: \.self) { option in
+          Button {
+            readerColorName = option.rawValue
+          } label: {
+            Circle()
+              .fill(Theme.Palette.readerBubble(option))
+              .frame(width: 28, height: 28)
+              .overlay(
+                Circle()
+                  .strokeBorder(
+                    option == readerColor ? Theme.Palette.textPrimary : .clear, lineWidth: 2)
+                  .padding(-3)
+              )
+          }
+          .buttonStyle(.plain)
+          .help(option.label)
+          .accessibilityLabel(option.label)
+        }
+      }
+    }
+    .padding(14)
+  }
+
+  var body: some View {
+    NavigationSplitView(columnVisibility: $columnVisibility) {
+      VStack(spacing: 0) {
+        rosterHeader
         List(selection: $selection) {
+          // Bots and rooms are two kinds of thing, not one list sorted by time:
+          // a bot is someone you talk to and a room is something you started.
+          // Mixing them meant finding a bot again every time a room spoke.
+          // One list, most recent first, exactly like a chat app's history. Bots
+          // and rooms are both conversations here; sorting them apart made the
+          // roster two lists to scan instead of one.
           ForEach(roster) { entry in
             switch entry {
             case .bot(let bot, let thread):
-              // A bot always keeps one live conversation, so it is not archived
-              // from the roster; only its settings are editable here.
               BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
+                .listRowSeparator(.hidden)
+                .rosterRow(selected: selection == thread.id)
                 .contextMenu {
                   Button("Edit bot") { editing = bot }
                 }
             case .thread(let thread):
               ThreadRow(thread: thread, store: store).tag(thread.id)
+                .listRowSeparator(.hidden)
+                .rosterRow(selected: selection == thread.id)
                 .contextMenu {
                   Button(thread.archived ? "Restore" : "Archive") {
                     store.archive(thread, archived: !thread.archived)
@@ -105,37 +277,70 @@ struct WorkspaceView: View {
           }
         }
         .listStyle(.sidebar)
+        // The roster is its own quiet plane, not the system's translucent
+        // sidebar: on a near-black canvas the material reads as a smudge.
+        .scrollContentBackground(.hidden)
+        .background(Theme.Palette.sidebar)
+        .environment(\.defaultMinListRowHeight, 0)
+        .listRowSeparator(.hidden)
+        .listRowInsets(
+          EdgeInsets(
+            top: 2, leading: Theme.Metrics.rosterInset, bottom: 2,
+            trailing: Theme.Metrics.rosterInset))
         if roster.isEmpty {
           Text(
             showArchived
               ? "No archived conversations" : "Nothing matches that search."
           )
-          .font(.caption).foregroundStyle(.secondary).padding()
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding()
         }
+        Spacer(minLength: 0)
+        rosterFooter
       }
       // The window's safe area already keeps the column clear of the traffic
       // lights, so the search row needs no inset of its own.
       .navigationSplitViewColumnWidth(min: 245, ideal: 270, max: 340)
     } detail: {
-      if let thread = selectedThread {
-        ConversationView(thread: thread, store: store).id(thread.id)
-      } else {
-        ContentUnavailableView(
-          "Choose a conversation", systemImage: "text.alignleft",
-          description: Text("Create a bot from the menu, or open a room."))
+      // With the system toggle removed, a hidden roster needs its own way back.
+      // The control only exists while the column is collapsed, so it never adds
+      // chrome to the ordinary window.
+      HStack(spacing: 0) {
+        if columnVisibility == .detailOnly {
+          Button {
+            columnVisibility = .all
+          } label: {
+            Image(systemName: "sidebar.left")
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(Theme.Palette.textSecondary)
+              .frame(width: 34, height: 30)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("Show the roster")
+          .padding(.leading, 8)
+        }
+        if let thread = selectedThread {
+          ConversationView(thread: thread, store: store, readerColor: readerColor)
+            .id(thread.id)
+        } else {
+          ContentUnavailableView(
+            "Choose a conversation", systemImage: "text.alignleft",
+            description: Text("Create a bot from the menu, or open a room."))
+        }
       }
     }
     // With the title bar hidden the sidebar toggle floats over the roster as an
     // unlabelled square. SwiftUI will not remove that default item, so drop it
     // through AppKit; the traffic lights stay where they are.
+    .modifier(HideSidebarToggleModifier())
     .background(SidebarToggleRemover())
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
-        Text("Choose Bots").font(.headline)
+        Text("Choose Bots").font(Theme.Typography.h2)
         Text(
-          "Codex members only. One responder by default. Explicit mentions select up to two identities. Domain keywords filter candidates; each local agent judges whether to contribute."
-        ).font(.caption)
-        ForEach(agents.filter { $0.runtime == .codex }) { agent in
+          "Codex and Claude members. Every member is asked, in domain order; each decides for itself whether it has anything to add. Mention a member to choose exactly who answers."
+        ).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        ForEach(agents.filter { RuntimeCapabilities.isVerified($0.runtime) }) { agent in
           Toggle(
             agent.name + " · " + agent.domain,
             isOn: Binding(
@@ -160,7 +365,7 @@ struct WorkspaceView: View {
     }
     .sheet(isPresented: $showAgents) {
       VStack(alignment: .leading) {
-        Text("Bots").font(.title2)
+        Text("Bots").font(Theme.Typography.h1)
         ScrollView {
           ForEach(agents) { agent in
             AgentEditor(agent: agent, store: store).padding(.vertical, 8).disabled(
@@ -179,16 +384,17 @@ struct WorkspaceView: View {
     .sheet(isPresented: $showNewBot) {
       VStack(alignment: .leading, spacing: 16) {
         HStack {
-          Text("Create New Bot").font(.title3.weight(.semibold))
+          Text("Create New Bot").font(Theme.Typography.h2)
           Spacer()
           Button {
             showNewBot = false
           } label: {
             Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
               .frame(width: 22, height: 22)
-              .background(Color.primary.opacity(0.06), in: Circle())
+              .background(Theme.Palette.surface, in: Circle())
+              .foregroundStyle(Theme.Palette.textSecondary)
           }
-          .buttonStyle(.plain)
+          .buttonStyle(PressableButtonStyle())
           .keyboardShortcut(.cancelAction)
           .accessibilityLabel("Close")
           .help("Close")
@@ -198,10 +404,8 @@ struct WorkspaceView: View {
         TextField("Name your bot", text: $newBotName)
           .textFieldStyle(.plain).font(.system(size: 15))
           .padding(.horizontal, 12).padding(.vertical, 9)
-          .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-          .overlay(
-            RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.1), lineWidth: 1)
-          )
+          .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
+          .gHairlineBorder(Theme.Metrics.radiusRow)
           .onSubmit { createBot() }
         AvatarPicker(shape: $newBotShape, color: $newBotColor)
         HStack(spacing: 8) {
@@ -209,7 +413,7 @@ struct WorkspaceView: View {
             .frame(width: 58, alignment: .leading)
           Picker("Runtime", selection: $newBotRuntime) {
             ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-              Text(runtime == .codex || runtime == .claude
+              Text(RuntimeCapabilities.isVerified(runtime)
                 ? runtime.rawValue.capitalized
                 : runtime.rawValue + " · Unverified").tag(runtime)
             }
@@ -244,7 +448,9 @@ struct WorkspaceView: View {
         }
       }.padding(24).frame(width: 520)
     }
-    .tint(.grolliaGreen)
+    // One accent for the whole window, and it is grey. Colour is left to the bot
+    // marks and links, which are the only things that need it.
+    .tint(Theme.Palette.accent)
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
       repairBotHomes()
@@ -263,39 +469,24 @@ struct WorkspaceView: View {
   }
 }
 
+/// One conversation in the roster: who, what was said, and when.
+///
+/// A chat list, not a dashboard: the title and the last line are the whole row,
+/// because that is what tells two conversations apart. Anything else — a
+/// runtime badge, a count, a second status line — is noise at this size.
 private struct BotRow: View {
   let bot: Agent
   let thread: ChatThread?
   let store: SessionStore
-  private var verified: Bool { bot.runtime == .codex || bot.runtime == .claude }
   var body: some View {
-    HStack(alignment: .top, spacing: 10) {
-      AvatarView(style: bot.avatarStyle, size: 26)
-        .padding(.top, 1)
-      VStack(alignment: .leading, spacing: 1) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Text(bot.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
-          Spacer(minLength: 4)
-          if let thread {
-            Text(thread.updatedAt, style: .time).font(.system(size: 10))
-              .foregroundStyle(.tertiary)
-          }
-        }
-        if let activity = thread.flatMap({ store.activity(for: $0) }) {
-          LiveStatusLine(activity: activity)
-        } else {
-          Text(thread?.preview ?? "Start a conversation")
-            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
-        }
-        // The header already carries the verified badge; only warn here.
-        if !verified {
-          Text("\(bot.runtime.rawValue.capitalized) · Unverified")
-            .font(.system(size: 10)).foregroundStyle(.orange).lineLimit(1)
-        }
-      }
-    }
-    .padding(.vertical, 5)
-    .accessibilityElement(children: .combine)
+    RosterRow(
+      title: bot.name,
+      preview: thread?.preview ?? "Start a conversation",
+      activity: thread.flatMap { store.activity(for: $0) },
+      hasUnread: thread?.hasUnreadTaskUpdate == true,
+      hasFailure: thread?.hasUnreadTaskFailure == true,
+      mark: { AvatarView(style: bot.avatarStyle, size: 28) }
+    )
   }
 }
 
@@ -303,40 +494,84 @@ private struct ThreadRow: View {
   let thread: ChatThread
   let store: SessionStore
   var body: some View {
-    HStack(alignment: .top, spacing: 10) {
-      // A room has no avatar of its own, so it gets the same footprint as a bot
-      // avatar rather than a bare glyph, keeping one column of marks in the list.
-      Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 12))
-        .foregroundStyle(Color.grolliaGreen)
-        .frame(width: 26, height: 26)
-        .background(Color.grolliaGreen.opacity(0.14), in: Circle())
-        .padding(.top, 1)
-      VStack(alignment: .leading, spacing: 1) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Text(thread.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+    RosterRow(
+      title: thread.title,
+      preview: thread.preview,
+      activity: store.activity(for: thread),
+      hasUnread: thread.hasUnreadTaskUpdate == true,
+      hasFailure: thread.hasUnreadTaskFailure == true,
+      mark: {
+        // A room has no avatar of its own, so it gets the same footprint as a
+        // bot's rather than a bare glyph: one column of marks down the list.
+        Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 11.5))
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .frame(width: 28, height: 28)
+          .background(Theme.Palette.surfaceRaised, in: Circle())
+          .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+      }
+    )
+  }
+}
+
+/// One row of the roster: a mark, the name and the last thing said.
+///
+/// Bots and rooms render through this so they sit in one visual column instead
+/// of two dialects of the same row. The row carries no clock: the list is
+/// already ordered by recency, and a column of times down the sidebar competes
+/// with the names for the eye.
+private struct RosterRow<Mark: View>: View {
+  let title: String
+  let preview: String
+  let activity: LiveActivity?
+  var hasUnread = false
+  var hasFailure = false
+  @ViewBuilder let mark: () -> Mark
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 10) {
+      mark()
+      // A name and its last line are two thoughts, not one paragraph: the gap
+      // between them is what lets the eye stop at the name first.
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Text(title).font(Theme.Typography.byline)
+            .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
           Spacer(minLength: 4)
-          Text(thread.updatedAt, style: .time).font(.system(size: 10)).foregroundStyle(.tertiary)
+          if hasUnread {
+            Circle()
+              .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.textPrimary)
+              .frame(width: 7, height: 7)
+              .accessibilityLabel(hasFailure ? "Background task failed" : "New task result")
+          }
         }
-        if let activity = store.activity(for: thread) {
-          LiveStatusLine(activity: activity, showSender: thread.kind == .group)
+        if let activity {
+          LiveStatusLine(activity: activity)
         } else {
-          Text(thread.preview).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+          Text(preview).font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
         }
-        Text(
-          thread.kind == .group
-            ? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.name }
-              .joined(separator: " · ")
-            : thread.agent?.name ?? "Assistant"
-        ).font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
       }
     }
-    .padding(.vertical, 5)
+    // The row fills its cell: the selection cover is painted behind the content,
+    // so content that hugs its text would leave the list's own highlight showing
+    // in the strip beside it.
+    .frame(maxWidth: .infinity, alignment: .leading)
+    // The plate behind this row is inset by 6, so the content carries the same
+    // inset: without it the avatar would sit on the plate's edge.
+    .padding(.horizontal, 6)
+    .padding(.vertical, 7)
     .accessibilityElement(children: .combine)
   }
 }
 
-extension Color {
-  static let grolliaGreen = Color(red: 0.23, green: 0.43, blue: 0.32)
+private struct HideSidebarToggleModifier: ViewModifier {
+  func body(content: Content) -> some View {
+    if #available(macOS 15.0, *) {
+      content.toolbar(removing: .sidebarToggle)
+    } else {
+      content
+    }
+  }
 }
 
 /// Drops the automatic sidebar toggle from the window toolbar.
@@ -372,8 +607,28 @@ private final class SidebarToggleHostingView: NSView {
 }
 
 private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate {
-  private static let hidden = "com.apple.SwiftUI.navigationSplitView.toggleSidebar"
+  /// The identifier SwiftUI used before macOS 27.
+  private static let swiftUIToggle = "com.apple.SwiftUI.navigationSplitView.toggleSidebar"
   private weak var wrapped: NSToolbarDelegate?
+
+  /// Whether an item is the sidebar toggle, whichever name it goes by now.
+  ///
+  /// macOS 27 reintroduced the item under a new identifier, and an identifier
+  /// list is easy to fall behind on. The action is the durable fact: whatever the
+  /// item is called, it exists to toggle the split view's sidebar.
+  @MainActor static func isSidebarToggle(_ item: NSToolbarItem) -> Bool {
+    if isSidebarToggle(item.itemIdentifier) { return true }
+    if item.action == #selector(NSSplitViewController.toggleSidebar(_:)) { return true }
+    return item.isNavigational
+  }
+
+  static func isSidebarToggle(_ identifier: NSToolbarItem.Identifier) -> Bool {
+    if identifier == .sidebarTrackingSeparator { return false }
+    return identifier == .toggleSidebar
+      || identifier.rawValue == swiftUIToggle
+      || identifier.rawValue.localizedCaseInsensitiveContains("toggleSidebar")
+      || identifier.rawValue.localizedCaseInsensitiveContains("sidebar")
+  }
 
   init?(wrapping delegate: NSToolbarDelegate?) {
     guard let delegate, !(delegate is SidebarToggleFilteringDelegate) else { return nil }
@@ -397,13 +652,14 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
 
   @MainActor static func removeHiddenItems(from toolbar: NSToolbar) {
     for index in toolbar.items.indices.reversed()
-    where toolbar.items[index].itemIdentifier.rawValue == hidden {
+    where isSidebarToggle(toolbar.items[index]) {
+      toolbar.items[index].isHidden = true
       toolbar.removeItem(at: index)
     }
   }
 
   private func keep(_ ids: [NSToolbarItem.Identifier]?) -> [NSToolbarItem.Identifier] {
-    (ids ?? []).filter { $0.rawValue != Self.hidden }
+    (ids ?? []).filter { !Self.isSidebarToggle($0) }
   }
 
   @MainActor func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -418,7 +674,8 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
     _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
     willBeInsertedIntoToolbar flag: Bool
   ) -> NSToolbarItem? {
-    wrapped?.toolbar?(toolbar, itemForItemIdentifier: identifier, willBeInsertedIntoToolbar: flag)
+    if Self.isSidebarToggle(identifier) { return nil }
+    return wrapped?.toolbar?(toolbar, itemForItemIdentifier: identifier, willBeInsertedIntoToolbar: flag)
   }
 
   override func responds(to selector: Selector!) -> Bool {
@@ -451,6 +708,10 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
   @objc private func itemWillBeAdded(_ notification: Notification) {
     MainActor.assumeIsolated {
       SidebarToggleFilteringDelegate.removeHiddenItems(from: toolbar)
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        SidebarToggleFilteringDelegate.removeHiddenItems(from: self.toolbar)
+      }
     }
   }
 }
@@ -477,7 +738,7 @@ struct AgentEditor: View {
           TextField("Name", text: $agent.name)
           Picker("Runtime", selection: $agent.runtime) {
             ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-              Text(runtime == .codex || runtime == .claude
+              Text(RuntimeCapabilities.isVerified(runtime)
                 ? runtime.rawValue.capitalized
                 : runtime.rawValue + " · Unverified").tag(runtime)
             }
@@ -540,7 +801,7 @@ struct RuntimeSettingsView: View {
       }
       Text(RuntimeCapabilities.controlReason(agent.runtime, available: inspector.binary != nil))
         .font(.caption).foregroundStyle(.secondary)
-      if agent.runtime == .codex {
+      if agent.runtime == .codex || agent.runtime == .pi {
         if !inspector.models.isEmpty {
           Picker("Model · advertised, unverified", selection: $agent.model) {
             Text("Runtime default").tag("")

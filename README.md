@@ -18,11 +18,13 @@ swift test --package-path Packages/GrolliaCore
 
 本地开发使用 ad hoc 签名。SPM package 提供 app 使用的 core module、Swift Testing 和显式集成探针。
 
+原窗口的构建回读、Claude Code 任务交互及长会话滚动，见 [macOS UI 验收流程](docs/hardening-acceptance.md#native-macos-ui-verification)。
+
 ## 使用
 
-1. 侧栏顶栏是一个搜索框加 `+` 菜单（或 ⌘N）：**New Bot…** 填名字、选形状与颜色、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开；自己的消息显示为右对齐气泡，回复仍是左对齐文档。
+1. 侧栏顶栏是两个圆形图标按钮：搜索（点开才展开输入框）和 `+` 菜单（或 ⌘N）：**New Bot…** 填名字、选形状与颜色、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开；自己的消息是右对齐的深色气泡，回复是左对齐的浅灰气泡，署名用该 Bot 自己的颜色。
 2. 会话头部的滑杆按钮打开 Thread settings（sheet），可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
-3. 输入消息并按 Return（⇧Return 换行）。实际输出会流入文档式消息；思考与每个工具调用各占一行，正在流式输出的那一行思考自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
+3. 输入消息并按 Return（⇧Return 换行）。实际输出流入浅灰气泡；思考与每个工具调用各占一行，正在流式输出的那一行思考自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
 4. Codex 和 Claude 默认在 CLI 自己的免批准模式下运行（Claude `--permission-mode bypassPermissions`，Codex `approvalPolicy: never` + `danger-full-access`），工具直接执行。若某个 CLI 仍然主动请求权限，会话上方会以一句话加可展开细节的形式等待用户批准或拒绝；未知请求只能停止，不能批准。
 
 运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Grollia 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
@@ -55,7 +57,7 @@ swift run --package-path Packages/GrolliaCore GrolliaSmoke "$PWD"
 
 ## 布局
 
-- `Grollia/` 为 SwiftUI app、侧栏、Markdown 回复、权限请求和 composer。
+- `Grollia/` 为 SwiftUI app、侧栏、Markdown 回复、权限请求和 composer；`Theme.swift` 是颜色/字阶/间距/动效的唯一来源。
 - `Packages/GrolliaCore/Sources/GrolliaCore/` 包含 SwiftData models、SessionStore、CodexAdapter、StreamAdapter、OwnedProcess 与 discovery。
 - `Packages/GrolliaCore/Sources/GrolliaSmoke/` 为两轮真实会话探针。
 - `Packages/GrolliaCore/Tests/GrolliaCoreTests/` 覆盖协议事件、resume、权限等待、磁盘重开、进程组取消、leader 退出清理和大输入背压。
@@ -78,8 +80,9 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 
 - 点击成员按钮插入 `@{agent-uuid}`，精确选定 identity，重名也可区分。
 - 手输 `@Name` 支持无空格名字，必须唯一且完整匹配。未知/歧义 mention 不广播，不会退回默认调度。
-- 无 mention 时按成员顺序做 domain **词项相交**筛选，`general` 接受所有主题。这个过滤器没有语义理解，可能漏掉同义词。默认最多选择一个候选；明确 @ 多个成员时最多两个，严格逐个运行。
-- 被选中的本地 Codex 根据 identity/domain 与新 context 判断是否有新的相关贡献。无贡献返回 silence marker，UI 隐藏该结果。代码只硬性抑制大小写/空白归一化后的**字面重复**，语义重复的避免依赖本地模型指令，未作强保证。
+- 无 mention 时**全员都被询问**，按 domain 词项相交数排序：最贴题的先说，`general` 不排序、按成员顺序参与。这个排序没有语义理解，只决定谁先说，不决定谁能说。每个成员都能用 silence marker 弃权，所以一个不相关的成员不会硬凑一句。
+- 每个被问到的本地 Codex 看到此前成员已发的回复，据此判断自己是否有新的相关贡献。无贡献返回 silence marker，UI 隐藏该结果。代码只硬性抑制大小写/空白归一化后的**字面重复**，语义重复的避免依赖本地模型指令，未作强保证。
+- 明确 @ 一个或多个成员时只问被 @ 的人，不再广播；未知/歧义 mention 不广播，也不会退回全员调度。
 - 只有用户发送触发调度，assistant 回复不触发下一轮。取消会停止当前 app-owned process group 和后续成员；同组外自行脱离的 daemon 仍不在清理覆盖内。
 - Search 检索标题和消息，标题可直接编辑；侧栏右键 Archive/Restore，Archived 切换存档列表。状态持久化。没有 CLI 原生 follow-up 生成源，因此不生成建议。
 
@@ -108,7 +111,7 @@ GUI 的原拒绝仍然有效，本轮未访问 GUI、截图或 UI scripting。�
 
 ## Hardening stage (2026-11-16)
 
-当前房间默认仅一个 responder；明确 mention 多个成员时最多两个，按顺序执行。字面重复只在当前用户 turn 内抑制。旧 group milestone 的两 responder live receipt 是历史证据。
+当前房间默认**全员响应**（按 domain 排序逐个执行，每个成员可弃权）；明确 mention 时只问被 mention 的人，人数不再设上限。字面重复只在当前用户 turn 内抑制。旧 group milestone 的两 responder live receipt 是历史证据。
 
 中断/取消后清除不确定 continuation，保留 partial output，下一次新建 CLI session 从聊天 context 重建。成功 resumed direct turn 仍只发送新 prompt。identity/instructions/domain/runtime/model/effort/有效 workdir/CLI override 的 fingerprint 变化会使相关 session 重建；排队期间修改成员配置则停止队列并提示重发。默认 workdir 仅影响新会话，已有会话使用自身设置。
 
@@ -304,3 +307,99 @@ PROACTIVE marked=1 hidden=[true] / visible 5 -> 5
 ```
 
 **未验证**：真实鼠标拖选触发的气泡视觉、主动性在长时间真实使用中的节奏是否合适、Codex `turn/steer` 尚未跑真实 CLI 探针（协议来自 `codex app-server generate-json-schema` 的公开 schema）。
+
+## 附件、引用与 Bot 交接 (2026-11-17)
+
+对齐 Grok Bot 的三块：文件输入、消息级引用、Bot 之间的交接。范围按用户指定收窄：**附件只做 Claude**，Codex 后面再优化。
+
+**附件**
+
+`Attachment` 模型（`Models.swift`）+ `AttachmentStore`（新文件）。字节存在 `Application Support/Grollia/Attachments/<uuid>/`，`relativePath` 相对该根，所以搬动库不会让文件失联。
+
+- 输入：回形针按钮、拖拽、粘贴。待发送的文件只活在 `ComposerView` 的 `@State` 里，发送时才落库；放弃就什么都不留。
+- 图片走 wire：`{"type":"image","source":{"type":"base64","media_type":...,"data":...}}` + 文本块。这是先用真实 CLI 探针验过的格式，不是照文档猜的。
+- 非图片不进 wire：复制到 bot 的 workdir 下 `.grollia-attachments/<turn>/`，prompt 末尾写路径。理由是不赌一个未验证的 document block——coding CLI 本来就有 Read/Bash。
+- 只有附件没有文字也能发（截图里带着问题时不该被拦）。
+- **其他 runtime 收到图片直接拒绝**，且在写入转录**之前**就拒绝，不会留下一条图片永远到不了的消息。
+
+**引用**
+
+`Message.replyToID`（裸 UUID，不建关系）。hover 出现 `Reply`，输入框上方显示引用条。发送时把被引用原文以 Markdown blockquote 放在本轮 prompt 最前面，复用已有的 `QuotedText.blockquote`。
+
+**消息时间**
+
+跨天插入日期分隔条（Today / Yesterday / M月d日），鼠标悬停时署名行右侧显示 `HH:mm`。
+
+**`@` 补全**
+
+群聊里输入 `@` 弹出成员建议，选中后替换成 `@{uuid}` 规范形式。**限制**：SwiftUI 的 `TextField` 不报告光标位置，所以只能补全草稿**末尾**的 token；句子中间插入仍需用原有的 `@Name` 按钮。
+
+**Bot 交接**
+
+- 房间从 Codex-only 放开到「已验证的 runtime」（Codex + Claude）。`RuntimeCapabilities.isVerified` 判定；pi/agy 仍被拒。
+- 成员回复里 `GROLLIA_HANDOFF: @Name <任务>` 会被从正文剥掉（协议不该出现在气泡里），转录留一行 `X handed this to Y: ...`，然后触发目标成员。
+- **限定一跳**：`reply(depth:)`，`depth == 0` 才解析交接。防止两个 bot 互相踢皮球。
+- `GROLLIA_SILENT` 优先于交接：沉默的回复不交接。
+
+**验证**
+
+```
+MIGRATION OK   agents=7 threads=10 messages=78 runs=39（真实 store 副本，原始未动）
+IMAGE status=completed  reply=Red
+IMAGE stored=1 file=.../Attachments/<uuid>/red.png  file on disk=true
+QUOTE token recovered=true        ← 用一个模型没见过的随机 token 验证
+CODEX image send accepted=false   ← 发送前拒绝，不留半截消息
+swift test 128 项 / 16 suites 全绿
+```
+
+**未验证**：拖拽与粘贴的真实指针/剪贴板交互、房间交接在真实双 Claude 成员下的表现、`@` 补全在中间位置的行为（已知不支持）。
+
+## 界面质感重塑与双外观 (2026-11-18)
+
+界面改成一套跟随系统的双外观设计，浅色和深色同权：颜色、字阶、间距、圆角、动效集中到 `Grollia/Theme.swift`，视图只引用角色（`Theme.Palette.canvas`），不再写死色值，也不做 `colorScheme` 分支。
+
+**调色板**：近白/近黑的分层表面（canvas / sidebar / surface / surfaceRaised）、1 pt hairline、三级文字色，彩色只留给 Bot 头像和链接。主操作是「前景色压成一块板」而不是彩色按钮：浅色下近黑底白箭头，深色下白底黑箭头。对比度按预算核算过（正文 17.8:1 / 18.5:1，secondary 7.5:1 / 6.8:1，tertiary 4.9:1 / 4.5:1）。动态颜色用 `NSColor(name:dynamicProvider:)`，切换外观不需要重建视图。
+
+**组件**：侧栏去掉系统材质和系统蓝选中态，改成自己的灰阶平面 + 中性选中板 + hover 填充；composer 从 21 pt 胶囊改成 18 pt 圆角矩形，聚焦时描边加深；用户气泡从绿色雾改成炭灰底 + 近白字（浅深两套都保持深底，保证白字始终成立）；代码块、引用块、表格、trace 行组从半透明灰改成 surface + 细线；引用块从填充卡片改成左侧竖线；追问从系统 bordered 按钮换成自定义 chip；`Add to chat` 浮标从模糊材质改成实底 + 细线。
+
+**微动效**：全部收敛到 `Theme.Motion`，并通过 `.gAnimation` / `.gEntrance` 应用 —— 开启「减弱动态效果」时降级为瞬时切换。新消息 4–6 pt 上浮 + 0.99→1（只对 2 秒内的新消息生效，回滚历史不会重播）；hover 0.12 s 只变颜色不位移；按下 `scaleEffect(0.97)`（发送键 0.94）；composer 聚焦 0.15 s 只变描边不变高度；发送时引用条与附件 chip 随输入框一起收起；运行结束的 live caption 原地交叉淡入成完成文案；trace 折叠 0.18 s + chevron 同曲线旋转，新增行 4 pt 上浮；选区浮标 fade + 4 pt 上浮。
+
+**验证**：arm64 build 通过；动态颜色的 appearance 解析用独立探针实测（aqua → `0.980`、darkAqua → `0.040`）。本机 `screencapture -l <windowID>` 可抓窗口而不抢焦点（全屏截图会失败并报 `could not create image from display`），`AXIsProcessTrusted` 为 true，因此浅色外观已逐区域截图核对：侧栏（搜索/加号圆钮、浅灰选中板、无行分隔、底部身份行）、助手气泡（`#EDEEF1` 无描边）、彩色署名、composer（浅灰实心 + 两端圆钮）。深色外观未实际运行过（系统当前是浅色）。
+
+## 审美对齐 grok bot 的第二轮 (2026-11-18)
+
+对照参考截图逐项补齐，并修正上一轮的一处误判：**助手回复原本按「文档式、无气泡」处理，但参考截图里回复明确是浅灰气泡**，这一条推翻并重做了。
+
+**结构**：助手回复改为浅灰气泡（`bubbleAssistant`，无描边无阴影，16 pt 圆角，16×12 内边距）；**气泡贴合文字宽度** —— 渲染器会撑满可用宽度，所以宽度按每一行文字实测后封顶到阅读列，短回答是小气泡而不是整列宽的板子；trace 折叠行留在页面层而不进气泡。**气泡随第一个字出现**：turn 刚起步时没有内容，空白板子只是页面上一个灰框（下方 caption 已经在说"正在运行"）。
+
+**单聊与群聊分开**：单聊不再每条重复发言者 —— 头像和名字在 header，正文只有两个人的声音；群聊仍逐条署名，因为那里要分辨是谁在说话。侧栏行也去掉了时间戳，列表本来就按最近排序。
+
+**侧栏**：顶部搜索框改成「搜索圆钮 + 加号圆钮」，点搜索才展开胶囊输入框；底部新增身份行（头像 + 系统用户名 + `Local workspace` + 网格按钮）；选中板改浅灰 `#DCDEE2` / `#31353A`（tint 只作用在 List 上，窗口 accent 单独一个中性灰以免毁掉焦点环）；行分隔去掉，行距 8，头像 26→30。
+
+**其余**：composer 改浅灰实心无描边（`composer`）、22 pt 圆角、左端圆形 `+`、宽 860（比阅读列 720 宽）；发送键禁用态去掉描边圈，只留裸箭头；日分隔去掉两侧横线，改纯居中；附件从小 chip 改成卡片（图标方块 + 文件名 + 大小）；正文 14.5 → 15；侧栏预览过滤 Markdown 语法（`ReplyMarkdown.preview`，9 项测试）。
+
+**深色外观实测修正**：切到深色后截图发现助手气泡 `#16181B` 与 canvas `#0A0A0B` 只差 12 级、几乎看不出，用户气泡也太暗。改成四个平面的固定顺序 —— canvas → composer → 助手气泡 → 用户气泡 —— 浅色往上爬、深色也往上爬：canvas 10 / composer 22 / 助手 31 / 用户 51（浅色对应 250 / 243 / 237 / 26）。
+
+**验证**：arm64 build 通过；`swift test` 152 项 / 19 suites 全绿（含新增 `ReplyPreviewTests` 9 项）；窗口级截图（`screencapture -l <windowID>`，不抢焦点）在**浅色和深色两套外观下**逐区域核对：侧栏（搜索/加号圆钮、浅灰选中板、无行分隔、底部身份行）、助手气泡、群聊彩色署名、用户气泡、composer。逐像素读数确认四层顺序在两种外观下一致。动效仍未目视确认（无法录屏）。
+
+## 群聊改成全员响应 (2026-11-18)
+
+截图里的房间出现了「怎么只有你一个人回我」。根因不是"第一个响应"，而是 `RoomPolicy.select` 在没有 mention 时对 domain 做词项相交后 `.prefix(1)` —— 只留一个候选；而所有 bot 的 domain 都是默认 `general`，`general` 匹配一切，于是永远轮到排第一的成员。被选中的那个之外，成员根本没被启动，也不存在常驻监听进程。唯一"主动"的 `proactiveMinutes` 被 `shouldSpeakUp` 的 `thread.kind == .direct` 直接排除在群聊之外。
+
+**改动**：`select` 从"选一个赢家"改成"只排序"——全员都是候选，按 domain 词项命中数降序、同分按成员顺序（`general` 不排序也不丢弃）。第一个回答的人看完自己的回复后落库，后面的成员 resume 时能看到它，再决定要不要 `GROLLIA_SILENT` 弃权。弃权与字面重复隐藏沿用原有路径。mention 仍然精确指定，但去掉了 `.prefix(2)` 的上限。
+
+**配套**：成员 prompt 增加一句「每位成员都会被询问，请从自己的 domain 发言，不要替所有人把整个请求答完」；一个成员失败不再中断其余成员（原来 `break`，改成继续）；`Manage members` 与建房 sheet 的文案同步；README 的调度说明同步。
+
+**代价**：一条消息 = N 次真实 CLI turn，串行执行（`peak == 1`）。3 个成员时最后一条要等前两条跑完，延迟和 token 都是原来的 3 倍。这是「像 grok bot 一样群聊」的必然成本；并行版本需要把 `active[UUID: RuntimeConnection]` 单槽改成多槽，未做。
+
+**验证**：`RoomTests` 18 项全绿，包含新增的 `everyoneIsAskedWithTheBestMatchFirst`（广播 + 排序 + `general` 不丢弃 + 同分按顺序）与改写后的 `aRoomAsksEveryMemberAndQueuedEditsStop`（无 mention 时 2 个 prompt、`peak == 1`、排队中改配置仍会停止队列）。arm64 build 通过。
+
+## 表格改为可逐格选中 (2026-11-18)
+
+回复里的表格只能整体选中，拖拽会把整张表染蓝，选不出某一行里的一个会议名。
+
+根因不在样式：`MarkdownText` 把整张表渲染成**文本里的一个附件**（`MarkdownTextConverter.visitTable` → `renderAttachment`），而附件在选中模型里是**一个字符**。实测确认：父 `AXTextArea` 的 `AXValue` 里根本不含表格文字，AX 树里也没有单元格。
+
+**修法**：新增 `ReplySegments.split`（GrolliaCore），在渲染前把**顶层表格**从 Markdown 源码里拆出来，交给 `ReplyTableView` 用 SwiftUI `Grid` 画成真正的 `Text` 单元格；普通段落仍走原来的单文本视图，跨段选择不受影响。表格解析覆盖：无外框竖线、对齐标记（`:--` / `:-:` / `--:`）、ragged 行补齐/截断、`\|` 转义、围栏代码里的伪表格不误判、带竖线的普通句子不误判。嵌套在引用/列表里的表格仍留在 Markdown 里走附件路径（少见的形态，不值得为它重写缩进）。
+
+**验证**：`ReplySegmentsTests` 9 项；AX 实测每个单元格是独立可选中元素 —— 对 `"10:30–11:00"` 设 `selectedTextRange` 0..5 得到 `"10:30"`，对 `"Loop 开发日会"` 得到 `"Loop "`，并触发了 `Add to chat` 浮标。全量 172 tests / 22 suites 通过。**拖拽选中本身未实测**（合成鼠标事件进不了非前台进程，而把窗口拉到前台会打断你）。

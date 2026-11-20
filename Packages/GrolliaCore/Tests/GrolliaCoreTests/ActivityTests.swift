@@ -10,6 +10,7 @@ import Testing
   var acceptsSteering = false
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {}
   func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {

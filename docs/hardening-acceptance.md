@@ -1,5 +1,14 @@
 # Direct/group runtime hardening acceptance
 
+## Native macOS UI verification
+
+1. For an in-place upgrade, identify the original app bundle and store before restarting. Check that the previous process has exited, then compare the relaunched PID's mapped executable and Debug dylib with the candidate. `lsof -a -p <pid> -d txt -Fn` reports the mapped paths and can expose a process still using a moved backup bundle. Use one app instance for the original-store check. Compare the original conversation and message IDs by read-only store queries when verifying a migration.
+2. Use Claude Code and synthetic inputs for live task checks. In one conversation, start two background tasks, send a short unrelated question, and confirm that both Workers remain active while the Router answers. Request a change to one task and check that its replacement waits for confirmation when required. Click the task controls and check both the visible state and the stored outcome. After stopping or discarding an empty attempt, check that the sidebar still reflects the existing conversation.
+3. For transcript changes, check both opening time and scrolling in the same long conversation on the final build. Start at the newest message, scroll into a long Markdown reply, then return to the newest message. Check the rendered body and position after each step. Keep exclusive control of the window during the measurement so a conversation switch cannot invalidate the result.
+4. Report the build, visible UI behavior, and persisted state as separate results. Record each observed failure with its trigger and expected behavior, and mark blocked checks as pending.
+
+## Initial acceptance report
+
 2026-11-16. This report records automated evidence and limited live evidence. GUI access retains its prior refusal and was not retried.
 
 ## Fixed behavior

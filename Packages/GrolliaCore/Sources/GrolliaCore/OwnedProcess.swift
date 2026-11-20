@@ -92,6 +92,9 @@ import Foundation
     }
   }
 
+  /// Whether the child is still there to receive another turn.
+  public var isRunning: Bool { pid > 0 && input != nil }
+
   public func write(_ data: Data) throws {
     guard let input else { throw RuntimeFailure("CLI input is closed") }
     writer.async { [weak self] in

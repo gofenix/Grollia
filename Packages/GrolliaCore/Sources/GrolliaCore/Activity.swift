@@ -26,6 +26,16 @@ public enum ToolActivity: String, Equatable, Sendable, CaseIterable {
     }
   }
 
+  /// Whether this tool category can modify files or external state. Pure lookup
+  /// tools stay `false` so the Router knows stopping or redirecting won't discard
+  /// side effects.
+  public var mayMutate: Bool {
+    switch self {
+    case .readingFiles, .searchingCode, .searchingWeb: false
+    case .runningCommand, .makingEdits, .usingTool, .working: true
+    }
+  }
+
   /// Maps Codex (`commandExecution`, `fileChange`, `webSearch`, `mcpToolCall`) and
   /// Claude/Pi (`Bash`, `Read`, `Grep`, `Edit`, `WebSearch`, …) names to one action.
   ///
@@ -57,6 +67,7 @@ public enum RunStage: Equatable, Sendable {
   case starting
   case thinking
   case writing
+  case waitingForBackgroundCommand
   case waitingForApproval
   case tool(ToolActivity)
 
@@ -65,6 +76,7 @@ public enum RunStage: Equatable, Sendable {
     case .starting: "Starting"
     case .thinking: "Thinking"
     case .writing: "Writing"
+    case .waitingForBackgroundCommand: "Waiting for background command"
     case .waitingForApproval: "Waiting for approval"
     case .tool(let activity): activity.label
     }

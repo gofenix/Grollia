@@ -7,11 +7,46 @@ public struct RuntimeModel: Equatable, Sendable, Identifiable {
   public let efforts: [String]
 }
 public enum RuntimeCapabilities {
+  public static func supportsPersonalAgent(_ runtime: RuntimeKind) -> Bool {
+    runtime == .claude || runtime == .pi
+  }
+
+  /// Whether this runtime has been exercised end to end. A room queues several
+  /// real turns, so it only accepts members whose adapter is known to work.
+  public static func isVerified(_ runtime: RuntimeKind) -> Bool {
+    switch runtime {
+    case .codex, .claude, .pi: true
+    case .agy: false
+    }
+  }
+
+  /// Whether one process can carry every turn of a conversation.
+  ///
+  /// Claude reads a `user` message from stdin between turns; Pi reads RPC
+  /// commands. Codex and agy are one process per turn, so a resident connection
+  /// for them would only leak a process.
+  public static func keepsProcessAlive(_ runtime: RuntimeKind) -> Bool {
+    switch runtime {
+    case .claude, .pi: true
+    case .codex, .agy: false
+    }
+  }
+
+  /// Whether a turn can carry a picture.
+  ///
+  /// Both resident runtimes take images inside the turn they belong to. A
+  /// runtime that cannot must refuse the send rather than drop the picture.
+  public static func acceptsImages(_ runtime: RuntimeKind) -> Bool {
+    switch runtime {
+    case .claude, .pi: true
+    case .codex, .agy: false
+    }
+  }
   public static func verification(_ runtime: RuntimeKind) -> String {
     switch runtime {
     case .codex: "Codex · text/resume and group chat historically verified"
     case .claude: "Claude · text/resume and tool calls verified; tools run without an approval prompt"
-    case .pi: "Pi/omp · adapter unverified"
+    case .pi: "Pi/omp · RPC mode verified: resident turns, steering, images, thinking levels"
     case .agy: "agy · adapter unverified; print permission contract unresolved"
     }
   }
@@ -21,7 +56,7 @@ public enum RuntimeCapabilities {
     case .codex: return "Refresh reads this CLI's public model catalog. Catalog choices are advertised, not live model/effort verified."
     case .claude: return "Refresh reads installed public --help. Only advertised aliases/efforts are offered; model/effort combinations require live verification."
     case .agy: return "CLI help supports --model/--effort; adapter controls stay unavailable until permission interoperability is verified."
-    case .pi: return "Model/thinking controls are unavailable in this unverified adapter."
+    case .pi: return "Model and thinking level are passed to the CLI; `pi --list-models` reports which models carry thinking and images."
     }
   }
   public static func models(_ result: [String: Any]) -> [RuntimeModel] {
@@ -131,6 +166,98 @@ public enum RuntimeCapabilities {
   }
 }
 
+/// Reads `pi --list-models`, the CLI's own advertisement of what it can run.
+///
+/// The output is a fixed-width table, so the columns are read by position
+/// rather than by splitting on whitespace: a model id can contain spaces in its
+/// display column, and the thinking/image columns are what the settings sheet
+/// needs to know before offering a choice.
+@MainActor public final class PiCatalogProbe {
+  private let process = OwnedProcess()
+  private var output = Data()
+  private var terminal = false
+  private var timeout: Task<Void, Never>?
+  private var completion: (Result<[RuntimeModel], Error>) -> Void = { _ in }
+  public init() {}
+
+  public func start(
+    binary: String, directory: String,
+    completion: @escaping (Result<[RuntimeModel], Error>) -> Void
+  ) throws {
+    self.completion = completion
+    try process.start(
+      binary: binary, arguments: ["--list-models"], directory: directory,
+      receive: { [weak self] data in
+        guard let self, !self.terminal else { return }
+        self.output.append(data)
+        if self.output.count > 4 * 1024 * 1024 {
+          self.finish(.failure(RuntimeFailure("Pi model catalog exceeded its size limit.")))
+        }
+      },
+      exited: { [weak self] code in
+        guard let self, !self.terminal else { return }
+        guard code == 0, let text = String(data: self.output, encoding: .utf8) else {
+          self.finish(.failure(RuntimeFailure("Could not read the Pi model catalog.")))
+          return
+        }
+        self.finish(.success(Self.parse(text)))
+      })
+    timeout = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(20))
+      guard !Task.isCancelled else { return }
+      self?.finish(.failure(RuntimeFailure("Pi model catalog timed out.")))
+    }
+  }
+
+  public func cancel() { finish(.failure(RuntimeFailure("Pi model catalog cancelled."))) }
+
+  /// Column positions come from the header, so a CLI that widens a column still
+  /// parses. The model id is everything between the provider and the context
+  /// columns, which keeps an id containing spaces intact.
+  static func parse(_ text: String) -> [RuntimeModel] {
+    let lines = text.components(separatedBy: "\n")
+    guard let header = lines.first else { return [] }
+    func column(_ name: String) -> Int? {
+      guard let range = header.range(of: name) else { return nil }
+      return header.distance(from: header.startIndex, to: range.lowerBound)
+    }
+    guard let modelColumn = column("model"), let contextColumn = column("context"),
+      let thinkingColumn = column("thinking")
+    else { return [] }
+    var models: [RuntimeModel] = []
+    var seen = Set<String>()
+    for line in lines.dropFirst() {
+      let characters = Array(line)
+      guard characters.count > modelColumn, !line.isEmpty else { continue }
+      func slice(_ start: Int, _ end: Int) -> String {
+        let upper = min(end, characters.count)
+        guard start < upper else { return "" }
+        return String(characters[start..<upper]).trimmingCharacters(in: .whitespaces)
+      }
+      let id = slice(modelColumn, contextColumn)
+      guard !id.isEmpty, seen.insert(id).inserted else { continue }
+      // "yes" is the CLI saying this model reasons; the level itself is chosen
+      // per bot and the CLI validates it.
+      let thinking = slice(thinkingColumn, characters.count).lowercased().hasPrefix("yes")
+      models.append(
+        RuntimeModel(
+          id: id, name: id, efforts: thinking ? ["low", "medium", "high", "xhigh", "max"] : []))
+    }
+    return models
+  }
+
+  private func finish(_ result: Result<[RuntimeModel], Error>) {
+    guard !terminal else { return }
+    terminal = true
+    timeout?.cancel()
+    process.stop()
+    output = Data()
+    let callback = completion
+    completion = { _ in }
+    callback(result)
+  }
+}
+
 @MainActor @Observable public final class RuntimeInspector {
   public private(set) var binary: String?
   public private(set) var models: [RuntimeModel] = []
@@ -139,6 +266,7 @@ public enum RuntimeCapabilities {
   public private(set) var checking = false
   private var probe: CodexCatalogProbe?
   private var helpProbe: ClaudeHelpProbe?
+  private var piProbe: PiCatalogProbe?
   public init() {}
   public func refresh(runtime: RuntimeKind, override: String, directory: String) {
     cancel()
@@ -161,6 +289,32 @@ public enum RuntimeCapabilities {
           }
         }
       } catch { current.cancel(); status = "Could not launch public Claude help." }
+      return
+    }
+    if runtime == .pi {
+      checking = true
+      status = "Reading the CLI's own model catalog…"
+      let current = PiCatalogProbe()
+      piProbe = current
+      do {
+        try current.start(binary: binary, directory: directory) { [weak self] result in
+          guard let self, self.piProbe === current else { return }
+          self.piProbe = nil
+          self.checking = false
+          switch result {
+          case .success(let catalog):
+            self.models = catalog
+            self.status = catalog.isEmpty
+              ? "No models advertised. Only Runtime default is supported."
+              : "\(catalog.count) models advertised by the CLI. Login is CLI-owned and not checked."
+          case .failure:
+            self.status = "Model catalog unavailable. Only Runtime default is supported."
+          }
+        }
+      } catch {
+        checking = false
+        status = "Could not launch the Pi model catalog."
+      }
       return
     }
     guard runtime == .codex else {
@@ -191,6 +345,9 @@ public enum RuntimeCapabilities {
     let previous = probe
     probe = nil
     previous?.cancel()
+    let pi = piProbe
+    piProbe = nil
+    pi?.cancel()
     checking = false
   }
   public func reset() { cancel(); binary = nil; models = []; claude = nil; status = "Settings changed. Refresh to discover capabilities." }

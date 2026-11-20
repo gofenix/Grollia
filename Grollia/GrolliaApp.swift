@@ -10,7 +10,12 @@ struct GrolliaApp: App {
 
   init() {
     do {
+      #if DEBUG
+      let storePath = ProcessInfo.processInfo.environment["GROLLIA_STORE_PATH"]
+      let container = try Persistence.makeContainer(at: storePath.map { URL(filePath: $0) })
+      #else
       let container = try Persistence.makeContainer()
+      #endif
       let store = SessionStore(context: container.mainContext)
       try store.seedIfNeeded()
       self.store = store
@@ -33,6 +38,7 @@ struct GrolliaApp: App {
             store.cancelAll()
           }
           .task {
+            store.resumePendingWork()
             // A slow tick is enough: initiative is measured in minutes, and the
             // check itself is cheap and does nothing unless a bot opted in.
             while !Task.isCancelled {

@@ -63,7 +63,7 @@ import Testing
       #expect(argv[position + 1] == persona)
       #expect(!(row["prompt"] as? String ?? "").contains("touch never"))
     }
-    #expect(rows[1]["prompt"] as? String == "second only")
+    #expect((rows[1]["prompt"] as? String)?.hasPrefix("second only") == true)
     #expect((rows[1]["args"] as? [String])?.contains(first) == true)
     #expect((rows[2]["args"] as? [String])?.contains("--resume") == false)
     #expect((rows[2]["prompt"] as? String)?.contains("first user") == true)
@@ -101,7 +101,9 @@ import Testing
     let adapter = StreamAdapter(runtime: .claude)
     adapter.instructions = "synthetic-secret\0suffix"
     #expect(throws: (any Error).self) {
-      try adapter.start(binary: "/bin/echo", directory: "/", sessionID: nil, prompt: "p", session: { _ in }, emit: { _ in })
+      try adapter.start(
+        binary: "/bin/echo", directory: "/", sessionID: nil, prompt: "p", images: [],
+        session: { _ in }, emit: { _ in })
     }
   }
 }

@@ -26,6 +26,7 @@ import Testing
   }
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     recorder.callbacks.append(emit)
@@ -79,8 +80,33 @@ import Testing
       ])
     alpha.domain = "storage"
     beta.domain = "design"
-    #expect(RoomPolicy.select("unrelated weather", members: room.members).isEmpty)
-    #expect(RoomPolicy.select("storage", members: room.members).map(\.agent?.id) == [alpha.id])
+    // Without a mention the whole room is asked: a member whose domain does not
+    // match is still a candidate and declines for itself.
+    #expect(
+      RoomPolicy.select("unrelated weather", members: room.members).map(\.agent?.id)
+        == [alpha.id, beta.id])
+    #expect(RoomPolicy.select("storage", members: room.members).first?.agent?.id == alpha.id)
+  }
+
+  /// A room is a group chat, not a queue: one message reaches everyone, and the
+  /// member whose domain words appear in it answers first.
+  @Test func everyoneIsAskedWithTheBestMatchFirst() throws {
+    let (container, _, _, room, alpha, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    alpha.domain = "storage"
+    beta.domain = "general"
+    #expect(
+      RoomPolicy.select("how is storage doing", members: room.members).map(\.agent?.id)
+        == [alpha.id, beta.id])
+    // `general` is a candidate for every topic, never a fallback that is dropped.
+    #expect(
+      RoomPolicy.select("how is the weather", members: room.members).map(\.agent?.id)
+        == [alpha.id, beta.id])
+    // Scheduling order breaks a tie, so the room keeps a predictable first voice.
+    beta.domain = "storage"
+    #expect(
+      RoomPolicy.select("storage", members: room.members).map(\.agent?.id)
+        == [alpha.id, beta.id])
   }
   @Test func serialBoundedRepliesSeparateSessionsAndSendOnlyNewContext() async throws {
     let (container, store, recorder, room, alpha, beta) = try setup()
@@ -126,6 +152,70 @@ import Testing
     try await Task.sleep(for: .milliseconds(60))
     #expect(recorder.prompts.count == count)
   }
+  @Test func aHandoffQueuesTheOtherMemberAndTheTranscriptSaysSo() async throws {
+    let (container, store, recorder, room, _, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    recorder.outputs = ["Drafted it.\nGROLLIA_HANDOFF: @Beta check it", "Looks fine."]
+    #expect(store.send("@Alpha draft", in: room))
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 2)  // Alpha, then the member it named.
+    let bubbles = room.messages.filter { $0.role == .assistant && $0.run != nil }
+    // The marker is protocol: it must never survive into a bubble.
+    #expect(!bubbles.contains { $0.text.contains("GROLLIA_HANDOFF") })
+    #expect(bubbles.contains { $0.text.hasPrefix("Drafted it.") })
+    // The transcript records the handoff, and only where one happened.
+    let lines = room.messages.filter { $0.role == .assistant && $0.run == nil }
+    #expect(lines.count == 1)
+    #expect(lines.first?.text.contains("handed this to Beta") == true)
+  }
+
+  /// Everyone is already queued, so handing off to a peer announces a pass that
+  /// changes nothing and pulls the target out of its turn order.
+  @Test func aBroadcastHandoffToAQueuedMemberIsDropped() async throws {
+    let (container, store, recorder, room, _, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    recorder.outputs = ["Drafted it.\nGROLLIA_HANDOFF: @Beta check it", "Looks fine."]
+    #expect(store.send("draft", in: room))
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 2)  // Alpha, then Beta in room order.
+    #expect(room.messages.filter { $0.role == .assistant && $0.run == nil }.isEmpty)
+    // Both members spoke, and neither bubble carries the marker. The order is
+    // the recorder's, not the transcript's: two turns can land in the same
+    // millisecond and the store sorts by sequence, which the fixture assigns on
+    // completion rather than on start.
+    let bubbles = room.messages.filter { $0.role == .assistant && !$0.hidden }
+    #expect(Set(bubbles.map(\.text)) == ["Drafted it.", "Looks fine."])
+    #expect(!bubbles.contains { $0.text.contains("GROLLIA_HANDOFF") })
+  }
+
+  @Test func aSecondHopIsRecordedButNotActedOn() async throws {
+    let (container, store, recorder, room, _, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    recorder.outputs = [
+      "Drafted it.\nGROLLIA_HANDOFF: @Beta check it",
+      "Checked.\nGROLLIA_HANDOFF: @Alpha rewrite it",
+    ]
+    #expect(store.send("@Alpha draft", in: room))
+    try await wait(store, room)
+    // Alpha, Beta, and nothing after: a bot that can hand back would otherwise
+    // trade the same task forever.
+    #expect(recorder.prompts.count == 2)
+    let lines = room.messages.filter { $0.role == .assistant && $0.run == nil }
+    // Only the hop that was actually taken is announced.
+    #expect(lines.count == 1)
+    #expect(lines.first?.text.contains("handed this to Beta") == true)
+  }
+
+  @Test func aSilentReplyHandsNothingOn() async throws {
+    let (container, store, recorder, room, _, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    recorder.outputs = ["GROLLIA_SILENT\nGROLLIA_HANDOFF: @Beta check it"]
+    #expect(store.send("@Alpha draft", in: room))
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 1)
+    #expect(room.messages.filter { $0.role == .assistant && $0.run == nil }.isEmpty)
+  }
+
   @Test func archiveRenameSearchAndMembershipSurviveReopen() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -233,9 +323,10 @@ import Testing
     let (container, store, recorder, room, alpha, beta) = try setup()
     defer { withExtendedLifetime(container) {} }
     let original = room.members.sorted { $0.position < $1.position }.map(\.id)
-    let claude = Agent(name: "Claude", runtime: .claude)
-    container.mainContext.insert(claude)
-    for invalid in [[alpha], [alpha, alpha], [alpha, claude]] {
+    // Claude and Pi are welcome in a room now; agy is still unverified.
+    let unverified = Agent(name: "Agy", runtime: .agy)
+    container.mainContext.insert(unverified)
+    for invalid in [[alpha], [alpha, alpha], [alpha, unverified]] {
       #expect(!store.updateRoomMembers(room, agents: invalid, expectedMemberIDs: original))
       #expect(room.members.sorted { $0.position < $1.position }.map(\.id) == original)
     }
@@ -293,24 +384,26 @@ import Testing
     #expect(direct.cliSessionID == nil)
   }
 
-  @Test func defaultRoomUsesOneResponderAndQueuedEditsStop() async throws {
+  @Test func aRoomAsksEveryMemberAndQueuedEditsStop() async throws {
     let (container, store, recorder, room, _, beta) = try setup()
     defer { withExtendedLifetime(container) {} }
+    // No mention: the whole room is asked, one member at a time.
     #expect(store.send("first", in: room))
     try await wait(store, room)
-    #expect(recorder.prompts.count == 1)
+    #expect(recorder.prompts.count == 2)
+    #expect(recorder.peak == 1)
     recorder.hold = true
     #expect(store.send("@Alpha @Beta second", in: room))
-    for _ in 0..<100 where recorder.callbacks.count < 2 {
+    for _ in 0..<100 where recorder.callbacks.count < 3 {
       try await Task.sleep(for: .milliseconds(2))
     }
     beta.instructions = "Changed while queued"
-    recorder.callbacks[1](.done)
+    recorder.callbacks[2](.done)
     #expect(
       room.members.first(where: { $0.position == 0 })?.cursor == room.orderedMessages.last?.sequence
     )
     try await wait(store, room)
-    #expect(recorder.prompts.count == 2)
+    #expect(recorder.prompts.count == 3)
     #expect(store.errorMessage?.contains("queued member changed") == true)
   }
 

@@ -48,7 +48,8 @@ import Testing
     adapter.model = "sonnet"; adapter.effort = "low"
     var events = 0
     try adapter.start(binary: executable.path, directory: directory.path, sessionID: nil,
-      prompt: "never sent", session: { _ in Issue.record("Post-cancel session") }, emit: { _ in events += 1 })
+      prompt: "never sent", images: [],
+      session: { _ in Issue.record("Post-cancel session") }, emit: { _ in events += 1 })
     for _ in 0..<100 where !FileManager.default.fileExists(atPath: started.path) {
       try await Task.sleep(for: .milliseconds(10))
     }
@@ -100,7 +101,9 @@ import Testing
     #expect(rows.count == 3)
     let resumed = try #require(rows[1]["args"] as? [String])
     #expect(resumed.contains("--model") && resumed.contains("sonnet") && resumed.contains("--effort") && resumed.contains("low"))
-    #expect(resumed.contains(firstID) && rows[1]["prompt"] as? String == "second only")
+    #expect(resumed.contains(firstID))
+    // The prompt is the reader's words followed by the app's hand-off protocol.
+    #expect((rows[1]["prompt"] as? String)?.hasPrefix("second only") == true)
     #expect((rows[2]["args"] as? [String])?.contains("--resume") == false)
     #expect((rows[2]["args"] as? [String])?.contains("medium") == true)
     agent.model = "invented"
@@ -204,7 +207,10 @@ import Testing
     let seen = try #require(
       try JSONSerialization.jsonObject(with: Data(contentsOf: receipt)) as? [String])
     #expect(seen.count == 2)
-    #expect(seen[0] == "first thought")
+    // The first prompt carries the app's own hand-off protocol after the
+    // reader's words; a steer is just what the reader typed.
+    #expect(seen[0].hasPrefix("first thought"))
+    #expect(seen[0].contains("⟦route⟧"))
     #expect(seen[1] == "actually, second thought")
     // Both messages are in the transcript, in the order they were written.
     let users = thread.orderedMessages.filter { $0.role == .user }.map(\.text)
@@ -213,6 +219,10 @@ import Testing
     let reply = try #require(thread.orderedMessages.last(where: { $0.role == .assistant }))
     #expect(reply.text.contains("joined 2"))
     #expect(reply.run?.status == .completed)
+    // It keeps the place it started in: the message that joined it sits below,
+    // which is the order the two things really happened in.
+    #expect(thread.orderedMessages.last?.id != reply.id)
+    #expect(thread.orderedMessages.first?.role == .user)
   }
 
   @Test func claudeRunsToolsWithoutAskingForApproval() async throws {
@@ -245,7 +255,7 @@ import Testing
     var failure = ""
     var results: [ToolOutcome] = []
     try adapter.start(
-      binary: binary.path, directory: root.path, sessionID: nil, prompt: "list files",
+      binary: binary.path, directory: root.path, sessionID: nil, prompt: "list files", images: [],
       session: { _ in },
       emit: { event in
         if case .done = event { done = true }
@@ -298,7 +308,7 @@ import Testing
       var done = false
       var failure = ""
       try adapter.start(
-        binary: binary.path, directory: root.path, sessionID: nil, prompt: "list files",
+        binary: binary.path, directory: root.path, sessionID: nil, prompt: "list files", images: [],
         session: { _ in },
         emit: { event in
           if case .done = event { done = true }
@@ -316,6 +326,43 @@ import Testing
       #expect(done, "\(failure)")
     }
   }
+
+  @Test func aClaudeWorkerWaitsForTheBackgroundFollowupAndKeepsTheFinalText() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "claude-background")
+    let script = """
+      #!/usr/bin/python3 -u
+      import sys,json
+      def send(event): print(json.dumps(event),flush=True)
+      sys.stdin.readline()
+      send({'type':'system','subtype':'init','session_id':'worker'})
+      send({'type':'system','subtype':'task_started','task_id':'command','description':'Wait for fixture'})
+      send({'type':'assistant','message':{'content':[{'type':'text','text':'Waiting. '}]}})
+      send({'type':'system','subtype':'task_notification','task_id':'command','status':'completed'})
+      send({'type':'result','session_id':'worker','is_error':False,'result':'Waiting. '})
+      send({'type':'stream_event','event':{'delta':{'text':'Final rep'}}})
+      send({'type':'assistant','message':{'content':[{'type':'text','text':'Final report.'}]}})
+      send({'type':'result','session_id':'worker','is_error':False,'result':'Final report.'})
+      """
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let adapter = StreamAdapter(runtime: .claude)
+    adapter.isWorker = true
+    var output = ""
+    var terminal = false
+    try adapter.start(binary: binary.path, directory: root.path, sessionID: nil,
+      prompt: "Check fixture", images: [], session: { _ in }) { event in
+      if case .text(let text) = event { output += text }
+      if case .done = event { terminal = true }
+    }
+    defer { adapter.cancel() }
+    for _ in 0..<150 where !terminal { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(terminal)
+    #expect(output == "Waiting. \n\nFinal report.")
+  }
+
   private func firstTurn(_ url: URL, binary: String, directory: String) async throws -> String {
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)
@@ -331,10 +378,11 @@ import Testing
   private func wait(_ store: SessionStore, _ thread: ChatThread, success: Bool = true) async throws {
     for _ in 0..<300 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
     #expect(!store.isBusy(thread))
-    // Steering appends the reader's message after the reply, so the newest
-    // assistant message is the one whose outcome this waits for.
+    // The turn the reader asked for is the last reply that is not a background
+    // worker: a worker is a second message, and waiting for it would wait for
+    // work this test never sent.
     #expect(
-      thread.orderedMessages.last(where: { $0.role == .assistant })?.run?.status
-        == (success ? .completed : .failed))
+      thread.orderedMessages.last(where: { $0.role == .assistant && $0.dispatchedTask == nil })?
+        .run?.status == (success ? .completed : .failed))
   }
 }

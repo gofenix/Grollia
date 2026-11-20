@@ -5,8 +5,11 @@ import Observation
   var permissions: [PermissionRequest] { get }
   /// Whether the running turn accepts more input without being restarted.
   var acceptsSteering: Bool { get }
+  /// `images` travel inside the turn. A runtime that cannot carry them must say
+  /// so instead of dropping them, or the reader believes a picture was sent.
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void) throws
   /// Adds input to the turn that is already running.
   ///
@@ -42,7 +45,21 @@ public enum StreamProtocol {
       return ["-p", prompt, "--output-format", "stream-json"]
         + (sessionID.map { ["--conversation", $0] } ?? [])
     case .pi:
-      return ["-p", "--mode", "json"] + (sessionID.map { ["--session", $0] } ?? []) + [prompt]
+      // RPC mode, not `-p`: one long-lived process takes every turn over stdin,
+      // which is what makes a second message cheap and lets a reply be steered
+      // mid-turn. `-p` is one process per turn and reads no further input.
+      //
+      // The session id is chosen here rather than read back from a session file:
+      // `get_state` reports it, and passing it in means the next turn resumes
+      // this conversation without scanning a directory.
+      var arguments = ["--mode", "rpc"]
+      if let sessionID { arguments += ["--session-id", sessionID] }
+      if !model.isEmpty { arguments += ["--model", model] }
+      if !effort.isEmpty { arguments += ["--thinking", effort] }
+      if !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        arguments += ["--append-system-prompt", instructions]
+      }
+      return arguments
     case .codex: return []
     }
   }
@@ -51,15 +68,23 @@ public enum StreamProtocol {
     let type = object["type"] as? String ?? ""
     if type == "error" { return [.error(describe(object["error"] ?? object["message"]))] }
     if runtime == .pi {
-      if type == "turn_end", let message = object["message"] as? [String: Any],
-        ["error", "aborted"].contains(message["stopReason"] as? String ?? "")
-      {
-        return [.error(message["errorMessage"] as? String ?? "Pi turn failed or aborted")]
+      // `stop` is the ordinary finish. `error` and `aborted` are not: a turn the
+      // reader stopped never reaches here (cancel closes the stream first), so an
+      // abort that does arrive came from the CLI itself and is a failure.
+      if type == "turn_end", let message = object["message"] as? [String: Any] {
+        let reason = message["stopReason"] as? String ?? ""
+        if ["error", "aborted", "length"].contains(reason) {
+          return [.error(message["errorMessage"] as? String ?? "Pi turn ended with \(reason).")]
+        }
+        return []
       }
       let update = object["assistantMessageEvent"] as? [String: Any] ?? [:]
       if type == "message_update", let delta = update["delta"] as? String {
-        return update["type"] as? String == "thinking_delta"
-          ? [.thinking(delta)] : update["type"] as? String == "text_delta" ? [.text(delta)] : []
+        switch update["type"] as? String {
+        case "thinking_delta": return [.thinking(delta)]
+        case "text_delta": return [.text(delta)]
+        default: return []
+        }
       }
       let id = object["toolCallId"] as? String ?? ""
       if type == "tool_execution_start" {
@@ -70,7 +95,14 @@ public enum StreamProtocol {
         ]
       }
       if type == "tool_execution_end" {
-        return [.toolResult(callID: id, summary: describe(object["result"]))]
+        // `isError` is the tool's own verdict; an unset value is not a success.
+        let outcome: ToolOutcome =
+          (object["isError"] as? Bool).map { $0 ? .failure : .success } ?? .unknown
+        let duration = (object["durationMs"] as? Double).map { $0 / 1000 }
+        return [
+          .toolResult(
+            callID: id, summary: describe(object["result"]), outcome: outcome, duration: duration)
+        ]
       }
       if type == "error" { return [.error(object["message"] as? String ?? "Pi failed")] }
       return []
@@ -133,15 +165,43 @@ public enum StreamProtocol {
   public var instructions = ""
   public var model = ""
   public var effort = ""
+  /// Keeps the CLI alive after a turn ends, so the next message reuses the same
+  /// process instead of paying a cold start. Off by default: a caller that does
+  /// not keep the connection would otherwise leak a process per turn.
+  public var keepsProcessAlive = false
+  var isRouter = false
+  var isWorker = false
+  private(set) var awaitingProcessExit = false
+  var onProcessExit: (() -> Void)?
   private var helpProbe: ClaudeHelpProbe?
   private let runtime: RuntimeKind
   private let process = OwnedProcess()
   private var buffer = Data()
   private var timeout: Task<Void, Never>?
+  /// Bumped on every `armTimeout` so a cancelled sleep cannot fail after renewal.
+  private var timeoutGeneration = 0
   private var deadline: Duration = .seconds(60)
+  /// How long a Router turn may sit with no recognized progress before it fails.
+  /// Progress (init, text, tool, permission) restarts this idle window. Absolute
+  /// cutoffs made ordinary cold starts look hung: Scout's "你好" died at 32s with
+  /// "did not finish deciding in 30 seconds" while the status stayed Starting.
+  private var routerIdleDeadline: Duration = .seconds(30)
   private var terminal = false
   private var completed = false
   private var receivedText = false
+  private var streamedMessageText = ""
+  private var backgroundTasks: Set<String> = []
+  /// In-flight tool_use call ids. A long Bash/WebFetch emits nothing until its
+  /// result; arming the 60s idle window at tool start is what killed Scout's
+  /// background tasks after 3–7 minutes with "no recognized output within 60 seconds".
+  private var openToolCalls: Set<String> = []
+  private var backgroundStartedSinceResult = false
+  private var separatesBackgroundReply = false
+  /// A turn is in flight: set when its message is written, cleared on its result.
+  private var running = false
+  /// Whether this process is mid-turn, so a second turn must not be written into
+  /// it. One CLI process runs one turn at a time.
+  public var isRunningTurn: Bool { running }
   private var sessionID: String?
   private var piDirectory: URL?
   private var permissionInput: [UUID: [String: Any]] = [:]
@@ -153,19 +213,54 @@ public enum StreamProtocol {
     self.runtime = runtime
     self.deadline = deadline
   }
+  init(runtime: RuntimeKind, deadline: Duration, routerIdleDeadline: Duration) {
+    self.runtime = runtime
+    self.deadline = deadline
+    self.routerIdleDeadline = routerIdleDeadline
+  }
 
-  /// Only Claude keeps stdin open in a shape the model reads mid-turn; the other
-  /// adapters either close stdin or never read it again.
-  public var acceptsSteering: Bool { runtime == .claude && !terminal }
+  /// Both resident runtimes read stdin while a turn runs. Claude takes a `user`
+  /// message; Pi takes a `steer` command, which it delivers after the current
+  /// tool calls and before the next model call.
+  ///
+  /// A resident process is alive between turns too, and then there is no turn to
+  /// steer into: the next message must start a new one.
+  public var acceptsSteering: Bool {
+    (runtime == .claude || runtime == .pi) && !terminal && running
+  }
 
   public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
     guard acceptsSteering else { throw RuntimeFailure("This runtime cannot accept new input mid-turn.") }
     self.emit = emit
-    try send(["type": "user", "message": ["role": "user", "content": prompt]])
+    if runtime == .pi {
+      try send(["type": "steer", "message": prompt])
+    } else {
+      try send(["type": "user", "message": ["role": "user", "content": prompt]])
+    }
+  }
+
+  /// Tells the conversation about something that happened outside it.
+  ///
+  /// A background worker's result is not a turn: the reader asked for no reply
+  /// here, and the bot already spoke when it handed the work off. This puts the
+  /// result into the bot's own session so the next turn can use it, without
+  /// starting a turn of its own.
+  func notify(_ note: String) throws {
+    guard !terminal, process.isRunning else {
+      throw RuntimeFailure("The CLI process is no longer available.")
+    }
+    if runtime == .pi {
+      // A follow-up is queued and delivered when the agent is free, which is
+      // exactly what a note is. `steer` would interrupt whatever it is saying.
+      try send(["type": "follow_up", "message": note])
+    } else {
+      try send(["type": "user", "message": ["role": "user", "content": note]])
+    }
   }
 
   public func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     self.emit = emit
@@ -190,47 +285,76 @@ public enum StreamProtocol {
             return
           }
           try self.launch(binary: binary, directory: directory, sessionID: sessionID,
-            prompt: prompt, session: session, emit: emit)
+            prompt: prompt, images: images, session: session, emit: emit)
         } catch { self.fail("Could not validate Claude overrides using public help.") }
       }
     } else {
-      try launch(binary: binary, directory: directory, sessionID: sessionID, prompt: prompt, session: session, emit: emit)
+      try launch(binary: binary, directory: directory, sessionID: sessionID,
+        prompt: prompt, images: images, session: session, emit: emit)
     }
   }
 
   private func launch(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     self.emit = emit
     self.session = session
-    self.sessionID = sessionID
-    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: sessionID, prompt: prompt, model: model, effort: effort, instructions: instructions)
-    if runtime == .pi && sessionID == nil {
-      let root = try FileManager.default.url(
-        for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-      )
-      .appending(path: "Grollia/PiSessions/\(UUID().uuidString)")
+    // Pi takes a picture inside the `prompt` command; Claude takes it inside the
+    // user message. agy has nowhere to put one, so it refuses the send instead
+    // of dropping the picture and letting the reader believe it arrived.
+    if !images.isEmpty && runtime == .agy {
+      throw RuntimeFailure("\(runtime.rawValue) cannot receive images yet. Send without them or switch this bot to Claude or Pi.")
+    }
+    // Pi is given the session id to create, so the next turn can name the same
+    // conversation without reading it back out of a directory listing.
+    var resume = sessionID
+    if runtime == .pi, resume == nil {
+      resume = UUID().uuidString.lowercased()
+      self.sessionID = resume
+      session(resume!)
+    } else {
+      self.sessionID = sessionID
+    }
+    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: resume, prompt: prompt, model: model, effort: effort, instructions: instructions)
+    if isRouter {
+      switch runtime {
+      case .claude:
+        arguments = arguments.enumerated().map { index, value in
+          value == "bypassPermissions" && index > 0 && arguments[index - 1] == "--permission-mode"
+            ? "dontAsk" : value
+        }
+        arguments += [
+          "--tools", "", "--safe-mode", "--strict-mcp-config", "--mcp-config",
+          "{\"mcpServers\":{}}", "--disable-slash-commands", "--no-chrome",
+        ]
+      case .pi:
+        arguments += ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]
+      case .codex, .agy:
+        throw RuntimeFailure("This runtime does not support Personal Agent routing.")
+      }
+    }
+    if runtime == .pi {
+      let root = PiSessionLog.directory
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       piDirectory = root
-      arguments.insert(contentsOf: ["--session-dir", root.path], at: arguments.count - 1)
+      arguments += ["--session-dir", root.path]
     }
-    try process.start(
+    awaitingProcessExit = true
+    do {
+      try process.start(
       binary: binary, arguments: arguments, directory: directory,
       receive: { [weak self] in self?.receive($0) },
       exited: { [weak self] status in
         guard let self else { return }
         self.process.didExit()
+        self.awaitingProcessExit = false
+        defer { self.onProcessExit?() }
         guard !self.terminal else { return }
-        if self.runtime == .pi, let root = self.piDirectory,
-          let file = try? FileManager.default.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: nil
-          ).first(where: { $0.pathExtension == "jsonl" })
+        if self.runtime != .pi, status == 0, self.completed,
+          self.sessionID != nil, self.receivedText
         {
-          self.sessionID = file.path
-          self.session(file.path)
-        }
-        if status == 0 && self.completed && self.sessionID != nil && self.receivedText {
           self.terminal = true
           self.timeout?.cancel()
           self.emit(.done)
@@ -240,14 +364,109 @@ public enum StreamProtocol {
           )
         }
       })
+    } catch {
+      awaitingProcessExit = false
+      throw error
+    }
+    armTimeout()
+    if runtime == .claude || runtime == .pi {
+      try sendTurn(prompt, images: images)
+      running = true
+      // The prompt left the app; measure Router quietness from this hand-off and
+      // from later CLI events, not from process spawn alone.
+      if isRouter { noteProgress() }
+    }
+  }
+
+  /// Only the queued wire data needs to outlive the write call. A resident
+  /// connection must not hold the original pictures while it waits for the next turn.
+  private func sendTurn(_ prompt: String, images: [AttachmentStore.Image]) throws {
+    if runtime == .pi {
+      try send(piPrompt(prompt, images: images))
+    } else {
+      try send(["type": "user", "message": ["role": "user", "content": blocks(for: prompt, images: images)]])
+    }
+  }
+
+  /// Pi's `prompt` command. Pictures travel with the words in the same record.
+  private func piPrompt(_ prompt: String, images: [AttachmentStore.Image]) -> [String: Any] {
+    var command: [String: Any] = ["type": "prompt", "message": prompt]
+    if !images.isEmpty {
+      command["images"] = images.map { image in
+        [
+          "type": "image", "data": image.data.base64EncodedString(),
+          "mimeType": image.mediaType,
+        ]
+      }
+    }
+    return command
+  }
+
+  /// Writes the next turn into a resident process.
+  ///
+  /// The process was started by an earlier `start`, so the binary, directory and
+  /// session are already in place. Only the turn's own state is reset.
+  func beginTurn(prompt: String, images: [AttachmentStore.Image],
+    emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard runtime == .claude || runtime == .pi, !terminal, process.isRunning else {
+      throw RuntimeFailure("The CLI process is no longer available.")
+    }
+    guard !running else { throw RuntimeFailure("A turn is already running.") }
+    self.emit = emit
+    receivedText = false
+    streamedMessageText = ""
+    completed = false
+    openToolCalls = []
+    backgroundTasks = []
+    backgroundStartedSinceResult = false
+    try sendTurn(prompt, images: images)
+    running = true
+    armTimeout()
+  }
+
+  private var hasInFlightWork: Bool { !openToolCalls.isEmpty || !backgroundTasks.isEmpty }
+
+  private func armTimeout() {
+    timeout?.cancel()
+    timeoutGeneration += 1
+    // A running tool or Claude background command is progress: the stream is quiet
+    // on purpose until it finishes. Do not treat that silence as a hang.
+    guard !hasInFlightWork else { return }
+    let generation = timeoutGeneration
     timeout = Task { [weak self] in
-      try? await Task.sleep(for: self?.deadline ?? .seconds(60))
-      guard !Task.isCancelled else { return }
-      self?.fail("CLI produced no recognized output within 60 seconds. Run stopped.")
+      guard let self else { return }
+      let limit = self.isRouter ? self.routerIdleDeadline : self.deadline
+      try? await Task.sleep(for: limit)
+      guard !Task.isCancelled, generation == self.timeoutGeneration else { return }
+      self.fail(self.isRouter
+        ? "The assistant went quiet for too long while deciding. Retry this reply."
+        : "CLI produced no recognized output within 60 seconds. Run stopped.")
     }
-    if runtime == .claude {
-      try send(["type": "user", "message": ["role": "user", "content": prompt]])
+  }
+
+  /// Any recognized progress resets the idle timer. Router turns used to keep the
+  /// original 30s absolute deadline, so a cold start that spent most of that window
+  /// booting the CLI still looked hung even after text began arriving.
+  private func noteProgress() {
+    guard !terminal else { return }
+    armTimeout()
+  }
+
+  /// The turn's content: pictures first, then the words. Claude reads a bare
+  /// string as text-only, so the array shape is only used when there is an image.
+  private func blocks(for prompt: String, images: [AttachmentStore.Image]) -> Any {
+    guard !images.isEmpty else { return prompt }
+    var blocks: [[String: Any]] = images.map { image in
+      [
+        "type": "image",
+        "source": [
+          "type": "base64", "media_type": image.mediaType,
+          "data": image.data.base64EncodedString(),
+        ],
+      ]
     }
+    if !prompt.isEmpty { blocks.append(["type": "text", "text": prompt]) }
+    return blocks
   }
 
   private func send(_ object: [String: Any]) throws {
@@ -275,19 +494,55 @@ public enum StreamProtocol {
   }
   private func handle(_ object: [String: Any]) throws {
     let type = object["type"] as? String ?? ""
-    if let id = object["session_id"] as? String {
+    if isRouter, runtime == .claude, type == "system", object["subtype"] as? String == "init" {
+      noteProgress()
+      if let tools = object["tools"] as? [String], !tools.isEmpty {
+        fail("Claude advertised execution tools in the Router session.")
+        return
+      }
+    }
+    if let id = object["session_id"] as? String, id != sessionID {
       sessionID = id
       session(id)
+      noteProgress()
+    }
+    if isWorker, runtime == .claude, type == "system",
+      let taskID = object["task_id"] as? String, !taskID.isEmpty
+    {
+      let callID = "claude-background:" + taskID
+      switch object["subtype"] as? String {
+      case "task_started":
+        if backgroundTasks.insert(taskID).inserted {
+          backgroundStartedSinceResult = true
+          armTimeout()
+          emit(.toolUse(callID: callID, name: "Background command",
+            summary: object["description"] as? String ?? "Waiting for command"))
+        }
+      case "task_notification":
+        if backgroundTasks.remove(taskID) != nil {
+          let outcome: ToolOutcome
+          switch object["status"] as? String {
+          case "completed": outcome = .success
+          case "failed": outcome = .failure
+          case "stopped": outcome = .cancelled
+          default: outcome = .unknown
+          }
+          emit(.toolResult(callID: callID, summary: object["summary"] as? String ?? "", outcome: outcome))
+          armTimeout()
+        }
+      default: break
+      }
     }
     let step = object["step_update"] as? [String: Any] ?? [:]
     let result = object["result"] as? [String: Any] ?? [:]
     if let id = object["conversation_id"] as? String ?? step["conversation_id"] as? String
-      ?? result["conversation_id"] as? String
+      ?? result["conversation_id"] as? String, id != sessionID
     {
       sessionID = id
       session(id)
     }
     if type == "control_request", let id = object["request_id"] as? String {
+      if isRouter { fail("The Router requested an execution tool."); return }
       let request = object["request"] as? [String: Any] ?? [:]
       timeout?.cancel()
       let pending = PermissionRequest(
@@ -302,6 +557,7 @@ public enum StreamProtocol {
       return
     }
     if type.lowercased().contains("permission") || type == "approval_request" {
+      if isRouter { fail("The Router requested an execution tool."); return }
       timeout?.cancel()
       permissions.append(
         PermissionRequest(
@@ -309,9 +565,39 @@ public enum StreamProtocol {
       )
       return
     }
+    if (runtime == .pi && type == "turn_end") || (runtime == .claude && type == "assistant"),
+      let message = object["message"] as? [String: Any],
+      message["role"] as? String == "assistant" || runtime == .claude,
+      let blocks = message["content"] as? [[String: Any]]
+    {
+      let final = blocks.filter { $0["type"] as? String == "text" }
+        .compactMap { $0["text"] as? String }.joined()
+      if !final.isEmpty { reconcileMessageText(final) }
+    }
     for event in StreamProtocol.events(object, runtime: runtime) {
-      timeout?.cancel()
-      if case .text = event { receivedText = true }
+      if case .toolUse(let callID, _, _) = event {
+        if isRouter {
+          fail("The Router attempted to execute a tool.")
+          return
+        }
+        openToolCalls.insert(callID)
+        armTimeout()
+        emit(event)
+        continue
+      }
+      if case .toolResult(let callID, _, _, _) = event {
+        openToolCalls.remove(callID)
+        emit(event)
+        armTimeout()
+        continue
+      }
+      noteProgress()
+      if case .text(let delta) = event {
+        receivedText = true
+        streamedMessageText += delta
+        emitText(delta)
+        continue
+      }
       emit(event)
     }
     if type == "result" {
@@ -329,9 +615,19 @@ public enum StreamProtocol {
             + StreamProtocol.describe(result["error"] ?? object["errors"] ?? object["result"]))
         return
       }
-      if !receivedText, let text = object["result"] as? String ?? result["response"] as? String {
-        emit(.text(text))
-        receivedText = true
+      if let text = object["result"] as? String ?? result["response"] as? String,
+        !text.isEmpty, !receivedText || !streamedMessageText.isEmpty
+      {
+        reconcileMessageText(text)
+      }
+      // Claude emits a result for the model turn that started the task, then a
+      // second turn after the task notification. Fast tasks can notify before
+      // the first result, so the live set alone cannot identify the final turn.
+      if isWorker, runtime == .claude, !backgroundTasks.isEmpty || backgroundStartedSinceResult {
+        backgroundStartedSinceResult = false
+        separatesBackgroundReply = receivedText
+        armTimeout()
+        return
       }
       completed = true
       // Claude stream-json keeps stdin open for control responses. End the
@@ -341,13 +637,71 @@ public enum StreamProtocol {
           fail("CLI returned no text or resumable session id")
           return
         }
-        terminal = true
         timeout?.cancel()
+        if keepsProcessAlive && runtime == .claude {
+          // The turn is over but the process is not: the next message writes into
+          // the same stdin and the CLI runs another turn, verified against 2.1.326.
+          // `terminal` stays false so `receive` keeps reading, and every field the
+          // turn set is cleared so the next one starts clean.
+          receivedText = false
+          completed = false
+          running = false
+          emit(.done)
+        } else {
+          terminal = true
+          emit(.done)
+          process.stop()
+        }
+      }
+    }
+    // Pi ends a turn at `agent_settled`: retries, compaction and follow-up work
+    // can all run after `agent_end`, so that earlier event is not the finish.
+    if runtime == .pi, type == "agent_settled" {
+      guard object["aborted"] as? Bool != true else {
+        fail("Pi turn was aborted.")
+        return
+      }
+      guard receivedText else {
+        fail("Pi returned no text.")
+        return
+      }
+      timeout?.cancel()
+      if keepsProcessAlive {
+        // The process outlives the turn: clear what this turn set and keep
+        // reading, so the next message writes into the same stdin.
+        receivedText = false
+        completed = false
+        running = false
+        emit(.done)
+      } else {
+        terminal = true
         emit(.done)
         process.stop()
       }
+      return
     }
     if type == "agent_end" { completed = true }
+  }
+  private func reconcileMessageText(_ final: String) {
+    let partial = streamedMessageText
+    streamedMessageText = ""
+    receivedText = true
+    noteProgress()
+    if final.hasPrefix(partial) {
+      let tail = String(final.dropFirst(partial.count))
+      if !tail.isEmpty { emitText(tail) }
+    } else {
+      emit(.replaceTextTail(partial: partial, final: final))
+    }
+  }
+
+  private func emitText(_ text: String) {
+    guard !text.isEmpty else { return }
+    if separatesBackgroundReply {
+      separatesBackgroundReply = false
+      emit(.text("\n\n"))
+    }
+    emit(.text(text))
   }
   public func answer(_ request: PermissionRequest, approve: Bool) {
     guard !terminal,

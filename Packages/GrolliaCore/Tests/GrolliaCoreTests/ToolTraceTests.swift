@@ -120,7 +120,9 @@ import Testing
       if action == "error" { store.apply(.error("run failed"), reply: reply, thread: thread) }
       if action == "restart" { try store.seedIfNeeded() }
       let step = try #require(reply.run?.steps.first)
-      #expect(step.outcome == (action == "cancel" ? .cancelled : .unknown))
+      // A restart interrupts the turn, so its pending tool is cancelled, not
+      // left unknown: the process is gone and will not answer.
+      #expect(step.outcome == (action == "error" ? .unknown : .cancelled))
       if action == "restart" { #expect(step.durationSource == nil) }
       store.apply(.toolResult(callID: "c", summary: "late", outcome: .success), reply: reply, thread: thread)
       #expect(step.outcome != .success)

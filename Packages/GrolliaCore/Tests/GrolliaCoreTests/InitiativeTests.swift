@@ -12,6 +12,7 @@ import Testing
   var output = "Noted."
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     prompts.append(prompt)

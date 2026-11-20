@@ -25,4 +25,24 @@ struct QuotedTextTests {
     #expect(QuotedText.blockquote("") == "")
     #expect(QuotedText.blockquote(" \n\t ") == "")
   }
+
+  @Test func splitLeadingQuoteLeavesPlainMessagesUntouched() {
+    let result = QuotedText.splitLeadingQuote("Normal question without quote")
+    #expect(result.quote == nil)
+    #expect(result.body == "Normal question without quote")
+  }
+
+  @Test func splitLeadingQuoteExtractsMultilineQuoteAndBody() {
+    let raw = "> First quoted line\n> Second quoted line\n\nExplain the second point"
+    let result = QuotedText.splitLeadingQuote(raw)
+    #expect(result.quote == "First quoted line\nSecond quoted line")
+    #expect(result.body == "Explain the second point")
+  }
+
+  @Test func splitLeadingQuoteHandlesQuoteOnlyMessage() {
+    let raw = "> Just this line\n\n"
+    let result = QuotedText.splitLeadingQuote(raw)
+    #expect(result.quote == "Just this line")
+    #expect(result.body == "")
+  }
 }
