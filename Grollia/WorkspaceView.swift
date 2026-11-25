@@ -501,13 +501,17 @@ private struct ThreadRow: View {
       hasUnread: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
       mark: {
-        // A room has no avatar of its own, so it gets the same footprint as a
-        // bot's rather than a bare glyph: one column of marks down the list.
-        Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 11.5))
-          .foregroundStyle(Theme.Palette.textSecondary)
-          .frame(width: 28, height: 28)
-          .background(Theme.Palette.surfaceRaised, in: Circle())
-          .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        if thread.kind == .group {
+          RoomMark(members: thread.members, size: 28)
+        } else if let agent = thread.agent {
+          AvatarView(style: agent.avatarStyle, size: 28)
+        } else {
+          Image(systemName: "bubble.left.fill").font(.system(size: 11.5))
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: 28, height: 28)
+            .background(Theme.Palette.surfaceRaised, in: Circle())
+            .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        }
       }
     )
   }

@@ -42,7 +42,7 @@ swift test --package-path Packages/GrolliaCore
 
 Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。真实 app 内也已用 Claude Code 复现同一面板（`Runtime requests permission` / `can_use_tool` / Decline / Approve once / Stop run），并完成一次批准执行与一次拒绝，时间线收为 `4 steps, 1 failed, Finished`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
-Codex 新会话使用 read-only sandbox、untrusted approval policy 和 user reviewer，权限弹窗只发送用户显式选择的一次性 accept/decline。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
+Codex 新会话与恢复会话使用 `danger-full-access` sandbox 和 `never` approval policy。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 
 进程 transport 使用 POSIX spawn，沿用先前受限环境下的实现；尚未迁移到官方 Swift Subprocess 1.0.2。子进程原子创建专属 process group，stdin 写入在串行后台队列执行，stdout 按 NDJSON 分帧。取消只按持有的 process group id 发信号。leader 退出时，在回收 leader 前清理同组后代。运行中失败保留已收到的部分输出，应用重启会将残留 running 标记为 interrupted。CLI 自行脱离进程组的 daemon 不在当前清理覆盖范围内。
 
@@ -318,7 +318,7 @@ PROACTIVE marked=1 hidden=[true] / visible 5 -> 5
 
 - 输入：回形针按钮、拖拽、粘贴。待发送的文件只活在 `ComposerView` 的 `@State` 里，发送时才落库；放弃就什么都不留。
 - 图片走 wire：`{"type":"image","source":{"type":"base64","media_type":...,"data":...}}` + 文本块。这是先用真实 CLI 探针验过的格式，不是照文档猜的。
-- 非图片不进 wire：复制到 bot 的 workdir 下 `.grollia-attachments/<turn>/`，prompt 末尾写路径。理由是不赌一个未验证的 document block——coding CLI 本来就有 Read/Bash。
+- 非图片复制到 bot 的 workdir 下 `.grollia-attachments/<turn>/<attachment-id>/`，以文件路径提供给 CLI。附件 ID 区分同名文件。
 - 只有附件没有文字也能发（截图里带着问题时不该被拦）。
 - **其他 runtime 收到图片直接拒绝**，且在写入转录**之前**就拒绝，不会留下一条图片永远到不了的消息。
 

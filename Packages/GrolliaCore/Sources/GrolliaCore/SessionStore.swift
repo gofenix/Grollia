@@ -36,18 +36,26 @@ import SwiftData
 
 @MainActor @Observable public final class SessionStore {
   public let context: ModelContext
+  public let artifactStore: ArtifactStore?
   public var errorMessage: String?
   private let makeCodex: (String) -> any RuntimeConnection
   public init(
     context: ModelContext,
+    artifacts: ArtifactStore? = nil,
     makeCodex: @escaping (String) -> any RuntimeConnection = { CodexAdapter(instructions: $0) }
   ) {
     self.context = context
+    let configuration = context.container.configurations.first
+    self.artifactStore = artifacts ?? configuration.flatMap {
+      $0.isStoredInMemoryOnly ? nil : ArtifactStore(root: $0.url.deletingLastPathComponent()
+        .appending(path: "Artifacts", directoryHint: .isDirectory))
+    }
     self.makeCodex = makeCodex
   }
 
   public var active: [UUID: any RuntimeConnection] = [:]
   public var groupTasks: [UUID: Task<Void, Never>] = [:]
+  public private(set) var nextRoomResponder: [UUID: String] = [:]
   /// Threads whose CLI process is being kept between turns.
   private var resident: [UUID: StreamAdapter] = [:]
   private let workerLimit = 4
@@ -61,6 +69,7 @@ import SwiftData
   private static let maxUnreportedWorkersOnReset = 8
   private static let maxUnreportedTotalChars = 32_000
   private static let maxSingleWorkerResultChars = 24_000
+  private static let interruptionMessage = "Grollia closed during this run. Partial output was preserved."
   private var silencePrefixes: [UUID: String] = [:]
   private var started: [UUID: Date] = [:]
   /// Live stage per running reply. Ephemeral: a relaunch cannot resume a run.
@@ -79,16 +88,16 @@ import SwiftData
       }
     }
     let legacyInterruption = "Run interrupted when Grollia closed."
-    let interrupted = "Interrupted when Grollia closed. What it wrote before that is kept."
+    let previousInterruptionMessages = [
+      "Interrupted when Grollia closed.",
+      "Interrupted when Grollia closed. What it wrote before that is kept.",
+    ]
     for run in try context.fetch(FetchDescriptor<Run>())
     where run.status == .running || run.errorMessage == legacyInterruption
-      || (run.status == .cancelled && run.errorMessage == interrupted)
+      || (run.status == .cancelled && run.errorMessage.map(previousInterruptionMessages.contains) == true)
     {
-      run.status = .cancelled
-      finishTools(run, cancelled: true, interrupted: true)
-      run.errorMessage = "Interrupted when Grollia closed."
-      if let message = run.message, let thread = message.thread {
-        invalidate(thread, reply: message)
+      interrupt(run)
+      if let message = run.message {
         if message.dispatchedTask != nil, message.senderRuntime == RuntimeKind.pi.rawValue,
           let id = run.cliSessionID,
           let recovered = PiSessionLog.recover(sessionID: id, after: message.createdAt,
@@ -258,7 +267,8 @@ import SwiftData
 
   @discardableResult public func send(
     _ prompt: String, in thread: ChatThread,
-    attachments pending: [AttachmentStore.Pending] = [], replyingTo: UUID? = nil
+    attachments pending: [AttachmentStore.Pending] = [], replyingTo: UUID? = nil,
+    preservingDraft: Bool = false
   ) -> Bool {
     let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     // A message can be only a picture: requiring words would make a screenshot
@@ -266,7 +276,7 @@ import SwiftData
     guard !(text.isEmpty && pending.isEmpty), !thread.archived else { return false }
     if thread.kind == .group {
       guard !isBusy(thread) else { return false }
-      return sendGroup(text, in: thread)
+      return sendGroup(text, in: thread, attachments: pending, replyingTo: replyingTo)
     }
     guard let agent = thread.agent else { return false }
     if thread.cliSessionID != nil,
@@ -285,14 +295,7 @@ import SwiftData
       return false
     }
 
-    var stored: [Attachment] = []
-    do {
-      for attachment in pending { stored.append(try AttachmentStore.store(attachment)) }
-    } catch {
-      for attachment in stored { AttachmentStore.remove(attachment) }
-      errorMessage = error.localizedDescription
-      return false
-    }
+    guard let stored = storeAttachments(pending) else { return false }
     let sequence = nextSequence(in: thread)
     let user = Message(role: .user, text: text, sequence: sequence)
     user.attachments = stored
@@ -301,7 +304,7 @@ import SwiftData
     thread.messages.append(user)
     if sequence == 0, agent.botThreadID != thread.id { thread.title = String(text.prefix(60)) }
     thread.updatedAt = .now
-    thread.draft = ""
+    if !preservingDraft { thread.draft = "" }
     guard save() else {
       for attachment in stored { AttachmentStore.remove(attachment) }
       return false
@@ -309,6 +312,18 @@ import SwiftData
     supersedeUnspokenRouterTurn(in: thread)
     drain(thread)
     return true
+  }
+
+  private func storeAttachments(_ pending: [AttachmentStore.Pending]) -> [Attachment]? {
+    var stored: [Attachment] = []
+    do {
+      for attachment in pending { stored.append(try AttachmentStore.store(attachment)) }
+      return stored
+    } catch {
+      stored.forEach(AttachmentStore.remove)
+      errorMessage = error.localizedDescription
+      return nil
+    }
   }
 
   /// When the reader sends another message while the personal-agent Router is
@@ -440,20 +455,27 @@ import SwiftData
     let unreported = thread.cliSessionID == nil
       ? Array(unreportedAll.suffix(Self.maxUnreportedWorkersOnReset))
       : unreportedAll
-    presentedResults[reply.id] = unreported.compactMap(\.run)
     let pendingTasks = earlier.filter {
       $0.isWorkerTask && ($0.run == nil || $0.run?.status == .running)
     }
     if !pendingTasks.isEmpty || !unreported.isEmpty {
-      let pendingSummaries = pendingTasks.map { formatWorkerSummary($0, maxOutputChars: 0) }
+      let pendingSummaries = pendingTasks.map { formatWorkerSummary($0) }
+      let results = unreported.reversed().map { (task: $0, body: $0.displayReplyText) }
+      // Send results that fit before large excerpts so a large result cannot
+      // consume every next turn's budget while smaller results wait.
+      let ordered = results.filter { $0.body.count <= Self.maxSingleWorkerResultChars }
+        + results.filter { $0.body.count > Self.maxSingleWorkerResultChars }
       var remainingChars = Self.maxUnreportedTotalChars
       var unreportedSummaries: [String] = []
-      for task in unreported.reversed() {
+      var delivered: [Run] = []
+      for (task, body) in ordered {
         let budget = min(Self.maxSingleWorkerResultChars, max(0, remainingChars))
-        let summary = formatWorkerSummary(task, maxOutputChars: budget)
+        let summary = formatWorkerSummary(task, output: body, maxOutputChars: budget)
         remainingChars = max(0, remainingChars - summary.count)
         unreportedSummaries.append(summary)
+        if body.count <= budget, let run = task.run { delivered.append(run) }
       }
+      presentedResults[reply.id] = delivered
       unreportedSummaries.reverse()
       let summaries = pendingSummaries + unreportedSummaries
       parts.append("Background tasks in this conversation:\n" + summaries.joined(separator: "\n\n"))
@@ -491,10 +513,14 @@ import SwiftData
     return message
   }
 
-  private func setDelivery(for reply: Message, in thread: ChatThread, to delivery: MessageDelivery) {
+  private func setDelivery(
+    for reply: Message, in thread: ChatThread, to delivery: MessageDelivery,
+    onlyPending: Bool = false
+  ) {
     guard let ids = reply.sourceMessageIDs, reply.dispatchedTask == nil else { return }
     let sources = Set(ids)
-    for message in thread.messages where sources.contains(message.id) {
+    for message in thread.messages
+    where sources.contains(message.id) && (!onlyPending || message.delivery == .pending) {
       message.delivery = delivery
     }
   }
@@ -624,7 +650,9 @@ import SwiftData
     task.run?.status.rawValue ?? "queued"
   }
 
-  private func formatWorkerSummary(_ task: Message, maxOutputChars: Int) -> String {
+  private func formatWorkerSummary(
+    _ task: Message, output: String = "", maxOutputChars: Int = 0
+  ) -> String {
     var summary = "\(task.id) [\(workerStatus(task))] \(task.dispatchedTask ?? "")"
     if let activity = activity(for: task) {
       var details = [activity.stage.label]
@@ -668,23 +696,14 @@ import SwiftData
       { summary += " " + step.summary }
     }
     if let error = task.run?.errorMessage { summary += "\n" + error }
-    if task.run?.status != .running {
-      let rawBody: String
-      if task.run?.status == .completed {
-        let completion = task.workerCompletionText.trimmingCharacters(in: .whitespacesAndNewlines)
-        rawBody = completion.isEmpty ? task.text : completion
+    if !output.isEmpty {
+      let prefix = task.run?.status == .completed ? "\nResult: " : "\nPartial output: "
+      if maxOutputChars <= 0 {
+        summary += prefix + "[truncated]"
+      } else if output.count > maxOutputChars {
+        summary += prefix + String(output.prefix(maxOutputChars)) + "\n[truncated]"
       } else {
-        rawBody = task.text
-      }
-      if !rawBody.isEmpty {
-        let prefix = task.run?.status == .completed ? "\nResult: " : "\nPartial output: "
-        if maxOutputChars <= 0 {
-          summary += prefix + "[truncated]"
-        } else if rawBody.count > maxOutputChars {
-          summary += prefix + String(rawBody.prefix(maxOutputChars)) + "\n[truncated]"
-        } else {
-          summary += prefix + rawBody
-        }
+        summary += prefix + output
       }
     }
     return summary
@@ -723,7 +742,6 @@ import SwiftData
       stream.model = agent.model
       stream.effort = agent.effort
       stream.isRouter = asRouter
-      stream.isWorker = isWorker
       // A worker is one task and then done: its process must exit when the turn
       // ends, or every dispatched task would leave a CLI running forever. Only
       // the thread's own conversation keeps its process between turns.
@@ -784,6 +802,7 @@ import SwiftData
         .map(RuntimeCapabilities.supportsPersonalAgent) == true
     var stoppedWorkers: [UUID] = []
     var steeredWorkers: [(worker: Message, note: String)] = []
+    var publishedArtifacts: [ConversationArtifact] = []
     var turnEnded = false
     // Streaming deltas arrive per token. Saving after each one writes the whole
     // store hundreds of times per reply, on the main thread, and that is what a
@@ -1005,7 +1024,8 @@ import SwiftData
         }
       }
       setDelivery(for: reply, in: thread, to: .handled)
-      if let sessionID = thread.cliSessionID, let results = presentedResults.removeValue(forKey: reply.id) {
+      let results = presentedResults.removeValue(forKey: reply.id)
+      if let sessionID = thread.cliSessionID, let results {
         for result in results { result.reportedToSessionID = sessionID }
       }
       run.status = .completed
@@ -1015,6 +1035,12 @@ import SwiftData
       finishTools(run, cancelled: false)
       pruneEmptyThinking(run)
       if isWorker {
+        if let artifactStore {
+          let output = artifactStore.collect(for: reply.id)
+          publishedArtifacts = output.items
+          reply.artifacts = output.items
+          if output.rejected { reply.hasRejectedArtifacts = true }
+        }
         thread.hasUnreadTaskUpdate = true
         deliverWorkerToTail(reply, in: thread)
       } else {
@@ -1045,6 +1071,7 @@ import SwiftData
       lastFlush[reply.id] = now
     }
     guard save() else {
+      artifactStore?.discard(publishedArtifacts)
       if isWorker { stopWorkerProcess(reply.id) }
       else { cancelReply(in: thread) }
       return
@@ -1138,6 +1165,7 @@ import SwiftData
     worker.dispatchedTask = task
     worker.sourceMessageIDs = sources
     worker.previousWorkerID = previous?.id
+    worker.savedTaskID = previous?.savedTaskID
     thread.messages.append(worker)
     thread.updatedAt = .now
     return worker
@@ -1165,8 +1193,20 @@ import SwiftData
         thread.messages.first { $0.id == id }
       }
       let attachments = messages.flatMap { $0.attachments + ($0.quotedMessage?.attachments ?? []) }
-      let input = SessionContext.composed(task, quoting: nil,
+      var input = SessionContext.composed(task, quoting: nil,
         files: AttachmentStore.handoff(attachments, to: thread.workingDirectory, turn: reply.id))
+      if let output = try? artifactStore?.prepare(for: reply.id) {
+        input += """
+
+
+          If this task requests a web page or app, deliver it to the Grollia Library.
+          Under `\(output.path)`, create `Pages/<short-title>/index.html` for a page,
+          or `Apps/<short-title>/index.html` for an interactive web app. Use relative
+          URLs and save all required files in that deliverable's folder. The Library
+          preview is offline, with JavaScript available for apps. If a web deliverable
+          was not requested, continue normally without creating one.
+          """
+      }
       let emit: (RuntimeEvent) -> Void = { [weak self] event in
         self?.apply(event, reply: reply, thread: thread)
       }
@@ -1176,6 +1216,7 @@ import SwiftData
   }
 
   private func releaseWorker(_ id: UUID) {
+    artifactStore?.discardStage(for: id)
     workerAdapters.removeValue(forKey: id)
     workerStarted.removeValue(forKey: id)
     drainWorkers()
@@ -1242,6 +1283,67 @@ import SwiftData
     thread.orderedMessages.filter { $0.isInFlightWorker && !$0.hidden }
   }
 
+  @discardableResult public func teachTask(
+    name: String, prompt: String, dailyMinute: Int?, in thread: ChatThread
+  ) -> Bool {
+    let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard thread.kind == .direct, !thread.archived, thread.agent != nil,
+      !name.isEmpty, !prompt.isEmpty,
+      dailyMinute.map({ (0..<1440).contains($0) }) ?? true
+    else { return false }
+    thread.savedTasks.append(BotTask(name: name, prompt: prompt, dailyMinute: dailyMinute))
+    return save()
+  }
+
+  public func pauseTask(_ id: UUID, paused: Bool, in thread: ChatThread) {
+    var tasks = thread.savedTasks
+    guard let index = tasks.firstIndex(where: { $0.id == id }), tasks[index].dailyMinute != nil
+    else { return }
+    if paused { tasks[index].nextRun = nil } else { tasks[index].schedule(after: .now) }
+    thread.savedTasks = tasks
+    save()
+  }
+
+  public func removeTask(_ id: UUID, in thread: ChatThread) {
+    thread.savedTasks.removeAll { $0.id == id }
+    save()
+  }
+
+  public func runTask(_ id: UUID, in thread: ChatThread) {
+    guard !thread.archived, thread.kind == .direct, let agent = thread.agent,
+      let task = thread.savedTasks.first(where: { $0.id == id }),
+      !hasActiveTask(id, in: thread)
+    else { return }
+    makeWorker(task.prompt, sources: [], in: thread, agent: agent).savedTaskID = id
+    if save() { drainWorkers() }
+  }
+
+  private func hasActiveTask(_ id: UUID, in thread: ChatThread) -> Bool {
+    thread.messages.contains { $0.savedTaskID == id && $0.isInFlightWorker && !$0.hidden }
+  }
+
+  private func enqueueScheduledTasks(in thread: ChatThread, now: Date) -> Bool {
+    guard thread.savedTasksData != nil, thread.kind == .direct, !thread.archived,
+      let agent = thread.agent
+    else { return false }
+    var tasks = thread.savedTasks
+    let calendar = Calendar.current
+    var changed = false
+    for index in tasks.indices {
+      guard let due = tasks[index].nextRun, due <= now else { continue }
+      let task = tasks[index]
+      tasks[index].schedule(after: now, calendar: calendar)
+      changed = true
+      if calendar.isDate(due, inSameDayAs: now), !hasActiveTask(task.id, in: thread) {
+        makeWorker(task.prompt, sources: [], in: thread, agent: agent).savedTaskID = task.id
+      }
+    }
+    guard changed else { return false }
+    thread.savedTasks = tasks
+    return save()
+  }
+
   public func originPrompt(for worker: Message, in thread: ChatThread) -> String {
     if let ids = worker.sourceMessageIDs,
       let origin = ids.compactMap({ id in
@@ -1294,7 +1396,10 @@ import SwiftData
     shuttingDown = true
     for task in groupTasks.values { task.cancel() }
     for adapter in active.values { adapter.cancel() }
-    for adapter in workerAdapters.values { adapter.cancel() }
+    for (id, adapter) in workerAdapters {
+      adapter.cancel()
+      artifactStore?.discardStage(for: id)
+    }
     active.removeAll()
     workerAdapters.removeAll()
     workerStarted.removeAll()
@@ -1305,13 +1410,22 @@ import SwiftData
     presentedResults.removeAll()
     if let runs = try? context.fetch(FetchDescriptor<Run>()) {
       for run in runs where run.status == .running {
-        run.status = .cancelled
-        run.errorMessage = "Interrupted when Grollia closed. What it wrote before that is kept."
-        finishTools(run, cancelled: true, interrupted: true)
-        if let reply = run.message, let thread = reply.thread { invalidate(thread, reply: reply) }
+        interrupt(run)
       }
     }
     save()
+  }
+
+  private func interrupt(_ run: Run) {
+    run.status = .cancelled
+    run.errorMessage = Self.interruptionMessage
+    finishTools(run, cancelled: true, interrupted: true)
+    guard let reply = run.message, let thread = reply.thread else { return }
+    if reply.isWorkerTask { artifactStore?.discardStage(for: reply.id) }
+    invalidate(thread, reply: reply)
+    // These inputs already belonged to a started attempt. The user can retry
+    // them explicitly, while later messages that were still queued can resume.
+    setDelivery(for: reply, in: thread, to: .failed, onlyPending: true)
   }
 
   /// Ends the thread's resident process, if it has one.
@@ -1388,6 +1502,14 @@ import SwiftData
     return thread.messages.contains {
       $0.run?.status == .running && $0.dispatchedTask == nil
     }
+  }
+
+  public func queuedMessageCount(in thread: ChatThread) -> Int {
+    guard thread.kind == .direct else { return 0 }
+    let activeSources = Set(thread.messages.last {
+      !$0.isWorkerTask && $0.run?.status == .running
+    }?.sourceMessageIDs ?? [])
+    return thread.messages.count { $0.delivery == .pending && !activeSources.contains($0.id) }
   }
 
   /// Whether the running turn of this thread can take more input right now.
@@ -1496,6 +1618,9 @@ import SwiftData
   /// asked for initiative, or whose conversation is not quiet yet, cost one guard.
   public func checkInitiative(now: Date = .now) {
     guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
+    var advanced = false
+    for thread in threads where enqueueScheduledTasks(in: thread, now: now) { advanced = true }
+    if advanced { drainWorkers() }
     for thread in threads where shouldSpeakUp(thread, now: now) {
       speakUp(thread, now: now)
     }
@@ -1596,11 +1721,21 @@ import SwiftData
     }
   }
 
-  private func sendGroup(_ text: String, in room: ChatThread) -> Bool {
+  private func sendGroup(
+    _ text: String, in room: ChatThread, attachments pending: [AttachmentStore.Pending],
+    replyingTo: UUID?
+  ) -> Bool {
     // Selection runs on the exact identity form, so a name two members share can
     // never silently pick one. What the transcript keeps is the reader's words.
     let candidates = RoomPolicy.select(
       RoomPolicy.canonicalized(text, members: room.members), members: room.members)
+    if pending.contains(where: \.isImage),
+      let agent = candidates.compactMap(\.agent).first(where: { !RuntimeCapabilities.acceptsImages($0.runtime) })
+    {
+      errorMessage = "\(agent.name) cannot receive images. Mention an image-capable member."
+      return false
+    }
+    guard let stored = storeAttachments(pending) else { return false }
     let configurations = Dictionary(
       uniqueKeysWithValues: candidates.compactMap { member -> (UUID, String)? in
         guard let agent = member.agent else { return nil }
@@ -1613,14 +1748,22 @@ import SwiftData
     let user = Message(
       role: .user, text: RoomPolicy.readable(text, names: RoomPolicy.unambiguousNames(room.members.compactMap(\.agent))),
       sequence: (room.messages.map(\.sequence).max() ?? -1) + 1)
+    user.attachments = stored
+    user.replyToID = replyingTo
     room.messages.append(user)
     room.updatedAt = .now
     room.draft = ""
-    guard save() else { return false }
+    guard save() else {
+      stored.forEach(AttachmentStore.remove)
+      return false
+    }
     groupTasks[room.id] = Task { [weak self] in
       guard let self else { return }
-      defer { self.groupTasks.removeValue(forKey: room.id) }
-      for member in candidates {
+      defer {
+        self.groupTasks.removeValue(forKey: room.id)
+        self.nextRoomResponder.removeValue(forKey: room.id)
+      }
+      for (index, member) in candidates.enumerated() {
         guard !Task.isCancelled, let agent = member.agent else { break }
         guard
           configurations[member.id]
@@ -1629,6 +1772,7 @@ import SwiftData
           self.errorMessage = "A queued member changed. Send again with the updated settings."
           break
         }
+        self.nextRoomResponder[room.id] = candidates.dropFirst(index + 1).first?.agent?.name
         await self.reply(
           in: room, member: member, agent: agent, queued: Set(candidates.map(\.id)))
         // One member's CLI failing is that member's problem: the rest of the room
@@ -1654,7 +1798,15 @@ import SwiftData
     member.contextKey = key
     let fresh = room.orderedMessages.filter { $0.sequence > member.cursor && !$0.hidden }
     guard fresh.contains(where: { $0.role == .user }) else { return }
-    let contextText = SessionContext.transcript(fresh)
+    let contextText = SessionContext.transcript(fresh) { message in
+      guard message.role == .user else { return message.text }
+      return SessionContext.composed(message.text, quoting: message.quotedMessage,
+        files: AttachmentStore.handoff(message.orderedAttachments,
+          to: room.workingDirectory, turn: message.id))
+    }
+    let images = RuntimeCapabilities.acceptsImages(agent.runtime)
+      ? AttachmentStore.images(of: fresh.filter { $0.role == .user }.flatMap(\.orderedAttachments))
+      : []
     let reply = Message(
       role: .assistant, text: "", sequence: (room.messages.map(\.sequence).max() ?? -1) + 1)
     reply.senderName = agent.name
@@ -1682,7 +1834,7 @@ import SwiftData
       codex.model = agent.model
       codex.effort = agent.effort
     }
-    if let stream = adapter as? StreamAdapter, agent.runtime == .claude {
+    if let stream = adapter as? StreamAdapter {
       stream.instructions = instructions
       stream.model = agent.model
       stream.effort = agent.effort
@@ -1694,7 +1846,7 @@ import SwiftData
         binary: binary, directory: room.workingDirectory, sessionID: member.sessionID,
         prompt: RoomPolicy.rosterContext(room.members)
           + "\nNew room context since your last successful reply:\n" + contextText,
-        images: [],
+        images: images,
         session: { [weak self] id in
           guard reply.run?.status == .running else { return }
           member.sessionID = id

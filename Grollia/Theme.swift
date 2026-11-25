@@ -169,7 +169,7 @@ enum Theme {
     /// A reply's plate stops short of the reading column. A wall-to-wall grey
     /// slab behind one answer reads as a panel, not as a message; the words keep
     /// the full column, only the fill is narrower.
-    static let replyBubbleMax: CGFloat = 620
+    static let replyBubbleMax: CGFloat = 530
     /// A reply's mark, sized to sit beside a 12.5 pt byline without crowding it.
     static let avatar: CGFloat = 26
 

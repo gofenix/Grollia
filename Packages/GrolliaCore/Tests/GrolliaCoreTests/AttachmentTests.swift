@@ -82,4 +82,24 @@ import Testing
     #expect(copied.contains(".grollia-attachments"))
     #expect(copied.hasSuffix("notes.txt"))
   }
+
+  @Test func handoffPreservesBothFilesWithTheSameName() throws {
+    let first = try AttachmentStore.store(
+      .init(filename: "notes.txt", mimeType: "text/plain", data: Data("first note".utf8)))
+    defer { AttachmentStore.remove(first) }
+    let second = try AttachmentStore.store(
+      .init(filename: "notes.txt", mimeType: "text/plain", data: Data("second note".utf8)))
+    defer { AttachmentStore.remove(second) }
+    let work = temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: work) }
+    let turn = UUID()
+
+    let paths = AttachmentStore.handoff([first, second], to: work.path, turn: turn)
+
+    #expect(Set(paths).count == 2)
+    #expect(paths.allSatisfy { URL(filePath: $0).lastPathComponent == "notes.txt" })
+    #expect(try paths.map { try String(contentsOfFile: $0, encoding: .utf8) }
+      == ["first note", "second note"])
+    #expect(AttachmentStore.handoff([first, second], to: work.path, turn: turn) == paths)
+  }
 }

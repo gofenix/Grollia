@@ -17,16 +17,7 @@ struct TimelineView: View {
   let rows: [TraceRow]
   let isRunning: Bool
   var stage: RunStage?
-  /// Whether this fold is open. Seeded once, when the view appears, and never
-  /// written again by the run's state.
-  ///
-  /// Following `isRunning` made the fold close itself the moment a turn
-  /// finished, so a finished reply animated shut under the reader's eyes. Seeding
-  /// once means a running turn opens, a finished one stays shut, and a reader
-  /// who opened either of them keeps it open.
-  @State private var open: Bool?
-
-  private var expanded: Bool { open ?? isRunning }
+  @State private var expanded = false
   private var failed: Int {
     rows.reduce(0) {
       if case .tool(_, _, _, _, let outcome, _, _, _, _) = $1, outcome == .failure {
@@ -57,18 +48,18 @@ struct TimelineView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     // Only a reader's own click animates. A turn starting or ending changes what
     // is inside, not whether the fold is open, so it must not animate at all.
-    .gAnimation(.easeInOut(duration: Theme.Motion.standard), value: open)
+    .gAnimation(.easeInOut(duration: Theme.Motion.standard), value: expanded)
   }
 
   /// The count is the fold's own label; what the turn is doing right now belongs
   /// to the live caption under the reply, so it is not repeated here.
   private var header: some View {
     Button {
-      open = !expanded
+      expanded.toggle()
     } label: {
       HStack(spacing: 6) {
         DisclosureChevron(expanded: expanded)
-        Text(rows.count == 1 ? "1 step" : "\(rows.count) steps")
+        Text("Activity")
           .font(Theme.Typography.metaMedium)
         if failed > 0 {
           Text("\(failed) failed").font(Theme.Typography.metaMedium)

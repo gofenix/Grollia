@@ -1,5 +1,6 @@
 import Foundation
 import GrolliaCore
+import Markdown
 import MarkdownView
 import SwiftUI
 
@@ -72,11 +73,20 @@ struct MarkdownView: View, Equatable {
   }
 
   var body: some View {
+    let segments = segments
+    let wide = segments.contains { segment in
+      if case .table = segment { return true }
+      return false
+    } || source.contains("```") || source.contains("~~~")
     ReplyLayout {
       ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
         switch segment {
         case .markdown(let text):
           prose(text)
+            .frame(
+              maxWidth: text.contains("```") || text.contains("~~~")
+                ? .infinity : Theme.Metrics.replyBubbleMax,
+              alignment: .leading)
         case .table(let table):
           ReplyTableView(table: table)
         }
@@ -85,13 +95,16 @@ struct MarkdownView: View, Equatable {
     // A bubble hugs its words. The renderer fills whatever width it is offered,
     // so the cap has to be measured from the text: without it a two-word answer
     // would still draw a plate the full width of the column.
-    .frame(maxWidth: ReplyWidth.cap(for: source, cachesWidth: cachesWidth), alignment: .leading)
+    .frame(
+      maxWidth: wide ? Theme.Metrics.readingWidth : ReplyWidth.cap(for: source, cachesWidth: cachesWidth),
+      alignment: .leading)
   }
 
   private func prose(_ text: String) -> some View {
     MarkdownReader(text) { parsed in
-      MarkdownText(parsed)
+      MarkdownText(ReplyMarkupPolicy.applying(to: parsed))
         .markdownFontGroup(ReplyFontGroup())
+        .lineSpacing(5)
         .markdownComponentSpacing(14)
         .markdownListIndent(18)
         .markdownCodeBlockStyle(ReplyCodeBlockStyle())
@@ -103,12 +116,49 @@ struct MarkdownView: View, Equatable {
         .tint(Theme.Palette.link, for: .link)
         .tint(Theme.Palette.textPrimary, for: .inlineCodeBlock)
     }
-      // Every link the reply can carry is one of these three schemes, and each
-      // is registered so the click lands in `ReplyLinkView` instead of opening
-      // whatever the markdown asked for.
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "http"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "mailto"))
+  }
+}
+
+/// Restricts the parsed document before it reaches MarkdownView's HTML and link fallbacks.
+private struct ReplyMarkupPolicy: MarkupRewriter {
+  static func applying(to parsed: MarkdownParseResult) -> MarkdownParseResult {
+    var rewriter = Self()
+    var safe = parsed
+    safe.document = rewriter.visit(parsed.document) as? Markdown.Document
+      ?? Markdown.Document([Paragraph(Markdown.Text(parsed.sourceSnapshot.text))])
+    return safe
+  }
+
+  mutating func defaultVisit(_ markup: any Markup) -> (any Markup)? {
+    let children = markup.children
+    let rewritten = children.compactMap { visit($0) }
+    if markup.childCount == rewritten.count,
+      zip(children, rewritten).allSatisfy({ $0.isIdentical(to: $1) })
+    {
+      return markup
+    }
+    return markup.withUncheckedChildren(rewritten)
+  }
+
+  mutating func visitHTMLBlock(_ html: HTMLBlock) -> (any Markup)? {
+    Paragraph(Markdown.Text(html.rawHTML))
+  }
+
+  mutating func visitInlineHTML(_ html: InlineHTML) -> (any Markup)? {
+    Markdown.Text(html.rawHTML)
+  }
+
+  mutating func visitLink(_ link: Markdown.Link) -> (any Markup)? {
+    guard let destination = link.destination else { return defaultVisit(link) }
+    if let url = URL(string: destination), ReplyMarkdown.isAllowedLink(url) {
+      return defaultVisit(link)
+    }
+    var label = link
+    label.destination = nil
+    return defaultVisit(label)
   }
 }
 
@@ -150,12 +200,7 @@ private struct ReplyLayout: Layout {
   private static var order: [String] = []
 
   static func cap(for source: String, cachesWidth: Bool) -> CGFloat {
-    // A reply's plate stops short of the reading column: a wall-to-wall grey
-    // slab behind one answer reads as a panel rather than as a message. Tables
-    // and code keep the full column, because wrapping them narrower is worse.
-    let limit =
-      source.contains("|") || source.contains("```")
-      ? Theme.Metrics.readingWidth : Theme.Metrics.replyBubbleMax
+    let limit = Theme.Metrics.replyBubbleMax
     if let hit = entries[source] { return min(hit, limit) }
     let width = measure(source)
     guard cachesWidth else { return min(width, limit) }
@@ -166,9 +211,6 @@ private struct ReplyLayout: Layout {
   }
 
   private static func measure(_ source: String) -> CGFloat {
-    // A table or a code block is a structured block: it reads at the column's
-    // full width, and wrapping it narrower would be worse than a wide bubble.
-    if source.contains("|") || source.contains("```") { return .greatestFiniteMagnitude }
     // Inline emphasis is not wider than the words it wraps, but a heading is,
     // so the measurement is taken at body size with a little room to spare: too
     // wide is a bubble that looks full width, too narrow is a wrapped sentence
@@ -475,11 +517,6 @@ private struct ReplyTableStyle: MarkdownTableStyle {
 // MARK: - Links
 
 /// Opens a link only if it passes `ReplyMarkdown.isAllowedLink`.
-///
-/// The text view would otherwise hand any `href` to the system, including a
-/// scheme this app has no business launching. Registering the three schemes the
-/// reply can carry routes every click through the same allow-list the old
-/// renderer used.
 private struct ReplyLinkRenderer: MarkdownLinkRenderer {
   func makeBody(configuration: MarkdownLinkRendererConfiguration) -> some View {
     ReplyLinkView(url: configuration.url, label: configuration.label)
@@ -495,7 +532,12 @@ private struct ReplyLinkView: View {
       Button {
         NSWorkspace.shared.open(url)
       } label: {
-        label
+        HStack(spacing: 3) {
+          Image(systemName: url.scheme == "mailto" ? "envelope" : "globe")
+            .font(.system(size: 9)).accessibilityHidden(true)
+          label
+        }
+        .foregroundStyle(Theme.Palette.link)
       }
       .buttonStyle(.plain)
       .onHover { inside in

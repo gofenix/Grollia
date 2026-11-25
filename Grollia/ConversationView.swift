@@ -12,8 +12,12 @@ struct ConversationView: View {
   @State private var showMembers = false
   @State private var editingBot = false
   @State private var showSettings = false
+  @State private var showDetails = false
+  @State private var teachingTask = false
+  @State private var previewedArtifact: ConversationArtifact?
   @State private var follow = true
   @State private var seenFinishedWorkerIDs: Set<UUID> = []
+  @State private var readReplySequence = -1
   @State private var transcriptJump: TranscriptJump?
   @State private var highlightedMessageID: UUID?
   @State private var highlightTask: Task<Void, Never>?
@@ -96,12 +100,36 @@ struct ConversationView: View {
         // The title is centred on the column, not on the space left over beside
         // the menu: a header whose title shifts with the status badge reads as
         // misaligned every time a run starts or ends.
-        HStack(spacing: 7) {
-          if let avatar = thread.kind == .direct ? thread.agent?.avatarStyle : nil {
-            AvatarView(style: avatar, size: 18)
+        Button { showDetails.toggle() } label: {
+          HStack(spacing: 7) {
+            if let bot {
+              AvatarView(style: bot.avatarStyle, size: 20)
+            } else {
+              RoomMark(members: thread.members)
+            }
+            Text(thread.title).font(Theme.Typography.headerTitle)
+              .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+            Image(systemName: "chevron.down").font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textTertiary)
           }
-          Text(thread.title).font(Theme.Typography.headerTitle)
-            .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(thread.title) details")
+        .popover(isPresented: $showDetails, arrowEdge: .bottom) {
+          ConversationDetails(thread: thread, store: store, jumpTo: { id in
+            showDetails = false
+            jumpTo(id)
+          }, teach: {
+            showDetails = false
+            teachingTask = true
+          }, settings: {
+            showDetails = false
+            showSettings = true
+          }, openArtifact: { artifact in
+            showDetails = false
+            previewedArtifact = artifact
+          })
         }
         HStack(spacing: 10) {
           Spacer()
@@ -160,10 +188,8 @@ struct ConversationView: View {
       }
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
         VStack(alignment: .leading, spacing: 8) {
-          Text("Runtime requests permission").font(Theme.Typography.h3)
+          Text("Allow \(thread.agent?.name ?? "the bot") to continue?").font(Theme.Typography.h3)
             .foregroundStyle(Theme.Palette.textPrimary)
-          Text(request.method).font(Theme.Typography.micro)
-            .foregroundStyle(Theme.Palette.textTertiary)
           if !request.canApprove {
             Text(
               "This request requires the CLI's interactive client. Stop this run to continue there."
@@ -179,7 +205,7 @@ struct ConversationView: View {
           }
           DisclosureGroup("Request detail") {
             ScrollView {
-              Text(request.detail).textSelection(.enabled)
+              Text(request.method + "\n\n" + request.detail).textSelection(.enabled)
                 .font(Theme.Typography.monoSmall)
             }.frame(maxHeight: 140)
           }.font(Theme.Typography.meta)
@@ -238,6 +264,10 @@ struct ConversationView: View {
         .map { (worker: $0, target: outcomeByTaskID[$0.id] ?? $0) }
         .sorted { $0.target.sequence < $1.target.sequence }
       let newest = visible.last { !$0.isWorkerResult }?.id
+      let latestReply = visible.last(where: isReadableReply)?.sequence ?? -1
+      let newReplies = follow || latestReply <= readReplySequence ? 0 : visible.reversed()
+        .prefix { $0.sequence > readReplySequence }.count(where: isReadableReply)
+      let newReplyLabel = newReplies == 1 ? "1 new message" : "\(newReplies) new messages"
       let busy = store.isBusy(thread)
       let rowIDs = visible.isEmpty && thread.messages.isEmpty ? [thread.id] : visible.map(\.id)
       let rowSpacings =
@@ -253,15 +283,22 @@ struct ConversationView: View {
       ) { index in
         if visible.isEmpty {
           VStack(alignment: .leading, spacing: 12) {
-            Text("A fresh conversation").font(Theme.Typography.h2)
+            Text(thread.kind == .group ? "Start the conversation" : "Say hello to \(bot?.name ?? thread.title)")
+              .font(Theme.Typography.h2)
               .foregroundStyle(Theme.Palette.textPrimary)
             Text(
               thread.kind == .group
-                ? "Mention members above to choose exact identities, or send without a mention for one relevant responder. Manage members to add, remove or reorder identities."
-                : "Write a message to \(thread.agent?.name ?? "your assistant") to start a local CLI session. Set its working directory and CLI path under Thread settings."
+                ? "Mention someone to bring them in, or ask the room."
+                : "Ask a question, share a file, or start with an idea below."
             )
             .font(.system(size: 13.5)).lineSpacing(5)
             .foregroundStyle(Theme.Palette.textSecondary)
+            if thread.kind == .direct, !thread.archived, thread.draft.isEmpty {
+              ForEach(["What can you help me with?", "Help me plan my next steps."], id: \.self) { prompt in
+                Button(prompt) { thread.draft = prompt }
+                  .buttonStyle(QuietChipStyle())
+              }
+            }
           }
           .padding(.vertical, 50)
         } else {
@@ -283,7 +320,12 @@ struct ConversationView: View {
               workerOutcome: outcomeByTaskID[message.id],
               isHighlighted: highlightedMessageID == message.id,
               jumpTo: jumpTo,
-              reply: { quoting = message.id }
+              reply: { quoting = message.id },
+              openArtifact: { previewedArtifact = $0 },
+              react: { emoji in
+                message.reaction = message.reaction == emoji ? nil : emoji
+                store.save()
+              }
             ) { prompt in
               follow = true
               store.send(prompt, in: thread)
@@ -298,6 +340,9 @@ struct ConversationView: View {
         }
       }
       .onDisappear { highlightTask?.cancel() }
+      .onChange(of: latestReply, initial: true) { _, latest in
+        if follow { readReplySequence = max(readReplySequence, latest) }
+      }
       .onChange(of: finishedWorkerIDs, initial: true) { _, ids in
         if follow {
           seenFinishedWorkerIDs.formUnion(ids)
@@ -306,6 +351,7 @@ struct ConversationView: View {
       }
       .onChange(of: follow) { _, following in
         if following {
+          readReplySequence = max(readReplySequence, latestReply)
           seenFinishedWorkerIDs.formUnion(finishedWorkerIDs)
           store.markTaskUpdatesRead(in: thread)
         }
@@ -334,7 +380,7 @@ struct ConversationView: View {
         .gAnimation(Theme.Motion.pill, value: follow)
       }
       .overlay(alignment: .bottom) {
-        Group {
+        HStack(spacing: 8) {
           if !follow, let first = unseenUpdates.first {
             let labelText: String = {
               if unseenUpdates.count > 1 { return "\(unseenUpdates.count) new task updates" }
@@ -349,28 +395,37 @@ struct ConversationView: View {
               Label(labelText, systemImage: "arrow.down")
             }
             .buttonStyle(PrimaryButtonStyle(compact: true))
-            .padding(.bottom, 12)
             .transition(.opacity.combined(with: .offset(y: 6)))
-          } else if !follow && !visible.isEmpty {
+          }
+          if !follow && !visible.isEmpty {
             Button {
               follow = true
             } label: {
-              Image(systemName: "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.Palette.textPrimary)
-                .frame(width: 32, height: 32)
-                .background(Theme.Palette.surfaceRaised, in: Circle())
-                .overlay(Circle().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 1))
-                .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
-                .contentShape(Circle())
+              if newReplies > 0 {
+                Label(newReplyLabel, systemImage: "arrow.down")
+                  .font(Theme.Typography.meta)
+                  .padding(.horizontal, 10)
+                  .frame(height: 32)
+                  .background(Theme.Palette.surfaceRaised, in: Capsule())
+                  .overlay(Capsule().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 1))
+              } else {
+                Image(systemName: "arrow.down")
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(Theme.Palette.textPrimary)
+                  .frame(width: 32, height: 32)
+                  .background(Theme.Palette.surfaceRaised, in: Circle())
+                  .overlay(Circle().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 1))
+                  .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
+                  .contentShape(Circle())
+              }
             }
             .buttonStyle(PressableButtonStyle(scale: 0.94))
-            .accessibilityLabel("Scroll to bottom")
+            .accessibilityLabel(newReplies > 0 ? newReplyLabel : "Scroll to bottom")
             .help("Jump to latest messages")
-            .padding(.bottom, 12)
             .transition(.opacity.combined(with: .offset(y: 6)))
           }
         }
+        .padding(.bottom, 12)
         .gAnimation(Theme.Motion.pill, value: follow)
       }
       .overlay(alignment: .topLeading) {
@@ -402,7 +457,8 @@ struct ConversationView: View {
       if !activeWorkers.isEmpty {
         LiveWorkersCapsule(workers: activeWorkers, thread: thread, store: store)
       }
-      ComposerView(thread: thread, store: store, composing: $composing, replyingTo: $quoting)
+      ComposerView(thread: thread, store: store, composing: $composing, replyingTo: $quoting,
+        teach: bot != nil ? { teachingTask = true } : nil)
     }
     .background(Theme.Palette.canvas)
     .background(
@@ -415,6 +471,18 @@ struct ConversationView: View {
     .sheet(isPresented: $showMembers) {
       RoomMembersEditor(room: thread, store: store)
     }
+    .sheet(isPresented: $teachingTask) { TeachTaskSheet(thread: thread, store: store) }
+    .sheet(item: $previewedArtifact) { artifact in
+      if let directory = store.artifactStore?.directory(for: artifact) {
+        ArtifactPreview(item: artifact, directory: directory)
+      }
+    }
+  }
+
+  private func isReadableReply(_ message: Message) -> Bool {
+    message.role == .assistant && !message.isWorkerTask && !message.isWorkerResult
+      && (message.text.contains(where: { !$0.isWhitespace }) || !message.attachments.isEmpty
+        || message.run?.errorMessage != nil)
   }
 
   private func spacingAfter(index: Int, in visible: [Message]) -> CGFloat {
@@ -927,7 +995,10 @@ private struct ComposerView: View {
   /// The message the reader chose to answer, if any. Owned by the conversation
   /// so a hover action can point the composer at a message.
   @Binding var replyingTo: UUID?
+  var teach: (() -> Void)?
   @State private var dropping = false
+  @State private var voiceMode: VoiceMode?
+  @State private var selection: TextSelection?
 
   /// Return is the send key, and it is always available.
   ///
@@ -974,15 +1045,15 @@ private struct ComposerView: View {
 
   var body: some View {
     let isBusy = store.isBusy(thread)
+    let queued = isBusy ? store.queuedMessageCount(in: thread) : 0
     VStack(alignment: .leading, spacing: 0) {
       VStack(alignment: .leading, spacing: 8) {
         if let replyingTo, let quoted = thread.messages.first(where: { $0.id == replyingTo }) {
           HStack(spacing: 6) {
             Image(systemName: "arrowshape.turn.up.left")
               .font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
-            Text(quoted.quotePreviewText.replacingOccurrences(of: "\n", with: " ").prefix(70))
-              .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-              .lineLimit(1)
+            QuotedMessageBlock(text: quoted.quotePreviewText,
+              sender: quoted.role == .user ? "You" : quoted.senderName ?? thread.title)
             Spacer(minLength: 4)
             Button {
               self.replyingTo = nil
@@ -1013,22 +1084,22 @@ private struct ComposerView: View {
           .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: pending.count)
         }
         HStack(alignment: .bottom, spacing: 8) {
-          // Two round controls, one at each end: a soft plus for the file panel
-          // and a balanced circular plate for send.
-          Button {
-            chooseFiles()
+          Menu {
+            Button("Attach files…", systemImage: "paperclip", action: chooseFiles)
+            if let teach { Button("Teach a task…", systemImage: "calendar.badge.plus", action: teach) }
           } label: {
             Image(systemName: "plus").font(.system(size: 13, weight: .medium))
               .foregroundStyle(Theme.Palette.textSecondary)
               .frame(width: 30, height: 30)
               .contentShape(Circle())
           }
-          .buttonStyle(CircleGlyphStyle())
-          .help("Attach files")
-          .accessibilityLabel("Attach files")
+          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+          .help("Add to conversation")
+          .accessibilityLabel("Add to conversation")
+          .disabled(thread.archived)
           TextField(
             thread.kind == .group ? "Message room…" : "Message \(thread.agent?.name ?? thread.title)…",
-            text: $thread.draft, axis: .vertical
+            text: $thread.draft, selection: $selection, axis: .vertical
           )
           .textFieldStyle(.plain).lineLimit(1...10)
           .font(Theme.Typography.body).padding(.vertical, 5)
@@ -1040,6 +1111,25 @@ private struct ComposerView: View {
               lineBreak: { thread.draft += "\n" })
           )
           .accessibilityLabel("Message")
+          Button { voiceMode = .dictation } label: {
+            Image(systemName: "mic").frame(width: 24, height: 30)
+          }
+          .buttonStyle(.plain).help("Dictate message").accessibilityLabel("Dictate message")
+          .disabled(thread.archived)
+          if thread.kind == .direct {
+            Button { voiceMode = .conversation } label: {
+              Image(systemName: "waveform").frame(width: 24, height: 30)
+            }
+            .buttonStyle(.plain).help("Voice chat").accessibilityLabel("Voice chat")
+            .disabled(thread.archived)
+          }
+          if isBusy {
+            Button { store.cancelReply(in: thread) } label: {
+              Image(systemName: "stop.fill").frame(width: 30, height: 30)
+            }
+            .buttonStyle(CircleGlyphStyle()).help("Stop current reply")
+            .accessibilityLabel("Stop current reply")
+          }
           Button {
             sendDraft()
           } label: {
@@ -1051,15 +1141,22 @@ private struct ComposerView: View {
           .accessibilityLabel("Send message")
           .help("Send message (Return, ⇧Return for a new line)")
         }
-        if isBusy && thread.kind == .group {
-          Text("You can send when the room finishes replying.")
+        if queued > 0 {
+          Text(queued == 1 ? "1 message queued" : "\(queued) messages queued")
+            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+            .padding(.leading, 38)
+        } else if isBusy && thread.kind == .group {
+          Text(store.nextRoomResponder[thread.id].map { "Up next · \($0)" } ?? "Waiting for the room to finish replying")
             .font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textSecondary)
             .padding(.leading, 38)
         }
-        if let target = mentionTarget, !suggestions.isEmpty {
-          MentionSuggestions(members: suggestions) { member in
-            complete(member, replacing: target)
+        if let target = mentionTarget {
+          let members = suggestions(for: target.prefix)
+          if !members.isEmpty {
+            MentionSuggestions(members: members) { member in
+              complete(member, replacing: target.range)
+            }
           }
         }
       }
@@ -1112,6 +1209,12 @@ private struct ComposerView: View {
     .frame(maxWidth: Theme.Metrics.composerWidth)
     .frame(maxWidth: .infinity)
     .padding(.horizontal, Theme.Metrics.gutter).padding(.top, 8).padding(.bottom, 16)
+    .sheet(item: $voiceMode) { mode in
+      VoiceCapture(mode: mode, thread: thread, store: store) { text in
+        if !thread.draft.isEmpty { thread.draft += " " }
+        thread.draft += text
+      }
+    }
     .onChange(of: thread.title) { _, _ in store.save() }
     .onChange(of: thread.workingDirectory) { _, _ in store.save() }
     .onChange(of: thread.binaryPath) { _, _ in store.save() }
@@ -1125,21 +1228,27 @@ private struct ComposerView: View {
     }
   }
 
-  /// The `@` token at the end of the draft, if the reader is typing one.
-  ///
-  /// A SwiftUI text field does not report a caret, so only the tail can be
-  /// completed. Typing `@` in the middle of a sentence keeps the old button path.
-  private var mentionTarget: String? {
+  private var mentionTarget: (range: Range<String.Index>, prefix: Substring)? {
     guard thread.kind == .group else { return nil }
-    guard let token = thread.draft.split(whereSeparator: \.isWhitespace).last,
-      token.hasPrefix("@"), token.count > 0
-    else { return nil }
-    return String(token)
+    let draft = thread.draft
+    let caret: String.Index
+    if let selection {
+      guard case .selection(let range) = selection.indices, range.isEmpty,
+        range.lowerBound.samePosition(in: draft) != nil
+      else { return nil }
+      caret = range.lowerBound
+    } else {
+      caret = draft.endIndex
+    }
+    let start = draft[..<caret].lastIndex(where: \.isWhitespace).map { draft.index(after: $0) }
+      ?? draft.startIndex
+    guard start < caret, draft[start] == "@" else { return nil }
+    let end = draft[caret...].firstIndex(where: \.isWhitespace) ?? draft.endIndex
+    return (start..<end, draft[draft.index(after: start)..<caret])
   }
 
-  private var suggestions: [RoomMember] {
-    guard let target = mentionTarget else { return [] }
-    let typed = target.dropFirst().lowercased()
+  private func suggestions(for prefix: Substring) -> [RoomMember] {
+    let typed = prefix.lowercased()
     return thread.members
       .filter { member in
         guard let name = member.agent?.name.lowercased() else { return false }
@@ -1150,11 +1259,17 @@ private struct ComposerView: View {
 
   /// Swaps the partial mention for the member's name. Only a name two members
   /// share falls back to the id form, because then the name picks nobody.
-  private func complete(_ member: RoomMember, replacing target: String) {
-    guard let agent = member.agent, let range = thread.draft.range(of: target, options: .backwards)
-    else { return }
-    thread.draft.replaceSubrange(
-      range, with: RoomPolicy.readableMention(agent, in: thread.members) + " ")
+  private func complete(_ member: RoomMember, replacing target: Range<String.Index>) {
+    guard let agent = member.agent, mentionTarget?.range == target else { return }
+    let atEnd = target.upperBound == thread.draft.endIndex
+    let replacement = RoomPolicy.readableMention(agent, in: thread.members)
+      + (atEnd ? " " : "")
+    let offset = thread.draft.distance(from: thread.draft.startIndex, to: target.lowerBound)
+    thread.draft.replaceSubrange(target, with: replacement)
+    let index = thread.draft.index(thread.draft.startIndex,
+      offsetBy: offset + replacement.count + (atEnd ? 0 : 1))
+    selection = TextSelection(insertionPoint: index)
+    composing = true
   }
 }
 
@@ -1351,6 +1466,8 @@ private struct MessageView: View {
   let jumpTo: (UUID) -> Void
   /// Points the composer at this message so the next turn answers it.
   let reply: (() -> Void)?
+  let openArtifact: (ConversationArtifact) -> Void
+  let react: (String) -> Void
   let send: (String) -> Void
 
   @State private var hovering = false
@@ -1625,6 +1742,19 @@ private struct MessageView: View {
                 }
               }
             }
+            if message.isWorkerTask {
+              ForEach(message.artifacts) { artifact in
+                Button { openArtifact(artifact) } label: {
+                  Label(artifact.title, systemImage: artifact.kind == .app ? "macwindow" : "doc.richtext")
+                    .lineLimit(1)
+                }
+                .buttonStyle(QuietChipStyle())
+              }
+              if message.hasRejectedArtifacts == true {
+                Text("Some deliverables could not be added to the Library.")
+                  .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+              }
+            }
             // The caption belongs to the reply, so it sits under it instead of
             // floating at the far edge of the byline.
             //
@@ -1661,6 +1791,11 @@ private struct MessageView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
+      if let reaction = message.reaction {
+        Button(reaction) { react(reaction) }
+          .buttonStyle(QuietChipStyle()).help("Remove reaction")
+          .accessibilityLabel("Remove \(reaction) reaction")
+      }
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .background {
@@ -1693,7 +1828,8 @@ private struct MessageView: View {
       message: message,
       retry: (message.isWorkerFailure || (message.isWorkerTask && (workerOutcome != nil || message.run?.status == .failed))) ? nil : retry,
       reply: reply,
-      copyText: copyText
+      copyText: copyText,
+      react: message.run?.status == .running ? nil : react
     )
       .accessibilityHidden(true)
       .opacity(hovering ? 1 : 0)

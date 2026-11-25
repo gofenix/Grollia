@@ -18,6 +18,7 @@ struct MessageActions: View {
   var reply: (() -> Void)?
   /// Overrides `message.text` when copying (e.g. a task card whose final answer moved).
   var copyText: String? = nil
+  var react: ((String) -> Void)?
 
   @State private var copied = false
 
@@ -32,6 +33,18 @@ struct MessageActions: View {
       if let retry {
         icon("arrow.clockwise", "Run this prompt again") { retry() }
       }
+      if let react {
+        Menu {
+          Button("👍 Like") { react("👍") }
+          Button("❤️ Love") { react("❤️") }
+          Button("🎉 Celebrate") { react("🎉") }
+        } label: {
+          Image(systemName: "face.smiling").frame(width: 18, height: 16)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("React to message").accessibilityLabel("React to message")
+        .foregroundStyle(Theme.Palette.textSecondary)
+      }
       more
     }
     .accessibilityElement(children: .contain)
@@ -39,6 +52,10 @@ struct MessageActions: View {
 
   private var more: some View {
     Menu {
+      if let text = copyText ?? (message.text.isEmpty ? nil : message.text), !text.isEmpty {
+        ShareLink(item: text) { Label("Share text…", systemImage: "square.and.arrow.up") }
+        Divider()
+      }
       Button("Copy message ID") { copy(message.id.uuidString) }
       if let run = message.run {
         Button("Copy run ID") { copy(run.id.uuidString) }
@@ -56,8 +73,8 @@ struct MessageActions: View {
     .menuIndicator(.hidden)
     .fixedSize()
     .foregroundStyle(Theme.Palette.textSecondary)
-    .help("Message identifiers")
-    .accessibilityLabel("Message identifiers")
+    .help("More message actions")
+    .accessibilityLabel("More message actions")
   }
 
   private func icon(

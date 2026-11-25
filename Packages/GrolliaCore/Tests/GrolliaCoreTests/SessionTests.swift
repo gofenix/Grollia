@@ -436,7 +436,6 @@ import Testing
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
     // Long enough for Python startup to emit tool_use; shorter than the tool silence.
     let adapter = StreamAdapter(runtime: .claude, deadline: .milliseconds(1500))
-    adapter.isWorker = true
     var text = ""
     var failed = ""
     var done = false
@@ -455,6 +454,54 @@ import Testing
     #expect(failed.isEmpty, "\(failed)")
     #expect(done)
     #expect(text.contains("写好了"))
+  }
+
+  @Test(arguments: [false, true])
+  func stalledToolExpiresEvenWhileOtherOutputArrives(isBackground: Bool) async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appending(path: "stuck-tool")
+    let toolStart = isBackground
+      ? """
+        {"type":"system","subtype":"task_started","task_id":"stalled"}
+        {"type":"result","session_id":"tool-session","is_error":false,"result":"Waiting"}
+        """
+      : """
+        {"type":"assistant","message":{"content":[{"type":"tool_use","id":"stalled","name":"Bash"}]}}
+        """
+    try """
+      #!/bin/sh
+      read -r prompt
+      /bin/cat <<'EVENTS'
+      {"type":"system","subtype":"init","session_id":"tool-session","tools":[]}
+      \(toolStart)
+      EVENTS
+      while true; do
+        printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Progress"}}}'
+        /bin/sleep 0.04
+      done
+      """.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let adapter = StreamAdapter(runtime: .claude, deadline: .seconds(4), toolDeadline: .milliseconds(250))
+    var sawTool = false
+    var sawProgress = false
+    var failure: String?
+    var done = false
+    try adapter.start(binary: executable.path, directory: root.path, sessionID: nil,
+      prompt: "fixture", images: [], session: { _ in }) { event in
+      if case .toolUse = event { sawTool = true }
+      if case .text("Progress") = event { sawProgress = true }
+      if case .error(let detail) = event { failure = detail }
+      if case .done = event { done = true }
+    }
+    defer { adapter.cancel() }
+    for _ in 0..<400 where !done && failure == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(sawTool && sawProgress)
+    #expect(!done)
+    #expect(failure == "CLI tool did not finish within its execution limit. Run stopped.")
   }
 
   @Test func routerStillFailsWhenProgressNeverArrives() async throws {

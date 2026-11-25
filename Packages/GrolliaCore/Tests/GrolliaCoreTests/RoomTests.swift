@@ -67,6 +67,80 @@ import Testing
     for _ in 0..<100 where store.isBusy(room) { try await Task.sleep(for: .milliseconds(20)) }
     #expect(!store.isBusy(room))
   }
+
+  @Test func roomSendsAnAttachmentAndQuoteWithoutAnAdditionalBody() async throws {
+    let (container, store, recorder, room, _, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    room.workingDirectory = directory.path
+    let prior = Message(role: .assistant, text: "Use this as context.", sequence: 0)
+    room.messages.append(prior)
+    let file = AttachmentStore.Pending(
+      filename: "notes.txt", mimeType: "text/plain", data: Data("room attachment".utf8))
+    #expect(store.send("", in: room, attachments: [file], replyingTo: prior.id))
+    let input = try #require(room.orderedMessages.first { $0.role == .user })
+    defer { input.attachments.forEach(AttachmentStore.remove) }
+    let attachment = try #require(input.attachments.first)
+    #expect(input.replyToID == prior.id)
+    #expect(try Data(contentsOf: attachment.url) == file.data)
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 2)
+    #expect(recorder.prompts.allSatisfy { $0.contains("> Use this as context.") && $0.contains("notes.txt") })
+  }
+
+  @Test func roomRejectsImagesForAnIncompatibleRecipientBeforeSaving() throws {
+    let (container, store, recorder, room, _, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    room.draft = "Keep this draft."
+    let image = AttachmentStore.Pending(
+      filename: "photo.png", mimeType: "image/png", data: Data([137, 80]))
+    #expect(!store.send(room.draft, in: room, attachments: [image]))
+    #expect(room.messages.isEmpty)
+    #expect(room.draft == "Keep this draft.")
+    #expect(recorder.prompts.isEmpty)
+    #expect(store.errorMessage?.contains("cannot receive images") == true)
+  }
+
+  @Test func aPiRoomMemberReceivesItsSettingsAndTheSelectedImage() async throws {
+    let (container, store, recorder, room, alpha, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = directory.appending(path: "pi-fixture")
+    try #"""
+    #!/bin/sh
+    printf '%s\n' "$@" > arguments.txt
+    IFS= read -r request
+    printf '%s\n' "$request" > prompt.json
+    printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Image received."}}' '{"type":"agent_settled"}'
+    """#.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    room.workingDirectory = directory.path
+    room.binaryPath = executable.path
+    alpha.runtime = .pi
+    alpha.model = "fixture-model"
+    alpha.effort = "high"
+    alpha.instructions = "Describe only the image."
+    let image = AttachmentStore.Pending(
+      filename: "photo.png", mimeType: "image/png", data: Data([137, 80]))
+    #expect(store.send(RoomPolicy.mention(alpha), in: room, attachments: [image]))
+    defer { room.messages.flatMap(\.attachments).forEach(AttachmentStore.remove) }
+    try await wait(store, room)
+    let arguments = try String(contentsOf: directory.appending(path: "arguments.txt"), encoding: .utf8)
+    #expect(arguments.contains("--model\nfixture-model\n"))
+    #expect(arguments.contains("--thinking\nhigh\n"))
+    #expect(arguments.contains("Describe only the image."))
+    let request = try JSONSerialization.jsonObject(
+      with: Data(contentsOf: directory.appending(path: "prompt.json")))
+    let command = try #require(request as? [String: Any])
+    let images = try #require(command["images"] as? [[String: String]])
+    #expect(images.first?["data"] == image.data.base64EncodedString())
+    #expect(recorder.prompts.isEmpty)
+    #expect(room.orderedMessages.last?.run?.status == .completed)
+  }
   @Test func mentionsAreExactAndAmbiguityDoesNotBroadcast() throws {
     let (container, _, _, room, alpha, beta) = try setup()
     defer { withExtendedLifetime(container) {} }

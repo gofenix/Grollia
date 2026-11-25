@@ -170,7 +170,6 @@ public enum StreamProtocol {
   /// not keep the connection would otherwise leak a process per turn.
   public var keepsProcessAlive = false
   var isRouter = false
-  var isWorker = false
   private(set) var awaitingProcessExit = false
   var onProcessExit: (() -> Void)?
   private var helpProbe: ClaudeHelpProbe?
@@ -178,23 +177,24 @@ public enum StreamProtocol {
   private let process = OwnedProcess()
   private var buffer = Data()
   private var timeout: Task<Void, Never>?
-  /// Bumped on every `armTimeout` so a cancelled sleep cannot fail after renewal.
+  private var timeoutExpiration: ContinuousClock.Instant?
+  /// Invalidates a scheduled timeout after cancellation or renewal.
   private var timeoutGeneration = 0
-  private var deadline: Duration = .seconds(60)
+  private let deadline: Duration
   /// How long a Router turn may sit with no recognized progress before it fails.
   /// Progress (init, text, tool, permission) restarts this idle window. Absolute
   /// cutoffs made ordinary cold starts look hung: Scout's "你好" died at 32s with
   /// "did not finish deciding in 30 seconds" while the status stayed Starting.
-  private var routerIdleDeadline: Duration = .seconds(30)
+  private let routerIdleDeadline: Duration
+  private let toolDeadline: Duration
   private var terminal = false
   private var completed = false
   private var receivedText = false
   private var streamedMessageText = ""
-  private var backgroundTasks: Set<String> = []
-  /// In-flight tool_use call ids. A long Bash/WebFetch emits nothing until its
-  /// result; arming the 60s idle window at tool start is what killed Scout's
-  /// background tasks after 3–7 minutes with "no recognized output within 60 seconds".
-  private var openToolCalls: Set<String> = []
+  // Each open operation keeps its own deadline so other stream activity cannot
+  // extend the lifetime of a stalled tool.
+  private var backgroundTasks: [String: ContinuousClock.Instant] = [:]
+  private var openToolCalls: [String: ContinuousClock.Instant] = [:]
   private var backgroundStartedSinceResult = false
   private var separatesBackgroundReply = false
   /// A turn is in flight: set when its message is written, cleared on its result.
@@ -208,15 +208,16 @@ public enum StreamProtocol {
   private var emit: (RuntimeEvent) -> Void = { _ in }
   private var session: (String) -> Void = { _ in }
 
-  public init(runtime: RuntimeKind) { self.runtime = runtime }
-  init(runtime: RuntimeKind, deadline: Duration) {
-    self.runtime = runtime
-    self.deadline = deadline
+  public convenience init(runtime: RuntimeKind) {
+    self.init(runtime: runtime, deadline: .seconds(60))
   }
-  init(runtime: RuntimeKind, deadline: Duration, routerIdleDeadline: Duration) {
+  init(runtime: RuntimeKind, deadline: Duration, routerIdleDeadline: Duration = .seconds(30),
+    toolDeadline: Duration = .seconds(3_600)
+  ) {
     self.runtime = runtime
     self.deadline = deadline
     self.routerIdleDeadline = routerIdleDeadline
+    self.toolDeadline = toolDeadline
   }
 
   /// Both resident runtimes read stdin while a turn runs. Claude takes a `user`
@@ -356,7 +357,7 @@ public enum StreamProtocol {
           self.sessionID != nil, self.receivedText
         {
           self.terminal = true
-          self.timeout?.cancel()
+          self.disarmTimeout()
           self.emit(.done)
         } else {
           self.fail(
@@ -416,32 +417,47 @@ public enum StreamProtocol {
     receivedText = false
     streamedMessageText = ""
     completed = false
-    openToolCalls = []
-    backgroundTasks = []
+    openToolCalls = [:]
+    backgroundTasks = [:]
     backgroundStartedSinceResult = false
+    separatesBackgroundReply = false
     try sendTurn(prompt, images: images)
     running = true
     armTimeout()
   }
 
-  private var hasInFlightWork: Bool { !openToolCalls.isEmpty || !backgroundTasks.isEmpty }
-
   private func armTimeout() {
-    timeout?.cancel()
-    timeoutGeneration += 1
-    // A running tool or Claude background command is progress: the stream is quiet
-    // on purpose until it finishes. Do not treat that silence as a hang.
-    guard !hasInFlightWork else { return }
+    guard permissions.isEmpty else { return }
+    // Tool calls have a longer budget than a silent model. Keep the oldest
+    // operation's deadline when other tools or model events make progress.
+    let inFlightDeadline = [openToolCalls.values.min(), backgroundTasks.values.min()]
+      .compactMap { $0 }.min()
+    let idleLimit = isRouter ? routerIdleDeadline : deadline
+    let expires = inFlightDeadline ?? ContinuousClock.now.advanced(by: idleLimit)
+    guard expires != timeoutExpiration else { return }
+    disarmTimeout()
+    timeoutExpiration = expires
+    let message: String
+    if inFlightDeadline != nil {
+      message = "CLI tool did not finish within its execution limit. Run stopped."
+    } else if isRouter {
+      message = "The assistant went quiet for too long while deciding. Retry this reply."
+    } else {
+      message = "CLI produced no recognized output within 60 seconds. Run stopped."
+    }
     let generation = timeoutGeneration
     timeout = Task { [weak self] in
-      guard let self else { return }
-      let limit = self.isRouter ? self.routerIdleDeadline : self.deadline
-      try? await Task.sleep(for: limit)
-      guard !Task.isCancelled, generation == self.timeoutGeneration else { return }
-      self.fail(self.isRouter
-        ? "The assistant went quiet for too long while deciding. Retry this reply."
-        : "CLI produced no recognized output within 60 seconds. Run stopped.")
+      try? await Task.sleep(until: expires, clock: .continuous)
+      guard let self, !Task.isCancelled, generation == self.timeoutGeneration else { return }
+      self.fail(message)
     }
+  }
+
+  private func disarmTimeout() {
+    timeout?.cancel()
+    timeout = nil
+    timeoutExpiration = nil
+    timeoutGeneration += 1
   }
 
   /// Any recognized progress resets the idle timer. Router turns used to keep the
@@ -506,20 +522,21 @@ public enum StreamProtocol {
       session(id)
       noteProgress()
     }
-    if isWorker, runtime == .claude, type == "system",
+    if !isRouter, runtime == .claude, type == "system",
       let taskID = object["task_id"] as? String, !taskID.isEmpty
     {
       let callID = "claude-background:" + taskID
       switch object["subtype"] as? String {
       case "task_started":
-        if backgroundTasks.insert(taskID).inserted {
+        if backgroundTasks[taskID] == nil {
+          backgroundTasks[taskID] = ContinuousClock.now.advanced(by: toolDeadline)
           backgroundStartedSinceResult = true
           armTimeout()
           emit(.toolUse(callID: callID, name: "Background command",
             summary: object["description"] as? String ?? "Waiting for command"))
         }
       case "task_notification":
-        if backgroundTasks.remove(taskID) != nil {
+        if backgroundTasks.removeValue(forKey: taskID) != nil {
           let outcome: ToolOutcome
           switch object["status"] as? String {
           case "completed": outcome = .success
@@ -544,7 +561,7 @@ public enum StreamProtocol {
     if type == "control_request", let id = object["request_id"] as? String {
       if isRouter { fail("The Router requested an execution tool."); return }
       let request = object["request"] as? [String: Any] ?? [:]
-      timeout?.cancel()
+      disarmTimeout()
       let pending = PermissionRequest(
         wireID: id, method: request["subtype"] as? String ?? "unknown",
         detail: StreamProtocol.describe(request))
@@ -558,7 +575,7 @@ public enum StreamProtocol {
     }
     if type.lowercased().contains("permission") || type == "approval_request" {
       if isRouter { fail("The Router requested an execution tool."); return }
-      timeout?.cancel()
+      disarmTimeout()
       permissions.append(
         PermissionRequest(
           wireID: UUID().uuidString, method: "unsupported", detail: StreamProtocol.describe(object))
@@ -580,13 +597,15 @@ public enum StreamProtocol {
           fail("The Router attempted to execute a tool.")
           return
         }
-        openToolCalls.insert(callID)
+        if openToolCalls[callID] == nil {
+          openToolCalls[callID] = ContinuousClock.now.advanced(by: toolDeadline)
+        }
         armTimeout()
         emit(event)
         continue
       }
       if case .toolResult(let callID, _, _, _) = event {
-        openToolCalls.remove(callID)
+        openToolCalls.removeValue(forKey: callID)
         emit(event)
         armTimeout()
         continue
@@ -623,7 +642,7 @@ public enum StreamProtocol {
       // Claude emits a result for the model turn that started the task, then a
       // second turn after the task notification. Fast tasks can notify before
       // the first result, so the live set alone cannot identify the final turn.
-      if isWorker, runtime == .claude, !backgroundTasks.isEmpty || backgroundStartedSinceResult {
+      if runtime == .claude, !backgroundTasks.isEmpty || backgroundStartedSinceResult {
         backgroundStartedSinceResult = false
         separatesBackgroundReply = receivedText
         armTimeout()
@@ -637,7 +656,7 @@ public enum StreamProtocol {
           fail("CLI returned no text or resumable session id")
           return
         }
-        timeout?.cancel()
+        disarmTimeout()
         if keepsProcessAlive && runtime == .claude {
           // The turn is over but the process is not: the next message writes into
           // the same stdin and the CLI runs another turn, verified against 2.1.326.
@@ -665,7 +684,7 @@ public enum StreamProtocol {
         fail("Pi returned no text.")
         return
       }
-      timeout?.cancel()
+      disarmTimeout()
       if keepsProcessAlive {
         // The process outlives the turn: clear what this turn set and keep
         // reading, so the next message writes into the same stdin.
@@ -725,10 +744,11 @@ public enum StreamProtocol {
       ])
       permissions.removeAll { $0.id == request.id }
       permissionInput.removeValue(forKey: request.id)
+      armTimeout()
     } catch { fail("Could not send CLI permission response") }
   }
   public func cancel() {
-    timeout?.cancel()
+    disarmTimeout()
     terminal = true
     helpProbe?.cancel()
     helpProbe = nil

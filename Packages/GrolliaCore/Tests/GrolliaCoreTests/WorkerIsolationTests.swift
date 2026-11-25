@@ -406,6 +406,39 @@ import Testing
     func cancel() { pending.removeAll() }
   }
 
+  @Test func resultsOmittedByTheSharedBudgetStayAvailableForTheNextTurn() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let recorder = Recorder()
+    let store = SessionStore(context: container.mainContext, makeCodex: { _ in recorder })
+    let bot = Agent(name: "B", runtime: .codex)
+    bot.defaultWorkdir = "/tmp"
+    container.mainContext.insert(bot)
+    let thread = try #require(store.homeThread(for: bot))
+    thread.binaryPath = "/bin/echo"
+    func completedTask(_ sequence: Int, start: String, end: String) -> Message {
+      let task = Message(role: .assistant,
+        text: start + String(repeating: "x", count: 18_000) + end, sequence: sequence)
+      task.dispatchedTask = "Task \(sequence)"
+      task.run = Run(status: .completed)
+      return task
+    }
+    let oldest = completedTask(0, start: "OLDER_RESULT", end: "OLDER_END")
+    let newest = completedTask(1, start: "NEWER_RESULT", end: "NEWER_END")
+    thread.messages = [oldest, newest]
+    #expect(store.send("Which tasks finished?", in: thread))
+    let first = try #require(recorder.prompts.last)
+    #expect(first.contains("NEWER_END"))
+    #expect(!first.contains("OLDER_END"))
+    recorder.finish("I saw the newer result.")
+    #expect(newest.run?.reportedToSessionID != nil)
+    #expect(oldest.run?.reportedToSessionID == nil)
+
+    #expect(store.send("What about the earlier task?", in: thread))
+    let second = try #require(recorder.prompts.last)
+    #expect(second.contains("OLDER_END"))
+    #expect(!second.contains("NEWER_RESULT"))
+  }
+
   /// The next turn's prompt contains the worker's result.
   @Test func aResumedTurnCarriesTheWorkerResult() async throws {
     let container = try Persistence.makeContainer(inMemory: true)
@@ -755,12 +788,15 @@ import Testing
           if turn == '1':
               open(\(String(reflecting: turnFile.path)),'w').write('2')
               print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧{"reply":"我去查","actions":[{"kind":"start","task":"查网络昵称土豆姐"}]}⟦/route⟧'}),flush=True)
-          else:
-              import re
-              m = re.search(r'([0-9A-Fa-f-]{36}) \\[running\\]', first)
-              tid = m.group(1) if m else ''
-              out = json.dumps({'reply':'收到，已把这条线索加到正在查的任务里','actions':[{'kind':'steer','taskID':tid,'note':'X 上很热门的一个人'}]})
-              print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧'+out+'⟦/route⟧'}),flush=True)
+              line = sys.stdin.readline()
+              if not line:
+                  sys.exit(0)
+              first = json.loads(line)['message']['content']
+          import re
+          m = re.search(r'([0-9A-Fa-f-]{36}) \\[running\\]', first)
+          tid = m.group(1) if m else ''
+          out = json.dumps({'reply':'收到，已把这条线索加到正在查的任务里','actions':[{'kind':'steer','taskID':tid,'note':'X 上很热门的一个人'}]})
+          print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧'+out+'⟦/route⟧'}),flush=True)
           time.sleep(0.2)
       else:
           print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t1','name':'WebSearch','input':{'query':'土豆姐'}}]}}),flush=True)

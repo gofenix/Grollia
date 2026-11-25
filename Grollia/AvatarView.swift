@@ -18,6 +18,28 @@ struct AvatarView: View {
   }
 }
 
+struct RoomMark: View {
+  let members: [RoomMember]
+  var size: CGFloat = 22
+
+  var body: some View {
+    let styles = members.sorted { $0.position < $1.position }.compactMap { $0.agent?.avatarStyle }
+    ZStack {
+      if styles.count >= 2 {
+        AvatarView(style: styles[0], size: size * 0.66).offset(x: -size * 0.16, y: -size * 0.12)
+        AvatarView(style: styles[1], size: size * 0.66)
+          .background(Theme.Palette.canvas, in: Circle())
+          .offset(x: size * 0.16, y: size * 0.12)
+      } else {
+        Image(systemName: "person.2.fill").font(.system(size: size * 0.43))
+          .foregroundStyle(Theme.Palette.textSecondary)
+      }
+    }
+    .frame(width: size, height: size)
+    .accessibilityHidden(true)
+  }
+}
+
 extension Color {
   init(_ color: AvatarColor) {
     self.init(nsColor: NSColor(color))

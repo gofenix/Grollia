@@ -102,7 +102,14 @@ public enum AttachmentStore {
       at: destination, withIntermediateDirectories: true)) != nil
     else { return files.map(\.url.path) }
     return files.compactMap { attachment in
-      let target = destination.appending(path: attachment.filename)
+      // Two attachments can share a filename. Keep the name for the CLI under
+      // a directory that identifies the original attachment.
+      let attachmentDirectory = destination.appending(
+        path: attachment.id.uuidString.lowercased(), directoryHint: .isDirectory)
+      guard (try? FileManager.default.createDirectory(
+        at: attachmentDirectory, withIntermediateDirectories: true)) != nil
+      else { return attachment.url.path }
+      let target = attachmentDirectory.appending(path: attachment.filename)
       if FileManager.default.fileExists(atPath: target.path) {
         try? FileManager.default.removeItem(at: target)
       }

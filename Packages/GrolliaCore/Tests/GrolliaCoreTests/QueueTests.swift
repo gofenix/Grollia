@@ -66,6 +66,47 @@ import Testing
     #expect(holding.prompts.first?.hasPrefix("first") == true)
   }
 
+  @Test(arguments: [false, true]) func reopeningOnlyResumesInputsThatNeverStarted(
+    gracefulShutdown: Bool
+  ) throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "reopen.store")
+    do {
+      let container = try Persistence.makeContainer(at: url)
+      let runtime = Holding()
+      let store = SessionStore(context: container.mainContext, makeCodex: { _ in runtime })
+      let bot = Agent(name: "Colleague", runtime: .codex)
+      container.mainContext.insert(bot)
+      let thread = try #require(store.homeThread(for: bot))
+      thread.workingDirectory = directory.path
+      thread.binaryPath = "/bin/echo"
+      #expect(store.send("ALREADY_STARTED", in: thread))
+      #expect(store.send("ONLY_QUEUED", in: thread))
+      #expect(runtime.prompts.count == 1)
+      if gracefulShutdown { store.cancelAll() }
+    }
+
+    let container = try Persistence.makeContainer(at: url)
+    let runtime = Holding()
+    let store = SessionStore(context: container.mainContext, makeCodex: { _ in runtime })
+    defer { store.cancelAll() }
+    try store.seedIfNeeded()
+    let threads = try container.mainContext.fetch(FetchDescriptor<ChatThread>())
+    let thread = try #require(threads.first { $0.title == "Colleague" })
+    let inputs = thread.orderedMessages.filter { $0.role == .user }
+    #expect(inputs.map(\.delivery) == [.failed, .pending])
+    let interrupted = try #require(thread.orderedMessages.first { $0.role == .assistant })
+    #expect(interrupted.run?.status == .cancelled)
+    store.resumePendingWork()
+    let prompt = try #require(runtime.prompts.first)
+    #expect(prompt.contains("ONLY_QUEUED"))
+    #expect(!prompt.contains("ALREADY_STARTED"))
+    runtime.finish("Handled the queued input.")
+    store.retryReply(interrupted, in: thread)
+    #expect(runtime.prompts.last?.contains("ALREADY_STARTED") == true)
+  }
+
   /// A colleague reads everything you said before answering.
   @Test func queuedMessagesAreAnsweredTogetherAfterTheTurn() async throws {
     let (container, store, holding, thread) = try setup()

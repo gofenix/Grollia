@@ -174,6 +174,29 @@ public enum RuntimeEvent: Sendable {
   }
 }
 
+public struct BotTask: Identifiable, Codable, Equatable, Sendable {
+  public let id: UUID
+  public var name: String
+  public var prompt: String
+  public var dailyMinute: Int?
+  public var nextRun: Date?
+
+  public init(name: String, prompt: String, dailyMinute: Int?, now: Date = .now) {
+    id = UUID()
+    self.name = name
+    self.prompt = prompt
+    self.dailyMinute = dailyMinute
+    schedule(after: now)
+  }
+
+  mutating func schedule(after now: Date, calendar: Calendar = .current) {
+    nextRun = dailyMinute.flatMap { minute in
+      calendar.nextDate(after: now, matching: DateComponents(hour: minute / 60,
+        minute: minute % 60, second: 0), matchingPolicy: .nextTime)
+    }
+  }
+}
+
 /// Named ChatThread to avoid a collision with Foundation.Thread.
 @Model public final class ChatThread {
   @Attribute(.unique) public var id: UUID
@@ -184,6 +207,11 @@ public enum RuntimeEvent: Sendable {
   public var archived: Bool = false
   public var hasUnreadTaskUpdate: Bool?
   public var hasUnreadTaskFailure: Bool?
+  var savedTasksData: Data?
+  public var savedTasks: [BotTask] {
+    get { savedTasksData.flatMap { try? JSONDecoder().decode([BotTask].self, from: $0) } ?? [] }
+    set { savedTasksData = newValue.isEmpty ? nil : try? JSONEncoder().encode(newValue) }
+  }
   @Relationship(deleteRule: .cascade, inverse: \RoomMember.room)
   public var members: [RoomMember] = []
   public var draft: String = ""
@@ -241,6 +269,14 @@ public enum RuntimeEvent: Sendable {
   /// arrives as its own message rather than as part of the reply that started
   /// it. This is what lets the transcript say "the thing you asked for earlier".
   public var dispatchedTask: String?
+  public var savedTaskID: UUID?
+  public var reaction: String?
+  var artifactsData: Data?
+  public var artifacts: [ConversationArtifact] {
+    get { artifactsData.flatMap { try? JSONDecoder().decode([ConversationArtifact].self, from: $0) } ?? [] }
+    set { artifactsData = newValue.isEmpty ? nil : try? JSONEncoder().encode(newValue) }
+  }
+  public var hasRejectedArtifacts: Bool?
   public var delivery: MessageDelivery?
   public var sourceMessageIDs: [UUID]?
   public var previousWorkerID: UUID?

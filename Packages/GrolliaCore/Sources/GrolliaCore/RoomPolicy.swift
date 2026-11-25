@@ -217,11 +217,13 @@ public enum SessionContext {
     let data = try! JSONSerialization.data(withJSONObject: values)
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }
-  public static func transcript(_ messages: [Message]) -> String {
+  public static func transcript(
+    _ messages: [Message], body: (Message) -> String = { $0.text }
+  ) -> String {
     messages.filter { !$0.hidden }.map { message in
       let state = message.run.map { " (" + $0.status.rawValue + ")" } ?? ""
       return
-        "[\(message.sequence) \(message.senderName ?? message.role.rawValue)\(state)] \(message.text)"
+        "[\(message.sequence) \(message.senderName ?? message.role.rawValue)\(state)] \(body(message))"
     }.joined(separator: "\n")
   }
 

@@ -327,21 +327,31 @@ import Testing
     }
   }
 
-  @Test func aClaudeWorkerWaitsForTheBackgroundFollowupAndKeepsTheFinalText() async throws {
+  @Test(arguments: [false, true])
+  func aClaudeStreamWaitsForTheBackgroundFollowup(notificationFirst: Bool) async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let binary = root.appending(path: "claude-background")
     let script = """
       #!/usr/bin/python3 -u
-      import sys,json
+      import sys,json,time
+      from pathlib import Path
       def send(event): print(json.dumps(event),flush=True)
       sys.stdin.readline()
       send({'type':'system','subtype':'init','session_id':'worker'})
       send({'type':'system','subtype':'task_started','task_id':'command','description':'Wait for fixture'})
       send({'type':'assistant','message':{'content':[{'type':'text','text':'Waiting. '}]}})
-      send({'type':'system','subtype':'task_notification','task_id':'command','status':'completed'})
-      send({'type':'result','session_id':'worker','is_error':False,'result':'Waiting. '})
+      notification = {'type':'system','subtype':'task_notification','task_id':'command','status':'completed'}
+      result = {'type':'result','session_id':'worker','is_error':False,'result':'Waiting. '}
+      if \(notificationFirst ? "True" : "False"):
+          send(notification)
+          send(result)
+      else:
+          send(result)
+          time.sleep(0.15)
+          send(notification)
+      Path('background-finished').touch()
       send({'type':'stream_event','event':{'delta':{'text':'Final rep'}}})
       send({'type':'assistant','message':{'content':[{'type':'text','text':'Final report.'}]}})
       send({'type':'result','session_id':'worker','is_error':False,'result':'Final report.'})
@@ -349,17 +359,22 @@ import Testing
     try script.write(to: binary, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
     let adapter = StreamAdapter(runtime: .claude)
-    adapter.isWorker = true
     var output = ""
-    var terminal = false
+    var terminalEvents = 0
+    var failure: String?
     try adapter.start(binary: binary.path, directory: root.path, sessionID: nil,
       prompt: "Check fixture", images: [], session: { _ in }) { event in
       if case .text(let text) = event { output += text }
-      if case .done = event { terminal = true }
+      if case .done = event { terminalEvents += 1 }
+      if case .error(let detail) = event { failure = detail }
     }
     defer { adapter.cancel() }
-    for _ in 0..<150 where !terminal { try await Task.sleep(for: .milliseconds(10)) }
-    #expect(terminal)
+    for _ in 0..<400 where terminalEvents == 0 && failure == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(failure == nil)
+    #expect(terminalEvents == 1)
+    #expect(FileManager.default.fileExists(atPath: root.appending(path: "background-finished").path))
     #expect(output == "Waiting. \n\nFinal report.")
   }
 
