@@ -1,4 +1,4 @@
-# Grollia UI direction
+# Iori UI direction
 
 ## Theme
 A quiet native reading workspace modelled on a bot roster. Each bot owns one long-running conversation, and a group room is just another entry in that same roster — the sidebar is one list, not a bot section plus a room section. Both sides of the transcript are bubbles: the reader's own message is a compact near-black one on the right, a reply is a pale grey one on the left under its sender's mark. The static sample is clearly labelled.
@@ -33,7 +33,7 @@ Apple system fonts for native legibility and CJK fallback, on one scale (`Theme.
 ## Components
 Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 6 pt chips, 8 pt rows, 10 pt blocks, 12 pt cards, 16 pt bubbles, 22 pt composer. Every roster row is one 30 pt mark, a name and the last thing said — no clock: the list is already ordered by recency, and a column of times down the sidebar competes with the names.
 
-The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. Search expands into a capsule when pressed and collapses back. The roster's foot is the identity line — mark, user name, "Local workspace", and a grid button into Bots — sitting above its own hairline, because it is the one thing in the column that is not a conversation.
+The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. Search expands into a capsule when pressed and collapses back. The roster footer keeps the reader identity and the Connect apps grid button apart from the conversation rows. Connect apps has a searchable catalog, Your plugins, and a custom MCP form. Pi opens browser sign-in when required and verifies the connection before the row says Connected. Bot editing stays with the individual bot, in its row or conversation menu.
 
 A reply bubble is fill only: no border, no shadow, 16 pt radius, 16 × 12 pt padding. It hugs its words — a two-word answer is a small bubble, a long reply grows to `replyBubbleMax` (620 pt) rather than to the reading column — because a plate the full width of the column behind one sentence reads as a form field, not an answer, and a wall-to-wall slab behind a whole answer reads as a panel. Tables and code keep the full column. The renderer fills whatever width it is offered, so the cap is measured from the text itself.
 

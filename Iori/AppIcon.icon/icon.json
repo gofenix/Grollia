@@ -1,0 +1,18 @@
+{
+  "fill" : { "solid" : "extended-srgb:0.10200,0.10200,0.12200,1.00000" },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "Iori-Artwork.png",
+          "name" : "Origami wink",
+          "position" : { "scale" : 1.35, "translation-in-points" : [0, 0] }
+        }
+      ],
+      "shadow" : { "kind" : "none", "opacity" : 0 },
+      "specular" : false
+    }
+  ],
+  "supported-platforms" : { "squares" : ["macOS"] }
+}

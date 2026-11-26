@@ -26,13 +26,13 @@ Source inspection establishes that TeardownStep can target a process group when 
 
 ## Evidence assessment on 2026-11-16
 
-**Proposed technical decision awaiting review** — retain the current POSIX OwnedProcess for production. First-party migration remains open. The tested library configuration below does not preserve Grollia's cleanup on natural leader exit. This assessment narrows the missing proof to lifecycle coordination and leaves a future public-API design possible if it can satisfy the gates above.
+**Proposed technical decision awaiting review** — retain the current POSIX OwnedProcess for production. First-party migration remains open. The tested library configuration below does not preserve Iori's cleanup on natural leader exit. This assessment narrows the missing proof to lifecycle coordination and leaves a future public-API design possible if it can satisfy the gates above.
 
 ### Source and dependency availability
 
 The existing reference checkout is clean at official swiftlang/swift-subprocess tag **1.0.2**, commit `dbe21bd7dfd4ffef8c32588918542a8abfa1b54c`. It was inspected without modification. Its manifest requires Swift tools 6.2, supports macOS 13+, and declares swift-system from 1.5.0. Apple platforms use the SDK System module, although SwiftPM still resolves the declared package dependency. License is Apache 2.0 with the Swift runtime exception.
 
-An ignored isolated assessment package at `.build/subprocess-assessment` depends on that clean local checkout. Normal approved SwiftPM dependency resolution successfully fetched official apple/swift-system **1.9.0**, revision `640e5755b5826f4437eaeedd366fd776737db62c`. The package built on this Mac. The assessment's resolved file stays under `.build`; Grollia's production package manifest and dependencies were not changed. Network availability was demonstrated for this dependency resolution only.
+An ignored isolated assessment package at `.build/subprocess-assessment` depends on that clean local checkout. Normal approved SwiftPM dependency resolution successfully fetched official apple/swift-system **1.9.0**, revision `640e5755b5826f4437eaeedd366fd776737db62c`. The package built on this Mac. The assessment's resolved file stays under `.build`; Iori's production package manifest and dependencies were not changed. Network availability was demonstrated for this dependency resolution only.
 
 ### Exact public API and implementation evidence
 

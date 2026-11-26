@@ -1,0 +1,166 @@
+import Foundation
+import Testing
+
+@testable import IoriCore
+
+/// Markdown itself is rendered by `MarkdownView`; what stays ours is which
+/// links a reply may open.
+@MainActor struct ReplyMarkdownTests {
+  @Test func ordinaryWebAndMailLinksAreAllowed() throws {
+    #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "https://example.com"))))
+    #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "http://example.com/a/b"))))
+    #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "mailto:someone@example.com"))))
+  }
+
+  /// A model writes the `href`; the reply must not be able to launch anything
+  /// the app has no business launching.
+  @Test func everyOtherSchemeIsRefused() throws {
+    for target in [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "ssh://host",
+      "x-grollia://run?cmd=rm",
+    ] {
+      #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: target))), "\(target)")
+    }
+  }
+
+  /// A web URL with no host cannot be opened, so it is not allowed either.
+  @Test func aSchemeWithoutAHostIsRefused() throws {
+    #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: "https://"))))
+    #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: "http:///path"))))
+  }
+}
+
+/// The roster shows the last message as a sentence, so its markup must not leak
+/// into the sidebar as literal characters.
+@MainActor struct ReplyPreviewTests {
+  @Test func headingsAndEmphasisLoseTheirMarks() {
+    #expect(ReplyMarkdown.preview("## 短答 Rust 是**设计最严谨**的") == "短答 Rust 是设计最严谨的")
+    #expect(ReplyMarkdown.preview("### Title") == "Title")
+    #expect(ReplyMarkdown.preview("__bold__ and _italic_ and ~~gone~~") == "bold and italic and gone")
+  }
+
+  @Test func inlineCodeKeepsItsText() {
+    #expect(ReplyMarkdown.preview("run `wc -l` first") == "run wc -l first")
+  }
+
+  @Test func listAndQuoteMarksAreDropped() {
+    #expect(ReplyMarkdown.preview("- first\n- second") == "first second")
+    #expect(ReplyMarkdown.preview("1. one\n2. two") == "one two")
+    #expect(ReplyMarkdown.preview("> quoted words") == "quoted words")
+  }
+
+  @Test func linksKeepTheirLabel() {
+    #expect(
+      ReplyMarkdown.preview("see [the docs](https://example.com/a) now") == "see the docs now")
+    #expect(
+      ReplyMarkdown.preview("![diagram](https://example.com/i.png)") == "diagram")
+  }
+
+  @Test func aFenceShowsItsCodeRatherThanItsFences() {
+    #expect(ReplyMarkdown.preview("```swift\nlet x = 1\n```") == "let x = 1")
+  }
+
+  @Test func escapesBecomeTheirCharacter() {
+    #expect(ReplyMarkdown.preview(#"a \*literal\* star"#) == "a *literal* star")
+  }
+
+  /// A preview is one line: newlines and runs of spaces collapse.
+  @Test func whitespaceCollapsesToOneLine() {
+    #expect(ReplyMarkdown.preview("a\n\n  b\t c") == "a b c")
+  }
+
+  @Test func longTextIsTruncatedWithAnEllipsis() {
+    let long = String(repeating: "word ", count: 100)
+    let preview = ReplyMarkdown.preview(long, limit: 20)
+    #expect(preview.hasSuffix("…"))
+    #expect(preview.count <= 21)
+  }
+
+  @Test func plainTextIsUnchanged() {
+    #expect(ReplyMarkdown.preview("只是普通的一句话。") == "只是普通的一句话。")
+  }
+}
+
+/// The roster shows prose, not structure: a code fragment or a table read as a
+/// run-on line says nothing a reader can use to tell conversations apart.
+@MainActor struct ReplyPreviewStructureTests {
+  @Test func aCodeBlockDoesNotBecomeThePreview() {
+    let reply = """
+      Here is the loader:
+
+      ```rust
+      fn load(id: &str) -> Result<Config, Error> {
+        let raw = fs::read_to_string(id)?;
+        Ok(serde_json::from_str(&raw)?)
+      }
+      ```
+
+      It propagates errors with `?`.
+      """
+    let preview = ReplyMarkdown.preview(reply)
+    #expect(!preview.contains("fn load"))
+    #expect(!preview.contains("serde_json"))
+    #expect(preview.contains("Here is the loader"))
+  }
+
+  @Test func aTableDoesNotLeakItsDelimiterRow() {
+    let reply = """
+      2026-11-25（周三）会议清单
+
+      | 时间 | 会议 | 状态 |
+      | --- | --- | --- |
+      | 10:30-11:00 | 定期沟通 | 已接受 |
+
+      注意两处冲突。
+      """
+    let preview = ReplyMarkdown.preview(reply)
+    #expect(!preview.contains("---"))
+    #expect(!preview.contains("|"))
+    #expect(preview.contains("会议清单"))
+  }
+
+  /// A reply that is nothing but code still needs a preview: an empty roster
+  /// line would look like a conversation with no messages.
+  @Test func aMessageOfOnlyCodeStillShowsItsCode() {
+    let preview = ReplyMarkdown.preview("```swift\nlet x = 1\n```")
+    #expect(!preview.isEmpty)
+    #expect(preview.contains("let x = 1"))
+  }
+
+  @Test func proseSurvivesUntouched() {
+    #expect(ReplyMarkdown.preview("就是一句普通的话。") == "就是一句普通的话。")
+  }
+
+  /// An empty worker card must not wipe the sidebar: the roster skips empty
+  /// visible messages and keeps the previous readable result.
+  @Test func threadPreviewSkipsEmptyVisibleMessages() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    defer { withExtendedLifetime(container) {} }
+    let agent = Agent(name: "A", runtime: .codex)
+    container.mainContext.insert(agent)
+    let thread = ChatThread(title: "T", agent: agent)
+    container.mainContext.insert(thread)
+    let done = Message(role: .assistant, text: "结果是 42", sequence: 0)
+    done.dispatchedTask = "查一下"
+    let empty = Message(role: .assistant, text: "", sequence: 1)
+    empty.dispatchedTask = "查一下"
+    empty.previousWorkerID = done.id
+    thread.messages = [done, empty]
+    #expect(thread.preview == "结果是 42")
+  }
+
+  @Test func threadPreviewFallsBackWhenNothingReadable() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    defer { withExtendedLifetime(container) {} }
+    let agent = Agent(name: "A", runtime: .codex)
+    container.mainContext.insert(agent)
+    let thread = ChatThread(title: "T", agent: agent)
+    container.mainContext.insert(thread)
+    let empty = Message(role: .assistant, text: "", sequence: 0)
+    thread.messages = [empty]
+    #expect(thread.preview == "Start a conversation")
+  }
+}

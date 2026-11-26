@@ -1,4 +1,4 @@
-# Grollia
+# Iori
 
 原生 local-first macOS 助手聊天客户端。当前包含单聊 UI、SwiftData 会话存储，以及调用本机已登录 CLI 的 Runtime Broker。
 
@@ -6,14 +6,14 @@
 
 Apple Silicon、macOS 27 Golden Gate、Xcode 27.2、macOS 27.2 SDK、Swift 6。
 
-在 Xcode 打开 `Grollia.xcodeproj`，选择 Grollia / My Mac，按 ⌘R。
+在 Xcode 打开 `Iori.xcodeproj`，选择 Iori / My Mac，按 ⌘R。
 
 ```sh
-xcodebuild -project Grollia.xcodeproj -scheme Grollia \
+xcodebuild -project Iori.xcodeproj -scheme Iori \
   -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath .build/xcode build
-open .build/xcode/Build/Products/Debug/Grollia.app
-swift test --package-path Packages/GrolliaCore
+open .build/xcode/Build/Products/Debug/Iori.app
+swift test --package-path Packages/IoriCore
 ```
 
 本地开发使用 ad hoc 签名。SPM package 提供 app 使用的 core module、Swift Testing 和显式集成探针。
@@ -27,9 +27,11 @@ swift test --package-path Packages/GrolliaCore
 3. 输入消息并按 Return（⇧Return 换行）。实际输出流入浅灰气泡；思考与每个工具调用各占一行，正在流式输出的那一行思考自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
 4. Codex 和 Claude 默认在 CLI 自己的免批准模式下运行（Claude `--permission-mode bypassPermissions`，Codex `approvalPolicy: never` + `danger-full-access`），工具直接执行。若某个 CLI 仍然主动请求权限，会话上方会以一句话加可展开细节的形式等待用户批准或拒绝；未知请求只能停止，不能批准。
 
-运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Grollia 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
+运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Iori 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
 
 首次启动只创建 agent 目录。升级保留已有历史，原静态示例继续标注 STATIC SAMPLE，其示例 follow-up 被隐藏。当前 CLI 没有本地 follow-up 生成源，因此 live 回复不生成建议 chips。
+
+侧栏底部四宫格打开 **Connect apps**。应用可按分类或名称搜索，也可填写自定义 MCP 服务地址。需要授权时，Pi 打开服务方的浏览器登录页，握手成功后才显示 **Connected**。在 **Your plugins** 里可以查看或断开 Iori 添加的连接。连接使用本机 Pi 的用户配置，对新启动的 Pi 任务生效，不会中断正在执行的任务。
 
 ## 实现与验证状态
 
@@ -40,7 +42,7 @@ swift test --package-path Packages/GrolliaCore
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
-Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。真实 app 内也已用 Claude Code 复现同一面板（`Runtime requests permission` / `can_use_tool` / Decline / Approve once / Stop run），并完成一次批准执行与一次拒绝，时间线收为 `4 steps, 1 failed, Finished`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Grollia 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
+Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 当时得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。真实 app 内也已用 Claude Code 复现同一面板（`Runtime requests permission` / `can_use_tool` / Decline / Approve once / Stop run），并完成一次批准执行与一次拒绝，时间线收为 `4 steps, 1 failed, Finished`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Iori 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
 Codex 新会话与恢复会话使用 `danger-full-access` sandbox 和 `never` approval policy。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 
@@ -51,18 +53,18 @@ Codex 新会话与恢复会话使用 `danger-full-access` sandbox 和 `never` ap
 以下命令会实际调用已登录的 CLI，可能消耗其正常额度。探针使用 app 的 SessionStore 和相同适配器，在 `.build/` 保存独立测试 SwiftData store，第一轮要求记住一个问候词，重开 store 后第二轮恢复 session。遇到权限请求会停止并报告，等待交互式 UI 处理。
 
 ```sh
-swift run --package-path Packages/GrolliaCore GrolliaSmoke "$PWD"
+swift run --package-path Packages/IoriCore IoriSmoke "$PWD"
 # 可选第三个参数为 claude、pi 或 agy
 ```
 
 ## 布局
 
-- `Grollia/` 为 SwiftUI app、侧栏、Markdown 回复、权限请求和 composer；`Theme.swift` 是颜色/字阶/间距/动效的唯一来源。
-- `Packages/GrolliaCore/Sources/GrolliaCore/` 包含 SwiftData models、SessionStore、CodexAdapter、StreamAdapter、OwnedProcess 与 discovery。
-- `Packages/GrolliaCore/Sources/GrolliaSmoke/` 为两轮真实会话探针。
-- `Packages/GrolliaCore/Tests/GrolliaCoreTests/` 覆盖协议事件、resume、权限等待、磁盘重开、进程组取消、leader 退出清理和大输入背压。
+- `Iori/` 为 SwiftUI app、侧栏、Markdown 回复、权限请求和 composer；`Theme.swift` 是颜色/字阶/间距/动效的唯一来源。
+- `Packages/IoriCore/Sources/IoriCore/` 包含 SwiftData models、SessionStore、CodexAdapter、StreamAdapter、OwnedProcess 与 discovery。
+- `Packages/IoriCore/Sources/IoriSmoke/` 为两轮真实会话探针。
+- `Packages/IoriCore/Tests/IoriCoreTests/` 覆盖协议事件、resume、权限等待、磁盘重开、进程组取消、leader 退出清理和大输入背压。
 
-本地数据位于 `~/Library/Application Support/Grollia/Grollia.store` 及 SQLite sidecar。Pi 会话在同一 App Support 目录的 PiSessions 下。CloudKit 关闭。SwiftData schema 增加的属性提供默认值或为 optional。已在原 milestone 1 存储的独立 SQLite snapshot 上验证升级，旧会话保留且新字段默认值有效。
+Iori 原名 Grollia。现有安装继续使用原 bundle ID `com.gofenix.Grollia` 和本地存储 `~/Library/Application Support/Grollia/Grollia.store`（含 SQLite sidecar），无需搬迁数据。Pi 会话在同一 App Support 目录的 PiSessions 下。附件和 Library 继续读取原目录。Debug 构建可用 `IORI_STORE_PATH` 指定测试库，旧的 `GROLLIA_STORE_PATH` 仍可用。CloudKit 关闭。SwiftData schema 增加的属性提供默认值或为 optional。已在原 milestone 1 存储的独立 SQLite snapshot 上验证升级，旧会话保留且新字段默认值有效。
 
 Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立实现。
 
@@ -70,7 +72,7 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 
 本轮正常 `xcodebuild` 和 `swift test` 经开发执行器的精确操作批准后运行成功。产品 runtime 始终使用 `approvalsReviewer: user`，开发执行器的自动 reviewer 不参与产品授权。
 
-两轮 `GrolliaSmoke` 使用官方 `codex app-server --listen stdio://` 与 CLI 自有登录。第一轮回复 `HELLO-GROLLIA`，重开本地 store 后第二轮仅发送新问题，并回复同一问候词。两轮 CLI thread id 为 `01a1df8e-b5d9-7b21-a7c9-dd56320ceb15`。测试覆盖 resume 请求不携带完整历史、显式允许与拒绝权限、同组进程清理、无关进程存活、大输入可取消，以及重启保留 partial reply。
+两轮 `IoriSmoke` 使用官方 `codex app-server --listen stdio://` 与 CLI 自有登录。第一轮回复 `HELLO-GROLLIA`，重开本地 store 后第二轮仅发送新问题，并回复同一问候词。两轮 CLI thread id 为 `01a1df8e-b5d9-7b21-a7c9-dd56320ceb15`。测试覆盖 resume 请求不携带完整历史、显式允许与拒绝权限、同组进程清理、无关进程存活、大输入可取消，以及重启保留 partial reply。
 
 ## Group/session milestone
 
@@ -91,13 +93,13 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 ### 本轮验收
 
 ```sh
-xcodebuild -project Grollia.xcodeproj -scheme Grollia -configuration Debug \
+xcodebuild -project Iori.xcodeproj -scheme Iori -configuration Debug \
   -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build
-swift test --package-path Packages/GrolliaCore
+swift test --package-path Packages/IoriCore
 # 实际执行的 live probe，总计四个模型 turn，使用同一 SessionStore / room scheduler / adapter
-Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" group
+Packages/IoriCore/.build/debug/IoriSmoke "$PWD" group
 # 对已经写入的 probe store 离线复核，不再次调用模型
-Packages/GrolliaCore/.build/debug/GrolliaSmoke "$PWD" group-receipt \
+Packages/IoriCore/.build/debug/IoriSmoke "$PWD" group-receipt \
   "$PWD/.build/group-probe-9ACC2B08-C8AF-494C-9A7C-89B6530CD9A4.store"
 ```
 
@@ -207,7 +209,7 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 
 侧栏不再分 **Bots / Rooms / Older conversations** 三段。一个 Bot 的长期会话、一个群聊房间、一条遗留会话都是同一份名册里的一行，按最后更新时间统一排序：Bot 行以头像开头，房间行以同样的 26 pt 圆形标记（绿色气泡图标）开头，因此列表读起来是一列身份而不是几个分区。搜索覆盖 Bot 的名字/domain/instructions 与房间标题、消息正文；`Show archived` 仍在 `+` 菜单里，切换后同一份名册显示归档行。排序与筛选逻辑从 app 移到 Core 的 `SessionStore.roster(_:bots:query:archived:)`，返回 `RosterEntry`（`.bot(Agent, ChatThread)` / `.thread(ChatThread)`），由 3 项新测试覆盖混合排序、搜索和归档隔离。
 
-窗口改为 `.hiddenTitleBar`：标题栏里原本画着窗口名 "Grollia"，与名册式界面无关，现在不再显示。会话头部整体删除，改为右上角一个 `…` 菜单，内含 `Thread settings…` / `Edit bot…` / `Manage members…` / 归档或恢复；Bot 身份交给每条回复的署名行，运行状态交给 `Verified` 徽标与 `Replied in 12s` 文案，同一屏不再重复写两遍。
+窗口改为 `.hiddenTitleBar`：标题栏里原本画着窗口名 "Iori"，与名册式界面无关，现在不再显示。会话头部整体删除，改为右上角一个 `…` 菜单，内含 `Thread settings…` / `Edit bot…` / `Manage members…` / 归档或恢复；Bot 身份交给每条回复的署名行，运行状态交给 `Verified` 徽标与 `Replied in 12s` 文案，同一屏不再重复写两遍。
 
 隐藏标题栏后 SwiftUI 仍会在侧栏上方浮一个无标签的方形侧栏开关。`.toolbar(removing: .sidebarToggle)` 对它无效，`.toolbarVisibility(.hidden, for: .windowToolbar)` 会把红绿灯一起删掉，直接 `removeItem` 会在下次校验时被加回；最终用 `SidebarToggleRemover`（`NSViewRepresentable` + 包装 `NSToolbarDelegate`，过滤 `com.apple.SwiftUI.navigationSplitView.toggleSidebar`）在 AppKit 层移除该项，红绿灯保持原位。
 
@@ -236,22 +238,22 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 - `Run this prompt again`：只在回答没站住时出现 —— 失败、被停止，或这是对话里最新的一条回复；重发的是那一轮的用户提示，作为新一轮消息追加，不重写历史（CLI 会话已经往前走）。
 - `Message identifiers` 菜单：`Copy message ID` / `Copy run ID` / `Copy CLI session ID`（没有 session id 时不显示该项）。
 
-实现：`Grollia/MessageActions.swift`（新文件，pbxproj 四处登记）+ `MessageView` 的 `@State hovering` 与 `.onHover`。动作条即使在隐藏时也占着固定宽度（`opacity` 切换，不用 `if`），所以鼠标移上去文字不会跳动；`allowsHitTesting(hovering)` 保证看不见时点不到。牛仔测试：强制可见的构建里 AX 量到助手动作条右缘 3100（=阅读列右缘）、用户动作条 2533–2572（气泡左侧），菜单项三项齐全；正常构建里 AX 不再暴露这些元素，说明隐藏态生效。
+实现：`Iori/MessageActions.swift`（新文件，pbxproj 四处登记）+ `MessageView` 的 `@State hovering` 与 `.onHover`。动作条即使在隐藏时也占着固定宽度（`opacity` 切换，不用 `if`），所以鼠标移上去文字不会跳动；`allowsHitTesting(hovering)` 保证看不见时点不到。牛仔测试：强制可见的构建里 AX 量到助手动作条右缘 3100（=阅读列右缘）、用户动作条 2533–2572（气泡左侧），菜单项三项齐全；正常构建里 AX 不再暴露这些元素，说明隐藏态生效。
 
 ## 实时状态回到回复里 (2026-11-17)
 
 输入框上方那条 `Running command · 4s` 改成回复自己的收尾行：运行中它显示阶段和已用时间，结束时在**同一个位置**变成 `Replied in 8s`，窗口里不会再有一条浮动日志行出现又消失。
 
-- `Grollia/ActivityView.swift`：`LiveStatusBar` → `LiveCaption`（11 pt，`✳ 阶段 · 已用秒`，`ElapsedLabel` 按尺寸参数化，侧栏用 10 pt）。侧栏的 `LiveStatusLine` 保留。
-- `Grollia/ConversationView.swift`：`MessageView` 取 `activity: LiveActivity?`（只有正在流式的那条回复有值），`statusCaption` 在 `.running` 分支渲染 `LiveCaption`，其余分支的 `Replied in Xs`/`Failed`/`Stopped` 统一 11 pt，与 trace 行同一字阶。
-- `Grollia/TimelineView.swift`：折叠标题只留 `N steps`（失败数红色）和运行中的 mini spinner，不再写 `Working`／`Finished` —— 整轮状态由那条 caption 说一次就够；折叠块也不再有整宽灰底，展开的行才落在一块浅色内嵌块里。
+- `Iori/ActivityView.swift`：`LiveStatusBar` → `LiveCaption`（11 pt，`✳ 阶段 · 已用秒`，`ElapsedLabel` 按尺寸参数化，侧栏用 10 pt）。侧栏的 `LiveStatusLine` 保留。
+- `Iori/ConversationView.swift`：`MessageView` 取 `activity: LiveActivity?`（只有正在流式的那条回复有值），`statusCaption` 在 `.running` 分支渲染 `LiveCaption`，其余分支的 `Replied in Xs`/`Failed`/`Stopped` 统一 11 pt，与 trace 行同一字阶。
+- `Iori/TimelineView.swift`：折叠标题只留 `N steps`（失败数红色）和运行中的 mini spinner，不再写 `Working`／`Finished` —— 整轮状态由那条 caption 说一次就够；折叠块也不再有整宽灰底，展开的行才落在一块浅色内嵌块里。
 - AX 实测（Claude Code 真实轮次，`/tmp/g_live`）：caption 在 x=2380（阅读列左缘），`Starting 0s → Running command 3s → Thinking 5s → Writing 8s`，每秒跳秒，结束后同槽位变 `Replied in 8s`；侧栏同步 `Claude Code, 14:55, Running command, 3s`。测试 97 项仍全绿。
 
 ## 统一 YOLO 与 Enter 发送 (2026-11-17)
 
 用户反馈两点：一是实际用起来 Multica 从不问权限，弹出来的 `Runtime requests permission` 面板还摊着一整块原始 JSON；二是 Return 键发不出消息。
 
-现在两个已验收的 runtime 都在 CLI 自己的免批准模式下启动，Grollia 不再参与工具授权：
+现在两个已验收的 runtime 都在 CLI 自己的免批准模式下启动，Iori 不再参与工具授权：
 
 - Claude：argv 改为 `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-mode bypassPermissions`，同时去掉 `--permission-prompts host --permission-prompt-tool stdio`。保留它们会让 argv 看起来仍可能询问，而实际永远不会问。真实 CLI 探针确认 `bypassPermissions` 下工具直接执行、零 `control_request`。
 - Codex：`thread/start` 从 `approvalPolicy: untrusted` + `read-only` 改为 `approvalPolicy: never` + `sandbox: danger-full-access`，`approvalsReviewer` 一并去掉。真实 `codex app-server` 握手探针确认命令直接执行、零 `requestApproval`、turn 正常 completed。
@@ -275,7 +277,7 @@ Enter 发送：多行 `TextField` 里 Return 会被 AppKit 的 field editor 变�
 
 ## 像同事一样对话：steer、多气泡与主动性 (2026-11-17)
 
-目标是把 Grollia 做成一个能当 IM 用的 personal agent：bot 像同事一样回消息，可以每条都响应，也可以在回答过程中接收你补的话，一次说好几段，必要时自己开口。
+目标是把 Iori 做成一个能当 IM 用的 personal agent：bot 像同事一样回消息，可以每条都响应，也可以在回答过程中接收你补的话，一次说好几段，必要时自己开口。
 
 **先实测了 CLI 能力**（真实 Claude Code 2.1.326，`/tmp/claude-steer-probe/`）：
 
@@ -356,7 +358,7 @@ swift test 128 项 / 16 suites 全绿
 
 ## 界面质感重塑与双外观 (2026-11-18)
 
-界面改成一套跟随系统的双外观设计，浅色和深色同权：颜色、字阶、间距、圆角、动效集中到 `Grollia/Theme.swift`，视图只引用角色（`Theme.Palette.canvas`），不再写死色值，也不做 `colorScheme` 分支。
+界面改成一套跟随系统的双外观设计，浅色和深色同权：颜色、字阶、间距、圆角、动效集中到 `Iori/Theme.swift`，视图只引用角色（`Theme.Palette.canvas`），不再写死色值，也不做 `colorScheme` 分支。
 
 **调色板**：近白/近黑的分层表面（canvas / sidebar / surface / surfaceRaised）、1 pt hairline、三级文字色，彩色只留给 Bot 头像和链接。主操作是「前景色压成一块板」而不是彩色按钮：浅色下近黑底白箭头，深色下白底黑箭头。对比度按预算核算过（正文 17.8:1 / 18.5:1，secondary 7.5:1 / 6.8:1，tertiary 4.9:1 / 4.5:1）。动态颜色用 `NSColor(name:dynamicProvider:)`，切换外观不需要重建视图。
 
@@ -400,6 +402,6 @@ swift test 128 项 / 16 suites 全绿
 
 根因不在样式：`MarkdownText` 把整张表渲染成**文本里的一个附件**（`MarkdownTextConverter.visitTable` → `renderAttachment`），而附件在选中模型里是**一个字符**。实测确认：父 `AXTextArea` 的 `AXValue` 里根本不含表格文字，AX 树里也没有单元格。
 
-**修法**：新增 `ReplySegments.split`（GrolliaCore），在渲染前把**顶层表格**从 Markdown 源码里拆出来，交给 `ReplyTableView` 用 SwiftUI `Grid` 画成真正的 `Text` 单元格；普通段落仍走原来的单文本视图，跨段选择不受影响。表格解析覆盖：无外框竖线、对齐标记（`:--` / `:-:` / `--:`）、ragged 行补齐/截断、`\|` 转义、围栏代码里的伪表格不误判、带竖线的普通句子不误判。嵌套在引用/列表里的表格仍留在 Markdown 里走附件路径（少见的形态，不值得为它重写缩进）。
+**修法**：新增 `ReplySegments.split`（IoriCore），在渲染前把**顶层表格**从 Markdown 源码里拆出来，交给 `ReplyTableView` 用 SwiftUI `Grid` 画成真正的 `Text` 单元格；普通段落仍走原来的单文本视图，跨段选择不受影响。表格解析覆盖：无外框竖线、对齐标记（`:--` / `:-:` / `--:`）、ragged 行补齐/截断、`\|` 转义、围栏代码里的伪表格不误判、带竖线的普通句子不误判。嵌套在引用/列表里的表格仍留在 Markdown 里走附件路径（少见的形态，不值得为它重写缩进）。
 
 **验证**：`ReplySegmentsTests` 9 项；AX 实测每个单元格是独立可选中元素 —— 对 `"10:30–11:00"` 设 `selectedTextRange` 0..5 得到 `"10:30"`，对 `"Loop 开发日会"` 得到 `"Loop "`，并触发了 `Add to chat` 浮标。全量 172 tests / 22 suites 通过。**拖拽选中本身未实测**（合成鼠标事件进不了非前台进程，而把窗口拉到前台会打断你）。

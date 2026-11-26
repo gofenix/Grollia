@@ -1,5 +1,7 @@
 # Direct/group runtime hardening acceptance
 
+> 本文记录 Iori 更名前的验收。命令与日志中的 Grollia 名称保留原样。
+
 ## Native macOS UI verification
 
 1. For an in-place upgrade, identify the original app bundle and store before restarting. Check that the previous process has exited, then compare the relaunched PID's mapped executable and Debug dylib with the candidate. `lsof -a -p <pid> -d txt -Fn` reports the mapped paths and can expose a process still using a moved backup bundle. Use one app instance for the original-store check. Compare the original conversation and message IDs by read-only store queries when verifying a migration.
