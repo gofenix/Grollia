@@ -5,6 +5,36 @@ import Testing
 @testable import IoriCore
 
 @MainActor struct BotRosterTests {
+  @Test func unreadReplyStartsAtTheFirstVisibleReplyAndClearsOnlyThroughWhatWasRead() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Unread fixture", runtime: .codex, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    #expect(!store.hasUnreadReply(in: thread))
+
+    func finish(_ sequence: Int, _ text: String, hidden: Bool = false) {
+      let reply = Message(role: .assistant, text: text, sequence: sequence)
+      reply.hidden = hidden
+      reply.run = Run(status: .running)
+      thread.messages.append(reply)
+      store.apply(.done, reply: reply, thread: thread)
+    }
+
+    finish(0, "Internal update", hidden: true)
+    finish(1, " ")
+    #expect(!store.hasUnreadReply(in: thread))
+    finish(2, "First visible reply")
+    finish(3, "Second visible reply")
+    #expect(thread.firstUnreadReplySequence == 2)
+    #expect(store.hasUnreadReply(in: thread))
+    store.markRepliesRead(in: thread, through: 2)
+    #expect(thread.firstUnreadReplySequence == 3)
+    let disk = try #require(try ModelContext(container).fetch(FetchDescriptor<ChatThread>()).first)
+    #expect(disk.firstUnreadReplySequence == 3)
+    store.markRepliesRead(in: thread, through: 3)
+    #expect(!store.hasUnreadReply(in: thread))
+  }
+
   @Test func createBotRejectsBlankName() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     let store = SessionStore(context: container.mainContext)
@@ -27,6 +57,25 @@ import Testing
     #expect(thread.agent?.id == bot.id)
     #expect(thread.kind == .direct)
     #expect(thread.messages.isEmpty)
+  }
+
+  @Test func renameBotKeepsTheHomeIDAndHistoricalTitles() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Reviewer", runtime: .pi, workdir: "/tmp"))
+    let home = try #require(store.homeThread(for: bot))
+    let other = try #require(store.createThread(agent: bot))
+    let previousTitle = other.title
+    let sessionID = UUID().uuidString
+    home.cliSessionID = sessionID
+    #expect(store.renameBot(bot, to: "   ") == false)
+    #expect(store.renameBot(bot, to: "  Atlas  "))
+    let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<Agent>()).first)
+    #expect(saved.name == "Atlas")
+    #expect(saved.botThreadID == home.id)
+    #expect(saved.threads.first { $0.id == home.id }?.title == "Atlas")
+    #expect(saved.threads.first { $0.id == home.id }?.cliSessionID == sessionID)
+    #expect(saved.threads.first { $0.id == other.id }?.title == previousTitle)
   }
 
   @Test func blankWorkdirFallsBackToHome() throws {

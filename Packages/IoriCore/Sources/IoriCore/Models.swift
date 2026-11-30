@@ -5,6 +5,16 @@ public enum RuntimeKind: String, Codable, CaseIterable, Sendable {
   case codex, claude, pi, agy
 }
 
+public struct HarnessModelSelection: Codable, Equatable, Sendable {
+  public let model: String
+  public let effort: String
+
+  public init(model: String = "", effort: String = "") {
+    self.model = model
+    self.effort = effort
+  }
+}
+
 /// A single roster row. A bot row carries the bot and its own long-running
 /// conversation; a plain thread row is a room or leftover history.
 public enum RosterEntry: Identifiable {
@@ -147,6 +157,7 @@ public enum RuntimeEvent: Sendable {
   public var name: String
   public var model: String = ""
   public var effort: String = ""
+  var inactiveHarnessModels: Data?
   public var instructions: String = ""
   public var domain: String = "general"
   public var defaultWorkdir: String = FileManager.default.homeDirectoryForCurrentUser.path
@@ -162,6 +173,39 @@ public enum RuntimeEvent: Sendable {
   public var proactiveMinutes: Int = 0
   /// The last time this Bot started a turn nobody asked for.
   public var lastProactiveAt: Date?
+  /// Off hides the bot from the default roster and stops its schedules.
+  /// The conversation and its files stay.
+  public var enabled: Bool = true
+  /// What this bot has learned, kept apart from its soul (`instructions`).
+  public var memory: String = ""
+  public var lookAroundOn: Bool = false
+  /// `4h` (08, 12, 16, 20), `2h` (08–20), `twice` (08 and 13), or `morning` (08).
+  public var lookAroundEvery: String = "4h"
+  public var lookAroundFocus: String = ""
+  public var lookAroundLastAt: Date?
+  /// Weekdays only. A weekend catches up the previous Friday slot once.
+  public var lookAroundWeekdays: Bool = true
+  var lookAroundSuggestionsData: Data?
+  var lookAroundDismissedData: Data?
+  public var tidyOn: Bool = false
+  /// `night` after 03:00, or `week`.
+  public var tidyEvery: String = "night"
+  public var tidyLastAt: Date?
+  public var tidyFailures: Int = 0
+  public var tidyError: String = ""
+  /// Where this bot was copied from, if it started as a template. Empty for a
+  /// bot the owner configured by hand. Nothing reads the template again, so a
+  /// later catalog change never rewrites an existing bot.
+  public var originTemplateID: String = ""
+  public var originTemplateVersion: Int = 0
+  var memoryTopicsData: Data?
+  /// Lines a newer fact replaced. Not injected into a normal turn.
+  public var memoryArchive: String = ""
+  var tidyUndoData: Data?
+  public var notifyMute: Bool = false
+  public var notifyPermission: Bool = true
+  public var notifyTaskDone: Bool = true
+  public var notifyTaskFailed: Bool = true
   @Relationship(deleteRule: .nullify, inverse: \ChatThread.agent)
   public var threads: [ChatThread] = []
   public init(name: String, runtime: RuntimeKind) {
@@ -171,6 +215,55 @@ public enum RuntimeEvent: Sendable {
   }
   public var avatarStyle: AvatarStyle {
     AvatarStyle.resolve(name: name, shape: avatarShape, color: avatarColor)
+  }
+
+  public func modelSelection(for harness: RuntimeKind) -> HarnessModelSelection {
+    if harness == runtime { return .init(model: model, effort: effort) }
+    return savedHarnessModels[harness.rawValue] ?? .init()
+  }
+
+  func rememberModelSelection() {
+    var saved = savedHarnessModels
+    saved[runtime.rawValue] = .init(model: model, effort: effort)
+    inactiveHarnessModels = try? JSONEncoder().encode(saved)
+  }
+
+  private var savedHarnessModels: [String: HarnessModelSelection] {
+    inactiveHarnessModels.flatMap {
+      try? JSONDecoder().decode([String: HarnessModelSelection].self, from: $0)
+    } ?? [:]
+  }
+
+  public var lookSuggestions: [BotSuggestion] {
+    get { decoded(lookAroundSuggestionsData) ?? [] }
+    set { lookAroundSuggestionsData = newValue.isEmpty ? nil : encoded(newValue) }
+  }
+
+  /// Normalized titles the owner dismissed. The next look is told not to repeat them.
+  public var lookDismissed: [String] {
+    get { decoded(lookAroundDismissedData) ?? [] }
+    set {
+      let kept = Array(newValue.suffix(50))
+      lookAroundDismissedData = kept.isEmpty ? nil : encoded(kept)
+    }
+  }
+
+  public var memoryTopics: [String: String] {
+    get { decoded(memoryTopicsData) ?? [:] }
+    set { memoryTopicsData = newValue.isEmpty ? nil : encoded(newValue) }
+  }
+
+  public var tidyUndo: BotTidyUndo? {
+    get { decoded(tidyUndoData) }
+    set { tidyUndoData = newValue.flatMap(encoded) }
+  }
+
+  private func decoded<T: Decodable>(_ data: Data?) -> T? {
+    data.flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+  }
+
+  private func encoded<T: Encodable>(_ value: T) -> Data? {
+    try? JSONEncoder().encode(value)
   }
 }
 
@@ -207,6 +300,8 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   public var archived: Bool = false
   public var hasUnreadTaskUpdate: Bool?
   public var hasUnreadTaskFailure: Bool?
+  /// The first unread foreground reply. Nil also keeps existing histories read.
+  public var firstUnreadReplySequence: Int?
   var savedTasksData: Data?
   public var savedTasks: [BotTask] {
     get { savedTasksData.flatMap { try? JSONDecoder().decode([BotTask].self, from: $0) } ?? [] }
@@ -220,7 +315,10 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   public var contextCursor: Int = -1
   public var sessionRuntime: String?
   public var cliSessionID: String?
+  /// Per-runtime CLI sessions. Switching away parks the current one here.
+  public var runtimeSessionsData: Data?
   public var binaryPath: String = ""
+  var inactiveHarnessBinaries: Data?
   public var agent: Agent?
   @Relationship(deleteRule: .cascade, inverse: \Message.thread)
   public var messages: [Message] = []
@@ -233,18 +331,35 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
     updatedAt = at
   }
   public var orderedMessages: [Message] { messages.sorted { $0.sequence < $1.sequence } }
+
+  public func binaryPath(for harness: RuntimeKind) -> String {
+    if harness == agent?.runtime { return binaryPath }
+    return savedHarnessBinaries[harness.rawValue] ?? ""
+  }
+
+  func rememberBinaryPath(for harness: RuntimeKind) {
+    var saved = savedHarnessBinaries
+    saved[harness.rawValue] = binaryPath.isEmpty ? nil : binaryPath
+    inactiveHarnessBinaries = saved.isEmpty ? nil : try? JSONEncoder().encode(saved)
+  }
+
+  private var savedHarnessBinaries: [String: String] {
+    inactiveHarnessBinaries.flatMap {
+      try? JSONDecoder().decode([String: String].self, from: $0)
+    } ?? [:]
+  }
   /// The last readable message as one line of prose, with its Markdown syntax
   /// dropped: a roster row shows a sentence, not the source that produced it.
   ///
   /// Empty worker cards (a stopped retry with no body yet) are skipped so the
-  /// sidebar keeps showing the previous result instead of "Start a conversation".
+  /// sidebar keeps showing the previous result instead of the empty-state label.
   public var preview: String {
     for message in orderedMessages.reversed()
     where !message.hidden && !(message.isWorkerTask && message.run?.status == .running) {
       let plain = ReplyMarkdown.preview(message.displayReplyText)
       if !plain.isEmpty { return plain }
     }
-    return "Start a conversation"
+    return "开始聊天"
   }
 }
 @Model public final class Message {
@@ -257,10 +372,17 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   public var senderName: String?
   public var senderRuntime: String?
   public var senderAgentID: UUID?
+  /// A foreground reply the reader can see, not an internal or worker record.
+  public var isTranscriptReply: Bool {
+    role == .assistant && !hidden && !isWorkerTask && !isWorkerResult && run?.isDemo != true
+      && (text.contains { !$0.isWhitespace } || !attachments.isEmpty || run?.errorMessage != nil)
+  }
   public var thinking: String = ""
   /// A prompt the Bot wrote to itself. The transcript says so, because a reader
   /// must never mistake the app's initiative for their own words.
   public var isProactive: Bool = false
+  /// `look` or `tidy` when this message belongs to a side turn, not the coding chat.
+  public var scheduleRaw: String = ""
   /// The message this one quotes, either in a reader reply or a task result.
   public var replyToID: UUID?
   /// The background task this reply carries the result of, if any.

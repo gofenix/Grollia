@@ -34,12 +34,12 @@ public enum RuntimeCapabilities {
 
   /// Whether a turn can carry a picture.
   ///
-  /// Both resident runtimes take images inside the turn they belong to. A
-  /// runtime that cannot must refuse the send rather than drop the picture.
+  /// Codex takes local files through app-server. Pi and Claude take inline bytes.
+  /// A runtime that cannot take a picture must refuse rather than drop it.
   public static func acceptsImages(_ runtime: RuntimeKind) -> Bool {
     switch runtime {
-    case .claude, .pi: true
-    case .codex, .agy: false
+    case .codex, .claude, .pi: true
+    case .agy: false
     }
   }
   public static func verification(_ runtime: RuntimeKind) -> String {
@@ -221,29 +221,34 @@ public enum RuntimeCapabilities {
       guard let range = header.range(of: name) else { return nil }
       return header.distance(from: header.startIndex, to: range.lowerBound)
     }
-    guard let modelColumn = column("model"), let contextColumn = column("context"),
+    guard let providerColumn = column("provider"), let modelColumn = column("model"),
+      let contextColumn = column("context"),
       let thinkingColumn = column("thinking")
     else { return [] }
-    var models: [RuntimeModel] = []
-    var seen = Set<String>()
-    for line in lines.dropFirst() {
+    let rows: [(provider: String, id: String, thinking: Bool)] = lines.dropFirst().compactMap { line in
       let characters = Array(line)
-      guard characters.count > modelColumn, !line.isEmpty else { continue }
+      guard characters.count > thinkingColumn else { return nil }
       func slice(_ start: Int, _ end: Int) -> String {
         let upper = min(end, characters.count)
         guard start < upper else { return "" }
         return String(characters[start..<upper]).trimmingCharacters(in: .whitespaces)
       }
+      let provider = slice(providerColumn, modelColumn)
       let id = slice(modelColumn, contextColumn)
-      guard !id.isEmpty, seen.insert(id).inserted else { continue }
-      // "yes" is the CLI saying this model reasons; the level itself is chosen
-      // per bot and the CLI validates it.
-      let thinking = slice(thinkingColumn, characters.count).lowercased().hasPrefix("yes")
-      models.append(
-        RuntimeModel(
-          id: id, name: id, efforts: thinking ? ["low", "medium", "high", "xhigh", "max"] : []))
+      guard !provider.isEmpty, !id.isEmpty else { return nil }
+      return (provider, id, slice(thinkingColumn, characters.count).lowercased().hasPrefix("yes"))
     }
-    return models
+    let providers = Dictionary(grouping: rows, by: \.id).mapValues { Set($0.map(\.provider)) }
+    var seen = Set<String>()
+    return rows.compactMap { row in
+      // Unqualified IDs stay compatible with saved choices. When two providers
+      // offer the same model, pass the explicit provider to the CLI.
+      let ambiguous = (providers[row.id]?.count ?? 0) > 1
+      let id = ambiguous ? row.provider + "/" + row.id : row.id
+      guard seen.insert(id).inserted else { return nil }
+      return RuntimeModel(id: id, name: ambiguous ? row.id + " · " + row.provider : row.id,
+        efforts: row.thinking ? ["low", "medium", "high", "xhigh", "max"] : [])
+    }
   }
 
   private func finish(_ result: Result<[RuntimeModel], Error>) {
@@ -268,6 +273,13 @@ public enum RuntimeCapabilities {
   private var helpProbe: ClaudeHelpProbe?
   private var piProbe: PiCatalogProbe?
   public init() {}
+  public var modelChoices: [RuntimeModel] {
+    if let claude {
+      return claude.models.map { RuntimeModel(id: $0, name: $0.capitalized, efforts: claude.efforts) }
+    }
+    return models
+  }
+
   public func refresh(runtime: RuntimeKind, override: String, directory: String) {
     cancel()
     binary = RuntimeDiscovery.find(runtime, override: override)

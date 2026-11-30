@@ -91,8 +91,11 @@ import Testing
   }
 
   @Test func roomRejectsImagesForAnIncompatibleRecipientBeforeSaving() throws {
-    let (container, store, recorder, room, _, _) = try setup()
+    let (container, store, recorder, room, alpha, _) = try setup()
     defer { withExtendedLifetime(container) {} }
+    // A room can outlive its Bot's configuration. Codex is no longer the
+    // incompatible recipient, but an existing member can still switch to agy.
+    alpha.runtime = .agy
     room.draft = "Keep this draft."
     let image = AttachmentStore.Pending(
       filename: "photo.png", mimeType: "image/png", data: Data([137, 80]))
@@ -420,7 +423,7 @@ import Testing
     try await wait(store, room)
     #expect(store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: original))
     #expect(!store.updateRoomMembers(room, agents: [alpha, beta], expectedMemberIDs: original))
-    #expect(store.errorMessage?.contains("membership changed") == true)
+    #expect(store.errorMessage?.contains("成员变了") == true)
     let direct = try #require(store.createThread(agent: alpha))
     #expect(!store.updateRoomMembers(direct, agents: [alpha, beta], expectedMemberIDs: []))
     #expect(direct.kind == .direct && direct.members.isEmpty)

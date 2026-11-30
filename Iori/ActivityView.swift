@@ -11,10 +11,11 @@ struct BreathingDot: View {
     Circle()
       .fill(Theme.Palette.textSecondary)
       .frame(width: size, height: size)
-      .opacity(reduceMotion ? 0.65 : (pulse ? 0.85 : 0.32))
+      .opacity(reduceMotion ? 0.65 : (pulse ? 1 : 0.35))
       .onAppear {
         guard !reduceMotion else { return }
-        withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+        // `dot` is the full .35 → 1 → .35 cycle. Autoreverse covers one half.
+        withAnimation(.easeInOut(duration: Theme.Motion.dot / 2).repeatForever(autoreverses: true)) {
           pulse = true
         }
       }
@@ -38,7 +39,7 @@ struct LiveCaption: View {
       ElapsedLabel(startedAt: activity.startedAt, size: 11.5, prefix: "· ", minimumSeconds: 4)
     }
     .font(Theme.Typography.meta)
-    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: activity.stage)
+    .gAnimation(Theme.Motion.settle(Theme.Motion.collapse), value: activity.stage)
     .accessibilityElement(children: .combine)
   }
 
@@ -69,7 +70,7 @@ struct LiveStatusLine: View {
         .lineLimit(1).contentTransition(.opacity)
       ElapsedLabel(startedAt: activity.startedAt, size: 10.5, minimumSeconds: 4)
     }
-    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: activity.stage)
+    .gAnimation(Theme.Motion.settle(Theme.Motion.collapse), value: activity.stage)
     .accessibilityElement(children: .combine)
   }
 

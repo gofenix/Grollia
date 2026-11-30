@@ -161,6 +161,6 @@ import Testing
     container.mainContext.insert(thread)
     let empty = Message(role: .assistant, text: "", sequence: 0)
     thread.messages = [empty]
-    #expect(thread.preview == "Start a conversation")
+    #expect(thread.preview == "开始聊天")
   }
 }

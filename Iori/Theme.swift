@@ -12,17 +12,28 @@ import SwiftUI
 enum Theme {
   enum Palette {
     /// The conversation surface and the window floor.
-    static let canvas = adaptive(light: 0xFAFAFA, dark: 0x0A0A0B)
+    static let canvas = adaptive(light: 0xFFFFFF, dark: 0x121212)
     /// The roster's own plane, one step away from the canvas.
-    static let sidebar = adaptive(light: 0xF5F5F7, dark: 0x0C0D10)
+    static let sidebar = adaptive(light: 0xF5F5F5, dark: 0x0E0E0E)
     /// Code, quotes, trace groups, cards: anything that reads as an inset block.
-    static let surface = adaptive(light: 0xF1F2F4, dark: 0x131417)
+    static let surface = adaptive(light: 0xF5F5F5, dark: 0x191919)
     /// The composer and anything that sits above the surface.
-    static let surfaceRaised = adaptive(light: 0xFFFFFF, dark: 0x191C20)
+    static let surfaceRaised = adaptive(light: 0xFCFCFC, dark: 0x1F1F1F)
+    /// Inline code, from Grok Bot's sand ink (`#1c1c1c` / `#f5f5f5`) at the
+    /// alphas in its theme table: text/secondary is 68% light and 66% dark,
+    /// and the mark behind it (bg/quaternary, the same mix as a code plate)
+    /// is 4% light and 2% dark. The alpha stays in the colour so it composites
+    /// over the reply, the way the stylesheet does.
+    static let inlineCodeText = adaptive(
+      light: NSColor(srgbRed: 0x1c / 255, green: 0x1c / 255, blue: 0x1c / 255, alpha: 0.68),
+      dark: NSColor(srgbRed: 0xf5 / 255, green: 0xf5 / 255, blue: 0xf5 / 255, alpha: 0.66))
+    static let inlineCodeFill = adaptive(
+      light: NSColor(srgbRed: 0x1c / 255, green: 0x1c / 255, blue: 0x1c / 255, alpha: 0.04),
+      dark: NSColor(srgbRed: 0xf5 / 255, green: 0xf5 / 255, blue: 0xf5 / 255, alpha: 0.02))
     /// Roster selection: one quiet step off the sidebar plane, so the row reads
     /// as picked without turning into a plate. Every row sets its own text
     /// colour, which is what lets the fill stay pale.
-    static let selection = adaptive(light: 0xE5E7EB, dark: 0x24272C)
+    static let selection = adaptive(light: 0xEAEAEA, dark: 0x1F1F1F)
     /// The window's accent: achromatic, so no system blue leaks into focus
     /// rings, menu highlights or pickers. Kept darker than `selection` because
     /// an accent also has to be visible as a 1 pt ring.
@@ -34,13 +45,15 @@ enum Theme {
     /// the canvas. Text on it is always near-white, so both values stay dark
     /// enough for that to hold (9.8:1 dark, 16.9:1 light).
     static let bubbleUser = adaptive(light: 0x1C1E22, dark: 0x2F343B)
-    /// A reply: one clear step above the canvas, no border and no shadow. The
-    /// fill alone separates it from the page, so the step has to be wide enough
-    /// to see on a near-black floor — a 12-level difference vanished there.
-    static let bubbleAssistant = adaptive(light: 0xEDEEF1, dark: 0x1F2226)
+    /// A reply. Grok Bot's `fill/bubble-agent` is the same ink at 6% in light
+    /// and 4% in dark, with no border. Opaque greys read as a panel; this is
+    /// the wash the transcript actually paints.
+    static let bubbleAssistant = adaptive(
+      light: NSColor(srgbRed: 0x1c / 255, green: 0x1c / 255, blue: 0x1c / 255, alpha: 0.06),
+      dark: NSColor(srgbRed: 0xf5 / 255, green: 0xf5 / 255, blue: 0xf5 / 255, alpha: 0.04))
     /// The composer's own plane: a crisp raised sheet in light mode, one quiet
     /// step above the canvas in dark mode.
-    static let composer = adaptive(light: 0xFFFFFF, dark: 0x15171A)
+    static let composer = adaptive(light: 0xFCFCFC, dark: 0x1F1F1F)
     static let composerShadow = adaptive(
       light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.045),
       dark: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
@@ -55,9 +68,11 @@ enum Theme {
       light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14),
       dark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14))
 
-    static let textPrimary = adaptive(light: 0x0D0E10, dark: 0xF2F3F5)
-    static let textSecondary = adaptive(light: 0x55595F, dark: 0x9BA0A6)
-    static let textTertiary = adaptive(light: 0x6F747A, dark: 0x7A7F85)
+    static let textPrimary = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5)
+    static let textSecondary = adaptive(
+      light: NSColor(srgbRed: 0x1c / 255, green: 0x1c / 255, blue: 0x1c / 255, alpha: 0.68),
+      dark: NSColor(srgbRed: 0xf5 / 255, green: 0xf5 / 255, blue: 0xf5 / 255, alpha: 0.66))
+    static let textTertiary = adaptive(light: 0x707070, dark: 0x858585)
 
     static let link = adaptive(light: 0x1D6FD0, dark: 0x4C9EFF)
     static let danger = adaptive(light: 0xC8352F, dark: 0xFF6B6B)
@@ -67,20 +82,20 @@ enum Theme {
     static let actionFill = textPrimary
     static let actionGlyph = canvas
 
-    /// The reader's own message: neutral graphite by default, or subtly tinted
-    /// toward their chosen hue while keeping near-white text comfortably readable.
+    /// The reader's own message. Grok Bot paints this as a solid accent bubble
+    /// (`fill-orange-bubble-user` is `#d2550a`); a chosen hue stays that hue.
+    /// Only enough black is mixed in for near-white text to clear 4.5:1.
     static func readerBubble(_ color: AvatarColor?) -> Color {
-      guard let color else { return bubbleUser }
-      let rgb = color.rgb
-      let base = NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
-      let charcoal = NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 1)
-      let toned = base.blended(withFraction: 0.28, of: charcoal) ?? base
-      // The minimum blend that puts white text at 4.5:1, measured per hue rather
-      // than guessed once for all twelve.
-      let lightFraction = whiteTextBlend(for: toned)
-      return adaptive(
-        light: toned.blended(withFraction: lightFraction, of: .black) ?? toned,
-        dark: toned.blended(withFraction: 0.48, of: .black) ?? toned)
+      let base: NSColor
+      if let color {
+        let rgb = color.rgb
+        base = NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+      } else {
+        base = NSColor(srgbRed: 0xd2 / 255, green: 0x55 / 255, blue: 0x0a / 255, alpha: 1)
+      }
+      let fraction = whiteTextBlend(for: base)
+      let fill = fraction > 0 ? (base.blended(withFraction: fraction, of: .black) ?? base) : base
+      return Color(nsColor: fill)
     }
 
     /// How much black a colour needs before near-white text on it reaches 4.5:1.
@@ -159,17 +174,21 @@ enum Theme {
     static let micro = Font.system(size: 10.5, weight: .medium)
     static let mono = Font.system(size: 12.5, design: .monospaced)
     static let monoSmall = Font.system(size: 11.5, design: .monospaced)
+    /// Fenced code in Grok Bot is 13 px. Inline code is 0.93 em of the 15 px body.
+    static let codeSize: CGFloat = 13
+    static let inlineCodeSize: CGFloat = bodySize * 0.93
+    static let code = Font.system(size: codeSize, design: .monospaced)
   }
 
   enum Metrics {
-    static let gutter: CGFloat = 32
-    static let readingWidth: CGFloat = 740
-    static let composerWidth: CGFloat = 760
+    static let gutter: CGFloat = 16
+    static let readingWidth: CGFloat = 1000
+    static let composerWidth: CGFloat = 1000
     static let bubbleMax: CGFloat = 540
-    /// A reply's plate stops short of the reading column. A wall-to-wall grey
-    /// slab behind one answer reads as a panel, not as a message; the words keep
-    /// the full column, only the fill is narrower.
-    static let replyBubbleMax: CGFloat = 530
+    /// A reply stops with the words. The bubble measured in Grok Bot is 560 pt
+    /// across, and past that the turn becomes a card across the column.
+    static let replyMax: CGFloat = 560
+    static let structuredReplyMax: CGFloat = 760
     /// A reply's mark, sized to sit beside a 12.5 pt byline without crowding it.
     static let avatar: CGFloat = 26
 
@@ -181,7 +200,13 @@ enum Theme {
     static let radiusRow: CGFloat = 9
     static let radiusBlock: CGFloat = 10
     static let radiusCard: CGFloat = 12
-    static let radiusBubble: CGFloat = 16
+    /// A one-line user turn in Grok Bot is a pill. 22 pt keeps a short line
+    /// rounded and a longer one from turning into a square card.
+    static let radiusBubble: CGFloat = 22
+    /// Grok Bot's transcript turn is 14 px. Inline code is 4 px, a fence is 8 px.
+    static let radiusReply: CGFloat = 14
+    static let radiusInlineCode: CGFloat = 4
+    static let radiusCode: CGFloat = 8
     static let radiusComposer: CGFloat = 20
 
     /// Between turns and between consecutive messages from the same speaker.
@@ -197,11 +222,102 @@ enum Theme {
     static let emphasis: Double = 0.22
     static let press: Double = 0.08
 
-    /// A message arriving, a pill appearing.
-    static let snappy = Animation.spring(response: 0.28, dampingFraction: 0.86)
-    static let pill = Animation.spring(response: 0.24, dampingFraction: 0.9)
+    /// Grok Bot: show the hover tray after `hoverIntent`, then fade for `hoverReveal`.
+    static let hoverIntent: Double = 0.10
+    static let hoverReveal: Double = 0.10
+    /// After-collapse and activity stage: 120 ms, cubic-bezier(.23, 1, .32, 1).
+    static let collapse: Double = 0.12
+    /// Composer first appearance: 160 ms ease-out, scale `composerScale` to 1.
+    static let composerIn: Double = 0.16
+    static let composerScale: CGFloat = 0.96
+    /// Live dot: opacity .35 to 1 and back in one 1.6 s ease-in-out cycle.
+    static let dot: Double = 1.6
+
+    /// Transient controls fade without shifting the transcript.
+    static let pill = Animation.easeOut(duration: 0.12)
 
     static func ease(_ duration: Double) -> Animation { .easeOut(duration: duration) }
+
+    static func settle(_ duration: Double) -> Animation {
+      .timingCurve(0.23, 1, 0.32, 1, duration: duration)
+    }
+
+    /// Tool-trace height. Open is 240 ms, close is 300 ms, cubic-bezier(0.2, 0, 0, 1).
+    static let traceOpen: Double = 0.24
+    static let traceClose: Double = 0.30
+
+    static func trace(opening: Bool) -> Animation {
+      .timingCurve(0.2, 0, 0, 1, duration: opening ? traceOpen : traceClose)
+    }
+
+    /// Sidebar conversation rows: 120 ms opacity, the measured linear() sample.
+    static let rosterFadeDuration: Double = 0.12
+    static var rosterFade: Animation {
+      Animation(RosterSampleAnimation(duration: rosterFadeDuration))
+    }
+  }
+}
+
+/// CSS `linear(0, .01588 2%, .05618 4%, .11201 6%, .1768 8%, .2458 10%, .31562 12%, .38392 14%, .44914 16%, .51029 18%, .56683 20%, .61852 22%, .66534 24%, .70743 26%, .74501 28%, .77838 30%, .80788 32%, .83383 34%, .85658 36%, .87645 38%, .89376 40%, .92183 44%, .94282 48%, .95838 52%, .96984 56%, .97823 60%, .98435 64%, .98878 68%, .99198 72%, .99594 80%, .99829 90%, 1 100%)`.
+private struct RosterSampleAnimation: CustomAnimation {
+  var duration: TimeInterval
+
+  private static let stops: [(Double, Double)] = [
+    (0.00, 0),
+    (0.02, 0.01588),
+    (0.04, 0.05618),
+    (0.06, 0.11201),
+    (0.08, 0.1768),
+    (0.10, 0.2458),
+    (0.12, 0.31562),
+    (0.14, 0.38392),
+    (0.16, 0.44914),
+    (0.18, 0.51029),
+    (0.20, 0.56683),
+    (0.22, 0.61852),
+    (0.24, 0.66534),
+    (0.26, 0.70743),
+    (0.28, 0.74501),
+    (0.30, 0.77838),
+    (0.32, 0.80788),
+    (0.34, 0.83383),
+    (0.36, 0.85658),
+    (0.38, 0.87645),
+    (0.40, 0.89376),
+    (0.44, 0.92183),
+    (0.48, 0.94282),
+    (0.52, 0.95838),
+    (0.56, 0.96984),
+    (0.60, 0.97823),
+    (0.64, 0.98435),
+    (0.68, 0.98878),
+    (0.72, 0.99198),
+    (0.80, 0.99594),
+    (0.90, 0.99829),
+    (1.00, 1),
+  ]
+
+  func animate<V: VectorArithmetic>(
+    value: V, time: TimeInterval, context: inout AnimationContext<V>
+  ) -> V? {
+    guard time < duration else { return nil }
+    return value.scaled(by: Self.progress(time / duration))
+  }
+
+  private static func progress(_ time: Double) -> Double {
+    let time = min(max(time, 0), 1)
+    let stops = Self.stops
+    if time <= stops[0].0 { return stops[0].1 }
+    for index in 1..<stops.count {
+      let (end, endValue) = stops[index]
+      if time <= end {
+        let (start, startValue) = stops[index - 1]
+        let span = end - start
+        if span <= 0 { return endValue }
+        return startValue + (endValue - startValue) * ((time - start) / span)
+      }
+    }
+    return 1
   }
 }
 
@@ -323,49 +439,13 @@ extension View {
         color ?? Theme.Palette.hairline, lineWidth: 1))
   }
 
-  /// A reply's plate: fill only, no border and no shadow, so the words sit on a
-  /// slightly raised surface and the separation comes from the fill alone.
-  ///
-  /// The bubble is what makes a transcript read as a conversation rather than a
-  /// document. It hugs its content, so a one-line answer is a small bubble and a
-  /// long one grows to the reading column instead of to the window.
+  /// A reply's plate: Grok Bot's turn is 8 px by 12 px of padding, a 14 px
+  /// corner, and the agent wash. No border and no shadow.
   func replyBubble() -> some View {
-    padding(.horizontal, 16).padding(.vertical, 12)
+    padding(.horizontal, 12).padding(.vertical, 8)
       .background(
         Theme.Palette.bubbleAssistant,
-        in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble))
-  }
-}
-
-/// The small rise a new message makes as it lands.
-///
-/// Only fresh content animates: a message older than `window` appears in place,
-/// so scrolling back through a long conversation never replays the entrance.
-struct EntranceMotion: ViewModifier {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var entered = false
-  let active: Bool
-  let rise: CGFloat
-  let scale: CGFloat
-
-  func body(content: Content) -> some View {
-    content
-      .opacity(entered || !active ? 1 : 0)
-      .offset(y: reduceMotion || entered || !active ? 0 : rise)
-      .scaleEffect(reduceMotion || entered || !active ? 1 : scale, anchor: .bottom)
-      .onAppear {
-        guard active, !entered else { return }
-        withAnimation(Theme.Motion.snappy) { entered = true }
-      }
-  }
-}
-
-extension View {
-  /// - Parameters:
-  ///   - active: false leaves the content fully shown and unanimated.
-  ///   - rise: how far it travels, in points.
-  func gEntrance(active: Bool, rise: CGFloat = 6, scale: CGFloat = 0.99) -> some View {
-    modifier(EntranceMotion(active: active, rise: rise, scale: scale))
+        in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusReply, style: .continuous))
   }
 }
 
@@ -391,6 +471,7 @@ struct PrimaryButtonStyle: ButtonStyle {
 
   private struct PlateLabel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
     let configuration: Configuration
     let compact: Bool
 
@@ -401,7 +482,7 @@ struct PrimaryButtonStyle: ButtonStyle {
         .padding(.horizontal, compact ? 10 : 14)
         .padding(.vertical, compact ? 5 : 7)
         .background(Theme.Palette.actionFill, in: RoundedRectangle(cornerRadius: 8))
-        .opacity(configuration.isPressed ? 0.82 : 1)
+        .opacity(configuration.isPressed ? 0.82 : (isEnabled ? 1 : 0.35))
         .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.98 : 1))
         .animation(Theme.Motion.ease(Theme.Motion.press), value: configuration.isPressed)
     }

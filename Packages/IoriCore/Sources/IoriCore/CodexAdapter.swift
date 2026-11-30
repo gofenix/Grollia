@@ -39,23 +39,38 @@ public struct PermissionRequest: Identifiable {
 }
 
 public enum CodexProtocol {
-  public static func threadRequest(sessionID: String?, directory: String) -> (String, [String: Any])
+  public static func threadRequest(sessionID: String?, directory: String,
+    sandbox: String = "danger-full-access") -> (String, [String: Any])
   {
     var params: [String: Any] = [
       "cwd": directory,
       // YOLO by default: the bot runs tools the way the CLI's owner already runs
       // them, with no approval round-trip. "untrusted" + read-only sandbox sent
-      // every command to the permission panel and blocked writes.
-      "approvalPolicy": "never", "sandbox": "danger-full-access",
+      // every command to the permission panel and blocked writes. A look-around
+      // passes "read-only" so that turn cannot write.
+      "approvalPolicy": "never", "sandbox": sandbox,
     ]
     if let sessionID { params["threadId"] = sessionID }
     return (sessionID == nil ? "thread/start" : "thread/resume", params)
   }
   public static func turnRequest(
-    sessionID: String, prompt: String, model: String = "", effort: String = ""
+    sessionID: String, prompt: String, images: [AttachmentStore.Image] = [],
+    model: String = "", effort: String = ""
   ) -> [String: Any] {
+    var input: [[String: Any]] = []
+    if !prompt.isEmpty || images.isEmpty {
+      input.append(["type": "text", "text": prompt, "text_elements": []])
+    }
+    for image in images {
+      if let file = image.localFileURL {
+        input.append(["type": "localImage", "path": file.path])
+      } else {
+        let url = "data:\(image.mediaType);base64,\(image.data.base64EncodedString())"
+        input.append(["type": "image", "url": url])
+      }
+    }
     var params: [String: Any] = [
-      "threadId": sessionID, "input": [["type": "text", "text": prompt, "text_elements": []]],
+      "threadId": sessionID, "input": input,
       // Without this the server emits reasoning items with an empty summary, so the
       // app can never show what the model is thinking about.
       "summary": "auto",
@@ -110,6 +125,7 @@ public enum CodexProtocol {
   private let process = OwnedProcess()
   private var buffer = Data()
   private var prompt = ""
+  private var images: [AttachmentStore.Image] = []
   private var directory = ""
   private var sessionID: String?
   private var terminal = false
@@ -125,6 +141,8 @@ public enum CodexProtocol {
 
   public var model = ""
   public var effort = ""
+  /// A look-around turn. The coding turn stays on danger-full-access.
+  public var readOnly = false
   private let instructions: String
   public init(instructions: String = "") { self.instructions = instructions }
 
@@ -133,11 +151,6 @@ public enum CodexProtocol {
     images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
-    // Codex's app-server takes a localImage item, but nothing here has proven it
-    // end to end. Refusing beats letting a screenshot vanish from the turn.
-    guard images.isEmpty else {
-      throw RuntimeFailure("Codex cannot receive images yet. Send without them or switch this bot to Claude.")
-    }
     self.prompt = prompt
     self.directory = directory
     self.sessionID = sessionID
@@ -156,6 +169,7 @@ public enum CodexProtocol {
           )
         }
       })
+    self.images = images
     try request(
       1, "initialize",
       [
@@ -267,7 +281,8 @@ public enum CodexProtocol {
         return
       }
       let (method, baseParams) = CodexProtocol.threadRequest(
-        sessionID: sessionID, directory: directory)
+        sessionID: sessionID, directory: directory,
+        sandbox: readOnly ? "read-only" : "danger-full-access")
       var params = baseParams
       if !instructions.isEmpty { params["developerInstructions"] = instructions }
       try request(3, method, params)
@@ -278,9 +293,12 @@ public enum CodexProtocol {
       }
       sessionID = id
       session(id)
+      guard !terminal else { return }
+      defer { images = [] }
       try request(
         4, "turn/start",
-        CodexProtocol.turnRequest(sessionID: id, prompt: prompt, model: model, effort: effort))
+        CodexProtocol.turnRequest(
+          sessionID: id, prompt: prompt, images: images, model: model, effort: effort))
     case 4:
       timeout?.cancel()
       if let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String {
@@ -365,6 +383,7 @@ public enum CodexProtocol {
     terminal = true
     timeout?.cancel()
     permissions = []
+    images = []
     process.stop()
   }
   private func finish() {

@@ -170,6 +170,10 @@ public enum StreamProtocol {
   /// not keep the connection would otherwise leak a process per turn.
   public var keepsProcessAlive = false
   var isRouter = false
+  /// A look or tidy turn. Tools are stripped the same way as a Router turn, but
+  /// the reply is ordinary text, not a route decision. Codex and agy are not
+  /// refused for this flag; only a real Router turn refuses them.
+  var toolsDisabled = false
   private(set) var awaitingProcessExit = false
   var onProcessExit: (() -> Void)?
   private var helpProbe: ClaudeHelpProbe?
@@ -319,7 +323,7 @@ public enum StreamProtocol {
       self.sessionID = sessionID
     }
     var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: resume, prompt: prompt, model: model, effort: effort, instructions: instructions)
-    if isRouter {
+    if isRouter || toolsDisabled {
       switch runtime {
       case .claude:
         arguments = arguments.enumerated().map { index, value in
@@ -333,7 +337,9 @@ public enum StreamProtocol {
       case .pi:
         arguments += ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]
       case .codex, .agy:
-        throw RuntimeFailure("This runtime does not support Personal Agent routing.")
+        if isRouter {
+          throw RuntimeFailure("This runtime does not support Personal Agent routing.")
+        }
       }
     }
     if runtime == .pi {
@@ -559,7 +565,12 @@ public enum StreamProtocol {
       session(id)
     }
     if type == "control_request", let id = object["request_id"] as? String {
-      if isRouter { fail("The Router requested an execution tool."); return }
+      if isRouter || toolsDisabled {
+        fail(isRouter
+          ? "The Router requested an execution tool."
+          : "This turn cannot use tools.")
+        return
+      }
       let request = object["request"] as? [String: Any] ?? [:]
       disarmTimeout()
       let pending = PermissionRequest(
@@ -574,7 +585,12 @@ public enum StreamProtocol {
       return
     }
     if type.lowercased().contains("permission") || type == "approval_request" {
-      if isRouter { fail("The Router requested an execution tool."); return }
+      if isRouter || toolsDisabled {
+        fail(isRouter
+          ? "The Router requested an execution tool."
+          : "This turn cannot use tools.")
+        return
+      }
       disarmTimeout()
       permissions.append(
         PermissionRequest(
@@ -593,8 +609,10 @@ public enum StreamProtocol {
     }
     for event in StreamProtocol.events(object, runtime: runtime) {
       if case .toolUse(let callID, _, _) = event {
-        if isRouter {
-          fail("The Router attempted to execute a tool.")
+        if isRouter || toolsDisabled {
+          fail(isRouter
+            ? "The Router attempted to execute a tool."
+            : "This turn cannot use tools.")
           return
         }
         if openToolCalls[callID] == nil {

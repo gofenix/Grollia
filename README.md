@@ -22,12 +22,12 @@ swift test --package-path Packages/IoriCore
 
 ## 使用
 
-1. 侧栏顶栏是两个圆形图标按钮：搜索（点开才展开输入框）和 `+` 菜单（或 ⌘N）：**New Bot…** 填名字、选形状与颜色、runtime 和工作目录。每个 Bot 只有一条长期会话，创建后立即打开；自己的消息是右对齐的深色气泡，回复是左对齐的浅灰气泡，署名用该 Bot 自己的颜色。
-2. 会话头部的滑杆按钮打开 Thread settings（sheet），可改后续会话的绝对工作目录。CLI path 留空会自动寻找，也可填写绝对可执行文件路径。
-3. 输入消息并按 Return（⇧Return 换行）。实际输出流入浅灰气泡；思考与每个工具调用各占一行，正在流式输出的那一行思考自动展开，结束后自动收起。输入框上方一行实时显示当前阶段与已用时间。
+1. 侧栏的 **Search**（⌘F）可找会话或直达消息。用 **New Bot…**（⌘N）选名字、角色和颜色，默认用 Pi 和本机主目录。可在 Bot 右键设为 **Main Bot**。自己的消息靠右并默认用橙色，Bot 的头像和署名跟在实际发言下面。
+2. 点击会话标题打开可调宽的右栏。在 **Activity → Computer** 切换 Runtime，点 **This Mac** 调模型、工作目录和 CLI 路径。路径留空时自动寻找 CLI。
+3. 输入消息并按 Return（⇧Return 在光标处换行）。聊天正文优先显示，工具细节集中到可展开的 **Activity**。截图可发给 Pi、Claude 和 Codex。群聊输入 `@` 后可用方向键和 Tab 选成员。
 4. Codex 和 Claude 默认在 CLI 自己的免批准模式下运行（Claude `--permission-mode bypassPermissions`，Codex `approvalPolicy: never` + `danger-full-access`），工具直接执行。若某个 CLI 仍然主动请求权限，会话上方会以一句话加可展开细节的形式等待用户批准或拒绝；未知请求只能停止，不能批准。
 
-运行中禁止重复发送同一会话。Model 和 thinking 使用 CLI 自身默认值。CLI 仍可能按其现有配置访问供应商，Iori 在本机运行 CLI 并保存会话。CLI 路由、代理和登录由 CLI 自身管理。
+单聊运行中可补话或排队，输入框旁可停止当前回复。右栏 **Library** 能找本地附件和产物，并跳回原消息。**Create a routine** 建立本机例程，Mac 需保持唤醒且 Iori 仍在运行，窗口可以关闭。CLI 路由、代理和登录仍由各自 CLI 管理。
 
 首次启动只创建 agent 目录。升级保留已有历史，原静态示例继续标注 STATIC SAMPLE，其示例 follow-up 被隐藏。当前 CLI 没有本地 follow-up 生成源，因此 live 回复不生成建议 chips。
 
@@ -405,3 +405,15 @@ swift test 128 项 / 16 suites 全绿
 **修法**：新增 `ReplySegments.split`（IoriCore），在渲染前把**顶层表格**从 Markdown 源码里拆出来，交给 `ReplyTableView` 用 SwiftUI `Grid` 画成真正的 `Text` 单元格；普通段落仍走原来的单文本视图，跨段选择不受影响。表格解析覆盖：无外框竖线、对齐标记（`:--` / `:-:` / `--:`）、ragged 行补齐/截断、`\|` 转义、围栏代码里的伪表格不误判、带竖线的普通句子不误判。嵌套在引用/列表里的表格仍留在 Markdown 里走附件路径（少见的形态，不值得为它重写缩进）。
 
 **验证**：`ReplySegmentsTests` 9 项；AX 实测每个单元格是独立可选中元素 —— 对 `"10:30–11:00"` 设 `selectedTextRange` 0..5 得到 `"10:30"`，对 `"Loop 开发日会"` 得到 `"Loop "`，并触发了 `Add to chat` 浮标。全量 172 tests / 22 suites 通过。**拖拽选中本身未实测**（合成鼠标事件进不了非前台进程，而把窗口拉到前台会打断你）。
+
+## Bot Template (2026-11-29)
+
+**是什么**：新建 Bot 时先选一个模板。模板是编译期常量（`BotTemplateCatalog`），不是运行时父级：选择时把 soul、domain、巡视重点、记忆维护 cadence 和计划任务**复制一次**到新 Bot 和它的主页会话，并在 `Agent.originTemplateID` / `originTemplateVersion` 留一个溯源戳。之后模板怎么改都不会碰已存在的 Bot，也不新增 `@Model`、不改 `Persistence.schema`。
+
+**六个模板**：空白 Bot（不播任何东西，也不留溯源）、代码审阅（4h 巡视 / 每晚整理 / 只读、按「改动意图 → 风险点带文件:行号 → 缺失测试 → 可否合并」回复）、缺陷调查（4h / 每晚）、发布说明（每晚 / 每天 17:30 整理当天提交）、每日简报（每晚 / 每天 09:00）、会议准备（每晚）。
+
+**播种边界**：模板只写 cadence 和重点，**不替主人打开**巡视、记忆维护开关；连接器只写「需你手动连」。soul 末尾追加一段一次性「开局说明」，写明首次对话要做什么、哪些需要主人配置，并声明它是笔记而非长期指令。名字冲突沿用 `freeBotName`（追加 ` 2`），头像按「用户显式选择 > 模板值 > 名字派生」取值。
+
+**界面**：`+` 菜单的 New Bot…（⌘N）打开 880×600 的模板 gallery：左侧自动聚焦的搜索、类目 chips、按类目分组的 30 pt 名册行；右侧详情固定头（avatar 44 + 名字 + 一句话 + 「用这个模板创建」）与四段正文（它会先做什么 / 需要你配置 / 自带 / 示例输出）。↑↓ 选择、Enter 使用、Esc 先清搜索再关闭；窄宽度下详情原地替换列表。gallery 只预填新建 sheet，点 Create 才落库；新建 sheet 顶部只读显示「模板 · 名字」并可「更换」。Bot 设置的「智能体」段在 `originTemplateID` 非空时显示只读「来自」。
+
+**验证**：`swift test --package-path Packages/IoriCore` 全量 **277 tests / 36 suites** 通过（新增 `BotTemplateTests` 7 项 + `SessionTests.creatingABotFromATemplateSupersedesNothing`，覆盖 id 稳定、示例/节奏/计划合法、soul+domain+avatar+origin 播种、空白无溯源、同名加后缀、以及创建模板 Bot 不覆盖已有 Bot 与会话）；`xcodebuild -scheme Iori -destination 'platform=macOS,arch=arm64'` build 通过；`plutil -lint` 通过。gallery 的键盘路径与自动聚焦未做窗口级实测（无法在不抢焦点的情况下驱动 sheet）。

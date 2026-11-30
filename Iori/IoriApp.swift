@@ -1,6 +1,7 @@
 import IoriCore
 import SwiftData
 import SwiftUI
+import UserNotifications
 
 @main
 struct IoriApp: App {
@@ -25,9 +26,9 @@ struct IoriApp: App {
     // height past the screen, which macOS then persisted as a split view taller
     // than any display. The explicit frame minimum below is enough.
     .windowResizability(.automatic)
-    // The roster carries the identity, so the window does not need a title bar
-    // band of its own; the sidebar keeps its top inset clear for the traffic
-    // lights instead of drawing a second row of chrome above the search field.
+    // The roster carries the identity, so the window does not grow a title-bar
+    // band of its own. The sidebar and the conversation title share the
+    // traffic-light row instead of sitting a second strip below it.
     .windowStyle(.hiddenTitleBar)
   }
 }
@@ -50,6 +51,22 @@ struct IoriApp: App {
   func applicationDidFinishLaunching(_ notification: Notification) {
     guard case .success(let workspace) = workspace else { return }
     let store = workspace.store
+    store.onNotice = { notice in
+      let center = UNUserNotificationCenter.current()
+      center.getNotificationSettings { settings in
+        switch settings.authorizationStatus {
+        case .notDetermined:
+          center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            Self.post(notice, center: center)
+          }
+        case .authorized, .provisional:
+          Self.post(notice, center: center)
+        default:
+          break
+        }
+      }
+    }
     automation = Task { @MainActor in
       store.resumePendingWork()
       while !Task.isCancelled {
@@ -61,6 +78,14 @@ struct IoriApp: App {
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  nonisolated private static func post(_ notice: BotNotice, center: UNUserNotificationCenter) {
+    let content = UNMutableNotificationContent()
+    content.title = notice.title
+    content.body = notice.body
+    let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+    center.add(request)
+  }
 
   func applicationWillTerminate(_ notification: Notification) {
     automation?.cancel()

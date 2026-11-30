@@ -53,6 +53,71 @@ import Testing
     #expect(AttachmentStore.images(of: [image]).isEmpty)
   }
 
+  @Test func codexCarriesAnImageOnlyTurnThroughAppServer() async throws {
+    let stored = try AttachmentStore.store(
+      .init(filename: "screenshot with spaces.png", mimeType: "image/png", data: Data([1, 2, 3])))
+    defer { AttachmentStore.remove(stored) }
+    let work = temporaryRoot()
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let executable = work.appending(path: "codex-image-fixture")
+    try #"""
+      #!/usr/bin/python3 -u
+      import json, pathlib, sys
+      def send(payload): print(json.dumps(payload), flush=True)
+      for line in sys.stdin:
+          request = json.loads(line)
+          if request['method'] == 'initialized': continue
+          if request['method'] == 'initialize': result = {}
+          elif request['method'] == 'account/read': result = {'requiresOpenaiAuth': False}
+          elif request['method'] == 'thread/resume':
+              assert request['params']['threadId'] == 'saved-thread'
+              result = {'thread': {'id': 'saved-thread'}}
+          elif request['method'] == 'turn/start':
+              native, inline = request['params']['input']
+              path = pathlib.Path(native['path'])
+              assert native['type'] == 'localImage' and path.is_absolute()
+              assert path.name == 'screenshot with spaces.png' and path.read_bytes() == bytes([1,2,3])
+              assert inline == {'type': 'image', 'url': 'data:image/png;base64,BAU='}
+              result = {'turn': {'id': 'new-turn'}}
+          else: raise AssertionError('unexpected request: ' + request['method'])
+          send({'id': request['id'], 'result': result})
+          if request['method'] == 'turn/start':
+              send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
+      """#.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+    let adapter = CodexAdapter()
+    var done = false
+    var failure: String?
+    let local = AttachmentStore.images(of: [stored], includeBytes: false)
+    #expect(local.first?.localFileURL == stored.url)
+    #expect(local.first?.data.isEmpty == true)
+    try adapter.start(binary: executable.path, directory: work.path, sessionID: "saved-thread",
+      prompt: "", images: local + [.init(mediaType: "image/png", data: Data([4, 5]))],
+      session: { _ in }, emit: { event in
+          if case .done = event { done = true }
+          if case .error(let message) = event { failure = message }
+        })
+    defer { adapter.cancel() }
+    for _ in 0..<150 where !done && failure == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(done, "\(failure ?? "No completion from fixture")")
+  }
+
+  @Test func codexImageKeepsThePromptOnTheSameTurn() throws {
+    let request = CodexProtocol.turnRequest(sessionID: "current", prompt: "Explain this chart",
+      images: [.init(mediaType: "image/png", data: Data([7]))], model: "model", effort: "low")
+    let input = try #require(request["input"] as? [[String: Any]])
+    #expect(input.count == 2)
+    #expect(input.first?["type"] as? String == "text")
+    #expect(input.first?["text"] as? String == "Explain this chart")
+    #expect(input.last?["url"] as? String == "data:image/png;base64,Bw==")
+    #expect(request["model"] as? String == "model")
+    #expect(request["effort"] as? String == "low")
+  }
+
   @Test func oversizedFilesAreRefusedRatherThanTruncated() throws {
     let url = temporaryRoot().appending(path: "big.bin")
     try FileManager.default.createDirectory(

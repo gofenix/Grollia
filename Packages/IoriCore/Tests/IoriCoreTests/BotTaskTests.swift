@@ -5,6 +5,24 @@ import Testing
 @testable import IoriCore
 
 @MainActor struct BotTaskTests {
+  @Test func editingAStoredRoutineKeepsItsIdentityAndPausedState() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Routine fixture", runtime: .pi, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    #expect(store.teachTask(name: "Local reminder", prompt: "Before", dailyMinute: 540, in: thread))
+    let id = try #require(thread.savedTasks.first?.id)
+    store.pauseTask(id, paused: true, in: thread)
+    #expect(store.teachTask(editing: id, name: "Updated", prompt: "After", dailyMinute: 600, in: thread))
+    #expect(thread.savedTasks.count == 1)
+    #expect(thread.savedTasks.first?.id == id)
+    #expect(thread.savedTasks.first?.prompt == "After")
+    #expect(thread.savedTasks.first?.dailyMinute == 600)
+    #expect(thread.savedTasks.first?.nextRun == nil)
+    store.pauseTask(id, paused: false, in: thread)
+    #expect(thread.savedTasks.first?.nextRun != nil)
+  }
+
   @Test func savedTasksSurviveReloadAndOnlyEnqueueOncePerDay() throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }

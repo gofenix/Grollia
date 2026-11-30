@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import IoriCore
 import Markdown
@@ -74,29 +75,23 @@ struct MarkdownView: View, Equatable {
 
   var body: some View {
     let segments = segments
-    let wide = segments.contains { segment in
-      if case .table = segment { return true }
-      return false
-    } || source.contains("```") || source.contains("~~~")
+    let hasWideBlock = ReplyBlockWidth.isWide(source, segments: segments)
     ReplyLayout {
       ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
         switch segment {
         case .markdown(let text):
           prose(text)
-            .frame(
-              maxWidth: text.contains("```") || text.contains("~~~")
-                ? .infinity : Theme.Metrics.replyBubbleMax,
-              alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .table(let table):
           ReplyTableView(table: table)
         }
       }
     }
-    // A bubble hugs its words. The renderer fills whatever width it is offered,
-    // so the cap has to be measured from the text: without it a two-word answer
-    // would still draw a plate the full width of the column.
+    // Prose hugs its measured width. Code and tables can use a wider canvas
+    // without asking the rest of the conversation to read like a document.
     .frame(
-      maxWidth: wide ? Theme.Metrics.readingWidth : ReplyWidth.cap(for: source, cachesWidth: cachesWidth),
+      maxWidth: hasWideBlock ? Theme.Metrics.structuredReplyMax - 24
+        : ReplyWidth.cap(for: source, cachesWidth: cachesWidth),
       alignment: .leading)
   }
 
@@ -110,11 +105,9 @@ struct MarkdownView: View, Equatable {
         .markdownCodeBlockStyle(ReplyCodeBlockStyle())
         .markdownBlockQuoteStyle(ReplyBlockQuoteStyle())
         .markdownTableStyle(ReplyTableStyle())
-        // A path or a symbol in backticks is text, not a link. Only the link tint
-        // is the link colour; inline code stays the reading colour so a reply full
-        // of paths does not read as a wall of blue.
+        .tint(Theme.Palette.inlineCodeText, for: .inlineCodeBlock)
         .tint(Theme.Palette.link, for: .link)
-        .tint(Theme.Palette.textPrimary, for: .inlineCodeBlock)
+        .background(InlineCodePlateInstaller())
     }
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "http"))
@@ -189,18 +182,26 @@ private struct ReplyLayout: Layout {
 
 // MARK: - Width
 
-/// How wide a reply's bubble should be.
+/// Code fences and tables use the wide plate. Prose, lists, and bold do not.
+enum ReplyBlockWidth {
+  static func isWide(_ source: String, segments: [ReplySegment]? = nil) -> Bool {
+    if source.contains("```") || source.contains("~~~") { return true }
+    guard source.contains("|") else { return false }
+    let parts = segments ?? ReplySegments.split(source)
+    return parts.contains { if case .table = $0 { return true }; return false }
+  }
+}
+
+/// How wide a reply's text should be.
 ///
-/// The renderer is an `NSTextView` that fills the width it is offered, so a
-/// short answer left to itself becomes a plate the width of the column. This
-/// measures the reply's unwrapped width instead, capped at the reading column:
-/// a sentence gets a sentence-sized bubble, a long reply gets the column.
+/// The renderer fills the width it is offered. The unwrapped measure keeps a
+/// short answer short and puts a ceiling on prose line length.
 @MainActor private enum ReplyWidth {
   private static var entries: [String: CGFloat] = [:]
   private static var order: [String] = []
 
   static func cap(for source: String, cachesWidth: Bool) -> CGFloat {
-    let limit = Theme.Metrics.replyBubbleMax
+    let limit = Theme.Metrics.replyMax - 24
     if let hit = entries[source] { return min(hit, limit) }
     let width = measure(source)
     guard cachesWidth else { return min(width, limit) }
@@ -211,32 +212,35 @@ private struct ReplyLayout: Layout {
   }
 
   private static func measure(_ source: String) -> CGFloat {
-    // Inline emphasis is not wider than the words it wraps, but a heading is,
-    // so the measurement is taken at body size with a little room to spare: too
-    // wide is a bubble that looks full width, too narrow is a wrapped sentence
-    // inside a plate that should have fit it.
     let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
+    let mono = NSFont.monospacedSystemFont(ofSize: Theme.Typography.codeSize, weight: .regular)
     var widest: CGFloat = 0
-    for line in plainLines(source) {
-      let width = (line as NSString).size(withAttributes: [.font: font]).width
-      widest = max(widest, width)
+    var inFence = false
+    for raw in source.components(separatedBy: "\n") {
+      let trimmed = raw.trimmingCharacters(in: .whitespaces)
+      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+        inFence.toggle()
+        continue
+      }
+      let line = inFence ? raw : plain(raw)
+      let face = inFence ? mono : font
+      // The fence's own 12 pt insets sit inside the text column.
+      let extra: CGFloat = inFence ? 24 : 0
+      widest = max(widest, (line as NSString).size(withAttributes: [.font: face]).width + extra)
     }
     return ceil(widest) + 4
   }
 
-  /// The words of each line, with the marks that are not drawn taken out.
-  private static func plainLines(_ source: String) -> [String] {
-    source.components(separatedBy: "\n").map { line in
-      var text = line
-      text = text.replacingOccurrences(
-        of: #"^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)"#,
-        with: "", options: .regularExpression)
-      text = text.replacingOccurrences(
-        of: #"!?\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
-      text = text.replacingOccurrences(
-        of: #"(?<!\\)[*_~`]{1,3}"#, with: "", options: .regularExpression)
-      return text.trimmingCharacters(in: .whitespaces)
-    }
+  private static func plain(_ line: String) -> String {
+    var text = line
+    text = text.replacingOccurrences(
+      of: #"^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)"#,
+      with: "", options: .regularExpression)
+    text = text.replacingOccurrences(
+      of: #"!?\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+    text = text.replacingOccurrences(
+      of: #"(?<!\\)[*_~`]{1,3}"#, with: "", options: .regularExpression)
+    return text.trimmingCharacters(in: .whitespaces)
   }
 }
 
@@ -267,49 +271,34 @@ private struct ReplyFontGroup: MarkdownFontGroup {
 
 // MARK: - Blocks
 
-/// A code block that reads as an inset card, like the rest of the app's
-/// surfaces, instead of the library's default plate.
-///
-/// The identity matters. The renderer hosts each of these as a separate SwiftUI
-/// view inside the text view, and without an id it gives every one a fresh
-/// random one — so each refresh tore the block down and built it again. Scrolling
-/// a conversation full of code paid for that on every row it brought on screen.
+/// A fenced block the way Grok Bot draws one: 13 px mono, secondary ink, an
+/// 8 px corner and 8 by 12 px of padding on the quaternary wash. No language
+/// label and no syntax colour. The identity matters. The renderer hosts each
+/// block as its own view, and without an id it mints a new one on every refresh.
 private struct ReplyCodeBlockStyle: MarkdownCodeBlockStyle {
   func makeBody(configuration: Configuration) -> some View {
-    ReplyCodeBlockBody(configuration: configuration)
+    Text(code(configuration.code))
+      .textSelection(.enabled)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(
+        Theme.Palette.inlineCodeFill,
+        in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusCode, style: .continuous))
+      .id(configuration.code.hashValue)
   }
 
-  private struct ReplyCodeBlockBody: View {
-    let configuration: MarkdownCodeBlockStyleConfiguration
-
-    var body: some View {
-      content.id(configuration.code.hashValue)
-    }
-
-    private var content: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if let language = configuration.language, !language.isEmpty {
-        Text(language)
-          .font(Theme.Typography.micro)
-          .foregroundStyle(Theme.Palette.textTertiary)
-      }
-      ScrollView(.horizontal, showsIndicators: false) {
-        Text(verbatim: configuration.code)
-          .font(Theme.Typography.mono)
-          .textSelection(.enabled)
-      }
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(14)
-    .background(
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .fill(Theme.Palette.surface)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(Theme.Palette.hairline, lineWidth: 1)
-    )
-    }
+  /// 20 px line height, and a break on any character, matching the turn's
+  /// `overflow-wrap: anywhere` and the fence's `line-height`.
+  private func code(_ source: String) -> AttributedString {
+    var text = AttributedString(source)
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byCharWrapping
+    style.minimumLineHeight = 20
+    text.font = Font.system(size: Theme.Typography.codeSize, design: .monospaced)
+    text.foregroundColor = Theme.Palette.inlineCodeText
+    text.paragraphStyle = style
+    return text
   }
 }
 
@@ -514,9 +503,231 @@ private struct ReplyTableStyle: MarkdownTableStyle {
   }
 }
 
+// MARK: - Inline code
+
+/// Grok Bot draws inline code as a run, not a view: mono at 0.93 em, secondary
+/// ink, 4 px of horizontal padding, a 4 px corner, and `box-decoration-break:
+/// clone` so a token that wraps keeps a plate on each line.
+///
+/// The markdown library can only paint a square background in the run's own
+/// tint, and that rectangle runs out to the margin once the token wraps. This
+/// clears that background and draws the plate behind the glyphs instead.
+private enum InlineCodeMark {
+  static let key = NSAttributedString.Key("iori.inline-code")
+  static let font = NSFont.monospacedSystemFont(
+    ofSize: Theme.Typography.inlineCodeSize, weight: .regular)
+
+  @MainActor static func restyle(_ storage: NSTextStorage) {
+    let full = NSRange(location: 0, length: storage.length)
+    var ranges: [NSRange] = []
+    storage.enumerateAttribute(.backgroundColor, in: full) { value, range, _ in
+      if value != nil { ranges.append(range) }
+    }
+    // `endEditing` posts this notification again. The second pass finds no
+    // background, because this pass just removed it, and stops.
+    guard !ranges.isEmpty else { return }
+    storage.beginEditing()
+    let ink = NSColor(Theme.Palette.inlineCodeText)
+    for range in ranges {
+      storage.addAttributes(
+        [.font: font, .foregroundColor: ink, key: true], range: range)
+      storage.removeAttribute(.backgroundColor, range: range)
+    }
+    storage.endEditing()
+  }
+}
+
+/// Draws one rounded plate per line of an inline-code run.
+///
+/// TextKit's own background rect is the whole line fragment: a wrapped token
+/// paints out to the margin, and the rect is as tall as the line. Grok Bot's
+/// plate is the glyphs on that line, plus 4 px on each side, one piece per line.
+private final class CodePlateLayoutManager: NSLayoutManager {
+  override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+    paintPlates(in: glyphsToShow, at: origin)
+    super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+  }
+
+  /// The library wash is what smears. Selection and marked-text fills stay.
+  override func fillBackgroundRectArray(
+    _ rectArray: UnsafePointer<NSRect>,
+    count rectCount: Int,
+    forCharacterRange charRange: NSRange,
+    color: NSColor
+  ) {
+    if hasLibraryWash(charRange) { return }
+    super.fillBackgroundRectArray(
+      rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+  }
+
+  private func hasLibraryWash(_ chars: NSRange) -> Bool {
+    guard let storage = textStorage, chars.length > 0, chars.location < storage.length else {
+      return false
+    }
+    return storage.attribute(.backgroundColor, at: chars.location, effectiveRange: nil) != nil
+  }
+
+  private func paintPlates(in glyphsToShow: NSRange, at origin: NSPoint) {
+    guard let storage = textStorage else { return }
+    let shown = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+    guard shown.length > 0 else { return }
+    var covered = IndexSet()
+    for key in [InlineCodeMark.key, .backgroundColor] {
+      storage.enumerateAttribute(key, in: shown) { value, range, _ in
+        guard value != nil else { return }
+        let span = range.location..<NSMaxRange(range)
+        guard !covered.contains(integersIn: span) else { return }
+        covered.insert(integersIn: span)
+        self.paint(range, glyphsToShow: glyphsToShow, origin: origin)
+      }
+    }
+  }
+
+  private func paint(_ chars: NSRange, glyphsToShow: NSRange, origin: NSPoint) {
+    let glyphs = glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
+    let draw = NSIntersectionRange(glyphs, glyphsToShow)
+    guard draw.length > 0 else { return }
+    enumerateLineFragments(forGlyphRange: draw) { _, _, _, fragment, _ in
+      let hit = NSIntersectionRange(fragment, draw)
+      guard let plate = self.plate(for: hit, origin: origin) else { return }
+      NSColor(Theme.Palette.inlineCodeFill).setFill()
+      let radius = min(Theme.Metrics.radiusInlineCode, plate.height / 2)
+      NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius).fill()
+    }
+  }
+
+  /// `boundingRect` of a run that wraps is the whole column. Split by line
+  /// first and it is the glyphs. The rect's height is still the line, so the
+  /// plate uses the font's em box, seated on the baseline.
+  private func plate(for glyphs: NSRange, origin: NSPoint) -> NSRect? {
+    guard glyphs.length > 0, let storage = textStorage else { return nil }
+    guard let container = textContainer(forGlyphAt: glyphs.location, effectiveRange: nil) else {
+      return nil
+    }
+    let chars = characterRange(
+      forGlyphRange: NSRange(location: glyphs.location, length: 1), actualGlyphRange: nil)
+    guard chars.location < storage.length else { return nil }
+    let font = (storage.attribute(.font, at: chars.location, effectiveRange: nil) as? NSFont)
+      ?? InlineCodeMark.font
+    let bounds = boundingRect(forGlyphRange: glyphs, in: container)
+    guard bounds.width > 0.5 else { return nil }
+    let line = lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+    let baseline = location(forGlyphAt: glyphs.location)
+    let pad = Theme.Metrics.radiusInlineCode
+    let height = font.ascender - font.descender
+    let x = bounds.origin.x + origin.x - pad
+    let y = line.origin.y + baseline.y - font.ascender + origin.y
+    return NSRect(x: x, y: y, width: bounds.width + pad * 2, height: height)
+  }
+}
+
+/// Finds the prose text view and installs the plate. One installer per reader,
+/// so a transcript of many replies does not restyle a neighbour's text.
+private struct InlineCodePlateInstaller: NSViewRepresentable {
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView(frame: .zero)
+    view.isHidden = true
+    return view
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {
+    let coordinator = context.coordinator
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated {
+        guard let textView = Self.nearestTextView(to: nsView) else { return }
+        coordinator.attach(textView)
+      }
+    }
+  }
+
+  /// The prose text view lives in this row. The document view holds every row,
+  /// and a zero-sized installer whose search reaches it restyles whichever
+  /// text view happens to be nearest — that swap is what leaves an empty plate.
+  private static func nearestTextView(to view: NSView) -> NSTextView? {
+    let anchor = view.convert(view.bounds, to: nil)
+    var node: NSView? = view.superview
+    var hops = 0
+    while let current = node, hops < 8 {
+      if current.superview is NSClipView { return nil }
+      let owned = textViews(in: current)
+      if let best = owned.min(by: { lhs, rhs in
+        let left = lhs.convert(lhs.bounds, to: nil)
+        let right = rhs.convert(rhs.bounds, to: nil)
+        return hypot(left.midX - anchor.midX, left.midY - anchor.midY)
+          < hypot(right.midX - anchor.midX, right.midY - anchor.midY)
+      }) {
+        return best
+      }
+      node = current.superview
+      hops += 1
+    }
+    return nil
+  }
+
+  private static func textViews(in view: NSView) -> [NSTextView] {
+    var found: [NSTextView] = []
+    if let textView = view as? NSTextView { found.append(textView) }
+    for subview in view.subviews { found.append(contentsOf: textViews(in: subview)) }
+    return found
+  }
+
+  final class Coordinator: NSObject, @MainActor NSTextStorageDelegate {
+    private weak var textView: NSTextView?
+    private var restyling = false
+
+    @MainActor func attach(_ textView: NSTextView) {
+      // A text view still at zero width lays out one empty line and then caches
+      // that height. Installing the plate then keeps the empty plate.
+      guard textView.bounds.width > 1 else { return }
+      guard self.textView !== textView else {
+        if let storage = textView.textStorage { InlineCodeMark.restyle(storage) }
+        return
+      }
+      self.textView = textView
+      installPlate(on: textView)
+      guard let storage = textView.textStorage else { return }
+      storage.delegate = self
+      InlineCodeMark.restyle(storage)
+    }
+
+    @MainActor func textStorage(
+      _ textStorage: NSTextStorage,
+      didProcessEditing edited: NSTextStorageEditActions,
+      range: NSRange,
+      changeInLength delta: Int
+    ) {
+      guard !restyling else { return }
+      restyling = true
+      defer { restyling = false }
+      InlineCodeMark.restyle(textStorage)
+    }
+
+    @MainActor private func installPlate(on textView: NSTextView) {
+      guard !(textView.layoutManager is CodePlateLayoutManager),
+        let container = textView.textContainer
+      else { return }
+      // Taking the layout manager off the storage by hand detaches the text
+      // view. The wash stays; the glyphs do not. Replacement keeps the string.
+      let plate = CodePlateLayoutManager()
+      container.replaceLayoutManager(plate)
+      let width = textView.bounds.width
+      // The text view caches its height for this width. The cache was filled
+      // before the plate existed, so a one-line empty measure would stick.
+      textView.setFrameSize(NSSize(width: width + 1, height: textView.bounds.height))
+      textView.layoutSubtreeIfNeeded()
+      textView.setFrameSize(NSSize(width: width, height: textView.bounds.height))
+      plate.ensureLayout(for: container)
+      textView.invalidateIntrinsicContentSize()
+      textView.needsDisplay = true
+    }
+
+  }
+}
+
 // MARK: - Links
 
-/// Opens a link only if it passes `ReplyMarkdown.isAllowedLink`.
 private struct ReplyLinkRenderer: MarkdownLinkRenderer {
   func makeBody(configuration: MarkdownLinkRendererConfiguration) -> some View {
     ReplyLinkView(url: configuration.url, label: configuration.label)
@@ -533,11 +744,15 @@ private struct ReplyLinkView: View {
         NSWorkspace.shared.open(url)
       } label: {
         HStack(spacing: 3) {
-          Image(systemName: url.scheme == "mailto" ? "envelope" : "globe")
+          Image(systemName: url.scheme == "mailto" ? "envelope" : "link")
             .font(.system(size: 9)).accessibilityHidden(true)
           label
         }
-        .foregroundStyle(Theme.Palette.link)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .overlay(alignment: .bottom) {
+          Rectangle().fill(Theme.Palette.textTertiary.opacity(0.45)).frame(height: 1)
+            .allowsHitTesting(false)
+        }
       }
       .buttonStyle(.plain)
       .onHover { inside in

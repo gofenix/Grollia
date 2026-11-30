@@ -206,14 +206,52 @@ public enum TracePrivacy {
 }
 
 public enum SessionContext {
-  public static func key(_ agent: Agent, directory: String, binary: String) -> String {
+  public static func key(
+    _ agent: Agent, directory: String, binary: String, runtime: RuntimeKind? = nil
+  ) -> String {
+    let runtime = runtime ?? agent.runtime
     var values = [
-      agent.id.uuidString, agent.name, agent.runtime.rawValue, agent.instructions,
+      agent.id.uuidString, agent.name, runtime.rawValue, agent.instructions,
       agent.domain, agent.model, agent.effort, directory, binary,
     ]
-    if agent.runtime == .claude && !agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if runtime == .claude && !agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       values.append("claude-append-instructions-v1")
     }
+    appendMemory(agent.memory, to: &values)
+    appendTopics(agent.memoryTopics, to: &values)
+    return fingerprint(values)
+  }
+
+  /// Identity of a conversation apart from which runtime is answering it.
+  /// A runtime switch can resume; an instructions or directory change cannot.
+  public static func continuityKey(_ agent: Agent, directory: String, binary: String) -> String {
+    var values = [
+      agent.id.uuidString, agent.name, agent.instructions, agent.domain, agent.model,
+      agent.effort, directory, binary,
+    ]
+    appendMemory(agent.memory, to: &values)
+    appendTopics(agent.memoryTopics, to: &values)
+    return fingerprint(values)
+  }
+
+  /// Empty memory stays out of the fingerprint, so a bot that has never stored
+  /// any keeps the session it already has.
+  private static func appendMemory(_ memory: String, to values: inout [String]) {
+    let memory = memory.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !memory.isEmpty else { return }
+    values.append("memory-v1")
+    values.append(memory)
+  }
+
+  /// Empty topics stay out, same as memory. The archive is never part of a session.
+  private static func appendTopics(_ topics: [String: String], to values: inout [String]) {
+    let text = BotTidy.topicText(topics).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return }
+    values.append("topics-v1")
+    values.append(text)
+  }
+
+  private static func fingerprint(_ values: [String]) -> String {
     let data = try! JSONSerialization.data(withJSONObject: values)
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }

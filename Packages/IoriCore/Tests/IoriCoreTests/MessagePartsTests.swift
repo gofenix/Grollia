@@ -161,7 +161,7 @@ import Testing
   @Test func onlyRuntimesThatCarryAPictureAcceptOne() {
     #expect(RuntimeCapabilities.acceptsImages(.claude))
     #expect(RuntimeCapabilities.acceptsImages(.pi))
-    #expect(!RuntimeCapabilities.acceptsImages(.codex))
+    #expect(RuntimeCapabilities.acceptsImages(.codex))
     #expect(!RuntimeCapabilities.acceptsImages(.agy))
   }
 
@@ -239,6 +239,18 @@ import Testing
     #expect(models.map(\.id) == [
       "claude-sonnet-5", "claude-haiku-5-5", "traex/Seed-2.1-Pro-0915",
     ])
+  }
+
+  @Test func modelsAdvertisedByMultipleProvidersHaveDistinctCLISelections() {
+    let catalog = [
+      "provider   model        context  max-out  thinking  images",
+      "first      shared/id    1M       128K     yes       yes",
+      "second     shared/id    1M       128K     no        yes",
+    ].joined(separator: "\n")
+    let models = PiCatalogProbe.parse(catalog)
+    #expect(models.map(\.id) == ["first/shared/id", "second/shared/id"])
+    #expect(models.first?.efforts.isEmpty == false)
+    #expect(models.last?.efforts.isEmpty == true)
   }
 
   /// A model that reasons gets the levels the CLI accepts; one that does not

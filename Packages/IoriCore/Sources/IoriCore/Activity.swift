@@ -73,11 +73,11 @@ public enum RunStage: Equatable, Sendable {
 
   public var label: String {
     switch self {
-    case .starting: "Starting"
-    case .thinking: "Thinking"
-    case .writing: "Writing"
-    case .waitingForBackgroundCommand: "Waiting for background command"
-    case .waitingForApproval: "Waiting for approval"
+    case .starting: "开始"
+    case .thinking: "思考"
+    case .writing: "正在写"
+    case .waitingForBackgroundCommand: "等待后台命令"
+    case .waitingForApproval: "等待批准"
     case .tool(let activity): activity.label
     }
   }

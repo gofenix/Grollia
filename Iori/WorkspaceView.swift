@@ -1,27 +1,51 @@
+import AppKit
 import IoriCore
 import SwiftData
 import SwiftUI
 
+struct SearchMessageJump: Equatable {
+  let messageID: UUID
+  let requestID = UUID()
+}
+
+private struct MessageSearchRequest: Equatable {
+  let query: String
+  let archived: Bool
+}
+
+private struct MessageSearchMatch: Identifiable {
+  let id: UUID
+  let threadID: UUID
+  let title: String
+  let excerpt: String
+}
+
+private enum MessageSearchResult {
+  case matches([MessageSearchMatch])
+  case unavailable
+}
+
 struct WorkspaceView: View {
+  @Environment(\.modelContext) private var modelContext
   @Query(sort: \ChatThread.updatedAt, order: .reverse) private var threads: [ChatThread]
   @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var store: SessionStore
   @State private var selection: UUID?
   @State private var search = ""
+  @State private var searchedMessages: (request: MessageSearchRequest, result: MessageSearchResult)?
+  @State private var messageJump: (threadID: UUID, jump: SearchMessageJump)?
+  @AppStorage("mainBotID") private var mainBotID = ""
   @State private var showArchived = false
   @State private var showConnections = false
   @State private var showRoom = false
   @State private var showNewBot = false
+  @State private var newBotShowsTemplates = false
+  @State private var newBotTemplate: BotTemplate?
   @State private var newBotName = ""
-  /// Pi is the default because it costs about a tenth of what a Claude process
-  /// does while keeping the same resident-conversation behaviour: one process,
-  /// many turns, steering and images included.
-  @State private var newBotRuntime: RuntimeKind = .pi
-  @State private var newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
-  @State private var newBotShape: AvatarShape = .circle
-  @State private var newBotColor: AvatarColor = .moss
+  @State private var newBotShape: AvatarShape = .blob
+  @State private var newBotColor: AvatarColor = .orange
+  @FocusState private var namingBot: Bool
   @State private var chosen: Set<UUID> = []
-  @State private var editing: Agent?
   /// The roster's visibility, owned here rather than left to SwiftUI.
   ///
   /// The window drops the system's sidebar toggle (see `SidebarToggleRemover`),
@@ -30,12 +54,16 @@ struct WorkspaceView: View {
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var searchOpen = false
   @FocusState private var searching: Bool
+  /// How far an open search field stays from the leading edge so it clears
+  /// the traffic lights. The resting circles sit on the trailing edge and do
+  /// not use this inset. Measured from the window buttons; 80 until that arrives.
+  @State private var trafficLightClearance: CGFloat = 80
   /// The reader's own colour, used for their message bubbles.
   ///
   /// Stored in the app's defaults rather than the model: it is a preference about
   /// this installation, not a fact about any conversation, and every thread reads
   /// the same value.
-  @AppStorage("readerColor") private var readerColorName = "graphite"
+  @AppStorage("readerColor") private var readerColorName = "default"
   @State private var showReaderColor = false
 
   private var readerColor: AvatarColor? {
@@ -52,9 +80,10 @@ struct WorkspaceView: View {
 
   private func createBot() {
     guard let bot = store.createBot(
-      name: newBotName, runtime: newBotRuntime, workdir: newBotWorkdir,
-      shape: newBotShape, color: newBotColor) else { return }
+      name: newBotName, runtime: .pi, workdir: FileManager.default.homeDirectoryForCurrentUser.path,
+      shape: newBotShape, color: newBotColor, template: newBotTemplate) else { return }
     showNewBot = false
+    newBotTemplate = nil
     if let thread = store.homeThread(for: bot) { selection = thread.id }
   }
 
@@ -64,33 +93,116 @@ struct WorkspaceView: View {
   }
 
   private func startNewBot() {
+    newBotTemplate = nil
     newBotName = ""
-    newBotRuntime = .pi
-    newBotWorkdir = FileManager.default.homeDirectoryForCurrentUser.path
-    let mark = AvatarStyle.resolve(name: "", shape: "", color: "")
-    newBotShape = mark.shape
-    newBotColor = mark.color
+    // Grok rolls a character for each new Bot instead of opening on one fixed mark.
+    newBotShape = AvatarShape.characterChoices.randomElement() ?? .blob
+    newBotColor = AvatarColor.characterChoices.randomElement() ?? .orange
+    newBotShowsTemplates = false
+    showNewBot = true
+  }
+
+  /// A template only prefills this sheet. The bot itself is created when the
+  /// owner presses 创建, so opening the gallery never leaves a row behind.
+  private func startNewBot(from template: BotTemplate) {
+    newBotTemplate = template
+    newBotName = template.id == BotTemplates.blankID ? "" : template.name
+    if let avatar = template.avatar {
+      newBotShape = avatar.shape
+      newBotColor = avatar.color
+    }
+    newBotShowsTemplates = false
     showNewBot = true
   }
 
   private var roster: [RosterEntry] {
-    store.roster(threads, bots: agents, query: search, archived: showArchived)
+    store.roster(threads, bots: agents, query: "", archived: showArchived)
   }
 
-  /// Search stays a button until it is wanted: a permanent field would spend the
-  /// roster's top row on a control that is idle almost all the time.
+  private var searchRequest: MessageSearchRequest {
+    MessageSearchRequest(
+      query: search.trimmingCharacters(in: .whitespacesAndNewlines), archived: showArchived)
+  }
+
+  private func conversationMatches(_ query: String, in entries: [RosterEntry]) -> [RosterEntry] {
+    entries.filter { entry in
+      entry.thread.title.localizedStandardContains(query)
+        || entry.bot?.name.localizedStandardContains(query) == true
+    }
+  }
+
+  private func searchMessages(_ request: MessageSearchRequest) -> MessageSearchResult {
+    let query = request.query
+    let archived = request.archived
+    var descriptor = FetchDescriptor<Message>(
+      predicate: #Predicate<Message> {
+        !$0.hidden && $0.thread?.archived == archived && $0.text.localizedStandardContains(query)
+      },
+      sortBy: [SortDescriptor(\Message.createdAt, order: .reverse)]
+    )
+    // The store finds candidates without loading every thread's history into the
+    // sidebar. Leave room to discard in-flight task cards, which aren't in chat.
+    descriptor.fetchLimit = 80
+    guard let messages = try? modelContext.fetch(descriptor) else { return .unavailable }
+    return .matches(Array(messages.lazy.compactMap { message -> MessageSearchMatch? in
+      guard let thread = message.thread, !message.isInFlightWorker else { return nil }
+      return MessageSearchMatch(
+        id: message.id, threadID: thread.id, title: thread.title,
+        excerpt: searchExcerpt(message.text, query: query))
+    }.prefix(40)))
+  }
+
+  private func searchExcerpt(_ text: String, query: String) -> String {
+    guard let match = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive],
+      locale: .current) else {
+      return String(text.prefix(120))
+    }
+    let start = text.index(match.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
+    let end = text.index(match.upperBound, offsetBy: 64, limitedBy: text.endIndex) ?? text.endIndex
+    let excerpt = String(text[start..<end].prefix(180))
+      .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    return (start > text.startIndex ? "…" : "") + excerpt + (end < text.endIndex ? "…" : "")
+  }
+
+  private func openConversation(_ threadID: UUID, at messageID: UUID? = nil) {
+    messageJump = messageID.map { (threadID, SearchMessageJump(messageID: $0)) }
+    selection = threadID
+    closeSearch()
+  }
+
+  private func submitSearch() {
+    let request = searchRequest
+    guard !request.query.isEmpty else { return }
+    if let conversation = conversationMatches(request.query, in: roster).first {
+      openConversation(conversation.id)
+    } else {
+      let result = searchedMessages.flatMap { $0.request == request ? $0.result : nil }
+        ?? searchMessages(request)
+      if case .matches(let matches) = result, let message = matches.first {
+        openConversation(message.threadID, at: message.id)
+      } else {
+        searchedMessages = (request, result)
+      }
+    }
+  }
+
+  /// Search stays a circle until it is wanted. Both circles sit on the trailing
+  /// edge of the traffic-light row; a field only appears once search is opened,
+  /// and it grows left until it meets the lights.
   private var rosterHeader: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: 10) {
+      Spacer(minLength: trafficLightClearance)
       if searchOpen {
         HStack(spacing: 6) {
           Image(systemName: "magnifyingglass")
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(Theme.Palette.textTertiary)
-          TextField("Search", text: $search)
+          TextField("搜索", text: $search)
             .textFieldStyle(.plain).font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textPrimary)
             .focused($searching)
-            .onSubmit { closeSearch() }
+          .onSubmit { submitSearch() }
+          .onExitCommand { closeSearch() }
           Button {
             closeSearch()
           } label: {
@@ -99,45 +211,131 @@ struct WorkspaceView: View {
               .frame(width: 16, height: 16)
           }
           .buttonStyle(PressableButtonStyle())
-          .accessibilityLabel("Close search")
-          .help("Close search")
+          .accessibilityLabel("关闭搜索")
+          .help("关闭搜索")
         }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(Theme.Palette.surface, in: Capsule())
-        .gHairlineBorder(999)
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .background(Theme.Palette.surfaceRaised, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
         .transition(.opacity.combined(with: .move(edge: .trailing)))
       } else {
-        CircleGlyphButton(symbol: "magnifyingglass", label: "Search") {
-          withAnimation(Theme.Motion.ease(Theme.Motion.standard)) { searchOpen = true }
+        Button {
+          searchOpen = true
           searching = true
+        } label: {
+          RosterChromeGlyph(symbol: "magnifyingglass")
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("搜索")
+        .keyboardShortcut("f", modifiers: .command)
+        .help("搜索 (⌘F)")
       }
-      Spacer(minLength: 0)
       Menu {
-        Button("New Bot…", systemImage: "sparkles") { startNewBot() }
-          .keyboardShortcut("n", modifiers: .command)
-        Button("New group room", systemImage: "person.2.badge.plus") { showRoom = true }
+        Button("创建 Bot", systemImage: "sparkles") { startNewBot() }
+        Button("创建群聊", systemImage: "person.2.badge.plus") { showRoom = true }
         Divider()
-        Button(showArchived ? "Hide archived" : "Show archived", systemImage: "archivebox") {
+        Button(showArchived ? "隐藏已归档" : "显示已归档", systemImage: "archivebox") {
           showArchived.toggle()
         }
       } label: {
-        CircleGlyphLabel(symbol: "plus")
+        // A borderless menu drops the label's own plate, so the circle is the
+        // control's background and the glyph stays a plain image inside it.
+        Image(systemName: "plus")
+          .font(.system(size: 15, weight: .medium))
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .frame(width: 36, height: 36)
+          .contentShape(Rectangle())
       }
       .menuStyle(.borderlessButton).menuIndicator(.hidden)
       .fixedSize()
-      .accessibilityLabel("New Bot")
-      .help("New Bot (⌘N)")
+      .frame(width: 36, height: 36)
+      .background(Theme.Palette.surfaceRaised, in: Circle())
+      .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+      .accessibilityLabel("新建 Bot")
+      .help("新建 Bot (⌘N)")
     }
-    .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
+    .padding(.trailing, 16)
+    .padding(.top, 10)
+    .padding(.bottom, 8)
     .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+  }
+
+  private var newBotSheet: some View {
+    VStack(alignment: .leading, spacing: 18) {
+      HStack {
+        Text("创建新 Bot").font(Theme.Typography.h2)
+        Spacer()
+        Button {
+          showNewBot = false
+        } label: {
+          Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+            .frame(width: 22, height: 22)
+            .background(Theme.Palette.surface, in: Circle())
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("关闭")
+        .help("关闭")
+      }
+      if let template = newBotTemplate {
+        HStack(spacing: 8) {
+          Text(template.name).font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+          Button("更换") { newBotShowsTemplates = true }
+            .buttonStyle(.plain)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+      }
+      // The face is the identity. The name sits under it, then the choices
+      // that change the face, which is the order Grok's create dialog uses.
+      AvatarView(style: AvatarStyle(shape: newBotShape, color: newBotColor), size: 96)
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+      TextField("给你的 Bot 起个名字", text: $newBotName)
+        .textFieldStyle(.plain).font(.system(size: 15))
+        .focused($namingBot)
+        .defaultFocus($namingBot, true)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
+        .gHairlineBorder(Theme.Metrics.radiusRow)
+        .accessibilityLabel("Bot 名称")
+        .onSubmit { createBot() }
+      HStack {
+        Spacer(minLength: 0)
+        AvatarPicker(shape: $newBotShape, color: $newBotColor, previewSize: 0)
+        Spacer(minLength: 0)
+      }
+      HStack(spacing: 12) {
+        if newBotTemplate == nil {
+          Button("模板") { newBotShowsTemplates = true }
+            .buttonStyle(.plain)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+        Spacer(minLength: 0)
+        Button("取消") { showNewBot = false }
+          .keyboardShortcut(.cancelAction)
+          .buttonStyle(.plain)
+          .foregroundStyle(Theme.Palette.textSecondary)
+        Button("创建") { createBot() }
+          .keyboardShortcut(.defaultAction)
+          .buttonStyle(PrimaryButtonStyle(compact: true))
+          .disabled(newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+    }
+    .padding(24)
+    .frame(width: 440)
+    .onAppear { namingBot = true }
   }
 
   private func closeSearch() {
     search = ""
+    searchedMessages = nil
     searching = false
-    withAnimation(Theme.Motion.ease(Theme.Motion.standard)) { searchOpen = false }
+    searchOpen = false
   }
 
   /// The foot of the roster: who is signed in, and how that workspace connects to apps.
@@ -198,7 +396,7 @@ struct WorkspaceView: View {
     .background(Theme.Palette.sidebar)
   }
 
-  /// Graphite default plus the twelve muted hues, shown as the bubble they produce:
+  /// The orange default and custom hues, shown as the bubble they produce:
   /// picking a colour here is picking how your own messages look.
   private var readerColorPicker: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -206,7 +404,7 @@ struct WorkspaceView: View {
         .foregroundStyle(Theme.Palette.textPrimary)
       LazyVGrid(columns: Array(repeating: GridItem(.fixed(28), spacing: 8), count: 7), spacing: 8) {
         Button {
-          readerColorName = "graphite"
+          readerColorName = "default"
         } label: {
           Circle()
             .fill(Theme.Palette.readerBubble(nil))
@@ -219,9 +417,10 @@ struct WorkspaceView: View {
             )
         }
         .buttonStyle(.plain)
-        .help("Graphite (Default)")
-        .accessibilityLabel("Graphite")
-        ForEach(AvatarColor.allCases, id: \.self) { option in
+        .help("Orange (Default)")
+        .accessibilityLabel("Orange (Default)")
+        .accessibilityAddTraits(readerColor == nil ? .isSelected : [])
+        ForEach(AvatarColor.readerChoices, id: \.self) { option in
           Button {
             readerColorName = option.rawValue
           } label: {
@@ -238,6 +437,7 @@ struct WorkspaceView: View {
           .buttonStyle(.plain)
           .help(option.label)
           .accessibilityLabel(option.label)
+          .accessibilityAddTraits(option == readerColor ? .isSelected : [])
         }
       }
     }
@@ -245,38 +445,30 @@ struct WorkspaceView: View {
   }
 
   var body: some View {
+    let entries = roster
+    let request = searchRequest
     NavigationSplitView(columnVisibility: $columnVisibility) {
       VStack(spacing: 0) {
-        rosterHeader
-        List(selection: $selection) {
-          // Bots and rooms are two kinds of thing, not one list sorted by time:
-          // a bot is someone you talk to and a room is something you started.
-          // Mixing them meant finding a bot again every time a room spoke.
-          // One list, most recent first, exactly like a chat app's history. Bots
-          // and rooms are both conversations here; sorting them apart made the
-          // roster two lists to scan instead of one.
-          ForEach(roster) { entry in
-            switch entry {
-            case .bot(let bot, let thread):
-              BotRow(bot: bot, thread: thread, store: store).tag(thread.id)
+        List(selection: Binding(
+          get: { selection },
+          set: { if searchRequest.query.isEmpty { selection = $0 } }
+        )) {
+          if !request.query.isEmpty {
+            searchRows(request, entries: entries)
+          } else {
+            // One list, most recent first. A room speaks in the same list as a bot.
+            ForEach(entries) { entry in
+              rosterContent(entry)
+                .tag(entry.id)
                 .listRowSeparator(.hidden)
-                .rosterRow(selected: selection == thread.id)
-                .contextMenu {
-                  Button("Edit bot") { editing = bot }
-                }
-            case .thread(let thread):
-              ThreadRow(thread: thread, store: store).tag(thread.id)
-                .listRowSeparator(.hidden)
-                .rosterRow(selected: selection == thread.id)
-                .contextMenu {
-                  Button(thread.archived ? "Restore" : "Archive") {
-                    store.archive(thread, archived: !thread.archived)
-                  }
-                }
+                .rosterRow(selected: selection == entry.id)
+                .contextMenu { conversationActions(for: entry) }
+                .transition(.opacity)
             }
           }
         }
         .listStyle(.sidebar)
+        .gAnimation(Theme.Motion.rosterFade, value: entries.map(\.id))
         // The roster is its own quiet plane, not the system's translucent
         // sidebar: on a near-black canvas the material reads as a smudge.
         .scrollContentBackground(.hidden)
@@ -287,18 +479,26 @@ struct WorkspaceView: View {
           EdgeInsets(
             top: 2, leading: Theme.Metrics.rosterInset, bottom: 2,
             trailing: Theme.Metrics.rosterInset))
-        if roster.isEmpty {
+        // The list's own top inset is the traffic-light row. A bar there keeps
+        // the search on that row; an inset above the list left the row empty
+        // and pushed the conversations down by the same amount again.
+        .safeAreaBar(edge: .top) {
+          rosterHeader.background(Theme.Palette.sidebar)
+        }
+        if request.query.isEmpty, entries.isEmpty {
           Text(
             showArchived
-              ? "No archived conversations" : "Nothing matches that search."
+              ? "没有已归档的会话" : "还没有会话"
           )
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding()
         }
         Spacer(minLength: 0)
         rosterFooter
       }
-      // The window's safe area already keeps the column clear of the traffic
-      // lights, so the search row needs no inset of its own.
+      // Draw into the title-bar band. The circles stay on the trailing edge of
+      // that row; only an open search field keeps clear of the lights.
+      .background(Theme.Palette.sidebar)
+      .ignoresSafeArea(edges: .top)
       .navigationSplitViewColumnWidth(min: 245, ideal: 270, max: 340)
     } detail: {
       // With the system toggle removed, a hidden roster needs its own way back.
@@ -320,33 +520,44 @@ struct WorkspaceView: View {
           .padding(.leading, 8)
         }
         if let thread = selectedThread {
-          ConversationView(thread: thread, store: store, readerColor: readerColor)
+          ConversationView(
+            thread: thread, store: store, readerColor: readerColor,
+            searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil)
             .id(thread.id)
         } else {
           ContentUnavailableView {
             Label {
-              Text("Choose a conversation")
+              Text("选择一个会话")
             } icon: {
               FeatureGlyph(symbol: "bubble.left.and.bubble.right.fill", size: 56)
             }
           } description: {
-            Text("Create a bot from the menu, or open a room.")
+            Text("从菜单创建 Bot，或打开一个群聊。")
           }
         }
       }
+      .background(Theme.Palette.canvas)
+      .ignoresSafeArea(edges: .top)
     }
+    // The empty toolbar's material was a taller, lighter plate than the roster.
+    // Hiding that plate lets the column fill show through the traffic-light row.
+    .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
     // With the title bar hidden the sidebar toggle floats over the roster as an
     // unlabelled square. SwiftUI will not remove that default item, so drop it
     // through AppKit; the traffic lights stay where they are.
     .modifier(HideSidebarToggleModifier())
-    .background(SidebarToggleRemover())
+    .background(SidebarToggleRemover(trafficLightClearance: $trafficLightClearance))
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
-        Text("Choose Bots").font(Theme.Typography.h2)
-        Text(
-          "Codex and Claude members. Every member is asked, in domain order; each decides for itself whether it has anything to add. Mention a member to choose exactly who answers."
-        ).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-        ForEach(agents.filter { RuntimeCapabilities.isVerified($0.runtime) }) { agent in
+        Text("创建群聊").font(Theme.Typography.h2)
+        Text("至少选两个 Bot。谁排在前面，谁先回答。@ 某个人就只问那一个。")
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        let verified = agents.filter { RuntimeCapabilities.isVerified($0.runtime) }
+        if verified.isEmpty {
+          Text("还没有可用的 Bot。先创建一个。")
+            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        ForEach(verified) { agent in
           Toggle(
             agent.name + " · " + agent.domain,
             isOn: Binding(
@@ -356,10 +567,10 @@ struct WorkspaceView: View {
               }))
         }
         HStack {
-          Button("Cancel") { showRoom = false }
-          Button("Create room") {
+          Button("取消") { showRoom = false }
+          Button("创建") {
             if let room = store.createRoom(
-              title: "New room", agents: agents.filter { chosen.contains($0.id) })
+              title: "群聊", agents: agents.filter { chosen.contains($0.id) })
             {
               selection = room.id
               chosen = []
@@ -373,79 +584,37 @@ struct WorkspaceView: View {
       AppConnectionsSheet()
     }
     .sheet(isPresented: $showNewBot) {
-      VStack(alignment: .leading, spacing: 16) {
-        HStack {
-          Text("Create New Bot").font(Theme.Typography.h2)
-          Spacer()
-          Button {
-            showNewBot = false
-          } label: {
-            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-              .frame(width: 22, height: 22)
-              .background(Theme.Palette.surface, in: Circle())
-              .foregroundStyle(Theme.Palette.textSecondary)
-          }
-          .buttonStyle(PressableButtonStyle())
-          .keyboardShortcut(.cancelAction)
-          .accessibilityLabel("Close")
-          .help("Close")
+      if newBotShowsTemplates {
+        BotTemplateGallery { template in
+          startNewBot(from: template)
         }
-        // Name first, then the mark, so the sheet follows the order a person
-        // actually decides in.
-        TextField("Name your bot", text: $newBotName)
-          .textFieldStyle(.plain).font(.system(size: 15))
-          .padding(.horizontal, 12).padding(.vertical, 9)
-          .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
-          .gHairlineBorder(Theme.Metrics.radiusRow)
-          .onSubmit { createBot() }
-        AvatarPicker(shape: $newBotShape, color: $newBotColor)
-        HStack(spacing: 8) {
-          Text("Runtime").font(.system(size: 12)).foregroundStyle(.secondary)
-            .frame(width: 58, alignment: .leading)
-          Picker("Runtime", selection: $newBotRuntime) {
-            ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-              Text(RuntimeCapabilities.isVerified(runtime)
-                ? runtime.rawValue.capitalized
-                : runtime.rawValue + " · Unverified").tag(runtime)
-            }
-          }
-          .labelsHidden()
-        }
-        TextField("Working directory", text: $newBotWorkdir)
-          .textFieldStyle(.roundedBorder).font(.system(size: 12))
-        Text(
-          "A bot keeps one conversation that grows over time. Iori drives the local CLI you already use, and tools run without an approval prompt. Codex and Claude are verified."
-        )
-        .font(.caption).foregroundStyle(.secondary)
-        HStack {
-          Button("Cancel") { showNewBot = false }.keyboardShortcut(.cancelAction)
-          Spacer()
-          Button("Create") { createBot() }
-            .keyboardShortcut(.defaultAction)
-            .disabled(newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-      }.padding(24).frame(width: 500)
+      } else {
+        newBotSheet
+      }
     }
-    .sheet(item: $editing) { bot in
-      VStack(alignment: .leading, spacing: 14) {
-        Text("Edit bot").font(.title2)
-        AgentEditor(agent: bot, store: store)
-        HStack {
-          Spacer()
-          Button("Done") {
-            _ = store.save()
-            editing = nil
-          }
-        }
-      }.padding(24).frame(width: 520)
-    }
-    // One accent for the whole window, and it is grey. Colour is left to the bot
-    // marks and links, which are the only things that need it.
+    // Leave colour to identities and content rather than system controls.
     .tint(Theme.Palette.accent)
+    .background(WorkspaceNewBotShortcut(enabled: !showNewBot && !showRoom && !showConnections,
+      create: startNewBot).frame(width: 0, height: 0).accessibilityHidden(true))
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
       repairBotHomes()
-      if selection == nil { selection = roster.first?.id }
+      if selection == nil {
+        selection = entries.first(where: { $0.bot?.id.uuidString == mainBotID })?.id
+          ?? entries.first?.id
+      }
+    }
+    .onChange(of: selection) { _, active in
+      if messageJump?.threadID != active { messageJump = nil }
+    }
+    .task(id: request) {
+      guard !request.query.isEmpty else {
+        searchedMessages = nil
+        return
+      }
+      do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+      guard !Task.isCancelled else { return }
+      searchedMessages = (request, searchMessages(request))
     }
     .alert(
       "Local storage",
@@ -458,6 +627,128 @@ struct WorkspaceView: View {
       Text(store.errorMessage ?? "")
     }
   }
+
+  @ViewBuilder private func rosterContent(_ entry: RosterEntry) -> some View {
+    switch entry {
+    case .bot(let bot, let thread):
+      BotRow(bot: bot, thread: thread, store: store, isMainBot: bot.id.uuidString == mainBotID)
+    case .thread(let thread):
+      ThreadRow(thread: thread, store: store)
+    }
+  }
+
+  @ViewBuilder private func searchRows(
+    _ request: MessageSearchRequest, entries: [RosterEntry]
+  ) -> some View {
+    let conversations = conversationMatches(request.query, in: entries)
+    if !conversations.isEmpty {
+      Section("会话") {
+        ForEach(conversations) { entry in
+          Button { openConversation(entry.id) } label: { rosterContent(entry) }
+            .buttonStyle(.plain)
+            .listRowSeparator(.hidden)
+        }
+      }
+    }
+    if let searchedMessages, searchedMessages.request == request {
+      switch searchedMessages.result {
+      case .matches(let matches) where !matches.isEmpty:
+        Section("消息") {
+          ForEach(matches) { match in
+            Button { openConversation(match.threadID, at: match.id) } label: {
+              VStack(alignment: .leading, spacing: 4) {
+                Text(match.title).font(Theme.Typography.byline)
+                  .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                Text(match.excerpt).font(Theme.Typography.meta)
+                  .foregroundStyle(Theme.Palette.textSecondary).lineLimit(2)
+              }
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 6).padding(.vertical, 7)
+              .contentShape(Rectangle())
+              .accessibilityElement(children: .combine)
+            }
+            .buttonStyle(.plain)
+            .listRowSeparator(.hidden)
+          }
+        }
+      case .matches:
+        if conversations.isEmpty {
+          searchStatus("没有匹配的会话或消息")
+        }
+      case .unavailable:
+        searchStatus("本地搜不到消息")
+      }
+    } else {
+      searchStatus("正在搜索…")
+    }
+  }
+
+  private func searchStatus(_ label: String) -> some View {
+    Text(label).font(Theme.Typography.meta)
+      .foregroundStyle(Theme.Palette.textSecondary)
+      .padding(.horizontal, 6).padding(.vertical, 7)
+      .listRowSeparator(.hidden)
+  }
+
+  @ViewBuilder private func conversationActions(for entry: RosterEntry) -> some View {
+    let thread = entry.thread
+    if let bot = entry.bot, !thread.archived {
+      let isMainBot = bot.id.uuidString == mainBotID
+      Button(isMainBot ? "取消主 Bot" : "设为主 Bot", systemImage: "star") {
+        mainBotID = isMainBot ? "" : bot.id.uuidString
+      }
+      Divider()
+    }
+    Button(thread.archived ? "恢复会话" : "归档会话") {
+      store.archive(thread, archived: !thread.archived)
+      if thread.archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
+    }
+  }
+}
+
+/// Catch ⌘N in the workspace instead of removing SwiftUI's New Window
+/// command, which is also used when macOS opens the first WindowGroup scene.
+private struct WorkspaceNewBotShortcut: NSViewRepresentable {
+  var enabled: Bool
+  let create: () -> Void
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView(frame: .zero)
+    context.coordinator.windowHost = view
+    context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+      [weak coordinator = context.coordinator] event in
+      MainActor.assumeIsolated { coordinator?.handle(event) == true } ? nil : event
+    }
+    return view
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {
+    context.coordinator.enabled = enabled
+    context.coordinator.create = create
+  }
+
+  static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+    if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
+    coordinator.monitor = nil
+  }
+
+  @MainActor final class Coordinator {
+    weak var windowHost: NSView?
+    var monitor: Any?
+    var enabled = false
+    var create: () -> Void = {}
+
+    func handle(_ event: NSEvent) -> Bool {
+      guard let window = windowHost?.window, event.window === window,
+        event.modifierFlags.intersection([.command, .control, .shift, .option]) == .command,
+        event.charactersIgnoringModifiers?.lowercased() == "n"
+      else { return false }
+      if enabled, window.attachedSheet == nil, !event.isARepeat { create() }
+      return true
+    }
+  }
 }
 
 /// One conversation in the roster: who, what was said, and when.
@@ -467,15 +758,18 @@ struct WorkspaceView: View {
 /// runtime badge, a count, a second status line — is noise at this size.
 private struct BotRow: View {
   let bot: Agent
-  let thread: ChatThread?
+  let thread: ChatThread
   let store: SessionStore
+  let isMainBot: Bool
   var body: some View {
     RosterRow(
       title: bot.name,
-      preview: thread?.preview ?? "Start a conversation",
-      activity: thread.flatMap { store.activity(for: $0) },
-      hasUnread: thread?.hasUnreadTaskUpdate == true,
-      hasFailure: thread?.hasUnreadTaskFailure == true,
+      preview: thread.preview,
+      activity: store.activity(for: thread),
+      isMainBot: isMainBot,
+      hasUnreadReply: store.hasUnreadReply(in: thread),
+      hasUnreadTask: thread.hasUnreadTaskUpdate == true,
+      hasFailure: thread.hasUnreadTaskFailure == true,
       mark: { AvatarView(style: bot.avatarStyle, size: 28) }
     )
   }
@@ -489,7 +783,8 @@ private struct ThreadRow: View {
       title: thread.title,
       preview: thread.preview,
       activity: store.activity(for: thread),
-      hasUnread: thread.hasUnreadTaskUpdate == true,
+      hasUnreadReply: store.hasUnreadReply(in: thread),
+      hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
       mark: {
         if thread.kind == .group {
@@ -514,17 +809,31 @@ private struct ThreadRow: View {
 /// of two dialects of the same row. The row carries no clock: the list is
 /// already ordered by recency, and a column of times down the sidebar competes
 /// with the names for the eye.
-private struct RosterRow<Mark: View>: View {
+struct RosterRow<Mark: View>: View {
   let title: String
   let preview: String
   let activity: LiveActivity?
-  var hasUnread = false
+  var isMainBot = false
+  var hasUnreadReply = false
+  var hasUnreadTask = false
   var hasFailure = false
   @ViewBuilder let mark: () -> Mark
 
   var body: some View {
     HStack(alignment: .center, spacing: 10) {
-      mark()
+      ZStack(alignment: .bottomTrailing) {
+        mark()
+        if isMainBot {
+          Image(systemName: "star.fill")
+            .font(.system(size: 6, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 12, height: 12)
+            .background(Theme.Palette.readerBubble(.amber), in: Circle())
+            .overlay(Circle().strokeBorder(Theme.Palette.sidebar, lineWidth: 1))
+            .offset(x: 2, y: 1)
+            .accessibilityLabel("Main Bot")
+        }
+      }
       // A name and its last line are two thoughts, not one paragraph: the gap
       // between them is what lets the eye stop at the name first.
       VStack(alignment: .leading, spacing: 3) {
@@ -532,11 +841,12 @@ private struct RosterRow<Mark: View>: View {
           Text(title).font(Theme.Typography.byline)
             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
           Spacer(minLength: 4)
-          if hasUnread {
+          if hasUnreadReply || hasUnreadTask || hasFailure {
             Circle()
               .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.textPrimary)
               .frame(width: 7, height: 7)
-              .accessibilityLabel(hasFailure ? "Background task failed" : "New task result")
+              .accessibilityLabel(hasFailure ? "Background task failed"
+                : hasUnreadReply ? "Unread activity" : "New task result")
           }
         }
         if let activity {
@@ -559,6 +869,29 @@ private struct RosterRow<Mark: View>: View {
   }
 }
 
+/// A filled circle for the roster's traffic-light row. The plate is always
+/// there: these two controls are the row, and a glyph with no plate disappears
+/// into the sidebar.
+private struct RosterChromeGlyph: View {
+  let symbol: String
+  @State private var hovering = false
+
+  var body: some View {
+    Image(systemName: symbol)
+      .font(.system(size: 15, weight: .medium))
+      .foregroundStyle(Theme.Palette.textSecondary)
+      .frame(width: 36, height: 36)
+      .background(Theme.Palette.surfaceRaised, in: Circle())
+      .overlay(
+        Circle().strokeBorder(
+          hovering ? Theme.Palette.hairlineStrong : Theme.Palette.hairline, lineWidth: 1)
+      )
+      .contentShape(Circle())
+      .onHover { hovering = $0 }
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
+  }
+}
+
 private struct HideSidebarToggleModifier: ViewModifier {
   func body(content: Content) -> some View {
     if #available(macOS 15.0, *) {
@@ -578,26 +911,56 @@ private struct HideSidebarToggleModifier: ViewModifier {
 /// its delegate for the default identifiers again on the next validation pass.
 /// So this wraps the delegate and filters that one identifier out.
 private struct SidebarToggleRemover: NSViewRepresentable {
+  @Binding var trafficLightClearance: CGFloat
+
   func makeNSView(context: Context) -> NSView {
     // `layout()` re-installs the filter, so it survives the toolbar being rebuilt
     // when a sheet opens or the split view reconfigures.
-    SidebarToggleHostingView(frame: .zero)
+    SidebarToggleHostingView(frame: .zero, clearance: $trafficLightClearance)
   }
 
   func updateNSView(_ view: NSView, context: Context) {
-    DispatchQueue.main.async { SidebarToggleFilteringDelegate.install(on: view.window) }
+    (view as? SidebarToggleHostingView)?.clearance = $trafficLightClearance
+    DispatchQueue.main.async {
+      SidebarToggleFilteringDelegate.install(on: view.window)
+      (view as? SidebarToggleHostingView)?.publishClearance()
+    }
   }
 }
 
 private final class SidebarToggleHostingView: NSView {
+  var clearance: Binding<CGFloat>
+
+  init(frame: NSRect, clearance: Binding<CGFloat>) {
+    self.clearance = clearance
+    super.init(frame: frame)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { return nil }
+
   override func layout() {
     super.layout()
     SidebarToggleFilteringDelegate.install(on: window)
+    publishClearance()
   }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     SidebarToggleFilteringDelegate.install(on: window)
+    publishClearance()
+  }
+
+  /// Full screen hides the buttons, so an open search field can use the
+  /// leading edge. While the lights are showing, the field stops past zoom.
+  func publishClearance() {
+    guard let window else { return }
+    let next = SidebarToggleFilteringDelegate.trafficLightClearance(of: window)
+    let binding = clearance
+    DispatchQueue.main.async {
+      guard abs(binding.wrappedValue - next) > 0.5 else { return }
+      binding.wrappedValue = next
+    }
   }
 }
 
@@ -630,8 +993,35 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
     wrapped = delegate
   }
 
+  /// Leading inset that keeps the roster's glyphs to the right of the lights.
+  @MainActor static func trafficLightClearance(of window: NSWindow) -> CGFloat {
+    if window.styleMask.contains(.fullScreen) { return 12 }
+    let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+    let edge = buttons.compactMap { kind -> CGFloat? in
+      guard let button = window.standardWindowButton(kind) else { return nil }
+      return button.convert(button.bounds, to: nil).maxX
+    }.max()
+    guard let edge, edge > 0 else { return 80 }
+    return edge + 12
+  }
+
   @MainActor static func install(on window: NSWindow?) {
-    guard let toolbar = window?.toolbar else { return }
+    guard let window else { return }
+    // Content draws in the traffic-light row. `toolbarVisibility(.hidden)` takes
+    // the lights with the toolbar; clearing the toolbar after the content
+    // already extends under it does not.
+    window.styleMask.insert(.fullSizeContentView)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.titlebarSeparatorStyle = .none
+    // The empty toolbar is the dead band under the lights. Taking it away keeps
+    // the buttons; `toolbarVisibility(.hidden)` does not, so this only runs
+    // after the content already extends under them.
+    guard let toolbar = window.toolbar else { return }
+    // Drop it after the style above is in place. `defer` covers the early
+    // return in the delegate wrap, so a failed wrap still removes the band.
+    defer { window.toolbar = nil }
+    toolbar.showsBaselineSeparator = false
     if !(toolbar.delegate is SidebarToggleFilteringDelegate) {
       guard let proxy = SidebarToggleFilteringDelegate(wrapping: toolbar.delegate) else { return }
       objc_setAssociatedObject(
@@ -713,70 +1103,94 @@ private final class SidebarToggleFilteringDelegate: NSObject, NSToolbarDelegate 
 
 private nonisolated(unsafe) var watcherKey: UInt8 = 0
 
-struct AgentEditor: View {
-  @Bindable var agent: Agent
+struct ConversationAdvancedSettings: View {
+  @Bindable var thread: ChatThread
   let store: SessionStore
-  private var style: Binding<AvatarStyle> {
-    Binding(
-      get: { agent.avatarStyle },
-      set: { newValue in
-        agent.avatarShape = newValue.shape.rawValue
-        agent.avatarColor = newValue.color.rawValue
-        _ = store.save()
-      })
+  @Environment(\.dismiss) private var dismiss
+  @State private var roomTitle: String
+
+  init(thread: ChatThread, store: SessionStore) {
+    self.thread = thread
+    self.store = store
+    _roomTitle = State(initialValue: thread.title)
   }
+
+  private var busy: Bool { store.isBusy(thread) || !store.activeWorkers(in: thread).isEmpty }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(alignment: .top, spacing: 16) {
-        AvatarView(style: agent.avatarStyle, size: 44)
-        VStack(alignment: .leading, spacing: 8) {
-          TextField("Name", text: $agent.name)
-          Picker("Runtime", selection: $agent.runtime) {
-            ForEach(RuntimeKind.allCases, id: \.self) { runtime in
-              Text(RuntimeCapabilities.isVerified(runtime)
-                ? runtime.rawValue.capitalized
-                : runtime.rawValue + " · Unverified").tag(runtime)
-            }
+    VStack(alignment: .leading, spacing: 14) {
+      Text("电脑").font(.title2)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          if let agent = thread.agent, thread.kind == .direct {
+            BotRuntimeOptions(agent: agent)
+            Divider()
+          } else if thread.kind == .group {
+            TextField("群聊名称", text: $roomTitle)
+          }
+          TextField("工作目录", text: $thread.workingDirectory)
+          TextField("CLI 路径（留空则自动）", text: $thread.binaryPath)
+          if let agent = thread.agent, thread.kind == .direct {
+            RuntimeSettingsView(
+              agent: agent, override: thread.binaryPath, directory: thread.workingDirectory
+            )
           }
         }
+        .padding(1)
+        .disabled(busy)
       }
-      AvatarPicker(
-        shape: Binding(get: { style.wrappedValue.shape }, set: { style.wrappedValue.shape = $0 }),
-        color: Binding(get: { style.wrappedValue.color }, set: { style.wrappedValue.color = $0 }),
-        previewSize: 0
-      )
-      TextField("Domain keywords (general accepts all)", text: $agent.domain)
-      TextField("Instructions", text: $agent.instructions, axis: .vertical).lineLimit(2...6)
-      TextField("Default working directory", text: $agent.defaultWorkdir)
+      if busy {
+        Text("这轮结束之后才能改。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      HStack {
+        Spacer()
+        Button("完成") {
+          if thread.kind == .group && !busy && roomTitle != thread.title {
+            store.rename(thread, to: roomTitle)
+          }
+          if store.save() { dismiss() }
+        }
+        .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(24).frame(width: 540, height: 490)
+    .onDisappear { store.save() }
+  }
+}
+
+private struct BotRuntimeOptions: View {
+  @Bindable var agent: Agent
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      TextField("领域关键词（general 接收全部）", text: $agent.domain)
+      Text("灵魂和记忆在右侧设置里。").font(.caption).foregroundStyle(.secondary)
+      TextField("默认工作目录", text: $agent.defaultWorkdir)
       HStack(spacing: 8) {
-        Text("Speaks up after").font(.system(size: 12)).foregroundStyle(.secondary)
-        Picker("Speaks up after", selection: $agent.proactiveMinutes) {
-          Text("Never").tag(0)
-          Text("15 min quiet").tag(15)
-          Text("1 hour quiet").tag(60)
-          Text("1 day quiet").tag(1440)
+        Text("主动开口").font(.system(size: 12)).foregroundStyle(.secondary)
+        Picker("主动开口", selection: $agent.proactiveMinutes) {
+          Text("从不").tag(0)
+          Text("安静 15 分钟").tag(15)
+          Text("安静 1 小时").tag(60)
+          Text("安静 1 天").tag(1440)
         }
         .labelsHidden().fixedSize()
         Spacer()
       }
       Text(
-        "Off by default. When set, the bot may start its own turn after the conversation has been quiet that long, and it stays silent unless it has something useful to add. An unprompted message is marked in the transcript."
+        "默认关闭。打开后，对话安静够久，Bot 可以自己开口，但只在有话说的时候。主动发的消息会在对话里标出来。"
       )
       .font(.caption).foregroundStyle(.secondary)
-      RuntimeSettingsView(agent: agent, directory: agent.defaultWorkdir) { store.save() }
-      Divider()
     }
   }
 }
 
-/// Catalog values are local CLI advertisements, not claims of provider verification.
-struct RuntimeSettingsView: View {
-  @Bindable var agent: Agent
+/// CLI diagnostics live here. The everyday Harness and Model controls are in Computer.
+private struct RuntimeSettingsView: View {
+  let agent: Agent
   var override = ""
   let directory: String
-  let save: () -> Bool
   @State private var inspector = RuntimeInspector()
-  private var efforts: [String] { inspector.models.first { $0.id == agent.model }?.efforts ?? [] }
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text(RuntimeCapabilities.verification(agent.runtime)).font(.caption)
@@ -796,32 +1210,7 @@ struct RuntimeSettingsView: View {
       }
       Text(RuntimeCapabilities.controlReason(agent.runtime, available: inspector.binary != nil))
         .font(.caption).foregroundStyle(.secondary)
-      if agent.runtime == .codex || agent.runtime == .pi {
-        if !inspector.models.isEmpty {
-          Picker("Model · advertised, unverified", selection: $agent.model) {
-            Text("Runtime default").tag("")
-            ForEach(inspector.models) { model in Text(model.name + " · " + model.id).tag(model.id) }
-            if !agent.model.isEmpty && !inspector.models.contains(where: { $0.id == agent.model }) {
-              Text(agent.model + " · saved value not in catalog, unverified").tag(agent.model)
-            }
-          }
-          Picker("Thinking · advertised, unverified", selection: $agent.effort) {
-            Text("Runtime default").tag("")
-            ForEach(efforts, id: \.self) { Text($0).tag($0) }
-            if !agent.effort.isEmpty && !efforts.contains(agent.effort) {
-              Text(agent.effort + " · saved value not advertised, unverified").tag(agent.effort)
-            }
-          }.disabled(efforts.isEmpty && agent.effort.isEmpty)
-        } else {
-          Text("Model/thinking choices unavailable until this CLI returns a catalog.")
-            .font(.caption).foregroundStyle(.secondary)
-        }
-        if !agent.model.isEmpty || !agent.effort.isEmpty {
-          Text("Saved: \(agent.model.isEmpty ? "runtime model" : agent.model) / \(agent.effort.isEmpty ? "runtime effort" : agent.effort) · custom overrides not live verified")
-            .font(.caption).foregroundStyle(.secondary)
-          Button("Use runtime defaults") { agent.model = ""; agent.effort = ""; _ = save() }
-        }
-      } else if agent.runtime == .claude {
+      if agent.runtime == .claude {
         if inspector.claude?.supportsAppendSystemPrompt == true {
           Text("Saved instructions append to Claude's default system prompt on each turn, including resume. Changing instructions starts a fresh CLI session with local conversation context.")
             .font(.caption).foregroundStyle(.secondary)
@@ -829,32 +1218,8 @@ struct RuntimeSettingsView: View {
           Text("Instruction support not confirmed. Refresh to check --append-system-prompt. Nonempty instructions block sending if the selected CLI does not advertise support.")
             .font(.caption).foregroundStyle(.secondary)
         }
-        Picker("Claude model · advertised, unverified", selection: $agent.model) {
-          Text("Runtime default").tag("")
-          ForEach(inspector.claude?.models ?? [], id: \.self) { Text($0).tag($0) }
-          if !agent.model.isEmpty && !(inspector.claude?.models.contains(agent.model) ?? false) {
-            Text(agent.model + " · saved, not advertised").tag(agent.model).disabled(true)
-          }
-        }
-        Picker("Claude effort · advertised, unverified", selection: $agent.effort) {
-          Text("Runtime default").tag("")
-          ForEach(inspector.claude?.efforts ?? [], id: \.self) { Text($0).tag($0) }
-          if !agent.effort.isEmpty && !(inspector.claude?.efforts.contains(agent.effort) ?? false) {
-            Text(agent.effort + " · saved, not advertised").tag(agent.effort).disabled(true)
-          }
-        }
-        Text("Runtime default sends no flag. Saved unadvertised values must be reset before sending. CLI help does not guarantee account access or support for every model/effort combination.")
-          .font(.caption).foregroundStyle(.secondary)
-        if !agent.model.isEmpty || !agent.effort.isEmpty {
-          Button("Use runtime defaults") { agent.model = ""; agent.effort = ""; _ = save() }
-        }
       }
     }
-    .onChange(of: agent.model) { _, _ in
-      if agent.runtime == .codex && !efforts.contains(agent.effort) { agent.effort = "" }
-      _ = save()
-    }
-    .onChange(of: agent.effort) { _, _ in _ = save() }
     .onChange(of: agent.runtime) { _, _ in inspector.reset() }
     .onChange(of: override) { _, _ in inspector.reset() }
     .onChange(of: directory) { _, _ in inspector.reset() }

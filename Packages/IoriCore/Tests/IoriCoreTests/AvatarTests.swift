@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import Testing
 
 @testable import IoriCore
@@ -23,6 +24,33 @@ struct AvatarTests {
     let other = AvatarStyle.resolve(name: "Archivist", shape: "", color: "")
     #expect(first == again)
     #expect(first != other)
+    #expect(first == AvatarStyle(shape: .leaf, color: .coral))
+    #expect(other == AvatarStyle(shape: .star, color: .slate))
+  }
+
+  @Test func allLegacyMarksMapToSelectableCharacters() {
+    #expect(AvatarShape.characterChoices.count == 13)
+    #expect(AvatarColor.characterChoices.count == 11)
+    #expect(Set(AvatarShape.characterChoices).count == 13)
+    #expect(Set(AvatarColor.characterChoices).count == 11)
+    for shape in AvatarShape.legacyChoices {
+      #expect(AvatarShape.characterChoices.contains(shape.characterChoice))
+    }
+    for color in AvatarColor.readerChoices {
+      #expect(AvatarColor.characterChoices.contains(color.characterChoice))
+    }
+  }
+
+  @Test func newlyChosenCharacterRoundTripsThroughTheStore() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(
+      name: "Iori", runtime: .pi, workdir: "/tmp", shape: .wedge, color: .orange))
+    let reopened = try #require(try ModelContext(container).fetch(FetchDescriptor<Agent>())
+      .first { $0.id == bot.id })
+    #expect(reopened.avatarShape == "wedge")
+    #expect(reopened.avatarColor == "orange")
+    #expect(reopened.avatarStyle == AvatarStyle(shape: .wedge, color: .orange))
   }
 
   @Test func unknownStoredValueFallsBackToTheDerivedMark() {

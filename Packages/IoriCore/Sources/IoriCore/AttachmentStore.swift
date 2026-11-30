@@ -17,10 +17,18 @@ public enum AttachmentStore {
   /// One image ready to travel inside a turn.
   public struct Image: Sendable, Equatable {
     public let mediaType: String
+    /// Inline bytes for runtimes that cannot open a local file themselves.
     public let data: Data
+    let localFileURL: URL?
+
     public init(mediaType: String, data: Data) {
+      self.init(mediaType: mediaType, data: data, localFileURL: nil)
+    }
+
+    fileprivate init(mediaType: String, data: Data, localFileURL: URL?) {
       self.mediaType = mediaType
       self.data = data
+      self.localFileURL = localFileURL
     }
   }
 
@@ -77,12 +85,20 @@ public enum AttachmentStore {
     try? FileManager.default.removeItem(at: directory)
   }
 
-  /// The images in a turn, read from disk. A file that vanished is skipped rather
-  /// than failing the whole send.
-  public static func images(of attachments: [Attachment]) -> [Image] {
+  /// Runtimes that open local files directly can take the stored paths without
+  /// loading their bytes. As with inline input, a missing file is skipped.
+  public static func images(of attachments: [Attachment], includeBytes: Bool = true) -> [Image] {
     attachments.filter(\.isImage).compactMap { attachment in
-      guard let data = try? Data(contentsOf: attachment.url) else { return nil }
-      return Image(mediaType: attachment.mimeType, data: data)
+      let url = attachment.url
+      let data: Data
+      if includeBytes {
+        guard let contents = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        data = contents
+      } else {
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        data = Data()
+      }
+      return Image(mediaType: attachment.mimeType, data: data, localFileURL: url)
     }
   }
 

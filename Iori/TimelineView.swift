@@ -3,13 +3,11 @@ import SwiftUI
 
 /// One agent turn's reasoning and tool calls as a single timeline.
 ///
-/// Rows are collapsed by default. Only the row that is running right now expands
-/// on its own and collapses again when it finishes, and the outer fold follows
-/// the same rule for the whole turn.
+/// The timeline is collapsed by default unless it is already inside a disclosure.
+/// Within it only the running reasoning row can expand on its own.
 ///
-/// The fold is a plain line of muted text with the rows hung underneath a hairline
-/// rule. A filled card would fight the reply text for attention and, in a narrow
-/// column, make the indentation impossible to read.
+/// The fold is the thought itself, or a tool count. Opening it shows that text
+/// once. A title, a preview, and a filled card were the same sentence three times.
 ///
 /// Rows use a hand-rolled disclosure rather than `DisclosureGroup`, which reserves
 /// its own wide chevron gutter and then indents the expanded body a second time.
@@ -17,65 +15,195 @@ struct TimelineView: View {
   let rows: [TraceRow]
   let isRunning: Bool
   var stage: RunStage?
+  var showsDisclosure = true
   @State private var expanded = false
-  private var failed: Int {
-    rows.reduce(0) {
-      if case .tool(_, _, _, _, let outcome, _, _, _, _) = $1, outcome == .failure {
-        return $0 + 1
-      }
-      return $0
-    }
-  }
+  @State private var needsBottomCollapse = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      header
-      if expanded {
-        VStack(alignment: .leading, spacing: 1) {
-          // No per-row transition. A turn adds rows while it streams, and an
-          // animated insert replays the whole list's motion on every arrival —
-          // that is the flicker. Rows appear in place; only the fold animates.
-          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-            TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
-          }
+      if showsDisclosure {
+        let count = toolCount
+        if count > 0 {
+          toolHeader(count: count)
+          if expanded { expandedDetails { toolBody } }
+        } else if expanded {
+          expandedDetails { expandedThinking }
+        } else {
+          collapsedThinking
         }
-        .padding(.horizontal, 8).padding(.vertical, 6)
-        .gSurface(Theme.Metrics.radiusBlock)
-        .gHairlineBorder(Theme.Metrics.radiusBlock)
-        .padding(.leading, 3)
+      } else {
+        traceRows
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     // Only a reader's own click animates. A turn starting or ending changes what
     // is inside, not whether the fold is open, so it must not animate at all.
-    .gAnimation(.easeInOut(duration: Theme.Motion.standard), value: expanded)
+    .gAnimation(Theme.Motion.trace(opening: expanded), value: expanded)
   }
 
-  /// The count is the fold's own label; what the turn is doing right now belongs
-  /// to the live caption under the reply, so it is not repeated here.
-  private var header: some View {
-    Button {
-      expanded.toggle()
+  private var collapsedThinking: some View {
+    let preview = thinkingPreview
+    return Button {
+      expanded = true
     } label: {
-      HStack(spacing: 6) {
-        DisclosureChevron(expanded: expanded)
-        Text("Activity")
-          .font(Theme.Typography.metaMedium)
-        if failed > 0 {
-          Text("\(failed) failed").font(Theme.Typography.metaMedium)
-            .foregroundStyle(Theme.Palette.danger)
+      HStack(alignment: .top, spacing: 5) {
+        DisclosureChevron(expanded: false).padding(.top, 2)
+        Text(preview)
+          .font(Theme.Typography.meta.italic())
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .lineLimit(1)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if isRunning {
+          ProgressView().controlSize(.mini).accessibilityHidden(true)
         }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("展开思考")
+    .accessibilityValue(preview)
+  }
+
+  private var expandedThinking: some View {
+    let body = thinkingBody
+    return HStack(alignment: .top, spacing: 5) {
+      Button(action: collapse) {
+        DisclosureChevron(expanded: true)
+          .padding(.top, 2)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("收起思考")
+      .help("收起思考")
+      Text(body.isEmpty ? (stage?.label ?? "思考") : body)
+        .font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .lineSpacing(3)
+        .multilineTextAlignment(.leading)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  @ViewBuilder private func expandedDetails<Content: View>(
+    @ViewBuilder content: () -> Content
+  ) -> some View {
+    content()
+      .onGeometryChange(for: Bool.self, of: { $0.size.height >= 128 }) { tall in
+        needsBottomCollapse = tall
+      }
+    if needsBottomCollapse { collapseTail }
+  }
+
+  private func collapse() {
+    expanded = false
+    needsBottomCollapse = false
+  }
+
+  private func toolHeader(count: Int) -> some View {
+    let summary = isRunning ? (stage?.label ?? "进行中") : "\(count) 个工具"
+    return Button {
+      if expanded { collapse() } else { expanded = true }
+    } label: {
+      HStack(spacing: 5) {
+        DisclosureChevron(expanded: expanded)
+        Text(summary)
+          .font(Theme.Typography.meta)
         if isRunning {
           ProgressView().controlSize(.mini)
             .accessibilityHidden(true)
         }
-        Spacer(minLength: 0)
       }
-      .font(Theme.Typography.meta)
-      .foregroundStyle(Theme.Palette.textSecondary)
+      .foregroundStyle(Theme.Palette.textTertiary)
+      .padding(.vertical, 2)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .accessibilityLabel(expanded ? "收起工具详情" : "展开工具详情")
+    .accessibilityValue(summary)
+  }
+
+  /// Same chevron as the header, so a reader at the bottom of a long list can
+  /// close it without scrolling back up.
+  private var collapseTail: some View {
+    Button(action: collapse) {
+      HStack(spacing: 5) {
+        DisclosureChevron(expanded: true)
+        Text("收起")
+          .font(Theme.Typography.meta)
+      }
+      .foregroundStyle(Theme.Palette.textTertiary)
+      .padding(.vertical, 2)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(toolCount > 0 ? "收起工具详情" : "收起思考")
+  }
+
+  /// Tools stay one line each. Any thought sits under them as text, not as a
+  /// second fold named the same thing.
+  private var toolBody: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if !thinkingBody.isEmpty {
+        Text(thinkingBody)
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .lineSpacing(3)
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.leading, 15)
+      }
+      ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+        if case .tool = row {
+          TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
+        }
+      }
+    }
+  }
+
+  private var toolCount: Int {
+    rows.reduce(into: 0) { count, row in
+      if case .tool = row { count += 1 }
+    }
+  }
+
+  private var thinkingBody: String {
+    rows.compactMap { row -> String? in
+      guard case .thinking(_, let text, _) = row else { return nil }
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }.joined(separator: "\n\n")
+  }
+
+  private var thinkingPreview: String {
+    let limit = 160
+    for row in rows {
+      guard case .thinking(_, let text, _) = row else { continue }
+      let first = text.drop(while: \.isWhitespace).prefix(limit + 1).prefix(while: { !$0.isNewline })
+      guard !first.isEmpty else { continue }
+      let bounded = String(first)
+      var sentence = ""
+      bounded.enumerateSubstrings(in: bounded.startIndex..<bounded.endIndex, options: .bySentences) {
+        substring, _, _, stop in
+        sentence = substring ?? ""
+        stop = true
+      }
+      let preview = sentence.isEmpty ? bounded : sentence
+      return preview.count > limit ? String(preview.prefix(limit)) + "…" : preview
+    }
+    return stage?.label ?? "思考"
+  }
+
+  private var traceRows: some View {
+    VStack(alignment: .leading, spacing: 1) {
+      // No per-row transition. A turn adds rows while it streams, and an
+      // animated insert replays the whole list's motion on every arrival —
+      // that is the flicker. Rows appear in place; only the fold animates.
+      ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+        TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
+      }
+    }
   }
 
   /// While a turn streams, exactly one row can be live: the trailing reasoning
@@ -107,7 +235,7 @@ private struct DisclosureChevron: View {
       .foregroundStyle(Theme.Palette.textTertiary)
       .rotationEffect(.degrees(expanded ? 90 : 0))
       .frame(width: 10, alignment: .leading)
-      .gAnimation(.easeInOut(duration: Theme.Motion.standard), value: expanded)
+      .gAnimation(Theme.Motion.trace(opening: expanded), value: expanded)
       // The fold's own label already says it opens; a chevron is a picture of
       // that, not something to read, and every extra node costs a layout pass.
       .accessibilityHidden(true)
@@ -165,7 +293,7 @@ private struct TraceRowView: View {
       }
     }
     .padding(.vertical, 2)
-    .gAnimation(.easeInOut(duration: Theme.Motion.standard), value: expanded)
+    .gAnimation(Theme.Motion.trace(opening: expanded), value: expanded)
   }
 
   /// A short reasoning block already reads in full on its own line, so opening it
@@ -183,7 +311,7 @@ private struct TraceRowView: View {
       HStack(spacing: 6) {
         Image(systemName: "brain").font(.system(size: 10))
           .foregroundStyle(Theme.Palette.textTertiary)
-        Text(isLegacy ? "Earlier reasoning" : "Thinking")
+        Text(isLegacy ? "先前的思考" : "思考")
           .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
         if !text.isEmpty {
           Text(flattened(text))
@@ -205,7 +333,7 @@ private struct TraceRowView: View {
             .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
         }
         if outcome == .failure {
-          Text("Failed").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.danger)
+          Text("失败").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.danger)
         } else if outcome == .running {
           ProgressView().controlSize(.mini)
         } else if duration > 0.05 {

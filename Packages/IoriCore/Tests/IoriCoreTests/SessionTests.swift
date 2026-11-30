@@ -660,6 +660,34 @@ import Testing
     }
   }
 
+  /// A template is a copy-once seed: creating a bot from one may add a bot and
+  /// its own conversation, but it must not rewrite or supersede anything that
+  /// was already on the roster.
+  @Test func creatingABotFromATemplateSupersedesNothing() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let existing = try #require(store.createBot(name: "Existing", runtime: .codex, workdir: "/tmp"))
+    let home = try #require(store.homeThread(for: existing))
+    home.title = "Existing conversation"
+    let message = Message(role: .user, text: "keep me", sequence: 0)
+    home.messages.append(message)
+    #expect(store.save())
+    let botsBefore = try container.mainContext.fetchCount(FetchDescriptor<Agent>())
+    let threadsBefore = try container.mainContext.fetchCount(FetchDescriptor<ChatThread>())
+
+    let template = try #require(BotTemplates.template(id: "code-review"))
+    let created = try #require(
+      store.createBot(name: "Reviewer", runtime: .codex, workdir: "/tmp", template: template))
+
+    #expect(try container.mainContext.fetchCount(FetchDescriptor<Agent>()) == botsBefore + 1)
+    #expect(try container.mainContext.fetchCount(FetchDescriptor<ChatThread>()) == threadsBefore + 1)
+    #expect(existing.name == "Existing")
+    #expect(home.title == "Existing conversation")
+    #expect(home.messages.map(\.text) == ["keep me"])
+    #expect(existing.originTemplateID == "")
+    #expect(created.botThreadID != home.id)
+  }
+
   private func writeStore(_ url: URL) throws {
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)
