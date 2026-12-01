@@ -16,17 +16,17 @@ struct ArtifactPreview: View {
         FeatureGlyph(symbol: item.kind.symbol, color: item.kind.iconColor, size: 36)
         VStack(alignment: .leading, spacing: 3) {
           Text(item.title).font(Theme.Typography.h3).lineLimit(1)
-          Text(item.kind == .app ? "Offline web app" : "Offline page")
+          Text(item.kind == .app ? "离线网页应用" : "离线页面")
             .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         }
         Spacer()
-        Button("Export…", systemImage: "square.and.arrow.up", action: export)
-        Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("导出…", systemImage: "square.and.arrow.up", action: export)
+        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
       }
       .padding(14)
       Divider()
       if let issue {
-        ContentUnavailableView("Preview unavailable", systemImage: "doc.badge.ellipsis",
+        ContentUnavailableView("无法预览", systemImage: "doc.badge.ellipsis",
           description: Text(issue))
       } else {
         ArtifactWebView(directory: directory, allowsScripts: item.kind == .app) { issue = $0 }
@@ -37,7 +37,7 @@ struct ArtifactPreview: View {
 
   private func export() {
     let panel = NSSavePanel()
-    panel.title = "Export \(item.title)"
+    panel.title = "导出 \(item.title)"
     panel.nameFieldStringValue = item.title
     guard panel.runModal() == .OK, let url = panel.url else { return }
     do {

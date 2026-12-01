@@ -70,7 +70,7 @@ import Testing
     #expect(run.orderedSegments[0].kind == .tool)
     #expect(reply.traceRows.count == 1)
     if case .tool(_, _, let name, _, let outcome, _, _, _, _) = reply.traceRows[0] {
-      #expect(name == "Tool")
+      #expect(name == "工具")
       #expect(outcome == .failure)
     } else {
       Issue.record("Expected a tool row")

@@ -7,7 +7,7 @@ struct BotSettingsPane: View {
   @Bindable var agent: Agent
   let thread: ChatThread
   let store: SessionStore
-  let working: Bool
+  let harnessBlock: String?
   let computerValue: String
   let openComputer: () -> Void
   @State private var showSoul = false
@@ -21,29 +21,36 @@ struct BotSettingsPane: View {
       section("智能体") {
         if !agent.originTemplateID.isEmpty {
           row(
-            "来自",
+            "来自模板",
             value: BotTemplates.name(id: agent.originTemplateID) ?? "手动创建",
             chevron: false
           )
           .help("从模板 v\(agent.originTemplateVersion) 复制而来；模板之后的变化不会改这个 Bot。")
         }
         Button { showHarness = true } label: {
-          row("模型与 Harness", value: harnessValue, chevron: true)
+          row("模型与运行时", value: harnessValue, chevron: true)
         }
         .buttonStyle(.plain)
-        .disabled(working || thread.archived)
+        .disabled(harnessBlock != nil)
         .popover(isPresented: $showHarness, arrowEdge: .leading) {
           HarnessModelChooser(agent: agent, thread: thread, store: store)
         }
-        row("权限", value: "与聊天相同", chevron: false)
+        if let harnessBlock {
+          Text(harnessBlock)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        row("权限", value: "对话内审批", chevron: false)
           .help("超出这个范围的操作会在对话里请求批准。")
         Button(action: openComputer) {
           row("电脑", value: computerValue, chevron: true)
         }
         .buttonStyle(.plain)
         .help(computerValue)
-        toggle("已启用", detail: "关闭后退出默认名单。搜索名字可以找回来。",
-          isOn: $agent.enabled)
+        toggle("启用 Bot",
+          detail: "关闭后从名单隐藏并暂停自动运行。仍可搜索、聊天和手动运行常用任务。",
+          isOn: botEnabled)
       }
       section("计划") {
         HStack(spacing: 8) {
@@ -79,7 +86,7 @@ struct BotSettingsPane: View {
               }
               HStack(spacing: 12) {
                 if !item.ask.isEmpty {
-                  Button("发给它") { _ = store.send(item.ask, in: thread) }
+                  Button("发给它") { _ = store.send(item.ask, in: thread, preservingDraft: true) }
                     .disabled(thread.archived)
                 }
                 Button("忽略") { store.dismissLookSuggestion(item.id, agent: agent) }
@@ -92,8 +99,8 @@ struct BotSettingsPane: View {
         }
         HStack(spacing: 8) {
           VStack(alignment: .leading, spacing: 2) {
-            Text("记忆维护").font(Theme.Typography.meta)
-            Text("读上次整理之后的对话，只改记忆。")
+            Text("记忆整理").font(Theme.Typography.meta)
+            Text("读取上次整理后的对话并更新记忆。")
               .font(Theme.Typography.meta).foregroundStyle(.secondary)
           }
           Spacer(minLength: 8)
@@ -105,7 +112,7 @@ struct BotSettingsPane: View {
               .font(Theme.Typography.meta).foregroundStyle(.secondary)
           }
           .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-          Toggle("记忆维护", isOn: tidyOn).labelsHidden()
+          Toggle("记忆整理", isOn: tidyOn).labelsHidden()
             .disabled(thread.archived || !agent.enabled)
         }
         if agent.tidyUndo != nil {
@@ -131,12 +138,11 @@ struct BotSettingsPane: View {
       }
       section("通知") {
         toggle("静音通知", detail: "不再发送系统通知。未读圆点仍会显示。", isOn: $agent.notifyMute)
-        toggle("需要权限", detail: "当 bot 或后台任务需要你批准时。", isOn: $agent.notifyPermission)
+        toggle("操作审批通知", detail: "当 Bot 或后台任务需要你批准时通知。", isOn: $agent.notifyPermission)
         toggle("任务完成", detail: "当后台任务完成时。", isOn: $agent.notifyTaskDone)
-        toggle("无法完成", detail: "当后台任务失败时。", isOn: $agent.notifyTaskFailed)
+        toggle("任务失败通知", detail: "当后台任务失败时通知。", isOn: $agent.notifyTaskFailed)
       }
     }
-    .onChange(of: agent.enabled) { _, _ in store.save() }
     .onChange(of: agent.lookAroundEvery) { _, _ in store.save() }
     .onChange(of: agent.lookAroundFocus) { _, _ in store.save() }
     .onChange(of: agent.lookAroundWeekdays) { _, _ in store.save() }
@@ -147,7 +153,7 @@ struct BotSettingsPane: View {
     .onChange(of: agent.notifyTaskFailed) { _, _ in store.save() }
     .sheet(isPresented: $showSoul) {
       BotTextSheet(title: "灵魂",
-        help: "会追加到系统提示。改动从下一次发送开始生效，并另开会话。",
+        help: "会追加到系统提示中。修改后从下一次发送起生效，并重新建立底层上下文（当前聊天记录会保留）。",
         text: $agent.instructions, save: { store.save() })
     }
     .sheet(isPresented: $showMemory) {
@@ -172,12 +178,15 @@ struct BotSettingsPane: View {
     return "\(file) · \(topics) 个话题"
   }
   private var connectorValue: String {
-    guard agent.runtime == .pi else { return "当前 Harness 不使用" }
+    guard agent.runtime == .pi else { return "当前运行时不使用" }
     return connectorCount.map { "本机 Pi · \($0) 个" } ?? "本机 Pi 共用"
   }
   private var harnessValue: String {
     let model = agent.model.isEmpty ? "默认" : agent.model
     return "\(agent.runtime.chooserLabel) · \(model)"
+  }
+  private var botEnabled: Binding<Bool> {
+    Binding(get: { agent.enabled }, set: { store.setBotEnabled($0, for: agent) })
   }
   private var lookAroundOn: Binding<Bool> {
     Binding(get: { agent.lookAroundOn }, set: { on in

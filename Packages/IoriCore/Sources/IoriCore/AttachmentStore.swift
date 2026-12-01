@@ -52,7 +52,7 @@ public enum AttachmentStore {
   public static func pending(at url: URL, limit: Int = 24 * 1024 * 1024) throws -> Pending {
     let values = try url.resourceValues(forKeys: [.fileSizeKey])
     if let size = values.fileSize, size > limit {
-      throw RuntimeFailure("\(url.lastPathComponent) is larger than 24 MB.")
+      throw RuntimeFailure("\(url.lastPathComponent) 超过 24 MB 大小限制。")
     }
     let data = try Data(contentsOf: url)
     let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
@@ -79,10 +79,19 @@ public enum AttachmentStore {
   }
 
   public static func remove(_ attachment: Attachment) {
+    remove(relativePath: attachment.relativePath)
+  }
+
+  static func remove(relativePath: String) {
     let directory = root.appending(
-      path: (attachment.relativePath as NSString).deletingLastPathComponent,
+      path: (relativePath as NSString).deletingLastPathComponent,
       directoryHint: .isDirectory)
     try? FileManager.default.removeItem(at: directory)
+  }
+
+  static func restorePending(_ attachment: Attachment) throws -> Pending {
+    Pending(filename: attachment.filename, mimeType: attachment.mimeType,
+      data: try Data(contentsOf: attachment.url, options: .mappedIfSafe))
   }
 
   /// Runtimes that open local files directly can take the stored paths without

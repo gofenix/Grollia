@@ -13,9 +13,9 @@ public enum ToolSummary {
   /// (`Bash`); both land in the same row, so the internal ones get a plain word.
   public static func displayName(_ name: String) -> String {
     switch name {
-    case "commandExecution": return "Command"
-    case "fileChange": return "Edit"
-    case "mcpToolCall": return "Tool"
+    case "commandExecution": return "命令"
+    case "fileChange": return "编辑"
+    case "mcpToolCall": return "工具"
     default: return name
     }
   }

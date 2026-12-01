@@ -73,6 +73,54 @@ import Testing
     let savedAgain = ReplyMarkdown.libraryLinks(in: "[Label](https://example.com/a?key=secret)", markdown: true)
     #expect(savedAgain.first?.addressKey == first.addressKey)
   }
+
+  @Test func libraryNormalizesEquivalentOriginsWithoutMergingDistinctDestinations() throws {
+    func link(_ value: String) throws -> ReplyMarkdown.LibraryLink {
+      try #require(ReplyMarkdown.libraryLinks(in: "[Page](\(value))", markdown: true).first)
+    }
+    let origin = try link("https://example.com/")
+    let equivalent = try link("HTTPS://EXAMPLE.COM:443")
+    #expect(origin.addressKey != equivalent.addressKey)
+    #expect(origin.destinationKey == equivalent.destinationKey)
+    let distinct = try [
+      "http://example.com/", "https://example.com:444/", "https://example.com/#heading",
+      "https://example.com/?mode=preview", "https://example.com/a",
+      "https://example.com/A", "https://example.com/a/",
+      "https://example.com/?a=one&b=two", "https://example.com/?b=two&a=one",
+    ].map(link)
+    #expect(Set((distinct + [origin]).map(\.destinationKey)).count == distinct.count + 1)
+  }
+
+  @Test func groupedLibraryLinksKeepEachSourceAndUpgradeLegacyFavorites() throws {
+    let original = try #require(ReplyMarkdown.libraryLinks(
+      in: "[Reader manual](HTTPS://EXAMPLE.COM:443)", markdown: true).first)
+    let rawURL = try #require(ReplyMarkdown.libraryLinks(in: "https://example.com/", markdown: false).first)
+    let oldMessage = UUID()
+    let newMessage = UUID()
+    let oldDate = Date(timeIntervalSince1970: 0)
+    let newDate = Date(timeIntervalSince1970: 1)
+    let groups = ReplyMarkdown.groupedLibraryLinks([
+      .init(messageID: oldMessage, date: oldDate, link: original),
+      .init(messageID: newMessage, date: newDate, link: rawURL),
+      .init(messageID: newMessage, date: newDate, link: original),
+    ])
+    #expect(groups.count == 1)
+    let group = try #require(groups.first)
+    #expect(group.latest.messageID == newMessage)
+    #expect(group.title == "Reader manual")
+    #expect(group.sources.map(\.messageID) == [newMessage, oldMessage])
+
+    let thread = UUID()
+    let unrelated = "link:\(UUID()):\(original.addressKey)"
+    let file = "file:\(UUID())"
+    var favorites = Set(["link:\(oldMessage):\(original.addressKey)",
+      "link:\(newMessage):\(rawURL.addressKey)", unrelated, file])
+    group.migrateFavorites(&favorites, in: thread)
+    #expect(favorites == [group.favoriteID(in: thread), unrelated, file])
+    group.migrateFavorites(&favorites, in: thread)
+    #expect(favorites.count == 3)
+    #expect(group.favoriteID(in: thread) != group.favoriteID(in: UUID()))
+  }
 }
 
 /// The roster shows the last message as a sentence, so its markup must not leak

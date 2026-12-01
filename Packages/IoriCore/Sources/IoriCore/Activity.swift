@@ -16,13 +16,13 @@ public enum ToolActivity: String, Equatable, Sendable, CaseIterable {
 
   public var label: String {
     switch self {
-    case .runningCommand: "Running command"
-    case .readingFiles: "Reading files"
-    case .searchingCode: "Searching code"
-    case .makingEdits: "Making edits"
-    case .searchingWeb: "Searching the web"
-    case .usingTool: "Using a tool"
-    case .working: "Working"
+    case .runningCommand: "执行命令"
+    case .readingFiles: "读取文件"
+    case .searchingCode: "搜索代码"
+    case .makingEdits: "修改文件"
+    case .searchingWeb: "搜索网页"
+    case .usingTool: "调用工具"
+    case .working: "处理中"
     }
   }
 

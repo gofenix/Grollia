@@ -103,7 +103,7 @@ import Testing
     #expect(room.messages.isEmpty)
     #expect(room.draft == "Keep this draft.")
     #expect(recorder.prompts.isEmpty)
-    #expect(store.errorMessage?.contains("cannot receive images") == true)
+    #expect(store.errorMessage?.contains("暂不支持接收图片") == true)
   }
 
   @Test func aPiRoomMemberReceivesItsSettingsAndTheSelectedImage() async throws {
@@ -206,6 +206,182 @@ import Testing
     try await Task.sleep(for: .milliseconds(60))
     #expect(recorder.prompts.count == 4)  // Replies never schedule more replies.
   }
+
+  @Test func roomQueueKeepsEachRoundOnItsInputAndDeliversOvertakenContext() async throws {
+    let (container, store, recorder, room, alpha, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    room.workingDirectory = directory.path
+    recorder.hold = true
+    recorder.outputs = ["First Alpha reply", "First Beta reply", "Queued Alpha reply", "Queued Beta reply"]
+    #expect(store.send("@Alpha @Beta original-round", in: room))
+    for _ in 0..<100 where recorder.simultaneous != 0 || recorder.prompts.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let one = try #require(room.orderedMessages.first { $0.role == .user })
+    let file = AttachmentStore.Pending(
+      filename: "queued-only.txt", mimeType: "text/plain", data: Data("room queued attachment".utf8))
+    #expect(store.send("@Alpha queue-second", in: room, attachments: [file], replyingTo: one.id))
+    #expect(store.send("@Beta queue-third", in: room))
+    let two = try #require(room.messages.first { $0.text.contains("queue-second") })
+    let three = try #require(room.messages.first { $0.text.contains("queue-third") })
+    defer { two.attachments.forEach(AttachmentStore.remove) }
+    let enqueueSequence = two.sequence
+    #expect(two.delivery == .pending && three.delivery == .pending)
+    #expect(store.queuedMessageIDs(in: room) == Set([two.id, three.id]))
+    #expect(recorder.prompts.count == 1)
+    recorder.hold = false
+    recorder.callbacks[0](.done)
+    try await wait(store, room)
+
+    #expect(recorder.prompts.count == 4 && recorder.peak == 1)
+    let prompts = recorder.prompts
+    guard prompts.count == 4 else { return }
+    #expect(prompts[1].hasSuffix("User message:\n@Alpha @Beta original-round"))
+    #expect(!prompts[1].contains("queue-second") && !prompts[1].contains("queue-third"))
+    #expect(!prompts[1].contains("queued-only.txt"))
+    #expect(prompts[2].contains("@Alpha queue-second") && prompts[2].contains("queued-only.txt"))
+    #expect(prompts[2].contains("> @Alpha @Beta original-round") && !prompts[2].contains("queue-third"))
+    #expect(prompts[3].hasSuffix("User message:\n@Beta queue-third"))
+    #expect(prompts[3].contains("queue-second"))
+    #expect(recorder.resumes[2] == room.members.first { $0.agent?.id == alpha.id }?.sessionID)
+    #expect(recorder.resumes[3] == room.members.first { $0.agent?.id == beta.id }?.sessionID)
+    #expect(two.sequence > enqueueSequence)
+    #expect(two.delivery == .handled && three.delivery == .handled)
+    #expect(store.queuedMessageIDs(in: room).isEmpty)
+  }
+
+  @Test func stoppingRoomRoundAdvancesOnlyItsPendingSuccessor() async throws {
+    let (container, store, recorder, room, _, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    recorder.hold = true
+    recorder.outputs = ["Partial first reply", "That was the queued answer"]
+    #expect(store.send("@Alpha @Beta original-to-stop", in: room))
+    for _ in 0..<100 where !room.messages.contains(where: { $0.text == "Partial first reply" }) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let original = try #require(room.orderedMessages.first { $0.role == .user })
+    #expect(store.send("@Beta next-after-stop", in: room))
+    let queued = try #require(room.messages.first { $0.text.contains("next-after-stop") })
+    recorder.hold = false
+    store.cancelReply(in: room)
+    recorder.callbacks.first?(.text("late ignored"))
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 2)
+    #expect(recorder.prompts.last?.hasSuffix("User message:\n@Beta next-after-stop") == true)
+    #expect(original.delivery == .failed && queued.delivery == .handled)
+    let stopped = try #require(room.messages.first { $0.run?.status == .cancelled })
+    #expect(stopped.text == "Partial first reply")
+    #expect(room.messages.contains { $0.senderAgentID == beta.id && $0.run?.status == .completed })
+  }
+
+  @Test func retryAGroupBubbleContactsOnlyItsSenderWithOriginalInput() async throws {
+    let (container, store, recorder, room, alpha, beta) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    room.workingDirectory = directory.path
+    let quoted = Message(role: .assistant, text: "Quote to preserve", sequence: 0)
+    room.messages.append(quoted)
+    let file = AttachmentStore.Pending(
+      filename: "retry-note.txt", mimeType: "text/plain", data: Data("note".utf8))
+    recorder.hold = true
+    recorder.outputs = ["Alpha partial", "Beta successful",
+      "Alpha retry successful\nGROLLIA_HANDOFF: @Beta duplicate work"]
+    let submitted = store.send("Original group request", in: room, attachments: [file], replyingTo: quoted.id)
+    try #require(submitted)
+    defer { room.messages.flatMap(\.attachments).forEach(AttachmentStore.remove) }
+    for _ in 0..<100 where !room.messages.contains(where: { $0.text == "Alpha partial" }) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    recorder.hold = false
+    recorder.callbacks.first?(.error("Scripted first member failure"))
+    try await wait(store, room)
+    let failed = try #require(room.messages.first { $0.senderAgentID == alpha.id && $0.run?.status == .failed })
+    #expect(room.messages.contains { $0.senderAgentID == beta.id && $0.run?.status == .completed })
+    room.draft = "Keep this draft"
+    store.retryReply(failed, in: room)
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 3)
+    #expect(recorder.prompts.last?.contains("> Quote to preserve") == true)
+    #expect(recorder.prompts.last?.contains("retry-note.txt") == true)
+    #expect(room.orderedMessages.last?.senderAgentID == alpha.id)
+    #expect(room.draft == "Keep this draft")
+    #expect(failed.run?.status == .failed)
+  }
+
+  @Test(arguments: [false, true])
+  func reopeningAGroupResumesOnlyThePersistedUnstartedRound(betweenMembers: Bool) async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "group-queue.store")
+    let ids = try await persistStoppedGroupQueue(at: url, workingDirectory: directory.path,
+      betweenMembers: betweenMembers)
+
+    let container = try Persistence.makeContainer(at: url)
+    let recorder = Recorder()
+    recorder.outputs = ["Restarted queued answer"]
+    let store = SessionStore(context: container.mainContext, makeCodex: recorder.connection)
+    try store.seedIfNeeded()
+    let room = try #require(try container.mainContext.fetch(FetchDescriptor<ChatThread>())
+      .first { $0.id == ids.room })
+    let queued = try #require(room.messages.first { $0.id == ids.queued })
+    #expect(queued.delivery == .pending)
+    let attempted = try #require(room.messages.first { $0.text == "Persisted partial" })
+    #expect(attempted.run?.status == (betweenMembers ? .completed : .cancelled))
+    store.resumePendingWork()
+    try await wait(store, room)
+    #expect(recorder.prompts.count == 1)
+    #expect(recorder.prompts.last?.hasSuffix("User message:\n@Beta persist-queued") == true)
+    #expect(room.orderedMessages.last?.senderAgentID == ids.beta)
+    #expect(queued.delivery == .handled)
+  }
+
+  private func persistStoppedGroupQueue(at url: URL, workingDirectory: String,
+    betweenMembers: Bool) async throws
+    -> (room: UUID, queued: UUID, beta: UUID)
+  {
+    let container = try Persistence.makeContainer(at: url)
+    let recorder = Recorder()
+    recorder.hold = true
+    recorder.outputs = ["Persisted partial"]
+    let store = SessionStore(context: container.mainContext, makeCodex: recorder.connection)
+    let alpha = Agent(name: "Alpha", runtime: .codex)
+    let beta = Agent(name: "Beta", runtime: .codex)
+    container.mainContext.insert(alpha)
+    container.mainContext.insert(beta)
+    let room = try #require(store.createRoom(title: "Stored room", agents: [alpha, beta]))
+    room.workingDirectory = workingDirectory
+    room.binaryPath = "/bin/echo"
+    let submitted = store.send("@Alpha persist-current", in: room)
+    try #require(submitted)
+    for _ in 0..<100 where !room.messages.contains(where: { $0.text == "Persisted partial" }) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let queued = store.send("@Beta persist-queued", in: room)
+    #expect(queued)
+    store.cancelAll()
+    try await wait(store, room)
+    let pending = try #require(room.messages.first { $0.text.contains("persist-queued") })
+    #expect(pending.delivery == .pending)
+    if betweenMembers {
+      // Model a process exit after one member finished but before the next
+      // member starts. The active input had already overtaken the queued line.
+      let original = try #require(room.messages.first { $0.text.contains("persist-current") })
+      let reply = try #require(room.messages.first { $0.text == "Persisted partial" })
+      original.delivery = .pending
+      original.sequence = pending.sequence + 1
+      reply.sequence = original.sequence + 1
+      reply.run?.status = .completed
+      try container.mainContext.save()
+    }
+    return (room.id, pending.id, beta.id)
+  }
+
   @Test func silenceDuplicatesAndCancellationDoNotLoop() async throws {
     let (container, store, recorder, room, _, _) = try setup()
     defer { withExtendedLifetime(container) {} }
@@ -243,7 +419,7 @@ import Testing
     // The transcript records the handoff, and only where one happened.
     let lines = room.messages.filter { $0.role == .assistant && $0.run == nil }
     #expect(lines.count == 1)
-    #expect(lines.first?.text.contains("handed this to Beta") == true)
+    #expect(lines.first?.text.contains("将此步骤转交给 Beta") == true)
   }
 
   /// Everyone is already queued, so handing off to a peer announces a pass that
@@ -280,7 +456,7 @@ import Testing
     let lines = room.messages.filter { $0.role == .assistant && $0.run == nil }
     // Only the hop that was actually taken is announced.
     #expect(lines.count == 1)
-    #expect(lines.first?.text.contains("handed this to Beta") == true)
+    #expect(lines.first?.text.contains("将此步骤转交给 Beta") == true)
   }
 
   @Test func aSilentReplyHandsNothingOn() async throws {
@@ -481,7 +657,7 @@ import Testing
     )
     try await wait(store, room)
     #expect(recorder.prompts.count == 3)
-    #expect(store.errorMessage?.contains("queued member changed") == true)
+    #expect(store.errorMessage?.contains("排队中的成员配置已变更") == true)
   }
 
   @Test func directCancellationRebuildsContextAndRejectsLateEvents() async throws {

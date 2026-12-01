@@ -66,7 +66,24 @@ public enum AvatarShape: String, Codable, CaseIterable, Sendable {
     }
   }
 
-  public var label: String { rawValue.capitalized }
+  public var label: String {
+    switch characterChoice {
+    case .blob: "圆团"
+    case .cloud: "云朵"
+    case .square: "方块"
+    case .sparkle: "星芒"
+    case .clover: "四叶草"
+    case .heart: "爱心"
+    case .flower: "花朵"
+    case .teardrop: "水滴"
+    case .tablet: "胶囊"
+    case .wedge: "三角"
+    case .house: "房子"
+    case .star: "星星"
+    case .hex: "六边形"
+    default: rawValue.capitalized
+    }
+  }
 }
 
 /// The avatar palette. Values are fixed RGB triples so a saved choice renders the
@@ -127,7 +144,48 @@ public enum AvatarColor: String, Codable, CaseIterable, Sendable {
     }
   }
 
-  public var label: String { rawValue.capitalized }
+  /// Ink used for the reader's message bubble.
+  ///
+  /// Avatar marks stay bright; bubbles use Grok Bot's darker `fill-*-bubble-user`
+  /// pigments so white text sits on ink instead of candy.
+  public var bubbleRGB: (red: Double, green: Double, blue: Double) {
+    func srgb(_ hex: UInt32) -> (Double, Double, Double) {
+      (
+        Double((hex >> 16) & 0xFF) / 255,
+        Double((hex >> 8) & 0xFF) / 255,
+        Double(hex & 0xFF) / 255)
+    }
+    switch self {
+    case .black: return srgb(0x1C1C1C)
+    case .gray, .slate: return srgb(0x5A6067)
+    case .brown, .cocoa: return srgb(0x86592E)
+    case .red, .rose, .coral: return srgb(0xC82532)
+    case .orange, .amber: return srgb(0xD2550A)
+    case .yellow, .lemon: return srgb(0xC2730B)
+    case .green, .moss, .lime: return srgb(0x0D9655)
+    case .cyan, .teal: return srgb(0x0D9381)
+    case .blue, .sky, .indigo: return srgb(0x126FD4)
+    case .violet, .orchid: return srgb(0x7442D1)
+    case .magenta: return srgb(0xC82779)
+    }
+  }
+
+  public var label: String {
+    switch characterChoice {
+    case .black: "墨黑"
+    case .brown, .cocoa: "棕褐"
+    case .red, .rose, .coral: "红"
+    case .orange, .amber: "橙"
+    case .yellow: "黄"
+    case .lemon: "柠檬黄"
+    case .green, .moss, .lime: "绿"
+    case .cyan, .teal: "青"
+    case .blue, .sky, .indigo: "蓝"
+    case .violet, .orchid: "紫"
+    case .magenta: "品红"
+    case .gray, .slate: "灰"
+    }
+  }
 }
 
 public struct AvatarStyle: Equatable, Sendable {

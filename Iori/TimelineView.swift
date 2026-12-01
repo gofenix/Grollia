@@ -343,7 +343,7 @@ private struct TraceRowView: View {
             .foregroundStyle(Theme.Palette.textTertiary)
         }
       }
-      .help("call_id: \(callID)")
+      .help("调用 ID：\(callID)")
     }
   }
 
@@ -370,7 +370,7 @@ private struct TraceRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         if let raw = prettyPayload(summary), raw != human {
-          DisclosureGroup("Raw input") {
+          DisclosureGroup("原始输入") {
             ScrollView { Text(raw).textSelection(.enabled) }.frame(maxHeight: 200)
           }
           .font(Theme.Typography.meta)
@@ -383,13 +383,13 @@ private struct TraceRowView: View {
               outcome == .failure ? Theme.Palette.danger : Theme.Palette.textSecondary)
             .textSelection(.enabled).lineLimit(8)
           if result.count > 400 {
-            DisclosureGroup("Full result") {
+            DisclosureGroup("完整结果") {
               ScrollView { Text(result).textSelection(.enabled) }.frame(maxHeight: 220)
             }
             .font(Theme.Typography.meta)
           }
         }
-        Text("call_id: \(callID)")
+        Text("调用 ID：\(callID)")
           .font(Theme.Typography.monoSmall).foregroundStyle(Theme.Palette.textTertiary)
       }
       .frame(maxWidth: .infinity, alignment: .leading)

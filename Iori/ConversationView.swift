@@ -7,8 +7,6 @@ import UniformTypeIdentifiers
 struct ConversationView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
-  /// The reader's own colour, for their message bubbles.
-  var readerColor: AvatarColor? = nil
   var searchJump: SearchMessageJump? = nil
   @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var showMembers = false
@@ -23,6 +21,8 @@ struct ConversationView: View {
   @State private var unreadDividerSequence: Int?
   @State private var transcriptJump: TranscriptJump?
   @State private var highlightedMessageID: UUID?
+  @State private var requestedWorkerID: UUID?
+  @State private var recallError: String?
   @State private var highlightTask: Task<Void, Never>?
   /// Whether the transcript has been scrolled off its top, which is when the
   /// fade under the header has something to hide.
@@ -30,10 +30,10 @@ struct ConversationView: View {
   /// The span the reader has selected in the transcript, offered as a quote.
   @State private var quote: QuoteSelection?
   /// The message the composer is answering, chosen from its hover actions.
-  @State private var quoting: UUID?
   @FocusState private var composing: Bool
 
   private var bot: Agent? { thread.kind == .direct ? thread.agent : nil }
+  private var composerDraft: ComposerDraftContent { store.composerDraft(in: thread) }
 
   /// A room reply keeps its own sender's mark; a direct reply uses the bot's.
   private func avatar(for message: Message) -> AvatarStyle? {
@@ -48,7 +48,7 @@ struct ConversationView: View {
   /// exist on two runtimes, and the reader has to know which one answered.
   private func byline(for message: Message) -> String {
     guard let sender = message.senderName, !sender.isEmpty else {
-      return thread.agent?.name ?? "Assistant"
+      return thread.agent?.name ?? "Bot"
     }
     guard thread.kind == .group else { return sender }
     guard let runtime = message.senderRuntime, !runtime.isEmpty else { return sender }
@@ -93,7 +93,7 @@ struct ConversationView: View {
     else { return nil }
     return {
       follow = true
-      store.send(prompt, in: thread)
+      store.send(prompt, in: thread, preservingDraft: true)
     }
   }
 
@@ -112,8 +112,8 @@ struct ConversationView: View {
               .onEnded { value in
                 savedDetailsWidth = min(availableDetailsWidth, max(212, savedDetailsWidth - value.translation.width))
               })
-            .accessibilityLabel("Resize details")
-            .accessibilityValue("\(Int(detailsWidth)) points")
+            .accessibilityLabel("调整详情栏宽度")
+            .accessibilityValue("\(Int(detailsWidth)) 点")
             .accessibilityAdjustableAction { direction in
               switch direction {
               case .increment: savedDetailsWidth = min(availableDetailsWidth, detailsWidth + 16)
@@ -131,10 +131,16 @@ struct ConversationView: View {
     }
     .background(Theme.Palette.canvas)
     .onChange(of: searchJump, initial: true) { _, request in
-      if let request { jumpTo(request.messageID) }
+      guard let request else { return }
+      if store.activeWorkers(in: thread).contains(where: { $0.id == request.messageID }) {
+        requestedWorkerID = request.messageID
+      } else {
+        requestedWorkerID = nil
+        jumpTo(request.messageID)
+      }
     }
     .background(
-      Button("Quote selection") { quoteSelection() }
+      Button("引用选中内容") { quoteSelection() }
         .keyboardShortcut("l", modifiers: .command)
         .opacity(0)
         .accessibilityHidden(true)
@@ -147,6 +153,12 @@ struct ConversationView: View {
       if let directory = store.artifactStore?.directory(for: artifact) {
         ArtifactPreview(item: artifact, directory: directory)
       }
+    }
+    .alert("未收回消息", isPresented: Binding(get: { recallError != nil },
+      set: { if !$0 { recallError = nil } })) {
+      Button("好") { recallError = nil }
+    } message: {
+      Text(recallError ?? "")
     }
   }
 
@@ -166,10 +178,8 @@ struct ConversationView: View {
             Image(systemName: showDetails ? "chevron.right" : "chevron.down").font(Theme.Typography.micro)
               .foregroundStyle(Theme.Palette.textTertiary)
           }
-          .padding(.horizontal, 12).padding(.vertical, 6)
-          .background(Theme.Palette.surfaceRaised, in: Capsule())
-          .overlay(Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
-          .contentShape(Capsule())
+          .padding(.horizontal, 4).padding(.vertical, 4)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(showDetails ? "收起会话详情" : "查看会话详情")
@@ -180,7 +190,7 @@ struct ConversationView: View {
           if bot != nil { statusBadge }
         }
       }
-      .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 8)
+      .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 6)
       Hairline()
         .opacity(scrolled ? 1 : 0)
         .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: scrolled)
@@ -212,7 +222,9 @@ struct ConversationView: View {
               Button("允许一次") { adapter.answer(request, approve: true) }
                 .buttonStyle(PrimaryButtonStyle())
             }
-            Button("停止") { store.cancel(thread) }
+            Button(thread.kind == .group ? "停止这轮回复" : "停止这次回复") {
+              store.cancelReply(in: thread)
+            }
           }
         }
         .padding(16)
@@ -262,12 +274,20 @@ struct ConversationView: View {
         .prefix { $0.sequence > readReplySequence }.count(where: isReadableReply)
       let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
       let busy = store.isBusy(thread)
+      let queuedIDs = store.queuedMessageIDs(in: thread)
+      // A direct chat takes its accent from the Bot. Rooms keep one stable accent.
+      let userBubbleHue = bot?.avatarStyle.color
+      let userBubbleRevision = userBubbleHue?.hashValue ?? 0
       let rowIDs = visible.isEmpty && thread.messages.isEmpty ? [thread.id] : visible.map(\.id)
       let rowSpacings =
         visible.isEmpty && thread.messages.isEmpty
         ? [CGFloat(0)] : visible.indices.map { spacingAfter(index: $0, in: visible) }
       let rowRevisions = visible.isEmpty && thread.messages.isEmpty
-        ? [0] : visible.map { rowRevision($0, highlighted: highlightedMessageID == $0.id) }
+        ? [0] : visible.map {
+          rowRevision($0, highlighted: highlightedMessageID == $0.id)
+            &* 31 &+ (queuedIDs.contains($0.id) ? 1 : 0)
+            &+ ($0.role == .user ? userBubbleRevision : 0)
+        }
       TranscriptScroll(
         ids: rowIDs,
         spacings: rowSpacings,
@@ -303,13 +323,24 @@ struct ConversationView: View {
               showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
                 || message.isWorkerResult || message.run?.isDemo == true,
               avatar: message.role == .user ? nil : avatar(for: message),
-              readerColor: readerColor,
+              userBubbleHue: userBubbleHue,
               activity: store.activity(for: message),
               retry: retry,
               workerOutcome: outcomeByTaskID[message.id],
               isHighlighted: highlightedMessageID == message.id,
               jumpTo: jumpTo,
-              reply: { quoting = message.id },
+              reply: thread.archived ? nil : {
+                composerDraft.replyToID = message.id
+                composing = true
+              },
+              recallQueued: queuedIDs.contains(message.id) ? {
+                if store.recallQueuedMessage(message.id, in: thread) {
+                  composing = true
+                } else {
+                  recallError = store.errorMessage ?? "这条消息没有收回。"
+                  store.errorMessage = nil
+                }
+              } : nil,
               openArtifact: { previewedArtifact = $0 },
               recordTextAppearance: SessionStore.tracesReplyTiming
                 ? { store.recordReplyPresentation(message) } : nil,
@@ -319,7 +350,7 @@ struct ConversationView: View {
               }
             ) { prompt in
               follow = true
-              store.send(prompt, in: thread)
+              store.send(prompt, in: thread, preservingDraft: true)
             }
           }
         }
@@ -385,9 +416,9 @@ struct ConversationView: View {
         HStack(spacing: 8) {
           if !follow, let first = unseenUpdates.first {
             let labelText: String = {
-              if unseenUpdates.count > 1 { return "\(unseenUpdates.count) new task updates" }
+              if unseenUpdates.count > 1 { return "\(unseenUpdates.count) 条新任务动态" }
               return first.target.isWorkerFailure || first.worker.run?.status == .failed
-                ? "Task failed" : "New task result"
+                ? "任务失败" : "新任务结果"
             }()
             Button {
               seenFinishedWorkerIDs.insert(first.worker.id)
@@ -422,8 +453,8 @@ struct ConversationView: View {
               }
             }
             .buttonStyle(PressableButtonStyle())
-            .accessibilityLabel(newReplies > 0 ? newReplyLabel : "Scroll to bottom")
-            .help("Jump to latest messages")
+            .accessibilityLabel(newReplies > 0 ? newReplyLabel : "回到底部")
+            .help("跳到最新消息")
             .transition(.opacity)
           }
         }
@@ -457,9 +488,11 @@ struct ConversationView: View {
         .allowsHitTesting(false)
       }
       if !activeWorkers.isEmpty {
-        LiveWorkersCapsule(workers: activeWorkers, thread: thread, store: store)
+        LiveWorkersCapsule(workers: activeWorkers, thread: thread, store: store,
+          requestedWorkerID: requestedWorkerID)
       }
-      ComposerView(thread: thread, store: store, composing: $composing, replyingTo: $quoting)
+      ComposerView(thread: thread, store: store, draft: composerDraft,
+        queued: queuedIDs.count, composing: $composing)
     }
   }
 
@@ -564,12 +597,12 @@ struct ConversationView: View {
     if !store.isBusy(thread), let runtime = bot?.runtime,
       !RuntimeCapabilities.isVerified(runtime)
     {
-      Text("Unverified")
+      Text("未验证")
         .font(Theme.Typography.micro)
         .foregroundStyle(Theme.Palette.warning)
         .padding(.horizontal, 7).padding(.vertical, 3)
         .gSurface(999)
-        .help("\(runtime.rawValue.capitalized) is an unverified adapter.")
+        .help("\(runtime.chooserLabel) 尚未完成兼容验证。")
     }
   }
 }
@@ -1082,7 +1115,7 @@ private struct RoomMembersEditor: View {
           }
         }
       }
-      Text("至少留两个成员。新成员能看到已有对话。移出后，以前的回复还在，房间里的续聊会丢掉。")
+      Text("至少保留两名成员。新成员可看到已有对话；移出成员会保留其历史回复，但会重置该成员的群聊上下文。")
         .font(.caption).foregroundStyle(.secondary)
       if let saveError { Text(saveError).font(.caption).foregroundStyle(.red) }
       HStack {
@@ -1107,14 +1140,18 @@ private struct RoomMembersEditor: View {
 private struct ComposerView: View {
   @Bindable var thread: ChatThread
   let store: SessionStore
+  let draft: ComposerDraftContent
+  let queued: Int
   @FocusState.Binding var composing: Bool
-  /// Files picked but not sent. They only reach the store on send, so an
-  /// abandoned message leaves nothing behind.
-  @State private var pending: [AttachmentStore.Pending] = []
   @State private var attachmentError: String?
-  /// The message the reader chose to answer, if any. Owned by the conversation
-  /// so a hover action can point the composer at a message.
-  @Binding var replyingTo: UUID?
+  private var pending: [AttachmentStore.Pending] {
+    get { draft.attachments }
+    nonmutating set { draft.attachments = newValue }
+  }
+  private var replyingTo: UUID? {
+    get { draft.replyToID }
+    nonmutating set { draft.replyToID = newValue }
+  }
   @State private var dropping = false
   @State private var selection: TextSelection?
   @State private var selectedMention = 0
@@ -1131,13 +1168,12 @@ private struct ComposerView: View {
   private var canSend: Bool {
     let hasText = !thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     return (hasText || !pending.isEmpty) && !thread.archived
-      && (thread.kind == .direct || !store.isBusy(thread))
   }
 
   /// Same three states Grok uses: files staged, a room, or one bot.
   private var composerPlaceholder: String {
     if !pending.isEmpty { return "输入消息，或直接发送" }
-    if thread.kind == .group { return "给群组发消息" }
+    if thread.kind == .group { return "给群聊发消息" }
     return "给 \(thread.agent?.name ?? thread.title) 发消息"
   }
 
@@ -1182,7 +1218,6 @@ private struct ComposerView: View {
 
   var body: some View {
     let isBusy = store.isBusy(thread)
-    let queued = isBusy ? store.queuedMessageCount(in: thread) : 0
     let mention = mentionTarget
     let offered = mention.map { suggestions(for: $0.prefix) } ?? []
     VStack(alignment: .leading, spacing: 0) {
@@ -1242,7 +1277,7 @@ private struct ComposerView: View {
           Menu {
             Button("添加附件", systemImage: "paperclip", action: chooseFiles)
             if thread.kind == .direct, thread.agent != nil {
-              Button("教一个任务", systemImage: "calendar.badge.plus") { teachingRoutine = true }
+              Button("添加常用任务", systemImage: "calendar.badge.plus") { teachingRoutine = true }
             }
             if isBusy, store.canSteer(thread) {
               Button("将草稿补充到当前回复", systemImage: "arrow.turn.down.right") {
@@ -1259,7 +1294,6 @@ private struct ComposerView: View {
           .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
           .frame(width: 28, height: 28)
           .background(Theme.Palette.rowHover, in: Circle())
-          .overlay { Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1).allowsHitTesting(false) }
           .padding(.bottom, 1)
           .help("输入框操作")
           .accessibilityLabel("输入框操作")
@@ -1308,8 +1342,9 @@ private struct ComposerView: View {
           Text(queued == 1 ? "1 条消息在排队" : "\(queued) 条消息在排队")
             .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
             .padding(.leading, 38)
-        } else if isBusy && thread.kind == .group {
-          Text(store.nextRoomResponder[thread.id].map { "下一位 · \($0)" } ?? "等房间说完")
+        }
+        if isBusy && thread.kind == .group {
+          Text(store.nextRoomResponder[thread.id].map { "下一位 · \($0)" } ?? "等待本轮群聊结束")
             .font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textSecondary)
             .padding(.leading, 38)
@@ -1327,15 +1362,25 @@ private struct ComposerView: View {
       }
       .padding(.leading, 8).padding(.trailing, 8).padding(.vertical, 8)
       .background(
-        Theme.Palette.composer, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer)
+        Theme.Palette.composer,
+        in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
       )
+      .overlay(alignment: .top) {
+        Capsule()
+          .fill(Theme.Palette.composerSpecular)
+          .frame(height: 1)
+          .padding(.horizontal, 18)
+          .padding(.top, 1)
+          .allowsHitTesting(false)
+      }
       .overlay(
-        RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer)
+        RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
           .strokeBorder(
-            composing ? Theme.Palette.hairlineStrong : Theme.Palette.hairline, lineWidth: 1)
+            composing ? Theme.Palette.hairlineStrong : Theme.Palette.composerRestingBorder,
+            lineWidth: 1)
       )
       .overlay(
-        RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer)
+        RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
           .strokeBorder(Theme.Palette.link, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
           .opacity(dropping ? 1 : 0)
       )
@@ -1349,7 +1394,7 @@ private struct ComposerView: View {
             .allowsHitTesting(false)
         }
       }
-      .shadow(color: Theme.Palette.composerShadow, radius: 10, y: 2)
+      .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 3)
       .sheet(isPresented: $teachingRoutine) {
         RoutineEditorSheet(thread: thread, store: store, initialPrompt: thread.draft)
       }
@@ -1391,7 +1436,7 @@ private struct ComposerView: View {
     }
     .frame(maxWidth: Theme.Metrics.composerWidth)
     .frame(maxWidth: .infinity)
-    .padding(.horizontal, Theme.Metrics.gutter).padding(.top, 8).padding(.bottom, 16)
+    .padding(.horizontal, Theme.Metrics.gutter).padding(.top, 4).padding(.bottom, 12)
     .onChange(of: thread.title) { _, _ in store.save() }
     .onChange(of: thread.workingDirectory) { _, _ in store.save() }
     .onChange(of: thread.binaryPath) { _, _ in store.save() }
@@ -1476,11 +1521,11 @@ private struct ComposerView: View {
 
   private func nextPastedImageName(ext: String) -> String {
     let used = Set(pending.map(\.filename))
-    let first = "Pasted image.\(ext)"
+    let first = "粘贴的图片.\(ext)"
     if !used.contains(first) { return first }
     var n = 2
-    while used.contains("Pasted image \(n).\(ext)") { n += 1 }
-    return "Pasted image \(n).\(ext)"
+    while used.contains("粘贴的图片 \(n).\(ext)") { n += 1 }
+    return "粘贴的图片 \(n).\(ext)"
   }
 
   private func insertLineBreak() {
@@ -1624,8 +1669,8 @@ private struct PendingImageThumb: View {
       .padding(4)
       .opacity(hovering ? 1 : 0)
       .allowsHitTesting(hovering)
-      .accessibilityLabel("Remove \(file.filename)")
-      .help("Remove \(file.filename)")
+      .accessibilityLabel("移除 \(file.filename)")
+      .help("移除 \(file.filename)")
     }
     .onHover { hovering = $0 }
   }
@@ -1652,7 +1697,7 @@ private struct PendingAttachmentChip: View {
           .foregroundStyle(Theme.Palette.textTertiary)
       }
       .buttonStyle(PressableButtonStyle())
-      .help("Remove \(file.filename)")
+      .help("移除 \(file.filename)")
     }
     .padding(.horizontal, 8).padding(.vertical, 4)
     .gSurface(Theme.Metrics.radiusChip)
@@ -1771,8 +1816,7 @@ private struct MessageView: View {
   let agentName: String
   let showSpeakerIdentity: Bool
   let avatar: AvatarStyle?
-  /// The reader's own colour, for the bubble on the right.
-  let readerColor: AvatarColor?
+  let userBubbleHue: AvatarColor?
   /// Non-nil only for the reply that is streaming right now.
   let activity: LiveActivity?
   /// Set when this message's prompt can be run again.
@@ -1782,6 +1826,7 @@ private struct MessageView: View {
   let jumpTo: (UUID) -> Void
   /// Points the composer at this message so the next turn answers it.
   let reply: (() -> Void)?
+  let recallQueued: (() -> Void)?
   let openArtifact: (ConversationArtifact) -> Void
   let recordTextAppearance: (() -> Void)?
   let react: (String) -> Void
@@ -1840,7 +1885,7 @@ private struct MessageView: View {
                 QuotedMessageBlock(text: preview, sender: sender)
               }
               .buttonStyle(.plain)
-              .help("Jump to quoted message")
+              .help("跳到引用消息")
             }
             if !message.attachments.isEmpty {
               AttachmentStrip(attachments: message.orderedAttachments, trailing: true)
@@ -1875,9 +1920,18 @@ private struct MessageView: View {
               }
               .padding(.horizontal, 15).padding(.vertical, 10)
               .background(
-                Theme.Palette.readerBubble(readerColor),
+                Theme.Palette.readerBubble(userBubbleHue),
                 in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble))
               .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
+            }
+            if let recallQueued {
+              HStack(spacing: 8) {
+                Label("已排队", systemImage: "clock")
+                  .foregroundStyle(Theme.Palette.textSecondary)
+                Button("收回成草稿", action: recallQueued)
+                  .buttonStyle(.borderless)
+              }
+              .font(Theme.Typography.meta)
             }
           }
         }
@@ -1927,12 +1981,12 @@ private struct MessageView: View {
             if message.isWorkerTask, let workerOutcome {
               HStack(spacing: 12) {
                 statusCaption
-                if let retry { Button("Retry", action: retry) }
+                if let retry { Button("重试", action: retry) }
                 Button {
                   jumpTo(workerOutcome.id)
                 } label: {
                   Label(
-                    workerOutcome.isWorkerFailure ? "Jump to failure" : "Jump to result",
+                    workerOutcome.isWorkerFailure ? "查看失败详情" : "查看结果",
                     systemImage: "arrow.down.right")
                 }
                 .foregroundStyle(Theme.Palette.textSecondary)
@@ -1983,7 +2037,7 @@ private struct MessageView: View {
                 .onAppear { recordTextAppearance?() }
               }
             }
-            if hasSpoken {
+            if hasSpoken && showSpeakerIdentity {
               speakerFooter(trace: trace, running: running, maxWidth: footerMax)
             } else if !trace.isEmpty {
               TimelineView(rows: trace, isRunning: running, stage: stage,
@@ -2012,12 +2066,12 @@ private struct MessageView: View {
               if !(message.isWorkerTask && workerOutcome != nil) { statusCaption }
               if message.isWorkerFailure || (message.isWorkerTask && message.run?.status == .failed && workerOutcome == nil) {
                 if let retry {
-                  Button("Retry", action: retry)
+                  Button("重试", action: retry)
                     .buttonStyle(.borderless)
                     .font(Theme.Typography.meta)
                 }
                 if message.isWorkerFailure, let worker = message.workerTask {
-                  Button("Open task") { jumpTo(worker.id) }
+                  Button("查看原任务") { jumpTo(worker.id) }
                     .buttonStyle(.borderless)
                     .font(Theme.Typography.meta)
                     .foregroundStyle(Theme.Palette.textSecondary)
@@ -2037,11 +2091,18 @@ private struct MessageView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
+          if hasSpoken && !showSpeakerIdentity && hovering {
+            actions.padding(4)
+              .background(Theme.Palette.canvas, in: Capsule())
+              .padding(.trailing, 4)
+          }
+        }
       }
       if let reaction = message.reaction {
         Button(reaction) { react(reaction) }
-          .buttonStyle(QuietChipStyle()).help("Remove reaction")
-          .accessibilityLabel("Remove \(reaction) reaction")
+          .buttonStyle(QuietChipStyle()).help("移除回应")
+          .accessibilityLabel("移除 \(reaction) 回应")
       }
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
@@ -2087,7 +2148,7 @@ private struct MessageView: View {
               .foregroundStyle(Theme.Palette.textSecondary)
           }
           if message.run?.isDemo == true {
-            Text("STATIC SAMPLE").font(Theme.Typography.micro)
+            Text("静态示例").font(Theme.Typography.micro)
               .foregroundStyle(Theme.Palette.textTertiary)
           }
           Text(message.createdAt.formatted(date: .omitted, time: .shortened))
@@ -2111,10 +2172,9 @@ private struct MessageView: View {
 
   /// The bar holds its width while hidden, so hovering never shifts the text.
   ///
-  /// It stays out of the accessibility tree: it is four controls a row would
-  /// otherwise have to build a platform node for on every layout pass, which is
-  /// the most expensive thing a scroll does. A reader who hears the transcript
-  /// reaches the same actions by selecting the text they want to copy.
+  /// Hidden from VoiceOver until hover reveals the tray, so a long transcript
+  /// does not pay for four extra controls per row on every layout pass. When the
+  /// tray is visible, the same reply / copy / retry actions are reachable.
   private var actions: some View {
     MessageActions(
       message: message,
@@ -2123,7 +2183,7 @@ private struct MessageView: View {
       copyText: copyText,
       react: message.run?.status == .running ? nil : react
     )
-      .accessibilityHidden(true)
+      .accessibilityHidden(!hovering)
       .opacity(hovering ? 1 : 0)
       .allowsHitTesting(hovering)
       .gAnimation(
@@ -2184,7 +2244,7 @@ private struct MessageView: View {
           .contentTransition(.opacity)
       case .cancelled:
         let interrupted = run.errorMessage.map {
-          $0.hasPrefix("Interrupted when Iori closed.")
+          $0.hasPrefix("Interrupted when Iori closed.") || $0.hasPrefix("Iori 在此轮运行期间关闭")
             || $0.hasPrefix("Interrupted when Grollia closed.")
         } ?? false
         Text(interrupted
@@ -2240,10 +2300,15 @@ private struct LiveWorkersCapsule: View {
   let workers: [Message]
   let thread: ChatThread
   let store: SessionStore
+  let requestedWorkerID: UUID?
   @State private var expanded = false
+  @AccessibilityFocusState private var focusedPermission: UUID?
 
   private var permissionWorkers: [Message] {
-    workers.filter { store.workerPermission(for: $0) != nil }
+    let pending = workers.filter { store.workerPermission(for: $0) != nil }
+    guard let requestedWorkerID,
+      let requested = pending.first(where: { $0.id == requestedWorkerID }) else { return pending }
+    return [requested] + pending.filter { $0.id != requestedWorkerID }
   }
   private var runningWorkers: [Message] {
     workers.filter { store.workerPermission(for: $0) == nil }
@@ -2261,6 +2326,7 @@ private struct LiveWorkersCapsule: View {
               Text("后台任务需要批准")
                 .font(Theme.Typography.metaMedium)
                 .foregroundStyle(Theme.Palette.textPrimary)
+                .accessibilityFocused($focusedPermission, equals: worker.id)
               Spacer(minLength: 4)
             }
             Text(store.originPrompt(for: worker, in: thread))
@@ -2287,6 +2353,11 @@ private struct LiveWorkersCapsule: View {
           .padding(12)
           .gSurface(Theme.Metrics.radiusCard)
           .gHairlineBorder(Theme.Metrics.radiusCard)
+          .overlay {
+            RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard)
+              .strokeBorder(worker.id == requestedWorkerID ? Theme.Palette.hairlineStrong : .clear)
+              .allowsHitTesting(false)
+          }
         }
       }
       if !runningWorkers.isEmpty {
@@ -2372,6 +2443,7 @@ private struct LiveWorkersCapsule: View {
     .frame(maxWidth: Theme.Metrics.composerWidth - 28, alignment: .leading)
     .frame(maxWidth: .infinity)
     .padding(.horizontal, Theme.Metrics.gutter).padding(.top, 6).padding(.bottom, 0)
+    .onChange(of: requestedWorkerID, initial: true) { _, id in focusedPermission = id }
   }
 
   private var workerProgress: some View {

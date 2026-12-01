@@ -92,4 +92,72 @@ import Testing
     #expect(worker.isWorkerTask)
     #expect(worker.dispatchedTask == "Write a note")
   }
+
+  @Test func disabledBotSkipsDueRoutinesButKeepsTheirIndividualSettings() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Paused Bot fixture", runtime: .pi, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    thread.binaryPath = "/nonexistent/iori-test-runtime"
+    #expect(store.teachTask(name: "Daily", prompt: "Daily task", dailyMinute: 9 * 60, in: thread))
+    #expect(store.teachTask(name: "Paused", prompt: "Paused task", dailyMinute: 9 * 60, in: thread))
+    #expect(store.teachTask(name: "Manual", prompt: "Manual task", dailyMinute: nil, in: thread))
+    let daily = try #require(thread.savedTasks.first)
+    let paused = thread.savedTasks[1]
+    let manual = thread.savedTasks[2]
+    let due = try #require(daily.nextRun)
+    store.pauseTask(paused.id, paused: true, in: thread)
+
+    #expect(store.setBotEnabled(false, for: bot, now: due.addingTimeInterval(-60)))
+    store.checkInitiative(now: due)
+    #expect(thread.messages.isEmpty)
+    #expect(thread.savedTasks.first?.nextRun == due)
+    store.runTask(manual.id, in: thread)
+    #expect(thread.messages.contains(where: { $0.savedTaskID == manual.id }))
+
+    let resumedAt = due.addingTimeInterval(30)
+    #expect(store.setBotEnabled(true, for: bot, now: resumedAt))
+    store.checkInitiative(now: resumedAt)
+    #expect(!thread.messages.contains(where: { $0.savedTaskID == daily.id }))
+    #expect(thread.savedTasks[1].id == paused.id)
+    #expect(thread.savedTasks[1].nextRun == nil)
+    #expect(thread.savedTasks[2].id == manual.id)
+    #expect(thread.savedTasks[2].nextRun == nil)
+    let next = try #require(thread.savedTasks.first?.nextRun)
+    #expect(next > resumedAt)
+    store.checkInitiative(now: next)
+    #expect(thread.messages.filter { $0.savedTaskID == daily.id }.count == 1)
+    #expect(!thread.messages.contains(where: { $0.savedTaskID == paused.id }))
+  }
+
+  @Test func removingRoutinePreservesRunningWorkAndHistory() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Removed fixture", runtime: .pi, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    #expect(store.teachTask(name: "Daily", prompt: "Write a note", dailyMinute: 540, in: thread))
+    let task = try #require(thread.savedTasks.first)
+    let due = try #require(task.nextRun)
+
+    let completed = Message(role: .assistant, text: "Prior result", sequence: 0)
+    completed.kind = .workerTask
+    completed.dispatchedTask = task.prompt
+    completed.savedTaskID = task.id
+    completed.run = Run(status: .completed)
+    let running = Message(role: .assistant, text: "", sequence: 1)
+    running.kind = .workerTask
+    running.dispatchedTask = task.prompt
+    running.savedTaskID = task.id
+    running.run = Run(status: .running)
+    thread.messages.append(contentsOf: [completed, running])
+    #expect(store.save())
+
+    store.removeTask(task.id, in: thread)
+    store.runTask(task.id, in: thread)
+    store.checkInitiative(now: due)
+    #expect(thread.savedTasks.isEmpty)
+    #expect(thread.messages.count == 2)
+    #expect(running.run?.status == .running && !running.hidden)
+    #expect(completed.run?.status == .completed && completed.text == "Prior result")
+  }
 }

@@ -185,7 +185,7 @@ struct AddToChatPill: View {
   var body: some View {
     Button(action: add) {
       HStack(spacing: 6) {
-        Text("Add to chat").font(Theme.Typography.byline)
+        Text("引用").font(Theme.Typography.byline)
           .foregroundStyle(Theme.Palette.textPrimary)
         Text("⌘L")
           .font(Theme.Typography.micro)
@@ -206,7 +206,7 @@ struct AddToChatPill: View {
       .contentShape(Capsule())
     }
     .buttonStyle(PressableButtonStyle(scale: 0.96))
-    .accessibilityLabel("Add selection to chat")
-    .help("Quote the selection in the message box (⌘L)")
+    .accessibilityLabel("引用选中内容到输入框")
+    .help("将选中内容引用到输入框（⌘L）")
   }
 }

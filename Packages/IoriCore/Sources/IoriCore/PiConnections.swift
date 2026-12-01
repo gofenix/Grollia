@@ -2,9 +2,9 @@ import Foundation
 
 public struct PiConnector: Identifiable, Equatable, Sendable {
   public enum Category: String, CaseIterable, Sendable {
-    case productivity = "Productivity"
-    case developerTools = "Developer tools"
-    case custom = "Custom"
+    case productivity = "效率办公"
+    case developerTools = "开发工具"
+    case custom = "自定义"
   }
 
   public let id: String
@@ -15,13 +15,13 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
   public let symbol: String
 
   public static let catalog: [Self] = [
-    .catalogApp("linear", "Linear", "Issues, projects and team workflows",
+    .catalogApp("linear", "Linear", "任务、项目与团队工作流",
       "https://mcp.linear.app/mcp", .productivity, "checkmark.circle"),
-    .catalogApp("notion", "Notion", "Pages, notes and workspace knowledge",
+    .catalogApp("notion", "Notion", "页面、笔记与工作区知识库",
       "https://mcp.notion.com/mcp", .productivity, "doc.text"),
-    .catalogApp("sentry", "Sentry", "Errors and application diagnostics",
+    .catalogApp("sentry", "Sentry", "错误追踪与应用诊断",
       "https://mcp.sentry.dev/mcp", .developerTools, "waveform.path.ecg"),
-    .catalogApp("cloudflare-docs", "Cloudflare Docs", "Search Cloudflare developer documentation",
+    .catalogApp("cloudflare-docs", "Cloudflare Docs", "搜索 Cloudflare 开发者文档",
       "https://docs.mcp.cloudflare.com/mcp", .developerTools, "cloud"),
   ]
 
@@ -36,7 +36,7 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !name.isEmpty, name.count <= 64, name.rangeOfCharacter(from: .controlCharacters) == nil,
       let endpoint = validEndpoint(endpoint.trimmingCharacters(in: .whitespacesAndNewlines))
-    else { throw RuntimeFailure("Enter a name and a valid HTTPS MCP URL, without credentials.") }
+    else { throw RuntimeFailure("请输入名称和有效的 HTTPS MCP URL（不含账号密码）。") }
     return custom(id: "iori-custom-" + UUID().uuidString.lowercased(), name: name, endpoint: endpoint)
   }
 
@@ -111,7 +111,7 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     if matches.isEmpty {
       try await command(["add", app.id, "--url", app.endpoint.absoluteString,
         "--description", Self.marker + app.name],
-        failure: "Pi could not save this connection. Check that it supports MCP.")
+        failure: "Pi 无法保存此连接。请确认它支持 MCP。")
     } else {
       try requireManaged(app, in: entries)
     }
@@ -119,15 +119,15 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     // Pi handles browser launch, PKCE, token storage and the post-auth
     // handshake. Success also covers servers that do not require sign-in.
     try await command(["login", app.id, "--timeout", "180"], timeout: .seconds(250),
-      failure: "Pi could not establish this connection. Check the endpoint or complete sign-in and try again.")
+      failure: "Pi 无法建立此连接。请检查地址，或完成登录后重试。")
   }
 
   public func disconnect(_ app: PiConnector) async throws {
     try requireManaged(app, in: readEntries())
-    try await command(["logout", app.id], failure: "Pi could not clear the stored sign-in.")
+    try await command(["logout", app.id], failure: "Pi 无法清除已保存的登录凭据。")
     try requireManaged(app, in: readEntries())
-    try await command(["remove", app.id], failure: "Pi could not remove this connection.")
-    guard try readEntries()[app.id] == nil else { throw RuntimeFailure("The connection was not removed.") }
+    try await command(["remove", app.id], failure: "Pi 无法移除此连接。")
+    guard try readEntries()[app.id] == nil else { throw RuntimeFailure("连接未能移除。") }
   }
 
   public func statuses() async throws -> [String: Status] {
@@ -137,7 +137,7 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     // Pi returns status 1 if even one server needs authentication. The JSON
     // still reports the state of each result, so decode it even in that case.
     guard let report = try? JSONDecoder().decode(Report.self, from: response.output)
-    else { throw RuntimeFailure("Pi did not return connection states. Try reconnecting an individual app.") }
+    else { throw RuntimeFailure("Pi 未返回连接状态。请尝试重新连接单个应用。") }
     let current = try configuration()
     let ids = Set(snapshot.apps.filter { current.apps.contains($0) }.map(\.id))
     return report.servers.reduce(into: [:]) { result, server in
@@ -160,19 +160,19 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
       let data = try Data(contentsOf: configFile)
       guard let doc = try JSONSerialization.jsonObject(with: data) as? [String: Any],
         doc["mcpServers"] == nil || doc["mcpServers"] is [String: Any]
-      else { throw RuntimeFailure("Pi’s MCP configuration is not valid.") }
+      else { throw RuntimeFailure("Pi 的 MCP 配置无效。") }
       return doc["mcpServers"] as? [String: Any] ?? [:]
     } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
       return [:]
     } catch {
-      throw RuntimeFailure("Iori could not read Pi’s MCP configuration.")
+      throw RuntimeFailure("Iori 无法读取 Pi 的 MCP 配置。")
     }
   }
 
   private func requireManaged(_ app: PiConnector, in entries: [String: Any]) throws {
     let matches = entries.filter { Self.normalized($0.key) == Self.normalized(app.id) }
     guard matches.count == 1, let raw = matches[app.id], Self.managedApp(id: app.id, raw: raw) == app
-    else { throw RuntimeFailure("A connection with this ID is managed outside Iori. No settings were overwritten.") }
+    else { throw RuntimeFailure("此 ID 的连接由 Iori 之外管理，未改写任何设置。") }
   }
 
   private static func normalized(_ id: String) -> String {
@@ -205,7 +205,7 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
   }
 
   private func run(_ arguments: [String], timeout: Duration) async throws -> PiMCPCommand.Output {
-    guard let binary else { throw RuntimeFailure("Install Pi with MCP support to connect apps.") }
+    guard let binary else { throw RuntimeFailure("请先安装支持 MCP 的 Pi 以连接应用。") }
     return try await PiMCPCommand().run(binary: binary, arguments: ["mcp"] + arguments,
       environment: environment, timeout: timeout)
   }
@@ -236,7 +236,7 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
               // Never retain the OAuth URL printed by the login command.
               guard arguments == ["mcp", "list", "--json"] else { return }
               guard output.count + data.count <= 2 * 1024 * 1024 else {
-                finish(.failure(RuntimeFailure("Pi’s connection report is too large.")))
+                finish(.failure(RuntimeFailure("Pi 的连接报告过大。")))
                 return
               }
               output.append(data)
@@ -247,10 +247,10 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
             })
           deadline = Task { [weak self] in
             do { try await Task.sleep(for: timeout) } catch { return }
-            self?.finish(.failure(RuntimeFailure("Pi did not respond in time. Try again.")))
+            self?.finish(.failure(RuntimeFailure("Pi 未及时响应，请重试。")))
           }
         } catch {
-          finish(.failure(RuntimeFailure("Iori could not start Pi.")))
+          finish(.failure(RuntimeFailure("Iori 无法启动 Pi。")))
         }
       }
     } onCancel: {

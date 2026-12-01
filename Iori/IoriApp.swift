@@ -16,7 +16,7 @@ struct IoriApp: App {
           .modelContainer(workspace.container)
       case .failure(let error):
         ContentUnavailableView(
-          "Could not open local storage", systemImage: "externaldrive.badge.exclamationmark",
+          "无法打开本地存储", systemImage: "externaldrive.badge.exclamationmark",
           description: Text(error.localizedDescription)
         )
         .padding(40)
@@ -31,6 +31,17 @@ struct IoriApp: App {
     // band of its own. The sidebar and the conversation title share the
     // traffic-light row instead of sitting a second strip below it.
     .windowStyle(.hiddenTitleBar)
+    .commands {
+      CommandGroup(after: .appInfo) {
+        Button("应用连接…") {
+          lifecycle.navigation.openConnections = true
+        }
+        .disabled({
+          if case .success = lifecycle.workspace { return false }
+          return true
+        }())
+      }
+    }
 
     WindowGroup("会话窗口", id: DetachedConversationWindow.sceneID, for: UUID.self) { $threadID in
       if let threadID, case .success(let workspace) = lifecycle.workspace {
@@ -50,6 +61,9 @@ struct IoriApp: App {
     let id = UUID()
   }
   var pending: Request?
+  /// The workspace window opens the connections sheet. The app menu sets this.
+  var openConnections = false
+  @ObservationIgnored var openWorkspace: (() -> Void)?
 }
 
 @MainActor private final class IoriLifecycle: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -123,15 +137,18 @@ struct IoriApp: App {
     let destination = BotNoticeDestination(threadID: threadID, messageID: message.flatMap(UUID.init(uuidString:)))
     await MainActor.run {
       navigation.pending = .init(destination: destination)
-      if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.title == "Iori" }) {
+      if let window = NSApp.windows.first(where: {
+        $0.canBecomeMain && $0.title == "Iori" && ($0.isVisible || $0.isMiniaturized)
+      }) {
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-      } else {
-        // Standard macOS reopen brings back the primary window without creating
-        // another process. The pending route is consumed when SwiftUI mounts it.
-        NSWorkspace.shared.open(Bundle.main.bundleURL)
+      } else if let openWorkspace = navigation.openWorkspace {
+        openWorkspace()
+        NSApp.activate(ignoringOtherApps: true)
       }
+      // On cold launch SwiftUI creates the main window. It consumes the
+      // pending destination in onChange(initial:) once the workspace mounts.
     }
   }
 

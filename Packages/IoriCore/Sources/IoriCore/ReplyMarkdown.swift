@@ -17,13 +17,83 @@ public enum ReplyMarkdown {
     public let url: URL
     // Favorite keys are opaque on disk, even for URLs with private query strings.
     public let addressKey: String
+    public let destinationKey: String
 
     init(title: String, url: URL) {
       self.title = title
       self.url = url
-      addressKey = SHA256.hash(data: Data(url.absoluteString.utf8))
+      addressKey = Self.digest(url.absoluteString)
+      var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+      let scheme = parts?.scheme?.lowercased()
+      parts?.scheme = scheme
+      let host = parts?.percentEncodedHost?.lowercased()
+      parts?.percentEncodedHost = host
+      if (scheme == "https" && parts?.port == 443) || (scheme == "http" && parts?.port == 80) {
+        parts?.port = nil
+      }
+      if parts?.percentEncodedPath == "" { parts?.percentEncodedPath = "/" }
+      // Preserve queries, fragments, case-sensitive paths and non-default
+      // ports. They may be different resources, signed URLs, or page anchors.
+      let canonical = parts?.string ?? url.absoluteString
+      destinationKey = canonical == url.absoluteString ? addressKey : Self.digest(canonical)
+    }
+
+    private static func digest(_ value: String) -> String {
+      SHA256.hash(data: Data(value.utf8))
         .map { String(format: "%02x", $0) }.joined()
     }
+  }
+
+  public struct LibraryLinkSource: Equatable, Sendable {
+    public let messageID: UUID
+    public let date: Date
+    public let link: LibraryLink
+
+    public init(messageID: UUID, date: Date, link: LibraryLink) {
+      self.messageID = messageID
+      self.date = date
+      self.link = link
+    }
+  }
+
+  public struct LibraryLinkGroup: Equatable, Sendable {
+    public let latest: LibraryLinkSource
+    /// Every message is listed once, even with multiple equivalent URLs inside it.
+    public let sources: [LibraryLinkSource]
+    public let variants: [LibraryLink]
+    public let legacyFavoriteIDs: Set<String>
+
+    public var title: String {
+      // A later pasted URL should not replace an article label with just its host.
+      variants.first { $0.title != $0.url.host() }?.title ?? latest.link.title
+    }
+
+    public func favoriteID(in threadID: UUID) -> String {
+      "link-destination:\(threadID):\(latest.link.destinationKey)"
+    }
+
+    /// Upgrade only keys whose sources have been loaded. Other conversations
+    /// retain their old keys until opened, and non-link favorites never change.
+    public func migrateFavorites(_ keys: inout Set<String>, in threadID: UUID) {
+      guard !keys.isDisjoint(with: legacyFavoriteIDs) else { return }
+      keys.subtract(legacyFavoriteIDs)
+      keys.insert(favoriteID(in: threadID))
+    }
+
+    fileprivate init?(occurrences: [LibraryLinkSource]) {
+      let ordered = occurrences.sorted { $0.date > $1.date }
+      guard let latest = ordered.first else { return nil }
+      self.latest = latest
+      var seenIDs = Set<UUID>()
+      sources = ordered.filter { seenIDs.insert($0.messageID).inserted }
+      variants = ordered.map(\.link)
+      legacyFavoriteIDs = Set(ordered.map { "link:\($0.messageID):\($0.link.addressKey)" })
+    }
+  }
+
+  public static func groupedLibraryLinks(_ occurrences: [LibraryLinkSource]) -> [LibraryLinkGroup] {
+    Dictionary(grouping: occurrences, by: { $0.link.destinationKey }).values
+      .compactMap { LibraryLinkGroup(occurrences: $0) }
   }
 
   /// On-device extraction for finished, visible messages. It does not resolve

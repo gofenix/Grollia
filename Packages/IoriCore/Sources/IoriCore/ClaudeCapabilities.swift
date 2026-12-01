@@ -41,7 +41,7 @@ public struct ClaudeCapabilities: Equatable, Sendable {
       }, exited: { [weak self] code in
         guard let self, !self.terminal else { return }
         guard code == 0, let text = String(data: self.output, encoding: .utf8) else {
-          self.finish(.failure(RuntimeFailure("Could not read public Claude help."))); return
+          self.finish(.failure(RuntimeFailure("无法读取公开 Claude 帮助。"))); return
         }
         self.finish(.success(ClaudeCapabilities.parse(help: text)))
       })

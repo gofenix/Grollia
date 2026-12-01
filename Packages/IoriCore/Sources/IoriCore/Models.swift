@@ -400,6 +400,8 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   }
   public var hasRejectedArtifacts: Bool?
   public var delivery: MessageDelivery?
+  /// The exact recipients and configurations selected when a room input was queued.
+  var roomDispatchData: Data?
   public var sourceMessageIDs: [UUID]?
   public var previousWorkerID: UUID?
   public var requiresWorkerConfirmation: Bool?

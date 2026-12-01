@@ -14,19 +14,19 @@ import Testing
     #expect(RuntimeDiscovery.find(.pi, override: "", path: "/apps", home: "/home", isExecutable: files.contains) == "/apps/omp")
     #expect(RuntimeDiscovery.find(.agy, override: "", path: "", home: "/home", isExecutable: files.contains) == nil)
     for runtime in RuntimeKind.allCases {
-      #expect(RuntimeCapabilities.controlReason(runtime, available: false).contains("unavailable"))
+      #expect(RuntimeCapabilities.controlReason(runtime, available: false).contains("未找到本地 CLI"))
     }
-    #expect(RuntimeCapabilities.controlReason(.claude, available: true).contains("public --help"))
-    #expect(RuntimeCapabilities.verification(.agy).contains("unverified"))
+    #expect(RuntimeCapabilities.controlReason(.claude, available: true).contains("--help"))
+    #expect(RuntimeCapabilities.verification(.agy).contains("未验证"))
     #expect(RuntimeCapabilities.models([:]).isEmpty)
-    #expect(RuntimeCapabilities.loginSummary(["requiresOpenaiAuth": true, "account": NSNull()]).contains("Login required"))
+    #expect(RuntimeCapabilities.loginSummary(["requiresOpenaiAuth": true, "account": NSNull()]).contains("需要登录"))
   }
 
   @Test func missingRuntimeAndDirectoryOverrideOfferNoOptions() {
     let inspector = RuntimeInspector()
     inspector.refresh(runtime: .codex, override: "/nonexistent/grollia-fixture", directory: "/")
     #expect(inspector.binary == nil && inspector.models.isEmpty && !inspector.checking)
-    #expect(inspector.status.contains("not found"))
+    #expect(inspector.status.contains("未找到 CLI"))
     #expect(RuntimeDiscovery.find(.codex, override: FileManager.default.temporaryDirectory.path) == nil)
     for runtime in [RuntimeKind.pi, .agy, .claude] {
       inspector.refresh(runtime: runtime, override: "/nonexistent/grollia-fixture", directory: "/")
@@ -39,11 +39,11 @@ import Testing
     // Local executable only; cancelled before any response can be consumed.
     inspector.refresh(runtime: .codex, override: "/bin/cat", directory: "/")
     inspector.cancel()
-    #expect(!inspector.checking && inspector.status.contains("cancelled"))
+    #expect(!inspector.checking && inspector.status.contains("已取消"))
     inspector.reset()
     try await Task.sleep(for: .milliseconds(60))
     #expect(inspector.binary == nil && inspector.models.isEmpty)
-    #expect(inspector.status.contains("Settings changed"))
+    #expect(inspector.status.contains("设置已更改"))
   }
 
   @Test func catalogChoicesAndSelectionsPersistWithoutInventedOptions() throws {
@@ -112,7 +112,7 @@ import Testing
       #expect(!methods.contains("thread/") && !methods.contains("turn/") && !methods.contains("RESPONSE"))
       if permission {
         #expect(inspector.models.isEmpty)
-        #expect(inspector.status.contains("No approval was sent"))
+        #expect(inspector.status.contains("未发送任何批准"))
       } else {
         #expect(inspector.models.map(\.id) == ["fixture-1", "fixture-2"])
         #expect(methods.components(separatedBy: "model/list").count == 3)

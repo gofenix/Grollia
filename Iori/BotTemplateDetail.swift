@@ -32,12 +32,12 @@ struct BotTemplateDetail: View {
                 .gSurface(Theme.Metrics.radiusBlock)
             }
           }
-          block("自带") {
+          block("默认配置") {
             VStack(spacing: 8) {
               attribute("巡视", lookAroundLabel)
-              attribute("记忆维护", tidyLabel)
+              attribute("记忆整理", tidyLabel)
               attribute("计划", planLabel)
-              attribute("连接器", "需你手动连")
+              attribute("连接器", "需手动连接")
             }
           }
           block("示例输出") {

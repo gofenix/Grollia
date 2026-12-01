@@ -3,6 +3,13 @@ import Observation
 import OSLog
 import SwiftData
 
+/// The text is already a stored ChatThread field. These unsent pieces are
+/// shared by every window of the conversation, without making a sent record.
+@MainActor @Observable public final class ComposerDraftContent {
+  public var attachments: [AttachmentStore.Pending] = []
+  public var replyToID: UUID?
+}
+
 @MainActor public enum Persistence {
   public static let schema = Schema([
     Agent.self, ChatThread.self, Message.self, Run.self, ToolStep.self, TraceSegment.self,
@@ -61,6 +68,7 @@ import SwiftData
   public var active: [UUID: any RuntimeConnection] = [:]
   public var groupTasks: [UUID: Task<Void, Never>] = [:]
   public private(set) var nextRoomResponder: [UUID: String] = [:]
+  private var groupInputIDs: [UUID: UUID] = [:]
   /// Threads whose CLI process is being kept between turns.
   private var resident: [UUID: StreamAdapter] = [:]
   private let workerLimit = 4
@@ -74,7 +82,7 @@ import SwiftData
   private static let maxUnreportedWorkersOnReset = 8
   private static let maxUnreportedTotalChars = 32_000
   private static let maxSingleWorkerResultChars = 24_000
-  private static let interruptionMessage = "Iori closed during this run. Partial output was preserved."
+  private static let interruptionMessage = "Iori 在此轮运行期间关闭，已保留部分输出。"
   private var silencePrefixes: [UUID: String] = [:]
   private var started: [UUID: Date] = [:]
   /// Live stage per running reply. Ephemeral: a relaunch cannot resume a run.
@@ -83,6 +91,14 @@ import SwiftData
   /// one by one, so this bounds how much of a reply a crash can lose.
   private var lastFlush: [UUID: Date] = [:]
   private let flushInterval: TimeInterval = 2
+  @ObservationIgnored private var composerDrafts: [UUID: ComposerDraftContent] = [:]
+
+  public func composerDraft(in thread: ChatThread) -> ComposerDraftContent {
+    if let draft = composerDrafts[thread.id] { return draft }
+    let draft = ComposerDraftContent()
+    composerDrafts[thread.id] = draft
+    return draft
+  }
   public static let tracesReplyTiming = ProcessInfo.processInfo.environment["IORI_TRACE_REPLY_TIMING"] == "1"
   private static let replyTiming = Logger(subsystem: "com.gofenix.Grollia", category: "ReplyTiming")
   // Only opt-in QA samples. Never record prompts, runtime IDs, paths, or attachments.
@@ -130,7 +146,7 @@ import SwiftData
           let tail = String(recovered.dropFirst(message.text.count))
           message.text = recovered
           appendText(tail, to: run)
-          run.errorMessage = "Interrupted when Iori closed. Output recovered from the Pi session."
+          run.errorMessage = "Iori 关闭时中断。已从 Pi 会话恢复输出。"
         }
       }
     }
@@ -341,8 +357,8 @@ import SwiftData
     // with the question in it impossible to send.
     guard !(text.isEmpty && pending.isEmpty), !thread.archived else { return false }
     if thread.kind == .group {
-      guard !isBusy(thread) else { return false }
-      return sendGroup(text, in: thread, attachments: pending, replyingTo: replyingTo)
+      return sendGroup(text, in: thread, attachments: pending, replyingTo: replyingTo,
+        preservingDraft: preservingDraft)
     }
     guard let agent = thread.agent else { return false }
     if alignSession(thread, to: agent) {
@@ -352,7 +368,7 @@ import SwiftData
       return false
     }
     if pending.contains(where: \.isImage), !RuntimeCapabilities.acceptsImages(agent.runtime) {
-      errorMessage = "\(agent.runtime.rawValue) cannot receive images. Choose an image-capable runtime."
+      errorMessage = "\(agent.runtime.rawValue) 暂不支持接收图片，请切换支持图片的运行时。"
       return false
     }
 
@@ -388,7 +404,7 @@ import SwiftData
 
   private func directBinary(_ runtime: RuntimeKind, in thread: ChatThread) -> String? {
     guard let binary = RuntimeDiscovery.find(runtime, override: thread.binaryPath) else {
-      errorMessage = "CLI was not found. Set an absolute executable path in the thread settings."
+      errorMessage = "未找到可用的 CLI。请在详情的「电脑」设置中指定可执行文件的绝对路径。"
       return nil
     }
     var directory: ObjCBool = false
@@ -396,7 +412,7 @@ import SwiftData
       FileManager.default.fileExists(atPath: thread.workingDirectory, isDirectory: &directory),
       directory.boolValue
     else {
-      errorMessage = "Choose an existing absolute working directory."
+      errorMessage = "请选择一个存在的工作目录（需为绝对路径）。"
       return nil
     }
     return binary
@@ -560,7 +576,7 @@ import SwiftData
     in thread: ChatThread
   ) throws -> (stopped: [UUID], steered: [(worker: Message, note: String)]) {
     guard let agent = thread.agent, !thread.archived, let run = reply.run else {
-      throw RuntimeFailure("This conversation is unavailable.")
+      throw RuntimeFailure("此会话不可用。")
     }
     let validSources = Set(
       thread.messages.filter { $0.role == .user && !$0.hidden }.map(\.id)
@@ -576,27 +592,27 @@ import SwiftData
       case .start:
         guard let task = action.task?.trimmingCharacters(in: .whitespacesAndNewlines),
           !task.isEmpty
-        else { throw RuntimeFailure("This task is missing instructions.") }
+        else { throw RuntimeFailure("此任务缺少说明。") }
       case .steer, .stop, .revise, .retry:
         guard let id = action.taskID, let target = workers[id], targets.insert(id).inserted
-        else { throw RuntimeFailure("The requested task could not be identified in this chat.") }
+        else { throw RuntimeFailure("无法在此对话中识别所请求的任务。") }
         switch action.kind {
         case .steer:
           guard let note = (action.note ?? action.task)?.trimmingCharacters(in: .whitespacesAndNewlines),
             !note.isEmpty
-          else { throw RuntimeFailure("The task update is missing instructions.") }
+          else { throw RuntimeFailure("任务更新缺少说明。") }
         case .stop: break
         case .revise:
           guard let task = action.task?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty
-          else { throw RuntimeFailure("The revised task is missing instructions.") }
+          else { throw RuntimeFailure("修订后的任务缺少说明。") }
           if hasActiveReplacement(for: target, in: thread) {
-            throw RuntimeFailure("This task already has a pending or running replacement.")
+            throw RuntimeFailure("此任务已有待处理或正在运行的替换。")
           }
         case .retry:
           guard let previous = target.run, previous.status != .running
-          else { throw RuntimeFailure("This task is still in progress.") }
+          else { throw RuntimeFailure("此任务仍在进行中。") }
           if hasActiveReplacement(for: target, in: thread) {
-            throw RuntimeFailure("This task already has a pending or running replacement.")
+            throw RuntimeFailure("此任务已有待处理或正在运行的替换。")
           }
         case .start: break
         }
@@ -756,8 +772,8 @@ import SwiftData
     let runtime = runtime ?? agent.runtime
     guard let binary = binary ?? RuntimeDiscovery.find(runtime, override: thread.binaryPath)
     else {
-      errorMessage = "CLI was not found. Set an absolute executable path in the thread settings."
-      apply(.error(errorMessage ?? "CLI was not found."), reply: reply, thread: thread)
+      errorMessage = "未找到可用的 CLI。请在详情的「电脑」设置中指定可执行文件的绝对路径。"
+      apply(.error(errorMessage ?? "未找到可用的 CLI。"), reply: reply, thread: thread)
       return
     }
     // A worker is not the thread's conversation: it may not claim the resident
@@ -850,7 +866,7 @@ import SwiftData
     run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
     let isWorker = reply.dispatchedTask != nil
     let isSchedule = !reply.scheduleRaw.isEmpty
-    let isRouter = !isWorker && !isSchedule && reply.sourceMessageIDs != nil
+    let isRouter = thread.kind == .direct && !isWorker && !isSchedule && reply.sourceMessageIDs != nil
       && reply.senderRuntime.flatMap(RuntimeKind.init(rawValue:))
         .map(RuntimeCapabilities.supportsPersonalAgent) == true
     var stoppedWorkers: [UUID] = []
@@ -995,7 +1011,7 @@ import SwiftData
       run.status = .failed
       finishTools(run, cancelled: false)
       pruneEmptyThinking(run)
-      setDelivery(for: reply, in: thread, to: .failed)
+      if thread.kind == .direct { setDelivery(for: reply, in: thread, to: .failed) }
       routerOutput.removeValue(forKey: reply.id)
       routerStreaming.remove(reply.id)
       presentedResults.removeValue(forKey: reply.id)
@@ -1046,7 +1062,7 @@ import SwiftData
         } catch {
           reconcileText(reply.text, with: "", reply: reply, run: run)
           let detail = (error as? RuntimeFailure)?.message
-            ?? "The assistant returned an invalid task instruction. Retry this reply."
+            ?? "助手返回了无效的任务指令。请重试这条回复。"
           apply(.error(detail), reply: reply, thread: thread)
           return
         }
@@ -1067,13 +1083,7 @@ import SwiftData
           reply.text = pending
         }
       }
-      if thread.kind == .group
-        && thread.messages.contains(where: {
-          $0.id != reply.id && $0.role == .assistant && !$0.hidden && $0.run?.status == .completed
-            && $0.sequence
-              > (thread.messages.filter { $0.role == .user }.map(\.sequence).max() ?? -1)
-            && RoomPolicy.normalized($0.text) == RoomPolicy.normalized(reply.text)
-        })
+      if thread.kind == .group, isDuplicateRoomReply(reply, in: thread)
       {
         reply.hidden = true
       }
@@ -1095,7 +1105,7 @@ import SwiftData
           }
         }
       }
-      setDelivery(for: reply, in: thread, to: .handled)
+      if thread.kind == .direct { setDelivery(for: reply, in: thread, to: .handled) }
       let results = presentedResults.removeValue(forKey: reply.id)
       if let sessionID = thread.cliSessionID, let results {
         for result in results { result.reportedToSessionID = sessionID }
@@ -1423,7 +1433,34 @@ import SwiftData
     return save()
   }
 
+  /// The Bot's enable switch pauses automatic work without changing the
+  /// saved state of individual routines or interrupting work already issued.
+  @discardableResult public func setBotEnabled(
+    _ enabled: Bool, for bot: Agent, now: Date = .now
+  ) -> Bool {
+    guard bot.enabled != enabled else { return true }
+    if enabled {
+      for thread in bot.threads where thread.kind == .direct && !thread.archived
+        && thread.savedTasksData != nil
+      {
+        var tasks = thread.savedTasks
+        var changed = false
+        for index in tasks.indices {
+          guard let due = tasks[index].nextRun, due <= now else { continue }
+          // An enabled routine picks up at its next slot, not as an overdue
+          // run immediately after resuming the Bot.
+          tasks[index].schedule(after: now)
+          changed = true
+        }
+        if changed { thread.savedTasks = tasks }
+      }
+    }
+    bot.enabled = enabled
+    return save()
+  }
+
   public func pauseTask(_ id: UUID, paused: Bool, in thread: ChatThread) {
+    guard thread.kind == .direct, !thread.archived else { return }
     var tasks = thread.savedTasks
     guard let index = tasks.firstIndex(where: { $0.id == id }), tasks[index].dailyMinute != nil
     else { return }
@@ -1433,10 +1470,17 @@ import SwiftData
   }
 
   public func removeTask(_ id: UUID, in thread: ChatThread) {
-    thread.savedTasks.removeAll { $0.id == id }
+    guard thread.kind == .direct, !thread.archived else { return }
+    var tasks = thread.savedTasks
+    guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+    // Only the routine is removed. Workers already submitted and their
+    // transcript records are independent of its remaining schedule.
+    tasks.remove(at: index)
+    thread.savedTasks = tasks
     save()
   }
 
+  /// A manual run is explicit, even while either schedule pause is in effect.
   public func runTask(_ id: UUID, in thread: ChatThread) {
     guard !thread.archived, thread.kind == .direct, let agent = thread.agent,
       let task = thread.savedTasks.first(where: { $0.id == id }),
@@ -1452,7 +1496,7 @@ import SwiftData
 
   private func enqueueScheduledTasks(in thread: ChatThread, now: Date) -> Bool {
     guard thread.savedTasksData != nil, thread.kind == .direct, !thread.archived,
-      let agent = thread.agent
+      let agent = thread.agent, agent.enabled
     else { return false }
     var tasks = thread.savedTasks
     let calendar = Calendar.current
@@ -1522,8 +1566,12 @@ import SwiftData
   }
 
   public func retryReply(_ reply: Message, in thread: ChatThread) {
-    guard let ids = reply.sourceMessageIDs, [.failed, .cancelled].contains(reply.run?.status),
-      !thread.archived else { return }
+    guard [.failed, .cancelled].contains(reply.run?.status), !thread.archived else { return }
+    if thread.kind == .group {
+      retryGroupReply(reply, in: thread)
+      return
+    }
+    guard let ids = reply.sourceMessageIDs else { return }
     for message in thread.messages where ids.contains(message.id) && message.delivery == .failed {
       message.delivery = .pending
     }
@@ -1533,7 +1581,10 @@ import SwiftData
   /// Called once the workspace can present recovered queue and runtime errors.
   public func resumePendingWork() {
     guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
-    for thread in threads { drain(thread) }
+    for thread in threads {
+      if thread.kind == .group { drainGroup(thread, recovering: true) }
+      else { drain(thread) }
+    }
     drainWorkers()
   }
 
@@ -1668,12 +1719,52 @@ import SwiftData
     }
   }
 
-  public func queuedMessageCount(in thread: ChatThread) -> Int {
-    guard thread.kind == .direct else { return 0 }
-    let activeSources = Set(thread.messages.last {
+  public func queuedMessageIDs(in thread: ChatThread) -> Set<UUID> {
+    let activeGroupInput = groupInputIDs[thread.id]
+    let activeSources = Set(thread.messages.lazy.filter {
       !$0.isWorkerTask && $0.scheduleRaw.isEmpty && $0.run?.status == .running
-    }?.sourceMessageIDs ?? [])
-    return thread.messages.count { $0.delivery == .pending && !activeSources.contains($0.id) }
+    }.flatMap { $0.sourceMessageIDs ?? [] })
+    return Set(thread.messages.lazy.filter {
+      $0.role == .user && !$0.hidden && $0.delivery == .pending
+        && $0.id != activeGroupInput && !activeSources.contains($0.id)
+    }.map(\.id))
+  }
+
+  public func queuedMessageCount(in thread: ChatThread) -> Int {
+    queuedMessageIDs(in: thread).count
+  }
+
+  /// Only inputs not yet given to a runtime may move back to the composer.
+  /// A nonempty draft never gets overwritten by a recall.
+  @discardableResult public func recallQueuedMessage(_ id: UUID, in thread: ChatThread) -> Bool {
+    guard !thread.archived, queuedMessageIDs(in: thread).contains(id),
+      let message = thread.messages.first(where: { $0.id == id })
+    else {
+      errorMessage = "这条消息已开始处理，不能收回。"
+      return false
+    }
+    let draft = composerDraft(in: thread)
+    guard thread.draft.isEmpty, draft.attachments.isEmpty, draft.replyToID == nil else {
+      errorMessage = "先发送或清空当前草稿，再收回这条消息。"
+      return false
+    }
+    let stored = message.orderedAttachments
+    let staged: [AttachmentStore.Pending]
+    do {
+      staged = try stored.map(AttachmentStore.restorePending)
+    } catch {
+      errorMessage = "有附件无法读取，这条消息没有收回。"
+      return false
+    }
+    let paths = stored.map(\.relativePath)
+    let quote = message.replyToID
+    thread.draft = message.text
+    context.delete(message)
+    guard save() else { return false }
+    draft.attachments = staged
+    draft.replyToID = quote
+    paths.forEach { AttachmentStore.remove(relativePath: $0) }
+    return true
   }
 
   /// Whether the running turn of this thread can take more input right now.
@@ -1852,7 +1943,7 @@ import SwiftData
     agent.tidyLastAt = now
     guard startSideTurn("tidy", prompt: prompt, in: thread, agent: agent) else {
       agent.tidyLastAt = previous
-      noteTidyFailure(agent, errorMessage ?? "CLI was not found.")
+      noteTidyFailure(agent, errorMessage ?? "未找到可用的 CLI。")
       return false
     }
     return true
@@ -2092,7 +2183,7 @@ import SwiftData
         let agent = thread.agent
       else { continue }
       postNotice(.permission, agent: agent, key: request.id.uuidString,
-        destination: BotNoticeDestination(threadID: thread.id),
+        destination: BotNoticeDestination(threadID: thread.id, messageID: replyID),
         title: agent.name, body: "需要你批准一项操作")
     }
   }
@@ -2203,74 +2294,166 @@ import SwiftData
     }
   }
 
+  private struct RoomDispatch: Codable {
+    struct Recipient: Codable {
+      let memberID: UUID
+      let configuration: String
+    }
+    let recipients: [Recipient]
+    let allowsHandoff: Bool
+  }
+
   private func sendGroup(
     _ text: String, in room: ChatThread, attachments pending: [AttachmentStore.Pending],
-    replyingTo: UUID?
+    replyingTo: UUID?, preservingDraft: Bool, retryTarget: RoomMember? = nil
   ) -> Bool {
     // Selection runs on the exact identity form, so a name two members share can
     // never silently pick one. What the transcript keeps is the reader's words.
-    let candidates = RoomPolicy.select(
+    let candidates = retryTarget.map { [$0] } ?? RoomPolicy.select(
       RoomPolicy.canonicalized(text, members: room.members), members: room.members)
     if pending.contains(where: \.isImage),
       let agent = candidates.compactMap(\.agent).first(where: { !RuntimeCapabilities.acceptsImages($0.runtime) })
     {
-      errorMessage = "\(agent.name) cannot receive images. Mention an image-capable member."
+      errorMessage = "\(agent.name) 暂不支持接收图片，请 @ 支持图片的成员。"
       return false
     }
-    guard let stored = storeAttachments(pending) else { return false }
-    let configurations = Dictionary(
-      uniqueKeysWithValues: candidates.compactMap { member -> (UUID, String)? in
-        guard let agent = member.agent else { return nil }
-        return (
-          member.id,
-          SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
-        )
-      })
+    let dispatch = RoomDispatch(recipients: candidates.compactMap { member in
+      member.agent.map { agent in
+        RoomDispatch.Recipient(memberID: member.id,
+          configuration: SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath))
+      }
+    }, allowsHandoff: retryTarget == nil)
+    guard let dispatchData = try? JSONEncoder().encode(dispatch),
+      let stored = storeAttachments(pending)
+    else { return false }
     // The bubble shows the names the reader typed, never the protocol ids.
     let user = Message(
       role: .user, text: RoomPolicy.readable(text, names: RoomPolicy.unambiguousNames(room.members.compactMap(\.agent))),
-      sequence: (room.messages.map(\.sequence).max() ?? -1) + 1)
+      sequence: nextSequence(in: room))
     user.attachments = stored
     user.replyToID = replyingTo
+    user.delivery = .pending
+    user.roomDispatchData = dispatchData
     room.messages.append(user)
     room.updatedAt = .now
-    room.draft = ""
+    if !preservingDraft { room.draft = "" }
     guard save() else {
       stored.forEach(AttachmentStore.remove)
       return false
     }
-    groupTasks[room.id] = Task { [weak self] in
-      guard let self else { return }
-      defer {
-        self.groupTasks.removeValue(forKey: room.id)
-        self.nextRoomResponder.removeValue(forKey: room.id)
-      }
-      for (index, member) in candidates.enumerated() {
-        guard !Task.isCancelled, let agent = member.agent else { break }
-        guard
-          configurations[member.id]
-            == SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
-        else {
-          self.errorMessage = "A queued member changed. Send again with the updated settings."
-          break
-        }
-        self.nextRoomResponder[room.id] = candidates.dropFirst(index + 1).first?.agent?.name
-        await self.reply(
-          in: room, member: member, agent: agent, queued: Set(candidates.map(\.id)))
-        // One member's CLI failing is that member's problem: the rest of the room
-        // still gets its turn. Only cancellation ends the run for everyone.
-      }
-    }
+    drainGroup(room)
     return true
   }
 
-  private func reply(
-    in room: ChatThread, member: RoomMember, agent: Agent, depth: Int = 0,
-    queued: Set<UUID> = []
-  ) async {
-    guard let binary = RuntimeDiscovery.find(agent.runtime, override: room.binaryPath) else {
-      errorMessage = "Room member \(agent.name) has no available \(agent.runtime.rawValue) CLI."
+  private func dispatchPlan(for input: Message) -> RoomDispatch? {
+    input.roomDispatchData.flatMap { try? JSONDecoder().decode(RoomDispatch.self, from: $0) }
+  }
+
+  private func retryGroupReply(_ reply: Message, in room: ChatThread) {
+    guard let sourceID = reply.sourceMessageIDs?.first,
+      let input = room.messages.first(where: { $0.role == .user && $0.id == sourceID })
+    else { return }
+    guard let member = room.members.first(where: { $0.agent?.id == reply.senderAgentID }) else {
+      errorMessage = "这个 Bot 已不在群聊中，无法重试它的回复。"
       return
+    }
+    do {
+      let attachments = try input.orderedAttachments.map(AttachmentStore.restorePending)
+      _ = sendGroup(input.text, in: room, attachments: attachments, replyingTo: input.replyToID,
+        preservingDraft: true, retryTarget: member)
+    } catch {
+      errorMessage = "原消息有附件已无法读取，未重新发送。"
+    }
+  }
+
+  private func drainGroup(_ room: ChatThread, recovering: Bool = false) {
+    guard !shuttingDown, room.kind == .group, !room.archived, !isBusy(room) else { return }
+    let pending = room.orderedMessages.filter { $0.role == .user && !$0.hidden && $0.delivery == .pending }
+    if recovering, !pending.isEmpty {
+      let attempted = Set(room.messages.lazy.filter { $0.run != nil }
+        .flatMap { $0.sourceMessageIDs ?? [] })
+      let interrupted = pending.filter { attempted.contains($0.id) }
+      // A crash between two members can leave an attempted input pending
+      // without a running record. Clear all such records before taking the
+      // next input, even if its original sequence is lower.
+      for input in interrupted { input.delivery = .failed }
+      guard interrupted.isEmpty || save() else { return }
+    }
+    for input in pending where input.delivery == .pending {
+      guard let dispatch = dispatchPlan(for: input) else {
+        input.delivery = .failed
+        guard save() else { return }
+        continue
+      }
+      groupInputIDs[room.id] = input.id
+      // A room response can overtake a queued bubble's original sequence.
+      // Stamp the input once at dequeue so other members' existing cursors
+      // cannot skip it later. Its UUID, acceptance time and attachments stay.
+      if room.messages.contains(where: { $0.delivery != .pending && $0.sequence > input.sequence }) {
+        input.sequence = nextSequence(in: room)
+      }
+      groupTasks[room.id] = Task { [weak self] in
+        guard let self else { return }
+        var saved = true
+        defer {
+          self.started.removeValue(forKey: room.id)
+          self.groupTasks.removeValue(forKey: room.id)
+          self.groupInputIDs.removeValue(forKey: room.id)
+          self.nextRoomResponder.removeValue(forKey: room.id)
+          if saved { self.drainGroup(room) }
+        }
+        let recipients = dispatch.recipients
+        let members = Dictionary(uniqueKeysWithValues: room.members.map { ($0.id, $0) })
+        let scheduled = Set(recipients.map(\.memberID))
+        var finished = recipients.isEmpty
+        var configurationChanged = false
+        for (index, recipient) in recipients.enumerated() {
+          guard !Task.isCancelled else { break }
+          guard let member = members[recipient.memberID], let agent = member.agent,
+            recipient.configuration == SessionContext.key(
+              agent, directory: room.workingDirectory, binary: room.binaryPath)
+          else {
+            self.errorMessage = "排队中的成员配置已变更，请按新设置重新发送。"
+            configurationChanged = true
+            break
+          }
+          self.nextRoomResponder[room.id] = recipients.dropFirst(index + 1).first
+            .flatMap { members[$0.memberID]?.agent?.name }
+          if await self.reply(in: room, input: input, member: member, agent: agent,
+            allowsHandoff: dispatch.allowsHandoff, queued: scheduled)
+          {
+            finished = true
+          }
+          // A member's runtime failing cannot prevent the other members from replying.
+        }
+        if input.delivery == .pending {
+          input.delivery = !Task.isCancelled && !configurationChanged && finished ? .handled : .failed
+          saved = self.save()
+        }
+      }
+      return
+    }
+  }
+
+  private func isDuplicateRoomReply(_ reply: Message, in room: ChatThread) -> Bool {
+    guard let sourceID = reply.sourceMessageIDs?.first else { return false }
+    var body = reply.text
+    _ = RoomPolicy.takeHandoff(from: &body, members: room.members)
+    let normalized = RoomPolicy.normalized(body)
+    return room.messages.contains {
+      $0.id != reply.id && !$0.hidden && $0.run?.status == .completed
+        && $0.sourceMessageIDs?.first == sourceID && RoomPolicy.normalized($0.text) == normalized
+    }
+  }
+
+  private func reply(
+    in room: ChatThread, input: Message, member: RoomMember, agent: Agent, allowsHandoff: Bool,
+    queued: Set<UUID> = []
+  ) async -> Bool {
+    guard !Task.isCancelled else { return false }
+    guard let binary = RuntimeDiscovery.find(agent.runtime, override: room.binaryPath) else {
+      errorMessage = "群聊成员 \(agent.name) 缺少可用的 \(agent.runtime.rawValue) CLI。"
+      return false
     }
     let key = SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
     if let previous = member.contextKey, previous != key {
@@ -2278,22 +2461,29 @@ import SwiftData
       member.cursor = -1
     }
     member.contextKey = key
-    let fresh = room.orderedMessages.filter { $0.sequence > member.cursor && !$0.hidden }
-    guard fresh.contains(where: { $0.role == .user }) else { return }
-    let newestUser = fresh.last { $0.role == .user }
-    let history = fresh.filter { $0.id != newestUser?.id }
+    let attempted = Set(room.messages.lazy.filter { $0.run != nil }
+      .flatMap { $0.sourceMessageIDs ?? [] })
+    func available(_ message: Message) -> Bool {
+      !message.hidden && message.delivery != .pending
+        && (message.delivery != .failed || attempted.contains(message.id))
+    }
+    let history = room.orderedMessages.filter {
+      $0.id != input.id && $0.sequence > member.cursor && available($0)
+    }
     let userBody: (Message) -> String = { message in
       guard message.role == .user else { return message.text }
-      return SessionContext.composed(message.text, quoting: message.quotedMessage,
+      let quote = message.quotedMessage.flatMap { $0.id == input.id || available($0) ? $0 : nil }
+      return SessionContext.composed(message.text, quoting: quote,
         files: AttachmentStore.handoff(message.orderedAttachments,
           to: room.workingDirectory, turn: message.id))
     }
-    let request = newestUser.map(userBody) ?? ""
+    let request = userBody(input)
+    let attachments = history.filter { $0.role == .user }.flatMap(\.orderedAttachments)
+      + input.orderedAttachments
     let images = RuntimeCapabilities.acceptsImages(agent.runtime)
-      ? AttachmentStore.images(of: fresh.filter { $0.role == .user }.flatMap(\.orderedAttachments),
-        includeBytes: agent.runtime != .codex)
+      ? AttachmentStore.images(of: attachments, includeBytes: agent.runtime != .codex)
       : []
-    let files = fresh.filter { $0.role == .user }.flatMap(\.orderedAttachments).filter { !$0.isImage }.count
+    let files = attachments.count { !$0.isImage }
     let handoff = ContextHandoff.prompt(
       items: ContextHandoff.items(from: history, userBody: userBody, includeWorkers: true),
       strategy: member.sessionID == nil ? "full_thread_summary" : "delta_since_target_last_seen",
@@ -2309,9 +2499,10 @@ import SwiftData
     reply.senderName = agent.name
     reply.senderRuntime = agent.runtime.rawValue
     reply.senderAgentID = agent.id
+    reply.sourceMessageIDs = [input.id]
     reply.run = Run(status: .running)
     room.messages.append(reply)
-    guard save() else { return }
+    guard save() else { return false }
     let instructions = """
       You are \(agent.name). Your domain: \(agent.domain).
       \(BotPrompt.instructions(soul: agent.instructions, memory: agent.memory, topics: BotTidy.topicText(agent.memoryTopics)))
@@ -2355,20 +2546,15 @@ import SwiftData
       try? await Task.sleep(for: .milliseconds(20))
     }
     var next: RoomMember?
-    if reply.run?.status == .completed {
+    let completed = reply.run?.status == .completed
+    if completed {
       member.cursor = reply.sequence
       let handoff = RoomPolicy.takeHandoff(from: &reply.text, members: room.members)
       let normalized = RoomPolicy.normalized(reply.text)
-      if normalized == "grollia_silent"
-        || room.messages.contains(where: {
-          $0.id != reply.id && $0.role == .assistant && $0.run?.status == .completed
-            && $0.sequence > (room.messages.filter { $0.role == .user }.map(\.sequence).max() ?? -1)
-            && RoomPolicy.normalized($0.text) == normalized
-        })
-      {
+      if normalized == "grollia_silent" || reply.hidden {
         // A silent or duplicate reply hands nothing on, whatever it contained.
         reply.hidden = true
-      } else if let handoff, depth == 0, let target = handoffTarget(handoff, in: room),
+      } else if let handoff, allowsHandoff, let target = handoffTarget(handoff, in: room),
         !queued.contains(target.id)
       {
         // The line and the turn appear together or not at all: a transcript that
@@ -2391,10 +2577,11 @@ import SwiftData
     save()
     // One hop only. Two bots that can each hand back to the other would trade the
     // same task forever, and every hop is a real CLI turn.
-    if let next, let nextAgent = next.agent {
-      await self.reply(
-        in: room, member: next, agent: nextAgent, depth: depth + 1, queued: queued)
+    if !Task.isCancelled, let next, let nextAgent = next.agent {
+      _ = await self.reply(
+        in: room, input: input, member: next, agent: nextAgent, allowsHandoff: false, queued: queued)
     }
+    return completed
   }
 
   /// The member a handoff names, if that member is really in this room.
@@ -2418,7 +2605,7 @@ import SwiftData
   ) {
     let line = Message(
       role: .assistant,
-      text: "\(agent.name) handed this to \(recipient?.name ?? handoff.name): \(handoff.task)",
+      text: "\(agent.name) 将此步骤转交给 \(recipient?.name ?? handoff.name)：\(handoff.task)",
       sequence: (room.messages.map(\.sequence).max() ?? -1) + 1)
     line.kind = .handoff
     line.senderName = agent.name
@@ -2577,7 +2764,7 @@ import SwiftData
       return true
     } catch {
       context.rollback()
-      errorMessage = "Could not save your changes: \(error.localizedDescription)"
+      errorMessage = "无法保存更改：\(error.localizedDescription)"
       return false
     }
   }

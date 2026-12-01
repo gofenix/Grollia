@@ -33,7 +33,7 @@ enum Theme {
     /// Roster selection: one quiet step off the sidebar plane, so the row reads
     /// as picked without turning into a plate. Every row sets its own text
     /// colour, which is what lets the fill stay pale.
-    static let selection = adaptive(light: 0xEAEAEA, dark: 0x1F1F1F)
+    static let selection = adaptive(light: 0xE2E2E2, dark: 0x222222)
     /// The window's accent: achromatic, so no system blue leaks into focus
     /// rings, menu highlights or pickers. Kept darker than `selection` because
     /// an accent also has to be visible as a 1 pt ring.
@@ -54,9 +54,19 @@ enum Theme {
     /// The composer's own plane: a crisp raised sheet in light mode, one quiet
     /// step above the canvas in dark mode.
     static let composer = adaptive(light: 0xFCFCFC, dark: 0x1F1F1F)
+    /// Short soft lift, closer to Grok's `shadow-control` than a floating card.
     static let composerShadow = adaptive(
-      light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.045),
-      dark: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
+      light: NSColor(srgbRed: 0x1c / 255, green: 0x1c / 255, blue: 0x1c / 255, alpha: 0.12),
+      dark: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.36))
+    /// Hairline specular on the top edge of the composer sheet.
+    static let composerSpecular = adaptive(
+      light: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.56),
+      dark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08))
+    /// Resting composer rim: quieter than a full hairline so the sheet reads as
+    /// raised fill, not a sketched outline.
+    static let composerRestingBorder = adaptive(
+      light: NSColor(srgbRed: 0x1c / 255, green: 0x1c / 255, blue: 0x1c / 255, alpha: 0.06),
+      dark: NSColor(srgbRed: 0xf5 / 255, green: 0xf5 / 255, blue: 0xf5 / 255, alpha: 0.08))
     static let onBubble = Color(red: 0.97, green: 0.97, blue: 0.98)
 
     /// 1 pt separators and resting borders.
@@ -82,13 +92,13 @@ enum Theme {
     static let actionFill = textPrimary
     static let actionGlyph = canvas
 
-    /// The reader's own message. Grok Bot paints this as a solid accent bubble
-    /// (`fill-orange-bubble-user` is `#d2550a`); a chosen hue stays that hue.
+    /// The reader's own message. Uses ink fills (`AvatarColor.bubbleRGB`) aligned
+    /// with Grok Bot's `fill-*-bubble-user`, not the brighter avatar pigments.
     /// Only enough black is mixed in for near-white text to clear 4.5:1.
     static func readerBubble(_ color: AvatarColor?) -> Color {
       let base: NSColor
       if let color {
-        let rgb = color.rgb
+        let rgb = color.bubbleRGB
         base = NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
       } else {
         base = NSColor(srgbRed: 0xd2 / 255, green: 0x55 / 255, blue: 0x0a / 255, alpha: 1)
@@ -160,8 +170,8 @@ enum Theme {
     /// The reading size. Larger than a form's body text because a reply is read,
     /// not scanned, and 15 pt is where a 700 pt column stops feeling cramped.
     static let bodySize: CGFloat = 15
-    /// The air between wrapped lines of a reply.
-    static let bodyLineSpacing: CGFloat = 7
+    /// The air between wrapped lines of a reply. Grok transcript is 15/24.
+    static let bodyLineSpacing: CGFloat = 9
 
     static let h1 = Font.system(size: 20, weight: .semibold)
     static let h2 = Font.system(size: 16, weight: .semibold)
@@ -184,13 +194,13 @@ enum Theme {
     static let gutter: CGFloat = 16
     static let readingWidth: CGFloat = 1000
     static let composerWidth: CGFloat = 1000
-    static let bubbleMax: CGFloat = 540
-    /// A reply stops with the words. The bubble measured in Grok Bot is 560 pt
-    /// across, and past that the turn becomes a card across the column.
-    static let replyMax: CGFloat = 560
-    static let structuredReplyMax: CGFloat = 760
+    static let bubbleMax: CGFloat = 620
+    /// A reply stops with the words. Grok Bot caps the turn near 640 pt.
+    static let replyMax: CGFloat = 640
+    static let structuredReplyMax: CGFloat = 780
     /// A reply's mark, sized to sit beside a 12.5 pt byline without crowding it.
     static let avatar: CGFloat = 26
+    static let rosterAvatar: CGFloat = 34
 
     /// The list row inset the roster uses. The row's own background has to pad
     /// back out by this much to cover the list's highlight.
@@ -439,10 +449,10 @@ extension View {
         color ?? Theme.Palette.hairline, lineWidth: 1))
   }
 
-  /// A reply's plate: Grok Bot's turn is 8 px by 12 px of padding, a 14 px
-  /// corner, and the agent wash. No border and no shadow.
+  /// A reply's plate: Grok Bot's turn is 12×10 padding, a 14 px corner, and the
+  /// agent wash. No border and no shadow.
   func replyBubble() -> some View {
-    padding(.horizontal, 12).padding(.vertical, 8)
+    padding(.horizontal, 12).padding(.vertical, 10)
       .background(
         Theme.Palette.bubbleAssistant,
         in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusReply, style: .continuous))

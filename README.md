@@ -27,7 +27,9 @@ swift test --package-path Packages/IoriCore
 3. 输入消息并按 Return（⇧Return 在光标处换行）。聊天正文优先显示，工具细节集中到可展开的 **Activity**。截图可发给 Pi、Claude 和 Codex。群聊输入 `@` 后可用方向键和 Tab 选成员。
 4. Codex 和 Claude 默认在 CLI 自己的免批准模式下运行（Claude `--permission-mode bypassPermissions`，Codex `approvalPolicy: never` + `danger-full-access`），工具直接执行。若某个 CLI 仍然主动请求权限，会话上方会以一句话加可展开细节的形式等待用户批准或拒绝；未知请求只能停止，不能批准。
 
-单聊运行中按 Return 会排队，不会取消已启动的回合。支持补充当前回复的 Harness 会在输入框 `+` 菜单里提供单独的草稿操作。输入框旁可以停止当前回复，后台任务继续运行。右栏「资料库」可筛选和收藏链接、媒体、本地文件和产物，并跳回原消息。输入框 `+` →「教一个任务」创建例程，在右栏「活动」编辑、暂停或立即运行。定时执行要求 Mac 保持唤醒且 Iori 仍在运行，窗口可以关闭。
+单聊和群聊在生成中仍可发消息。还没开始的消息会排队，可以收回成草稿。切会话或另开窗口会保留草稿的正文、引用和附件。支持补充当前回复的 Harness 会在输入框 `+` 菜单里提供单独的草稿操作。输入框和前台权限卡只停止当前回复，后台任务继续运行。
+
+右栏「资料库」可筛选和收藏链接、媒体、本地文件和产物，并跳回原消息。输入框 `+` →「添加常用任务」创建可复用任务，在右栏「活动」编辑、暂停、立即运行或移除。停用 Bot 会暂停自动运行，但仍可主动聊天和手动跑常用任务。定时执行要求 Mac 保持唤醒且 Iori 仍在运行，窗口可以关闭。
 
 首字诊断可用 `open --env IORI_TRACE_REPLY_TIMING=1 .build/xcode/Build/Products/Debug/Iori.app` 启动未运行的 Iori，再查看 `log show --last 10m --predicate 'subsystem == "com.gofenix.Grollia" AND category == "ReplyTiming"'`。日志区分队列等待、进程启动或复用、第一段运行时文本和正文视图出现，只记录本地关联 ID 和时间，不记录对话内容。视图出现时间不是屏幕逐帧采样。
 

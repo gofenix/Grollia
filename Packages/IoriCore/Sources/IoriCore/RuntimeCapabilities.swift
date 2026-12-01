@@ -44,19 +44,19 @@ public enum RuntimeCapabilities {
   }
   public static func verification(_ runtime: RuntimeKind) -> String {
     switch runtime {
-    case .codex: "Codex · text/resume and group chat historically verified"
-    case .claude: "Claude · text/resume and tool calls verified; tools run without an approval prompt"
-    case .pi: "Pi/omp · RPC mode verified: resident turns, steering, images, thinking levels"
-    case .agy: "agy · adapter unverified; print permission contract unresolved"
+    case .codex: "Codex · 文本/续聊与群聊历史已验证"
+    case .claude: "Claude · 文本/续聊与工具调用已验证；工具运行无需额外批准提示"
+    case .pi: "Pi/omp · RPC 模式已验证：常驻回合、中途补充、图片、思考级别"
+    case .agy: "agy · 适配器未验证；打印权限契约尚未解决"
     }
   }
   public static func controlReason(_ runtime: RuntimeKind, available: Bool) -> String {
-    guard available else { return "Model/thinking controls unavailable until a local CLI is found. Refresh availability." }
+    guard available else { return "未找到本地 CLI 前无法调整模型/思考强度。请刷新可用性。" }
     switch runtime {
-    case .codex: return "Refresh reads this CLI's public model catalog. Catalog choices are advertised, not live model/effort verified."
-    case .claude: return "Refresh reads installed public --help. Only advertised aliases/efforts are offered; model/effort combinations require live verification."
-    case .agy: return "CLI help supports --model/--effort; adapter controls stay unavailable until permission interoperability is verified."
-    case .pi: return "Model and thinking level are passed to the CLI; `pi --list-models` reports which models carry thinking and images."
+    case .codex: return "刷新会读取此 CLI 的公开模型目录。目录选项仅为宣传项，未经实机模型/强度验证。"
+    case .claude: return "刷新会读取已安装的公开 --help。仅提供已宣传的别名/强度；模型与强度组合需实机验证。"
+    case .agy: return "CLI 帮助支持 --model/--effort；在权限互通验证完成前，适配器控件仍不可用。"
+    case .pi: return "模型与思考级别会传给 CLI；`pi --list-models` 会报告哪些模型支持思考与图片。"
     }
   }
   public static func models(_ result: [String: Any]) -> [RuntimeModel] {
@@ -71,10 +71,10 @@ public enum RuntimeCapabilities {
     }
   }
   public static func loginSummary(_ result: [String: Any]) -> String {
-    if result["account"] as? [String: Any] != nil { return "CLI reports signed in; chat readiness is not guaranteed." }
-    if result["requiresOpenaiAuth"] as? Bool == true { return "Login required. Run codex login in Terminal." }
-    if result["requiresOpenaiAuth"] as? Bool == false { return "CLI reports no login required for its configured runtime." }
-    return "Login status unavailable; login remains CLI-owned."
+    if result["account"] as? [String: Any] != nil { return "CLI 报告已登录；不保证可立即聊天。" }
+    if result["requiresOpenaiAuth"] as? Bool == true { return "需要登录。请在终端运行 codex login。" }
+    if result["requiresOpenaiAuth"] as? Bool == false { return "CLI 报告当前配置的运行时无需登录。" }
+    return "无法确认登录状态；登录仍由 CLI 自行管理。"
   }
 }
 
@@ -122,7 +122,7 @@ public enum RuntimeCapabilities {
         guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
         if object["method"] != nil {
           if object["id"] != nil {
-            finish(.failure(RuntimeFailure("Catalog requested interactive permission. No approval was sent.")))
+            finish(.failure(RuntimeFailure("模型目录请求了交互式权限。未发送任何批准。")))
           }
           continue
         }
@@ -197,7 +197,7 @@ public enum RuntimeCapabilities {
       exited: { [weak self] code in
         guard let self, !self.terminal else { return }
         guard code == 0, let text = String(data: self.output, encoding: .utf8) else {
-          self.finish(.failure(RuntimeFailure("Could not read the Pi model catalog.")))
+          self.finish(.failure(RuntimeFailure("无法读取 Pi 模型目录。")))
           return
         }
         self.finish(.success(Self.parse(text)))
@@ -267,7 +267,7 @@ public enum RuntimeCapabilities {
   public private(set) var binary: String?
   public private(set) var models: [RuntimeModel] = []
   public private(set) var claude: ClaudeCapabilities?
-  public private(set) var status = "Not checked. Refresh to discover the local CLI."
+  public private(set) var status = "尚未检查。刷新以发现本地 CLI。"
   public private(set) var checking = false
   private var probe: CodexCatalogProbe?
   private var helpProbe: ClaudeHelpProbe?
@@ -285,10 +285,10 @@ public enum RuntimeCapabilities {
     binary = RuntimeDiscovery.find(runtime, override: override)
     models = []
     claude = nil
-    guard let binary else { status = "CLI not found. Set an absolute executable path in Thread settings or install/login using the CLI itself."; return }
+    guard let binary else { status = "未找到 CLI。请在「电脑」设置中指定可执行文件绝对路径，或自行安装/登录 CLI。"; return }
     if runtime == .claude {
       checking = true
-      status = "Reading public Claude help; login is CLI-owned and not checked."
+      status = "正在读取公开 Claude 帮助；登录由 CLI 管理，此处不检查。"
       let current = ClaudeHelpProbe()
       helpProbe = current
       do {
@@ -296,16 +296,16 @@ public enum RuntimeCapabilities {
           guard let self, self.helpProbe === current else { return }
           self.helpProbe = nil; self.checking = false
           switch result {
-          case .success(let capabilities): self.claude = capabilities; self.status = "Public help read. Login not checked; advertised choices are not a model entitlement guarantee."
-          case .failure: self.status = "Claude help unavailable. Only Runtime default is supported."
+          case .success(let capabilities): self.claude = capabilities; self.status = "已读取公开帮助。未检查登录；已宣传选项不保证模型权限。"
+          case .failure: self.status = "无法获取 Claude 帮助。仅支持运行时默认项。"
           }
         }
-      } catch { current.cancel(); status = "Could not launch public Claude help." }
+      } catch { current.cancel(); status = "无法启动公开 Claude 帮助。" }
       return
     }
     if runtime == .pi {
       checking = true
-      status = "Reading the CLI's own model catalog…"
+      status = "正在读取 CLI 自带模型目录…"
       let current = PiCatalogProbe()
       piProbe = current
       do {
@@ -320,21 +320,21 @@ public enum RuntimeCapabilities {
               ? "No models advertised. Only Runtime default is supported."
               : "\(catalog.count) models advertised by the CLI. Login is CLI-owned and not checked."
           case .failure:
-            self.status = "Model catalog unavailable. Only Runtime default is supported."
+            self.status = "无法获取模型目录。仅支持运行时默认项。"
           }
         }
       } catch {
         checking = false
-        status = "Could not launch the Pi model catalog."
+        status = "无法启动 Pi 模型目录。"
       }
       return
     }
     guard runtime == .codex else {
-      status = "Executable found. Login not checked; manage login in the CLI."
+      status = "已找到可执行文件。未检查登录；请在 CLI 中管理登录。"
       return
     }
     checking = true
-    status = "Reading CLI-owned login status and public model catalog…"
+    status = "正在读取 CLI 登录状态与公开模型目录…"
     let current = CodexCatalogProbe()
     probe = current
     do {
@@ -347,10 +347,10 @@ public enum RuntimeCapabilities {
         case .failure(let error): self.status = error.localizedDescription
         }
       }
-    } catch { current.cancel(); status = "Could not start CLI metadata discovery. Check the executable/workdir." }
+    } catch { current.cancel(); status = "无法开始 CLI 元数据探测。请检查可执行文件/工作目录。" }
   }
   public func cancel() {
-    if checking { status = "Catalog check cancelled." }
+    if checking { status = "已取消目录检查。" }
     let help = helpProbe
     helpProbe = nil
     help?.cancel()
@@ -362,5 +362,5 @@ public enum RuntimeCapabilities {
     pi?.cancel()
     checking = false
   }
-  public func reset() { cancel(); binary = nil; models = []; claude = nil; status = "Settings changed. Refresh to discover capabilities." }
+  public func reset() { cancel(); binary = nil; models = []; claude = nil; status = "设置已更改。请刷新以发现能力。" }
 }

@@ -373,11 +373,11 @@ public enum CodexProtocol {
       } else {
         try send([
           "id": request.wireID,
-          "error": ["code": -32601, "message": "Iori cannot answer this request type"],
+          "error": ["code": -32601, "message": "Iori 无法回答此类请求"],
         ])
       }
       permissions.removeAll { $0.id == request.id }
-    } catch { fail("Could not send permission response") }
+    } catch { fail("无法发送权限响应") }
   }
   public func cancel() {
     terminal = true

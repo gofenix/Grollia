@@ -47,9 +47,9 @@ struct ToolSummaryTests {
   }
 
   @Test func runtimeItemTypesGetPlainNames() {
-    #expect(ToolSummary.displayName("commandExecution") == "Command")
-    #expect(ToolSummary.displayName("fileChange") == "Edit")
-    #expect(ToolSummary.displayName("mcpToolCall") == "Tool")
+    #expect(ToolSummary.displayName("commandExecution") == "命令")
+    #expect(ToolSummary.displayName("fileChange") == "编辑")
+    #expect(ToolSummary.displayName("mcpToolCall") == "工具")
     #expect(ToolSummary.displayName("Bash") == "Bash")
   }
 }

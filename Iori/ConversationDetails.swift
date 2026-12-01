@@ -49,7 +49,7 @@ struct ConversationDetails: View {
       case artifact(ConversationArtifact)
       case result
       case file(Attachment)
-      case link(ReplyMarkdown.LibraryLink)
+      case link(ReplyMarkdown.LibraryLinkGroup)
     }
 
     let id: String
@@ -60,6 +60,14 @@ struct ConversationDetails: View {
 
     var opensSource: Bool {
       if case .result = content { return true }
+      return false
+    }
+
+    func isFavorite(in keys: Set<String>) -> Bool {
+      if keys.contains(id) { return true }
+      if case .link(let group) = content {
+        return !keys.isDisjoint(with: group.legacyFavoriteIDs)
+      }
       return false
     }
   }
@@ -97,6 +105,9 @@ struct ConversationDetails: View {
         }
         Spacer()
         CircleGlyphButton(symbol: "xmark", label: "收起会话详情", action: close)
+          .keyboardShortcut(.cancelAction)
+          .background(Theme.Palette.surface, in: Circle())
+          .overlay { Circle().strokeBorder(Theme.Palette.hairline).allowsHitTesting(false) }
       }
       .padding(.horizontal, 14).padding(.top, 8)
 
@@ -143,7 +154,11 @@ struct ConversationDetails: View {
             Text(tab.rawValue).font(Theme.Typography.metaMedium)
               .foregroundStyle(self.tab == tab ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
               .padding(.horizontal, 13).padding(.vertical, 6)
-              .background(self.tab == tab ? Theme.Palette.surfaceRaised : .clear, in: Capsule())
+              .background(self.tab == tab ? Theme.Palette.selection : .clear, in: Capsule())
+              .overlay {
+                Capsule().strokeBorder(self.tab == tab ? Theme.Palette.hairline : .clear)
+                  .allowsHitTesting(false)
+              }
               .contentShape(Capsule())
           }
           .buttonStyle(PressableButtonStyle())
@@ -151,29 +166,7 @@ struct ConversationDetails: View {
         }
       }
       .frame(maxWidth: .infinity)
-      .overlay(alignment: .trailing) {
-        if tab == .library {
-          Menu {
-            Picker("排序", selection: $newestFirst) {
-              Text("最新在前").tag(true)
-              Text("最早在前").tag(false)
-            }
-            Picker("显示", selection: $libraryFilter) {
-              ForEach(LibraryFilter.allCases, id: \.self) { filter in
-                Text(filter.rawValue).tag(filter)
-              }
-            }
-            Toggle("只看收藏", isOn: $favoritesOnly)
-          } label: {
-            Image(systemName: "arrow.up.arrow.down").font(Theme.Typography.meta)
-          }
-          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-          .accessibilityLabel("排序与筛选")
-          .accessibilityValue(favoritesOnly ? "\(libraryFilter.rawValue) · 只看收藏" : libraryFilter.rawValue)
-          .help("排序与筛选")
-          .padding(.trailing, 15)
-        }
-      }
+      if tab == .library { libraryFilters }
       if tab == .library && searchingLibrary {
         TextField("搜索资料库", text: $libraryQuery)
           .textFieldStyle(.roundedBorder)
@@ -247,7 +240,7 @@ struct ConversationDetails: View {
     } else if Set(key.runtimes).contains(where: { RuntimeDiscovery.find($0, override: key.binary) == nil }) {
       computerCheck = thread.kind == .group ? "成员缺少 CLI" : "找不到 CLI"
     } else if key.runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
-      computerCheck = "Harness 尚未验证"
+      computerCheck = "运行时尚未验证"
     } else {
       computerCheck = "就绪"
     }
@@ -279,12 +272,25 @@ struct ConversationDetails: View {
 
   @ViewBuilder private var settings: some View {
     if let agent = thread.agent {
-      let working = store.isBusy(thread) || !store.activeWorkers(in: thread).isEmpty
+      let replying = store.isBusy(thread)
+      let workers = store.activeWorkers(in: thread)
+      let working = replying || !workers.isEmpty
       BotSettingsPane(agent: agent, thread: thread, store: store,
-        working: working, computerValue: "本机 · " + computerStatus(working: working)) {
+        harnessBlock: harnessBlock(replying: replying, workers: workers),
+        computerValue: "本机 · " + computerStatus(working: working)) {
         configuringComputer = true
       }
     }
+  }
+
+  private func harnessBlock(replying: Bool, workers: [Message]) -> String? {
+    if thread.archived { return "恢复会话后才能切换。" }
+    if replying { return "等当前回复结束，或停止回复后再切换。" }
+    guard let worker = workers.first else { return nil }
+    if workers.count > 1 { return "还有 \(workers.count) 个后台任务，等任务结束或停止后再切换。" }
+    let title = thread.savedTasks.first(where: { $0.id == worker.savedTaskID })?.name
+      ?? String(store.originPrompt(for: worker, in: thread).prefix(32))
+    return "「\(title)」还未结束。任务结束或停止后可以切换。"
   }
 
   @ViewBuilder private func workerRows(_ workers: [Message]) -> some View {
@@ -311,10 +317,15 @@ struct ConversationDetails: View {
       } label: {
         HStack(spacing: 8) {
           FeatureGlyph(symbol: working ? "bolt.fill" : "desktopcomputer")
-          Text(WorkdirLabel.short(thread.workingDirectory))
-            .font(Theme.Typography.metaMedium)
-            .lineLimit(1)
-            .truncationMode(.middle)
+          VStack(alignment: .leading, spacing: 3) {
+            Text("这台 Mac").font(Theme.Typography.metaMedium)
+            let directory = WorkdirLabel.short(thread.workingDirectory)
+            Text(directory == "~" ? "主目录" : directory)
+              .font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textSecondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
           Spacer()
           Text(computerStatus(working: working)).font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textSecondary)
@@ -324,7 +335,7 @@ struct ConversationDetails: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("电脑")
+      .accessibilityLabel("这台 Mac")
       .accessibilityValue(computerStatus(working: working))
       .help("工作目录和 CLI")
     }
@@ -338,13 +349,56 @@ struct ConversationDetails: View {
       .accessibilityAddTraits(.isHeader)
   }
 
+  private var libraryFilters: some View {
+    HStack(spacing: 8) {
+      Menu {
+        Picker("显示", selection: $libraryFilter) {
+          ForEach(LibraryFilter.allCases, id: \.self) { filter in
+            Text(filter.rawValue).tag(filter)
+          }
+        }
+        Picker("排序", selection: $newestFirst) {
+          Text("最新在前").tag(true)
+          Text("最早在前").tag(false)
+        }
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "line.3.horizontal.decrease")
+          Text(libraryFilter.rawValue)
+          Image(systemName: "chevron.down")
+            .font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        .font(Theme.Typography.metaMedium)
+      }
+      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      .accessibilityLabel("排序与筛选")
+      .accessibilityValue(libraryFilter.rawValue)
+      .help(newestFirst ? "当前最新在前" : "当前最早在前")
+      Spacer(minLength: 0)
+      Button {
+        favoritesOnly.toggle()
+      } label: {
+        Label("只看收藏", systemImage: favoritesOnly ? "star.fill" : "star")
+          .font(Theme.Typography.metaMedium)
+          .foregroundStyle(favoritesOnly ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+          .padding(.horizontal, 7).padding(.vertical, 4)
+          .background(favoritesOnly ? Theme.Palette.surfaceRaised : .clear, in: Capsule())
+          .contentShape(Capsule())
+      }
+      .buttonStyle(PressableButtonStyle())
+      .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
+    }
+    .padding(.horizontal, 14)
+  }
+
   private var library: some View {
     let messages = thread.orderedMessages.filter { !$0.hidden && !$0.isInFlightWorker }
     let linkSources = libraryFilter.includesLinks
       ? messages.filter { !$0.isWorkerFailure && $0.run?.status != .running } : []
     let loadingLinks = linkSources.contains { linksByMessage[$0.id] == nil }
     let favorites = favoriteKeys
-    let entries = libraryEntries(messages, favorites: favorites)
+    let entries = libraryEntries(messages, linkGroups: groupedLinks(from: linkSources),
+      favorites: favorites)
     let query = libraryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     let now = Date.now
     let groups = Dictionary(grouping: newestFirst ? Array(entries.reversed()) : entries) {
@@ -373,7 +427,7 @@ struct ConversationDetails: View {
       ForEach(order, id: \.self) { age in
         if let group = groups[age] {
           sectionTitle(age.rawValue)
-          ForEach(group) { libraryRow($0, isFavorite: favorites.contains($0.id)) }
+          ForEach(group) { libraryRow($0, isFavorite: $0.isFavorite(in: favorites)) }
         }
       }
     }
@@ -382,17 +436,28 @@ struct ConversationDetails: View {
     }
   }
 
-  private func libraryEntries(_ messages: [Message], favorites: Set<String>) -> [LibraryEntry] {
+  private func groupedLinks(from messages: [Message]) -> [ReplyMarkdown.LibraryLinkGroup] {
+    ReplyMarkdown.groupedLibraryLinks(messages.flatMap { message in
+      (linksByMessage[message.id] ?? []).map { link in
+        .init(messageID: message.id, date: message.createdAt, link: link)
+      }
+    })
+  }
+
+  private func libraryEntries(_ messages: [Message], linkGroups: [ReplyMarkdown.LibraryLinkGroup],
+    favorites: Set<String>) -> [LibraryEntry] {
     let query = libraryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
     let delivered = Set(messages.filter { $0.kind == .workerResult }.compactMap {
       $0.workerTaskID ?? $0.replyToID
     })
-    return messages.flatMap { message -> [LibraryEntry] in
+    let taskNames: [UUID: String] = libraryFilter == .all || libraryFilter == .results
+      ? Dictionary(thread.savedTasks.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+      : [:]
+    var entries = messages.flatMap { message -> [LibraryEntry] in
       var entries: [LibraryEntry] = []
-      func add(_ id: String, title: String, content: LibraryEntry.Content, searchDetail: String = "") {
-        guard (!favoritesOnly || favorites.contains(id)),
-          matches(title) || (!searchDetail.isEmpty && matches(searchDetail)) else { return }
+      func add(_ id: String, title: String, content: LibraryEntry.Content) {
+        guard (!favoritesOnly || favorites.contains(id)), matches(title) else { return }
         entries.append(.init(id: id, messageID: message.id, title: title,
           date: message.createdAt, content: content))
       }
@@ -402,7 +467,7 @@ struct ConversationDetails: View {
         {
           let resultID = message.kind == .workerResult
             ? (message.workerTaskID ?? message.replyToID ?? message.id) : message.id
-          add("result:\(resultID)", title: resultTitle(message), content: .result)
+          add("result:\(resultID)", title: resultTitle(message, taskNames: taskNames), content: .result)
         }
       }
       if libraryFilter == .all || libraryFilter == .artifacts {
@@ -418,14 +483,17 @@ struct ConversationDetails: View {
           }
         }
       }
-      if libraryFilter.includesLinks, message.run?.status != .running {
-        for link in linksByMessage[message.id] ?? [] {
-          add("link:\(message.id):\(link.addressKey)", title: link.title, content: .link(link),
-            searchDetail: link.url.absoluteString)
-        }
-      }
       return entries
     }
+    for group in linkGroups {
+      let entry = LibraryEntry(id: group.favoriteID(in: thread.id), messageID: group.latest.messageID,
+        title: group.title, date: group.latest.date, content: .link(group))
+      guard (!favoritesOnly || entry.isFavorite(in: favorites)),
+        group.variants.contains(where: { matches($0.title) || matches($0.url.absoluteString) })
+      else { continue }
+      entries.append(entry)
+    }
+    return entries.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date }
   }
 
   @MainActor private func indexLibraryLinks(_ messages: [Message]) async {
@@ -448,6 +516,12 @@ struct ConversationDetails: View {
     }
     guard !Task.isCancelled else { return }
     linksByMessage.merge(indexed) { _, recent in recent }
+    var keys = favoriteKeys
+    if keys.contains(where: { $0.hasPrefix("link:") }) {
+      let original = keys
+      for group in groupedLinks(from: messages) { group.migrateFavorites(&keys, in: thread.id) }
+      if keys != original { saveFavoriteKeys(keys) }
+    }
   }
 
   private var favoriteKeys: Set<String> {
@@ -456,7 +530,12 @@ struct ConversationDetails: View {
 
   private func toggleFavorite(_ entry: LibraryEntry) {
     var keys = favoriteKeys
+    if case .link(let group) = entry.content { group.migrateFavorites(&keys, in: thread.id) }
     if keys.remove(entry.id) == nil { keys.insert(entry.id) }
+    saveFavoriteKeys(keys)
+  }
+
+  private func saveFavoriteKeys(_ keys: Set<String>) {
     if let data = try? JSONEncoder().encode(keys.sorted()) { libraryFavorites = data }
   }
 
@@ -467,7 +546,7 @@ struct ConversationDetails: View {
         case .artifact(let artifact): openArtifact(artifact)
         case .result: jumpTo(entry.messageID)
         case .file(let file): NSWorkspace.shared.open(file.url)
-        case .link(let link): NSWorkspace.shared.open(link.url)
+        case .link(let group): NSWorkspace.shared.open(group.latest.link.url)
         }
       } label: {
         HStack(spacing: 8) {
@@ -482,10 +561,22 @@ struct ConversationDetails: View {
             FeatureGlyph(symbol: "globe", color: .sky)
           }
           VStack(alignment: .leading, spacing: 2) {
-            Text(entry.title).lineLimit(2).multilineTextAlignment(.leading)
-            if case .link(let link) = entry.content, let host = link.url.host(), host != entry.title {
-              Text(host).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
-                .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+              Text(entry.title).lineLimit(2).multilineTextAlignment(.leading)
+              if case .link = entry.content {
+                Image(systemName: "arrow.up.right.square").font(Theme.Typography.micro)
+                  .foregroundStyle(Theme.Palette.textSecondary).accessibilityHidden(true)
+              }
+            }
+            if case .link(let group) = entry.content {
+              let host = group.latest.link.url.host() ?? ""
+              let source = group.sources.count > 1 ? "\(group.sources.count) 条来源" : ""
+              let subtitle = [host == entry.title ? "" : host, source].filter { !$0.isEmpty }
+                .joined(separator: " · ")
+              if !subtitle.isEmpty {
+                Text(subtitle).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
+                  .lineLimit(1)
+              }
             }
           }
           Spacer(minLength: 0)
@@ -493,13 +584,12 @@ struct ConversationDetails: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .help(entry.opensSource ? "在聊天中查看" : "打开")
+      .help(libraryOpenLabel(entry))
+      .accessibilityHint(libraryOpenLabel(entry))
       libraryAction(isFavorite ? "取消收藏" : "收藏", symbol: isFavorite ? "star.fill" : "star") {
         toggleFavorite(entry)
       }
-      if !entry.opensSource {
-        libraryAction("在聊天中查看", symbol: "arrow.up.right") { jumpTo(entry.messageID) }
-      }
+      librarySourceAction(entry)
       if case .file(let file) = entry.content {
         Menu {
           Button("在 Finder 中显示", systemImage: "folder") {
@@ -512,6 +602,36 @@ struct ConversationDetails: View {
       }
     }
     .padding(.vertical, 3)
+  }
+
+  private func libraryOpenLabel(_ entry: LibraryEntry) -> String {
+    switch entry.content {
+    case .link: "在浏览器中打开"
+    case .file: "打开文件"
+    case .artifact: "预览交付物"
+    case .result: "在聊天中查看"
+    }
+  }
+
+  @ViewBuilder private func librarySourceAction(_ entry: LibraryEntry) -> some View {
+    if case .link(let group) = entry.content, group.sources.count > 1 {
+      Menu {
+        ForEach(Array(group.sources.enumerated()), id: \.element.messageID) { index, source in
+          let timestamp = source.date.formatted(.dateTime.month().day().hour().minute().second())
+          Button("\(index + 1). \(timestamp) · \(source.link.title)") { jumpTo(source.messageID) }
+        }
+      } label: {
+        Image(systemName: "text.bubble")
+          .font(Theme.Typography.metaMedium)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .frame(width: 20, height: 24)
+      }
+      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      .accessibilityLabel("查看 \(group.sources.count) 条聊天来源")
+      .help("选择原消息")
+    } else if !entry.opensSource {
+      libraryAction("返回原消息", symbol: "text.bubble") { jumpTo(entry.messageID) }
+    }
   }
 
   private func libraryAction(_ label: String, symbol: String,
@@ -540,8 +660,14 @@ struct ConversationDetails: View {
     }
   }
 
-  private func resultTitle(_ result: Message) -> String {
-    result.workerTask?.dispatchedTask ?? ReplyMarkdown.preview(result.displayReplyText)
+  private func resultTitle(_ result: Message, taskNames: [UUID: String]) -> String {
+    let worker = result.workerTask
+    if let taskID = result.savedTaskID ?? worker?.savedTaskID,
+      let name = taskNames[taskID], !name.isEmpty { return name }
+    let excerpt = ReplyMarkdown.preview(result.displayReplyText, limit: 72)
+    if !excerpt.isEmpty { return excerpt }
+    let fallback = ReplyMarkdown.preview(worker?.dispatchedTask ?? "", limit: 72)
+    return fallback.isEmpty ? "任务结果" : fallback
   }
 }
 
@@ -585,7 +711,7 @@ struct HarnessModelChooser: View {
   var body: some View {
     HStack(alignment: .top, spacing: 0) {
       VStack(alignment: .leading, spacing: 5) {
-        Text("Harness").font(Theme.Typography.metaMedium).foregroundStyle(.secondary)
+        Text("运行时").font(Theme.Typography.metaMedium).foregroundStyle(.secondary)
           .padding(.horizontal, 8).padding(.bottom, 3)
         ForEach(RuntimeKind.chooserOrder, id: \.self) { option in
           Button {
@@ -677,7 +803,7 @@ struct HarnessModelChooser: View {
   private var catalogMessage: String {
     if inspector.checking { return "正在从本机读取模型…" }
     if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
-    if harness == .agy { return "此 Harness 不提供模型选择。" }
+    if harness == .agy { return "此运行时不提供模型选择。" }
     if choices.isEmpty { return "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" }
     return "没有匹配的模型。"
   }

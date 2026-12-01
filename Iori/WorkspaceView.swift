@@ -84,17 +84,6 @@ struct WorkspaceView: View {
   /// the traffic lights. The resting circles sit on the trailing edge and do
   /// not use this inset. Measured from the window buttons; 80 until that arrives.
   @State private var trafficLightClearance: CGFloat = 80
-  /// The reader's own colour, used for their message bubbles.
-  ///
-  /// Stored in the app's defaults rather than the model: it is a preference about
-  /// this installation, not a fact about any conversation, and every thread reads
-  /// the same value.
-  @AppStorage("readerColor") private var readerColorName = "default"
-  @State private var showReaderColor = false
-
-  private var readerColor: AvatarColor? {
-    AvatarColor(rawValue: readerColorName)
-  }
 
   init(store: SessionStore, navigation: IoriNavigation) {
     _store = State(initialValue: store)
@@ -306,8 +295,8 @@ struct WorkspaceView: View {
       .frame(width: 36, height: 36)
       .background(Theme.Palette.surfaceRaised, in: Circle())
       .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
-      .accessibilityLabel("新建 Bot")
-      .help("新建 Bot (⌘N)")
+      .accessibilityLabel("新建与更多")
+      .help("新建 Bot、群聊或分组（⌘N 新建 Bot）")
     }
     .padding(.trailing, 16)
     .padding(.top, 10)
@@ -318,7 +307,7 @@ struct WorkspaceView: View {
   private var newBotSheet: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text("创建新 Bot").font(Theme.Typography.h2)
+        Text("创建 Bot").font(Theme.Typography.h2)
         Spacer()
         Button {
           showNewBot = false
@@ -392,110 +381,30 @@ struct WorkspaceView: View {
     searchOpen = false
   }
 
-  /// The foot of the roster: who is signed in, and how that workspace connects to apps.
-  ///
-  /// It is the one place in the window that is not a conversation, which is why
-  /// it sits apart on its own hairline instead of flowing with the rows.
+  /// App-level connectors sit under the roster. There is no signed-in account
+  /// here, so the row is the action itself, not a name and a workspace.
   private var rosterFooter: some View {
     VStack(spacing: 0) {
       Hairline()
-      HStack(spacing: 9) {
-        // The reader's own mark, in the colour their messages use. Clicking it
-        // is how that colour changes: the choice belongs to the person, not to a
-        // bot, so it does not live in the bot editor.
-        Button {
-          showReaderColor.toggle()
-        } label: {
-          Image(systemName: "person.fill")
-            .font(.system(size: 11))
-            .foregroundStyle(
-              readerColor == nil ? Theme.Palette.textSecondary : Theme.Palette.readerBubble(readerColor)
-            )
-            .frame(width: 24, height: 24)
-            .background(Theme.Palette.surfaceRaised, in: Circle())
-            .overlay(
-              Circle().strokeBorder(
-                readerColor == nil
-                  ? Theme.Palette.hairline
-                  : Theme.Palette.readerBubble(readerColor).opacity(0.28),
-                lineWidth: 1))
+      Button {
+        showConnections = true
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "square.grid.2x2")
+            .font(.system(size: 11, weight: .medium))
+          Text("应用连接")
+            .font(Theme.Typography.meta)
+          Spacer(minLength: 0)
         }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("Your colour")
-        .help("Your colour")
-        .popover(isPresented: $showReaderColor, arrowEdge: .top) {
-          readerColorPicker
-        }
-        VStack(alignment: .leading, spacing: 1) {
-          Text(NSFullUserName()).font(Theme.Typography.metaMedium)
-            .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-          Text("Local workspace").font(Theme.Typography.micro)
-            .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
-        }
-        Spacer(minLength: 4)
-        Button {
-          showConnections = true
-        } label: {
-          Image(systemName: "square.grid.2x2").font(.system(size: 12, weight: .medium))
-            .foregroundStyle(Theme.Palette.textSecondary)
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("Connect apps")
-        .help("Connect apps")
+        .foregroundStyle(Theme.Palette.textTertiary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
       }
-      .padding(.horizontal, 12).padding(.vertical, 9)
+      .buttonStyle(.plain)
+      .accessibilityLabel("应用连接")
     }
     .background(Theme.Palette.sidebar)
-  }
-
-  /// The orange default and custom hues, shown as the bubble they produce:
-  /// picking a colour here is picking how your own messages look.
-  private var readerColorPicker: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("Your colour").font(Theme.Typography.metaMedium)
-        .foregroundStyle(Theme.Palette.textPrimary)
-      LazyVGrid(columns: Array(repeating: GridItem(.fixed(28), spacing: 8), count: 7), spacing: 8) {
-        Button {
-          readerColorName = "default"
-        } label: {
-          Circle()
-            .fill(Theme.Palette.readerBubble(nil))
-            .frame(width: 28, height: 28)
-            .overlay(
-              Circle()
-                .strokeBorder(
-                  readerColor == nil ? Theme.Palette.textPrimary : .clear, lineWidth: 2)
-                .padding(-3)
-            )
-        }
-        .buttonStyle(.plain)
-        .help("Orange (Default)")
-        .accessibilityLabel("Orange (Default)")
-        .accessibilityAddTraits(readerColor == nil ? .isSelected : [])
-        ForEach(AvatarColor.readerChoices, id: \.self) { option in
-          Button {
-            readerColorName = option.rawValue
-          } label: {
-            Circle()
-              .fill(Theme.Palette.readerBubble(option))
-              .frame(width: 28, height: 28)
-              .overlay(
-                Circle()
-                  .strokeBorder(
-                    option == readerColor ? Theme.Palette.textPrimary : .clear, lineWidth: 2)
-                  .padding(-3)
-              )
-          }
-          .buttonStyle(.plain)
-          .help(option.label)
-          .accessibilityLabel(option.label)
-          .accessibilityAddTraits(option == readerColor ? .isSelected : [])
-        }
-      }
-    }
-    .padding(14)
   }
 
   var body: some View {
@@ -569,12 +478,13 @@ struct WorkspaceView: View {
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .help("Show the roster")
+          .help("显示侧栏")
+          .accessibilityLabel("显示侧栏")
           .padding(.leading, 8)
         }
         if let thread = selectedThread {
           ConversationView(
-            thread: thread, store: store, readerColor: readerColor,
+            thread: thread, store: store,
             searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil)
             .id(thread.id)
         } else {
@@ -585,7 +495,7 @@ struct WorkspaceView: View {
               FeatureGlyph(symbol: "bubble.left.and.bubble.right.fill", size: 56)
             }
           } description: {
-            Text("从菜单创建 Bot，或打开一个群聊。")
+            Text("点击侧栏右上角「+」创建 Bot，或新建一个群聊。")
           }
         }
       }
@@ -603,11 +513,11 @@ struct WorkspaceView: View {
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
         Text("创建群聊").font(Theme.Typography.h2)
-        Text("至少选两个 Bot。谁排在前面，谁先回答。@ 某个人就只问那一个。")
+        Text("至少选两个 Bot。创建后可在详情「成员」中调整回答顺序；对话中 @ 某个 Bot 可单独提问。")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         let verified = agents.filter { RuntimeCapabilities.isVerified($0.runtime) }
         if verified.isEmpty {
-          Text("还没有可用的 Bot。先创建一个。")
+          Text("还没有可用于群聊的 Bot（需先创建 Pi、Claude Code 或 Codex Bot）。")
             .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         }
         ForEach(verified) { agent in
@@ -654,6 +564,8 @@ struct WorkspaceView: View {
       create: startNewBot).frame(width: 0, height: 0).accessibilityHidden(true))
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
+      let showWorkspace = openWindow
+      navigation.openWorkspace = { showWorkspace(id: "workspace") }
       repairBotHomes()
       if selection == nil {
         selection = entries.first(where: { $0.bot?.id.uuidString == mainBotID })?.id
@@ -663,6 +575,11 @@ struct WorkspaceView: View {
     .onChange(of: selection) { _, active in
       if messageJump?.threadID != active { messageJump = nil }
     }
+    .onChange(of: navigation.openConnections, initial: true) { _, open in
+      guard open else { return }
+      showConnections = true
+      navigation.openConnections = false
+    }
     .onChange(of: navigation.pending, initial: true) { _, request in
       guard let request else { return }
       navigation.pending = nil
@@ -670,7 +587,7 @@ struct WorkspaceView: View {
       guard let thread = threads.first(where: { $0.id == target.threadID }) else { return }
       showArchived = thread.archived
       let messageID = target.messageID.flatMap { id in
-        thread.messages.first { $0.id == id && !$0.hidden && !$0.isInFlightWorker }?.id
+        thread.messages.first { $0.id == id && !$0.hidden }?.id
       }
       openConversation(thread.id, at: messageID)
     }
@@ -684,12 +601,12 @@ struct WorkspaceView: View {
       searchedMessages = (request, searchMessages(request))
     }
     .alert(
-      "Local storage",
+      "未能完成操作",
       isPresented: Binding(
         get: { store.errorMessage != nil },
         set: { if !$0 { store.errorMessage = nil } })
     ) {
-      Button("OK") { store.errorMessage = nil }
+      Button("好") { store.errorMessage = nil }
     } message: {
       Text(store.errorMessage ?? "")
     }
@@ -934,7 +851,6 @@ struct WorkspaceView: View {
 struct DetachedConversationWindow: View {
   static let sceneID = "conversation"
   @Query private var threads: [ChatThread]
-  @AppStorage("readerColor") private var readerColorName = "default"
   let store: SessionStore
 
   init(threadID: UUID, store: SessionStore) {
@@ -945,7 +861,7 @@ struct DetachedConversationWindow: View {
   var body: some View {
     Group {
       if let thread = threads.first {
-        ConversationView(thread: thread, store: store, readerColor: AvatarColor(rawValue: readerColorName))
+        ConversationView(thread: thread, store: store)
           .navigationTitle("会话 · \(thread.title)")
           .id(thread.id)
       } else {
@@ -1025,7 +941,7 @@ private struct BotRow: View {
       hasUnreadReply: isManuallyUnread || store.hasUnreadReply(in: thread),
       hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
-      mark: { AvatarView(style: bot.avatarStyle, size: 28) }
+      mark: { AvatarView(style: bot.avatarStyle, size: Theme.Metrics.rosterAvatar) }
     )
   }
 }
@@ -1046,13 +962,13 @@ private struct ThreadRow: View {
       hasFailure: thread.hasUnreadTaskFailure == true,
       mark: {
         if thread.kind == .group {
-          RoomMark(members: thread.members, size: 28)
+          RoomMark(members: thread.members, size: Theme.Metrics.rosterAvatar)
         } else if let agent = thread.agent {
-          AvatarView(style: agent.avatarStyle, size: 28)
+          AvatarView(style: agent.avatarStyle, size: Theme.Metrics.rosterAvatar)
         } else {
           Image(systemName: "bubble.left.fill").font(.system(size: 11.5))
             .foregroundStyle(Theme.Palette.textSecondary)
-            .frame(width: 28, height: 28)
+            .frame(width: Theme.Metrics.rosterAvatar, height: Theme.Metrics.rosterAvatar)
             .background(Theme.Palette.surfaceRaised, in: Circle())
             .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
         }
@@ -1090,12 +1006,12 @@ struct RosterRow<Mark: View>: View {
             .background(Theme.Palette.readerBubble(.amber), in: Circle())
             .overlay(Circle().strokeBorder(Theme.Palette.sidebar, lineWidth: 1))
             .offset(x: 2, y: 1)
-            .accessibilityLabel("Main Bot")
+            .accessibilityLabel("主 Bot")
         }
       }
       // A name and its last line are two thoughts, not one paragraph: the gap
       // between them is what lets the eye stop at the name first.
-      VStack(alignment: .leading, spacing: 3) {
+      VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
           Text(title).font(Theme.Typography.byline)
             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
@@ -1110,15 +1026,15 @@ struct RosterRow<Mark: View>: View {
             Circle()
               .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.textPrimary)
               .frame(width: 7, height: 7)
-              .accessibilityLabel(hasFailure ? "Background task failed"
-                : hasUnreadReply ? "Unread activity" : "New task result")
+              .accessibilityLabel(hasFailure ? "后台任务失败"
+                : hasUnreadReply ? "有未读回复" : "有新的任务结果")
           }
         }
         if let activity {
           LiveStatusLine(activity: activity)
         } else {
-          Text(preview).font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+          Text(preview).font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
         }
       }
     }
@@ -1391,10 +1307,16 @@ struct ConversationAdvancedSettings: View {
             BotRuntimeOptions(agent: agent)
             Divider()
           } else if thread.kind == .group {
-            TextField("群聊名称", text: $roomTitle)
+            LabeledContent("群聊名称") {
+              TextField("名称", text: $roomTitle)
+            }
           }
-          TextField("工作目录", text: $thread.workingDirectory)
-          TextField("CLI 路径（留空则自动）", text: $thread.binaryPath)
+          LabeledContent("当前工作目录") {
+            TextField("绝对路径", text: $thread.workingDirectory)
+          }
+          LabeledContent("CLI 路径") {
+            TextField("留空则自动查找", text: $thread.binaryPath)
+          }
           if let agent = thread.agent, thread.kind == .direct {
             RuntimeSettingsView(
               agent: agent, override: thread.binaryPath, directory: thread.workingDirectory
@@ -1428,9 +1350,13 @@ private struct BotRuntimeOptions: View {
   @Bindable var agent: Agent
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      TextField("领域关键词（general 接收全部）", text: $agent.domain)
+      LabeledContent("领域关键词") {
+        TextField("general 接收全部", text: $agent.domain)
+      }
       Text("灵魂和记忆在右侧设置里。").font(.caption).foregroundStyle(.secondary)
-      TextField("默认工作目录", text: $agent.defaultWorkdir)
+      LabeledContent("Bot 默认工作目录") {
+        TextField("绝对路径", text: $agent.defaultWorkdir)
+      }
       HStack(spacing: 8) {
         Text("主动开口").font(.system(size: 12)).foregroundStyle(.secondary)
         Picker("主动开口", selection: $agent.proactiveMinutes) {
@@ -1463,9 +1389,9 @@ private struct RuntimeSettingsView: View {
         Text(inspector.status).font(.caption).foregroundStyle(.secondary)
         Spacer()
         if inspector.checking {
-          Button("Cancel check") { inspector.cancel() }
+          Button("取消检查") { inspector.cancel() }
         } else {
-          Button("Refresh availability") {
+          Button("刷新可用性") {
             inspector.refresh(runtime: agent.runtime, override: override, directory: directory)
           }
         }
@@ -1477,10 +1403,10 @@ private struct RuntimeSettingsView: View {
         .font(.caption).foregroundStyle(.secondary)
       if agent.runtime == .claude {
         if inspector.claude?.supportsAppendSystemPrompt == true {
-          Text("Saved instructions append to Claude's default system prompt on each turn, including resume. Changing instructions starts a fresh CLI session with local conversation context.")
+          Text("已保存的说明会在每轮（含续聊）追加到 Claude 默认系统提示。修改说明会用本地对话上下文新建 CLI 会话。")
             .font(.caption).foregroundStyle(.secondary)
         } else {
-          Text("Instruction support not confirmed. Refresh to check --append-system-prompt. Nonempty instructions block sending if the selected CLI does not advertise support.")
+          Text("尚未确认说明支持。请刷新以检查 --append-system-prompt。若所选 CLI 未声明支持，非空说明会阻止发送。")
             .font(.caption).foregroundStyle(.secondary)
         }
       }

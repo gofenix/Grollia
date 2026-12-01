@@ -108,9 +108,12 @@ private struct CharacterSilhouette: Shape {
       line(50, 82); line(31, 91); quad(23, 84, 21, 96); line(26, 65)
       line(10, 50); quad(13, 39, 1, 41); line(35, 35); line(44, 16)
     case .hex, .hexagon, .octagon:
-      move(32, 14); line(65, 13); quad(78, 20, 74, 13); line(91, 44)
-      quad(91, 58, 96, 51); line(76, 81); quad(65, 88, 72, 88); line(34, 88)
-      quad(22, 81, 27, 88); line(9, 59); quad(9, 45, 4, 52); line(21, 22); quad(32, 14, 26, 14)
+      move(31, 15); curve(66, 12, 43, 12, 57, 11); quad(78, 19, 74, 13)
+      curve(92, 43, 83, 27, 88, 35); quad(91, 58, 96, 51)
+      curve(76, 82, 86, 66, 80, 77); quad(64, 88, 72, 87)
+      curve(32, 88, 54, 90, 43, 89); quad(20, 80, 24, 87)
+      curve(8, 59, 15, 73, 11, 66); quad(9, 45, 4, 52)
+      curve(21, 23, 13, 37, 17, 29); quad(31, 15, 25, 17)
     }
     path.closeSubpath()
     return path.applying(characterTransform(in: rect))
@@ -252,12 +255,12 @@ struct AvatarPicker: View {
           }
           .buttonStyle(PressableButtonStyle(scale: 0.98))
           .help(option.label)
-          .accessibilityLabel("\(option.label) character shape")
+          .accessibilityLabel("形状：\(option.label)")
           .accessibilityAddTraits(selected ? .isSelected : [])
         }
       }
       .accessibilityElement(children: .contain)
-      .accessibilityLabel("Character shape")
+      .accessibilityLabel("头像形状")
 
       HStack(spacing: 6) {
         ForEach(AvatarColor.characterChoices, id: \.self) { option in
@@ -277,12 +280,12 @@ struct AvatarPicker: View {
           }
           .buttonStyle(PressableButtonStyle(scale: 0.98))
           .help(option.label)
-          .accessibilityLabel("\(option.label) character color")
+          .accessibilityLabel("颜色：\(option.label)")
           .accessibilityAddTraits(selected ? .isSelected : [])
         }
       }
       .accessibilityElement(children: .contain)
-      .accessibilityLabel("Character color")
+      .accessibilityLabel("头像颜色")
     }
   }
 }

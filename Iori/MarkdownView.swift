@@ -99,7 +99,7 @@ struct MarkdownView: View, Equatable {
     MarkdownReader(text) { parsed in
       MarkdownText(ReplyMarkupPolicy.applying(to: parsed))
         .markdownFontGroup(ReplyFontGroup())
-        .lineSpacing(5)
+        .lineSpacing(Theme.Typography.bodyLineSpacing)
         .markdownComponentSpacing(14)
         .markdownListIndent(18)
         .markdownCodeBlockStyle(ReplyCodeBlockStyle())

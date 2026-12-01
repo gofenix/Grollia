@@ -109,7 +109,11 @@ struct RoutineSection: View {
   let store: SessionStore
   let workers: [Message]
   let jumpTo: (UUID) -> Void
+  @Environment(\.calendar) private var calendar
+  @Environment(\.locale) private var locale
+  @Environment(\.timeZone) private var timeZone
   @State private var editor: Editor?
+  @State private var pendingRemoval: BotTask?
 
   private enum Editor: Identifiable {
     case create
@@ -128,15 +132,19 @@ struct RoutineSection: View {
     let previous = tasks.isEmpty ? [:] : lastRuns()
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text("例程").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+        Text("常用任务").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
           .accessibilityAddTraits(.isHeader)
         Spacer(minLength: 8)
-        Button("教一个任务", systemImage: "plus") { editor = .create }
+        Button("添加常用任务", systemImage: "plus") { editor = .create }
           .buttonStyle(.borderless)
           .font(Theme.Typography.meta)
           .disabled(thread.archived)
       }
       VStack(alignment: .leading, spacing: 9) {
+        if !thread.archived, thread.agent?.enabled == false {
+          Text("Bot 已停用，自动常用任务已暂停。仍可手动运行。")
+            .font(Theme.Typography.meta).foregroundStyle(.secondary)
+        }
         if tasks.isEmpty {
           Text("把常用任务保存下来，随时运行，或在这台 Mac 上每天运行。")
             .font(Theme.Typography.meta).foregroundStyle(.secondary)
@@ -153,6 +161,13 @@ struct RoutineSection: View {
     .sheet(item: $editor) { selected in
       RoutineEditorSheet(thread: thread, store: store, task: selected.task)
     }
+    .alert("移除常用任务？", isPresented: Binding(get: { pendingRemoval != nil },
+      set: { if !$0 { pendingRemoval = nil } }), presenting: pendingRemoval) { task in
+        Button("取消", role: .cancel) {}
+        Button("移除常用任务", role: .destructive) { store.removeTask(task.id, in: thread) }
+      } message: { task in
+        Text("「\(task.name)」不会再自动运行。聊天记录会保留，已提交的运行不会停止。")
+      }
   }
 
   private func lastRuns() -> [UUID: Message] {
@@ -175,7 +190,7 @@ struct RoutineSection: View {
         Text(task.name).font(Theme.Typography.metaMedium).lineLimit(2)
         Text(scheduleLabel(task)).font(Theme.Typography.meta).foregroundStyle(.secondary)
         if running {
-          Text("正在处理此例程").font(Theme.Typography.meta).foregroundStyle(.secondary)
+          Text("正在处理此常用任务").font(Theme.Typography.meta).foregroundStyle(.secondary)
         }
         if let last {
           Button { jumpTo(last.id) } label: {
@@ -193,7 +208,7 @@ struct RoutineSection: View {
       Menu {
         Button("立即运行", systemImage: "play.fill") { store.runTask(task.id, in: thread) }
           .disabled(thread.archived || running)
-        Button("编辑例程", systemImage: "pencil") { editor = .edit(task) }
+        Button("编辑常用任务", systemImage: "pencil") { editor = .edit(task) }
           .disabled(thread.archived || running)
         if task.dailyMinute != nil {
           Button(task.nextRun == nil ? "恢复每日运行" : "暂停每日运行",
@@ -202,6 +217,11 @@ struct RoutineSection: View {
           }
           .disabled(thread.archived)
         }
+        Divider()
+        Button("移除常用任务…", systemImage: "trash", role: .destructive) {
+          pendingRemoval = task
+        }
+        .disabled(thread.archived)
       } label: { Image(systemName: "ellipsis") }
       .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
       .accessibilityLabel("\(task.name)的更多操作")
@@ -210,10 +230,10 @@ struct RoutineSection: View {
 
   private func scheduleLabel(_ task: BotTask) -> String {
     if thread.archived { return "会话已归档" }
-    if let next = task.nextRun {
-      return "下次 · \(next.formatted(date: .abbreviated, time: .shortened))"
-    }
-    return task.dailyMinute == nil ? "仅手动运行" : "每日运行已暂停"
+    guard task.dailyMinute != nil else { return "仅手动运行" }
+    guard let next = task.nextRun else { return "每日运行已暂停" }
+    if thread.agent?.enabled == false { return "随 Bot 暂停" }
+    return "下次 · \(shortDate(next))"
   }
 
   private func lastRunLabel(_ last: Message) -> String {
@@ -223,7 +243,12 @@ struct RoutineSection: View {
     case .cancelled: status = "上次已停止"
     default: status = last.isWorkerFailure ? "上次未完成" : "上次完成"
     }
-    return "\(status) · \(last.createdAt.formatted(date: .abbreviated, time: .shortened))"
+    return "\(status) · \(shortDate(last.createdAt))"
+  }
+
+  private func shortDate(_ date: Date) -> String {
+    date.formatted(Date.FormatStyle(date: .numeric, time: .shortened,
+      locale: locale, calendar: calendar, timeZone: timeZone))
   }
 }
 
@@ -255,10 +280,10 @@ struct RoutineEditorSheet: View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 9) {
         FeatureGlyph(symbol: "calendar.badge.plus", color: .violet, size: 34)
-        Text(task == nil ? "教一个任务" : "编辑例程").font(Theme.Typography.h2)
+        Text(task == nil ? "添加常用任务" : "编辑常用任务").font(Theme.Typography.h2)
       }
       TextField("任务名称", text: $name)
-      TextField("要让 Bot 做什么？", text: $prompt, axis: .vertical)
+      TextField("要让 Bot 定期或按需做什么？", text: $prompt, axis: .vertical)
         .lineLimit(3...8)
       Toggle("每天运行", isOn: $daily)
       if daily {
@@ -266,18 +291,21 @@ struct RoutineEditorSheet: View {
         Text("使用本机时间。仅在 Mac 和 Iori 保持运行时调度。")
           .font(Theme.Typography.meta).foregroundStyle(.secondary)
         if let task, task.dailyMinute != nil, task.nextRun == nil {
-          Text("此例程已暂停。保存不会自动恢复。")
+          Text("此常用任务已暂停。保存不会自动恢复。")
+            .font(Theme.Typography.meta).foregroundStyle(.secondary)
+        } else if thread.agent?.enabled == false {
+          Text("Bot 已停用。重新启用后才会自动运行。")
             .font(Theme.Typography.meta).foregroundStyle(.secondary)
         }
       }
       if savingFailed {
-        Text("未能保存。请确认例程没有正在运行后重试。")
+        Text("未能保存。请确认常用任务没有正在运行后重试。")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger)
       }
       HStack {
         Spacer()
         Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-        Button("保存例程", action: save).keyboardShortcut(.defaultAction)
+        Button("保存", action: save).keyboardShortcut(.defaultAction)
           .disabled(thread.archived || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }

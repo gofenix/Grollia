@@ -25,24 +25,24 @@ struct MessageActions: View {
   var body: some View {
     HStack(spacing: 1) {
       if let reply {
-        icon("arrowshape.turn.up.left", "Reply to this message") { reply() }
+        icon("arrowshape.turn.up.left", "回复这条消息") { reply() }
       }
-      icon(copied ? "checkmark" : "square.on.square", copied ? "Copied" : "Copy message") {
+      icon(copied ? "checkmark" : "square.on.square", copied ? "已复制" : "复制消息") {
         copy(copyText ?? message.text)
       }
       if let retry {
-        icon("arrow.clockwise", "Run this prompt again") { retry() }
+        icon("arrow.clockwise", "重新发送") { retry() }
       }
       if let react {
         Menu {
-          Button("👍 Like") { react("👍") }
-          Button("❤️ Love") { react("❤️") }
-          Button("🎉 Celebrate") { react("🎉") }
+          Button("👍 赞") { react("👍") }
+          Button("❤️ 喜爱") { react("❤️") }
+          Button("🎉 庆祝") { react("🎉") }
         } label: {
           Image(systemName: "face.smiling").frame(width: 18, height: 16)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("React to message").accessibilityLabel("React to message")
+        .help("添加回应").accessibilityLabel("添加回应")
         .foregroundStyle(Theme.Palette.textSecondary)
       }
       more
@@ -53,14 +53,14 @@ struct MessageActions: View {
   private var more: some View {
     Menu {
       if let text = copyText ?? (message.text.isEmpty ? nil : message.text), !text.isEmpty {
-        ShareLink(item: text) { Label("Share text…", systemImage: "square.and.arrow.up") }
+        ShareLink(item: text) { Label("分享文本…", systemImage: "square.and.arrow.up") }
         Divider()
       }
-      Button("Copy message ID") { copy(message.id.uuidString) }
+      Button("复制消息 ID") { copy(message.id.uuidString) }
       if let run = message.run {
-        Button("Copy run ID") { copy(run.id.uuidString) }
+        Button("复制运行 ID") { copy(run.id.uuidString) }
         if let session = run.cliSessionID, !session.isEmpty {
-          Button("Copy CLI session ID") { copy(session) }
+          Button("复制 CLI 会话 ID") { copy(session) }
         }
       }
     } label: {
@@ -73,8 +73,8 @@ struct MessageActions: View {
     .menuIndicator(.hidden)
     .fixedSize()
     .foregroundStyle(Theme.Palette.textSecondary)
-    .help("More message actions")
-    .accessibilityLabel("More message actions")
+    .help("更多消息操作")
+    .accessibilityLabel("更多消息操作")
   }
 
   private func icon(

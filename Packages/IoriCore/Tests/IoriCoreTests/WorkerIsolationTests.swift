@@ -98,6 +98,45 @@ import Testing
     #expect(store.isBusy(thread))
   }
 
+  @Test func stoppingAReplyLeavesItsWorkerAndLaterInputAlone() throws {
+    let (container, store, thread) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    #expect(store.send("Background work", in: thread))
+    let worker = try #require(dispatch(store, in: thread, task: "Background worker"))
+    #expect(store.send("First conversation reply", in: thread))
+    let first = try #require(thread.orderedMessages.last)
+    #expect(store.send("Next message", in: thread))
+    let next = try #require(thread.orderedMessages.last)
+    #expect(store.queuedMessageIDs(in: thread).contains(next.id))
+
+    store.cancelReply(in: thread)
+    #expect(first.run?.status == .cancelled)
+    #expect(worker.run?.status == .running)
+    let reply = try #require(thread.orderedMessages.last)
+    #expect(reply.run?.status == .running && reply.sourceMessageIDs == [next.id])
+  }
+
+  @Test func aWorkerPermissionNoticeNamesTheSpecificTask() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let runtime = Scripted()
+    let store = SessionStore(context: container.mainContext, makeCodex: { _ in runtime })
+    let bot = Agent(name: "Bot", runtime: .codex)
+    container.mainContext.insert(bot)
+    let thread = try #require(store.homeThread(for: bot))
+    thread.workingDirectory = "/tmp"
+    thread.binaryPath = "/bin/echo"
+    #expect(store.teachTask(name: "Test", prompt: "Describe a square", dailyMinute: nil, in: thread))
+    let routine = try #require(thread.savedTasks.first)
+    store.runTask(routine.id, in: thread)
+    let worker = try #require(store.activeWorkers(in: thread).first)
+    runtime.permissions = [PermissionRequest(id: 1, method: "request", detail: "{}")]
+    var notices: [BotNotice] = []
+    store.onNotice = { notices.append($0) }
+    store.announcePendingPermissions()
+    #expect(notices.count == 1)
+    #expect(notices.first?.destination == BotNoticeDestination(threadID: thread.id, messageID: worker.id))
+  }
+
   @Test func aFinishedWorkerPostsOnceAfterNewerMessages() throws {
     let (container, store, thread) = try setup()
     defer { withExtendedLifetime(container) {} }

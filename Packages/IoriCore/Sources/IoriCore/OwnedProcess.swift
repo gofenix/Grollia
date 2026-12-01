@@ -55,7 +55,7 @@ import Foundation
     guard status == 0 else {
       close(incoming[1])
       close(outgoing[0])
-      throw RuntimeFailure("Could not launch CLI (POSIX error \(status))")
+      throw RuntimeFailure("无法启动 CLI（POSIX 错误 \(status)）")
     }
     pid = child
     onWriteFailure = { [weak self] in

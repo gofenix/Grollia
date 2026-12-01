@@ -152,6 +152,37 @@ import Testing
     #expect(queued.delivery == .pending)
   }
 
+  @Test func recallRestoresTheEntireDraftWithoutTouchingTheActiveTurn() throws {
+    let (container, store, holding, thread) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    #expect(store.send("Current", in: thread))
+    let current = try #require(thread.orderedMessages.first)
+    let file = AttachmentStore.Pending(filename: "recall.txt", mimeType: "text/plain",
+      data: Data("retained".utf8))
+    #expect(store.send("Later", in: thread, attachments: [file], replyingTo: current.id))
+    let queued = try #require(thread.orderedMessages.last)
+    let id = queued.id
+    let storedFile = try #require(queued.attachments.first?.url)
+    #expect(store.queuedMessageIDs(in: thread) == Set([id]))
+    #expect(!store.recallQueuedMessage(current.id, in: thread))
+
+    let draft = store.composerDraft(in: thread)
+    thread.draft = "Do not overwrite"
+    #expect(!store.recallQueuedMessage(id, in: thread))
+    #expect(thread.draft == "Do not overwrite")
+    thread.draft = ""
+
+    #expect(store.recallQueuedMessage(id, in: thread))
+    #expect(store.composerDraft(in: thread) === draft)
+    #expect(store.queuedMessageIDs(in: thread).isEmpty)
+    #expect(!thread.messages.contains { $0.id == id })
+    #expect(thread.draft == "Later")
+    #expect(draft.replyToID == current.id)
+    #expect(draft.attachments.first?.data == file.data)
+    #expect(!FileManager.default.fileExists(atPath: storedFile.path))
+    #expect(holding.prompts.count == 1 && holding.isHolding)
+  }
+
   /// A stopped turn must not answer what was queued behind it.
   @Test func cancellingDropsTheQueueAndTheProcess() async throws {
     let (container, store, holding, thread) = try setup()

@@ -236,7 +236,7 @@ public enum StreamProtocol {
   }
 
   public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
-    guard acceptsSteering else { throw RuntimeFailure("This runtime cannot accept new input mid-turn.") }
+    guard acceptsSteering else { throw RuntimeFailure("当前运行时无法在回复中途接收新输入。") }
     self.emit = emit
     if runtime == .pi {
       try send(["type": "steer", "message": prompt])
@@ -292,7 +292,7 @@ public enum StreamProtocol {
           }
           try self.launch(binary: binary, directory: directory, sessionID: sessionID,
             prompt: prompt, images: images, session: session, emit: emit)
-        } catch { self.fail("Could not validate Claude overrides using public help.") }
+        } catch { self.fail("无法用公开帮助校验 Claude 覆盖项。") }
       }
     } else {
       try launch(binary: binary, directory: directory, sessionID: sessionID,
@@ -311,7 +311,7 @@ public enum StreamProtocol {
     // user message. agy has nowhere to put one, so it refuses the send instead
     // of dropping the picture and letting the reader believe it arrived.
     if !images.isEmpty && runtime == .agy {
-      throw RuntimeFailure("\(runtime.rawValue) cannot receive images yet. Send without them or switch this bot to Claude or Pi.")
+      throw RuntimeFailure("\(runtime.rawValue) 暂不支持接收图片。请去掉图片，或将此 Bot 切换到 Claude 或 Pi。")
     }
     // Pi is given the session id to create, so the next turn can name the same
     // conversation without reading it back out of a directory listing.
@@ -571,7 +571,7 @@ public enum StreamProtocol {
       if isRouter || toolsDisabled {
         fail(isRouter
           ? "The Router requested an execution tool."
-          : "This turn cannot use tools.")
+          : "此轮无法使用工具。")
         return
       }
       let request = object["request"] as? [String: Any] ?? [:]
@@ -591,7 +591,7 @@ public enum StreamProtocol {
       if isRouter || toolsDisabled {
         fail(isRouter
           ? "The Router requested an execution tool."
-          : "This turn cannot use tools.")
+          : "此轮无法使用工具。")
         return
       }
       disarmTimeout()
@@ -615,7 +615,7 @@ public enum StreamProtocol {
         if isRouter || toolsDisabled {
           fail(isRouter
             ? "The Router attempted to execute a tool."
-            : "This turn cannot use tools.")
+            : "此轮无法使用工具。")
           return
         }
         if openToolCalls[callID] == nil {
@@ -766,7 +766,7 @@ public enum StreamProtocol {
       permissions.removeAll { $0.id == request.id }
       permissionInput.removeValue(forKey: request.id)
       armTimeout()
-    } catch { fail("Could not send CLI permission response") }
+    } catch { fail("无法发送 CLI 权限响应") }
   }
   public func cancel() {
     disarmTimeout()
