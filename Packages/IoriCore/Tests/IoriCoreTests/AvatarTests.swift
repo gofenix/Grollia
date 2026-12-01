@@ -30,9 +30,15 @@ struct AvatarTests {
 
   @Test func allLegacyMarksMapToSelectableCharacters() {
     #expect(AvatarShape.characterChoices.count == 13)
-    #expect(AvatarColor.characterChoices.count == 11)
+    #expect(AvatarColor.characterChoices.count == 12)
     #expect(Set(AvatarShape.characterChoices).count == 13)
-    #expect(Set(AvatarColor.characterChoices).count == 11)
+    #expect(Set(AvatarColor.characterChoices).count == 12)
+    #expect(AvatarShape(rawValue: "lemon") == nil)
+    #expect(AvatarColor.characterChoices.contains(.lemon))
+    #expect(AvatarColor.readerChoices.map(\.rawValue) == [
+      "moss", "teal", "sky", "indigo", "violet", "orchid",
+      "rose", "coral", "amber", "lime", "slate", "cocoa",
+    ])
     for shape in AvatarShape.legacyChoices {
       #expect(AvatarShape.characterChoices.contains(shape.characterChoice))
     }
@@ -45,12 +51,12 @@ struct AvatarTests {
     let container = try Persistence.makeContainer(inMemory: true)
     let store = SessionStore(context: container.mainContext)
     let bot = try #require(store.createBot(
-      name: "Iori", runtime: .pi, workdir: "/tmp", shape: .wedge, color: .orange))
+      name: "Iori", runtime: .pi, workdir: "/tmp", shape: .wedge, color: .lemon))
     let reopened = try #require(try ModelContext(container).fetch(FetchDescriptor<Agent>())
       .first { $0.id == bot.id })
     #expect(reopened.avatarShape == "wedge")
-    #expect(reopened.avatarColor == "orange")
-    #expect(reopened.avatarStyle == AvatarStyle(shape: .wedge, color: .orange))
+    #expect(reopened.avatarColor == "lemon")
+    #expect(reopened.avatarStyle == AvatarStyle(shape: .wedge, color: .lemon))
   }
 
   @Test func unknownStoredValueFallsBackToTheDerivedMark() {

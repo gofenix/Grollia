@@ -176,6 +176,7 @@ public enum StreamProtocol {
   var toolsDisabled = false
   private(set) var awaitingProcessExit = false
   var onProcessExit: (() -> Void)?
+  var onProcessLaunch: (() -> Void)?
   private var helpProbe: ClaudeHelpProbe?
   private let runtime: RuntimeKind
   private let process = OwnedProcess()
@@ -375,6 +376,8 @@ public enum StreamProtocol {
       awaitingProcessExit = false
       throw error
     }
+    onProcessLaunch?()
+    onProcessLaunch = nil
     armTimeout()
     if runtime == .claude || runtime == .pi {
       try sendTurn(prompt, images: images)

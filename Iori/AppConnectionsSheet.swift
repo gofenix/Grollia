@@ -2,6 +2,7 @@ import IoriCore
 import SwiftUI
 
 struct AppConnectionsSheet: View {
+  var currentRuntime: RuntimeKind? = nil
   private let client = PiConnections()
   @Environment(\.dismiss) private var dismiss
   @State private var configuration: PiConnections.Configuration?
@@ -32,6 +33,10 @@ struct AppConnectionsSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
       header
+      Text(connectionScope)
+        .font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
       if adding {
         customForm
       } else {
@@ -51,6 +56,13 @@ struct AppConnectionsSheet: View {
     } message: { _ in
       Text("Removes this connection and clears its saved Pi sign-in on this Mac. Work already in progress can finish.")
     }
+  }
+
+  private var connectionScope: String {
+    if let currentRuntime, currentRuntime != .pi {
+      return "这些连接器是本机 Pi 的共用配置，当前 Harness 不使用它们。"
+    }
+    return "这些连接器由此 Mac 上的 Pi Bot 共用，可在 Pi 后台任务中使用。"
   }
 
   private var header: some View {

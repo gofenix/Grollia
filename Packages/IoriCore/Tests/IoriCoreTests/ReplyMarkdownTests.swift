@@ -31,6 +31,48 @@ import Testing
     #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: "https://"))))
     #expect(!ReplyMarkdown.isAllowedLink(try #require(URL(string: "http:///path"))))
   }
+
+  @Test func libraryKeepsMarkdownLabelsReferencesAndBareWebLinks() {
+    let source = """
+      [**Reader** manual](https://docs.example/guide_(v2)) and https://example.org/demo.
+      The [reference][site] and its duplicate <https://example.net/manual>.
+
+      [site]: https://example.net/manual
+      """
+    let links = ReplyMarkdown.libraryLinks(in: source, markdown: true)
+    #expect(links.map(\.title) == ["Reader manual", "example.org", "reference"])
+    #expect(links.map { $0.url.absoluteString } == [
+      "https://docs.example/guide_(v2)", "https://example.org/demo", "https://example.net/manual",
+    ])
+  }
+
+  @Test func libraryIgnoresCodeAndNonWebDestinations() {
+    let source = """
+      `https://example.com/inline`
+
+      ~~~
+      curl https://example.com/fence
+      ~~~
+
+      [file](file:///etc/hosts) [mail](mailto:test@example.com)
+      [invalid](https:///hostless) [credentials](https://someone:secret@example.com)
+      [script](javascript:void(0)) [valid](http://example.com/ok)
+      """
+    #expect(ReplyMarkdown.libraryLinks(in: source, markdown: true).map(\.title) == ["valid"])
+  }
+
+  @Test func libraryPlainTextUsesStableOpaqueFavoriteKeysPerAddress() throws {
+    let plain = "Read https://example.com/a?key=secret and https://example.com/b. Contact person@example.com."
+    let links = ReplyMarkdown.libraryLinks(in: plain, markdown: false)
+    #expect(links.map(\.title) == ["example.com", "example.com"])
+    let first = try #require(links.first)
+    let other = try #require(links.last)
+    #expect(first.addressKey.count == 64)
+    #expect(!first.addressKey.contains("secret"))
+    #expect(first.addressKey != other.addressKey)
+    let savedAgain = ReplyMarkdown.libraryLinks(in: "[Label](https://example.com/a?key=secret)", markdown: true)
+    #expect(savedAgain.first?.addressKey == first.addressKey)
+  }
 }
 
 /// The roster shows the last message as a sentence, so its markup must not leak

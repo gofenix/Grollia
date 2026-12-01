@@ -262,6 +262,7 @@ import Testing
     store.apply(.error("nope"), reply: failed, thread: thread)
     #expect(notices.count == 1)
     #expect(notices[0].kind == .taskFailed)
+    #expect(notices[0].destination == BotNoticeDestination(threadID: thread.id, messageID: failed.id))
   }
 }
 

@@ -866,33 +866,40 @@ import Testing
     #expect(store.activeWorkers(in: thread).isEmpty)
   }
 
-  @Test func followUpWhileRouterIsStartingCoalescesIntoOneTurnAtBottom() async throws {
+  @Test func followUpWhileRouterIsStartingQueuesWithoutCancellingTheFirstReply() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
-    let binary = root.appending(path: "claude-coalesce")
+    let binary = root.appending(path: "claude-queue")
     let startedFile = root.appending(path: "first-started.txt")
+    let releaseFile = root.appending(path: "release.txt")
     let promptReceipt = root.appending(path: "second-prompt.txt")
     let script = """
       #!/usr/bin/python3 -u
-      import sys,json,time,uuid
+      import os,sys,json,time,uuid
       prompt = json.loads(sys.stdin.readline())['message']['content']
       session = str(uuid.uuid4())
-      if '第二句' not in prompt:
-          open(\(String(reflecting: startedFile.path)),'w').write('started')
-          time.sleep(10)
-      else:
-          open(\(String(reflecting: promptReceipt.path)),'w').write(prompt)
-          print(json.dumps({'type':'system','subtype':'init','session_id':session,'tools':[]}),flush=True)
-          print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'一起回复'}),flush=True)
-          time.sleep(0.1)
+      print(json.dumps({'type':'system','subtype':'init','session_id':session,'tools':[]}),flush=True)
+      open(\(String(reflecting: startedFile.path)),'w').write(prompt)
+      for _ in range(1500):
+          if os.path.exists(\(String(reflecting: releaseFile.path))):
+              break
+          time.sleep(0.02)
+      print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'先回第一句'}),flush=True)
+      line = sys.stdin.readline()
+      if line:
+          open(\(String(reflecting: promptReceipt.path)),'w').write(json.loads(line)['message']['content'])
+          print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'再回第二句'}),flush=True)
       """
     try script.write(to: binary, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
 
     let container = try Persistence.makeContainer(inMemory: true)
-    defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    defer {
+      store.cancelAll()
+      withExtendedLifetime(container) {}
+    }
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -905,26 +912,32 @@ import Testing
     for _ in 0..<300 where !FileManager.default.fileExists(atPath: startedFile.path) {
       try await Task.sleep(for: .milliseconds(10))
     }
-    #expect(FileManager.default.fileExists(atPath: startedFile.path))
+    try #require(FileManager.default.fileExists(atPath: startedFile.path))
 
     #expect(store.send("第二句", in: thread))
+    #expect(store.queuedMessageCount(in: thread) == 1)
+    #expect(firstReply.run?.status == .running)
+    #expect(!firstReply.hidden)
+    try "go".write(to: releaseFile, atomically: true, encoding: .utf8)
     for _ in 0..<500 where store.isBusy(thread) {
       try await Task.sleep(for: .milliseconds(10))
     }
     #expect(!store.isBusy(thread))
-    #expect(firstReply.hidden)
-    #expect(firstReply.run?.status == .cancelled)
+    #expect(!firstReply.hidden)
+    #expect(firstReply.run?.status == .completed)
 
     let visible = thread.orderedMessages.filter { !$0.hidden }
-    #expect(visible.map(\.role) == [.user, .user, .assistant])
-    #expect(visible.map(\.text) == ["第一句", "第二句", "一起回复"])
+    try #require(visible.count == 4)
+    #expect(visible.map(\.role) == [.user, .assistant, .user, .assistant])
+    #expect(visible.map(\.text) == ["第一句", "先回第一句", "第二句", "再回第二句"])
     #expect(visible[0].delivery == .handled)
-    #expect(visible[1].delivery == .handled)
-    #expect(Set(visible[2].sourceMessageIDs ?? []) == Set([visible[0].id, visible[1].id]))
+    #expect(visible[2].delivery == .handled)
+    #expect(visible[1].sourceMessageIDs == [visible[0].id])
+    #expect(visible[3].sourceMessageIDs == [visible[2].id])
 
     let capturedPrompt = try String(contentsOf: promptReceipt, encoding: .utf8)
-    #expect(capturedPrompt.contains("第一句"))
     #expect(capturedPrompt.contains("第二句"))
+    #expect(try String(contentsOf: startedFile, encoding: .utf8).contains("第一句"))
   }
 
   @Test func followUpWhileRouterIsAlreadyThinkingDoesNotSupersede() async throws {

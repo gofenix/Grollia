@@ -20,14 +20,27 @@ public enum BotNoticeKind: String, Sendable {
   case permission, taskDone, taskFailed
 }
 
+public struct BotNoticeDestination: Equatable, Sendable {
+  public let threadID: UUID
+  public let messageID: UUID?
+
+  public init(threadID: UUID, messageID: UUID? = nil) {
+    self.threadID = threadID
+    self.messageID = messageID
+  }
+}
+
 public struct BotNotice: Equatable, Sendable {
   public var kind: BotNoticeKind
   public var title: String
   public var body: String
-  public init(kind: BotNoticeKind, title: String, body: String) {
+  public var destination: BotNoticeDestination?
+  public init(kind: BotNoticeKind, title: String, body: String,
+    destination: BotNoticeDestination? = nil) {
     self.kind = kind
     self.title = title
     self.body = body
+    self.destination = destination
   }
 }
 

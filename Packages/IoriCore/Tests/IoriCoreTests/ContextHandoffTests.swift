@@ -44,4 +44,19 @@ struct ContextHandoffTests {
     #expect(ContextHandoff.budget(window: 32_000, usedTokens: 20_000, currentBytes: 1_000) < 16_000)
     #expect(ContextHandoff.allowance(images: 1, files: 1) == 12_288)
   }
+
+  @Test func aLongNonASCIIHistoryRespectsTheByteBudget() {
+    let history = (0..<320).map { index in
+      item("id-\(index)", index.isMultiple(of: 2) ? "user" : "assistant",
+        "回合-\(index)\n" + String(repeating: "本地上下文", count: 250), index)
+    }
+    let limit = ContextHandoff.budget(window: 48_000, usedTokens: 17_000, currentBytes: 1_000)
+    let handoff = ContextHandoff.prompt(items: history, strategy: "delta_since_target_last_seen",
+      coveredFrom: 0, coveredTo: 319, budget: limit)
+    #expect(handoff.utf8.count <= limit)
+    #expect(handoff.contains("回合-0\n"))
+    #expect(handoff.contains("回合-319\n"))
+    #expect(!handoff.contains("回合-150\n"))
+    #expect(handoff.contains("omitted"))
+  }
 }

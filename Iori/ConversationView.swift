@@ -123,6 +123,7 @@ struct ConversationView: View {
             }
           ConversationDetails(thread: thread, store: store, tab: $detailsTab,
             close: { showDetails = false }, jumpTo: jumpTo,
+            editMembers: { showMembers = true },
             openArtifact: { previewedArtifact = $0 })
             .frame(width: detailsWidth)
         }
@@ -234,12 +235,6 @@ struct ConversationView: View {
               }
             }
           }
-          Button("管理成员") { showMembers = true }
-            .buttonStyle(.plain)
-            .font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textSecondary)
-            .disabled(store.isBusy(thread) || thread.archived)
-            .help("先停掉回复，或恢复已归档的群聊，再改成员")
         }.padding(.horizontal, 20).padding(.bottom, 8)
       }
       let activeWorkers = store.activeWorkers(in: thread)
@@ -305,6 +300,8 @@ struct ConversationView: View {
             MessageView(
               message: message,
               agentName: byline(for: message),
+              showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
+                || message.isWorkerResult || message.run?.isDemo == true,
               avatar: message.role == .user ? nil : avatar(for: message),
               readerColor: readerColor,
               activity: store.activity(for: message),
@@ -314,6 +311,8 @@ struct ConversationView: View {
               jumpTo: jumpTo,
               reply: { quoting = message.id },
               openArtifact: { previewedArtifact = $0 },
+              recordTextAppearance: SessionStore.tracesReplyTiming
+                ? { store.recordReplyPresentation(message) } : nil,
               react: { emoji in
                 message.reaction = message.reaction == emoji ? nil : emoji
                 store.save()
@@ -1121,6 +1120,7 @@ private struct ComposerView: View {
   @State private var selectedMention = 0
   /// First appearance only. Focus and drop-target changes must not replay it.
   @State private var appeared = false
+  @State private var teachingRoutine = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   /// Return is the send key, and it is always available.
@@ -1149,7 +1149,7 @@ private struct ComposerView: View {
     else { return }
     // The chips and the quote fold away with the same timing the composer takes
     // to shrink back to one line, so the send reads as one motion.
-    withAnimation(Theme.Motion.ease(Theme.Motion.standard)) {
+    withAnimation(reduceMotion ? nil : Theme.Motion.ease(Theme.Motion.standard)) {
       pending = []
       attachmentError = nil
       replyingTo = nil
@@ -1206,7 +1206,7 @@ private struct ComposerView: View {
           .padding(.horizontal, 10).padding(.vertical, 5)
           .gSurface(Theme.Metrics.radiusRow)
           .gHairlineBorder(Theme.Metrics.radiusRow)
-          .transition(.opacity.combined(with: .move(edge: .top)))
+          .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
           .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: replyingTo)
         }
         if !pending.isEmpty {
@@ -1241,6 +1241,15 @@ private struct ComposerView: View {
         HStack(alignment: .bottom, spacing: 8) {
           Menu {
             Button("添加附件", systemImage: "paperclip", action: chooseFiles)
+            if thread.kind == .direct, thread.agent != nil {
+              Button("教一个任务", systemImage: "calendar.badge.plus") { teachingRoutine = true }
+            }
+            if isBusy, store.canSteer(thread) {
+              Button("将草稿补充到当前回复", systemImage: "arrow.turn.down.right") {
+                _ = store.steer(thread.draft, in: thread)
+              }
+              .disabled(!canSend || !pending.isEmpty || replyingTo != nil)
+            }
           } label: {
             Image(systemName: "plus").font(.system(size: 13, weight: .medium))
               .foregroundStyle(Theme.Palette.textSecondary)
@@ -1341,6 +1350,9 @@ private struct ComposerView: View {
         }
       }
       .shadow(color: Theme.Palette.composerShadow, radius: 10, y: 2)
+      .sheet(isPresented: $teachingRoutine) {
+        RoutineEditorSheet(thread: thread, store: store, initialPrompt: thread.draft)
+      }
       .opacity(reduceMotion || appeared ? 1 : 0)
       .scaleEffect(reduceMotion || appeared ? 1 : Theme.Motion.composerScale)
       .gAnimation(Theme.Motion.ease(0.15), value: composing)
@@ -1757,6 +1769,7 @@ private struct AttachmentCard: View {
 private struct MessageView: View {
   let message: Message
   let agentName: String
+  let showSpeakerIdentity: Bool
   let avatar: AvatarStyle?
   /// The reader's own colour, for the bubble on the right.
   let readerColor: AvatarColor?
@@ -1770,6 +1783,7 @@ private struct MessageView: View {
   /// Points the composer at this message so the next turn answers it.
   let reply: (() -> Void)?
   let openArtifact: (ConversationArtifact) -> Void
+  let recordTextAppearance: (() -> Void)?
   let react: (String) -> Void
   let send: (String) -> Void
 
@@ -1966,12 +1980,14 @@ private struct MessageView: View {
                       .replyBubble()
                   }
                 }
+                .onAppear { recordTextAppearance?() }
               }
             }
             if hasSpoken {
               speakerFooter(trace: trace, running: running, maxWidth: footerMax)
             } else if !trace.isEmpty {
-              TimelineView(rows: trace, isRunning: running, stage: stage)
+              TimelineView(rows: trace, isRunning: running, stage: stage,
+                showsThinkingPreview: showSpeakerIdentity)
             }
             if message.isWorkerTask {
               ForEach(message.artifacts) { artifact in
@@ -2060,14 +2076,16 @@ private struct MessageView: View {
   /// share the column beside it, so the fold is not a second label under the bubble.
   private func speakerFooter(trace: [TraceRow], running: Bool, maxWidth: CGFloat) -> some View {
     HStack(alignment: .top, spacing: 8) {
-      if let avatar {
+      if showSpeakerIdentity, let avatar {
         AvatarView(style: avatar, size: Theme.Metrics.avatar)
           .padding(.top, 1)
       }
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
-          Text(agentName).font(Theme.Typography.byline)
-            .foregroundStyle(Theme.Palette.textSecondary)
+          if showSpeakerIdentity {
+            Text(agentName).font(Theme.Typography.byline)
+              .foregroundStyle(Theme.Palette.textSecondary)
+          }
           if message.run?.isDemo == true {
             Text("STATIC SAMPLE").font(Theme.Typography.micro)
               .foregroundStyle(Theme.Palette.textTertiary)
@@ -2083,7 +2101,8 @@ private struct MessageView: View {
           actions
         }
         if !trace.isEmpty {
-          TimelineView(rows: trace, isRunning: running, stage: stage)
+          TimelineView(rows: trace, isRunning: running, stage: stage,
+            showsThinkingPreview: showSpeakerIdentity)
         }
       }
     }

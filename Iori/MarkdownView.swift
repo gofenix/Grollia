@@ -738,13 +738,25 @@ private struct ReplyLinkView: View {
   let url: URL
   let label: AnyView
 
+  private var sourceIcon: String {
+    if url.scheme == "mailto" { return "envelope" }
+    let host = url.host?.lowercased() ?? ""
+    func from(_ domain: String) -> Bool { host == domain || host.hasSuffix("." + domain) }
+    if from("github.com") || from("gitlab.com") { return "chevron.left.forwardslash.chevron.right" }
+    if from("youtube.com") || from("youtu.be") { return "play.rectangle" }
+    if from("developer.apple.com") { return "apple.logo" }
+    if from("wikipedia.org") { return "book.closed" }
+    if url.pathExtension.lowercased() == "pdf" { return "doc.richtext" }
+    return "globe"
+  }
+
   var body: some View {
     if ReplyMarkdown.isAllowedLink(url) {
       Button {
         NSWorkspace.shared.open(url)
       } label: {
         HStack(spacing: 3) {
-          Image(systemName: url.scheme == "mailto" ? "envelope" : "link")
+          Image(systemName: sourceIcon)
             .font(.system(size: 9)).accessibilityHidden(true)
           label
         }
@@ -755,6 +767,7 @@ private struct ReplyLinkView: View {
         }
       }
       .buttonStyle(.plain)
+      .help(url.host ?? url.scheme ?? "")
       .onHover { inside in
         if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
       }

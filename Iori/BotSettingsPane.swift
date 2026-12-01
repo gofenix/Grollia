@@ -8,6 +8,7 @@ struct BotSettingsPane: View {
   let thread: ChatThread
   let store: SessionStore
   let working: Bool
+  let computerValue: String
   let openComputer: () -> Void
   @State private var showSoul = false
   @State private var showMemory = false
@@ -155,7 +156,7 @@ struct BotSettingsPane: View {
         text: $agent.memory, save: { store.save() })
     }
     .sheet(isPresented: $showConnectors, onDismiss: refreshConnectors) {
-      AppConnectionsSheet()
+      AppConnectionsSheet(currentRuntime: agent.runtime)
     }
     .task { refreshConnectors() }
   }
@@ -171,10 +172,9 @@ struct BotSettingsPane: View {
     return "\(file) · \(topics) 个话题"
   }
   private var connectorValue: String {
-    guard let connectorCount, connectorCount > 0 else { return "无" }
-    return "\(connectorCount)"
+    guard agent.runtime == .pi else { return "当前 Harness 不使用" }
+    return connectorCount.map { "本机 Pi · \($0) 个" } ?? "本机 Pi 共用"
   }
-  private var computerValue: String { WorkdirLabel.short(thread.workingDirectory) }
   private var harnessValue: String {
     let model = agent.model.isEmpty ? "默认" : agent.model
     return "\(agent.runtime.chooserLabel) · \(model)"

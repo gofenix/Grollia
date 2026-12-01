@@ -455,7 +455,7 @@ private struct ReducedMotionAnimation<V: Equatable>: ViewModifier {
   let value: V
 
   func body(content: Content) -> some View {
-    content.animation(reduceMotion ? .easeOut(duration: 0.01) : animation, value: value)
+    content.animation(reduceMotion ? nil : animation, value: value)
   }
 }
 

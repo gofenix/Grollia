@@ -75,4 +75,21 @@ import Testing
     #expect(next > reopened)
     #expect(thread.savedTasks.last?.nextRun == nil)
   }
+
+  @Test func manuallyRunningAPausedRoutineKeepsItPaused() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Manual routine fixture", runtime: .pi, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    thread.binaryPath = "/nonexistent/iori-test-runtime"
+    #expect(store.teachTask(name: "Daily note", prompt: "Write a note", dailyMinute: 540, in: thread))
+    let id = try #require(thread.savedTasks.first?.id)
+    store.pauseTask(id, paused: true, in: thread)
+    store.runTask(id, in: thread)
+
+    #expect(thread.savedTasks.first?.nextRun == nil)
+    let worker = try #require(thread.messages.first(where: { $0.savedTaskID == id }))
+    #expect(worker.isWorkerTask)
+    #expect(worker.dispatchedTask == "Write a note")
+  }
 }

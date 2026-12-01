@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Which links a reply is allowed to open.
@@ -9,6 +10,66 @@ public enum ReplyMarkdown {
   public static func isAllowedLink(_ url: URL) -> Bool {
     guard let scheme = url.scheme?.lowercased(), ["https", "http", "mailto"].contains(scheme) else { return false }
     return scheme == "mailto" || url.host?.isEmpty == false
+  }
+
+  public struct LibraryLink: Equatable, Sendable {
+    public let title: String
+    public let url: URL
+    // Favorite keys are opaque on disk, even for URLs with private query strings.
+    public let addressKey: String
+
+    init(title: String, url: URL) {
+      self.title = title
+      self.url = url
+      addressKey = SHA256.hash(data: Data(url.absoluteString.utf8))
+        .map { String(format: "%02x", $0) }.joined()
+    }
+  }
+
+  /// On-device extraction for finished, visible messages. It does not resolve
+  /// URLs, load previews, or treat links in code examples as web resources.
+  public static func libraryLinks(in source: String, markdown: Bool) -> [LibraryLink] {
+    guard source.range(of: "http", options: .caseInsensitive) != nil else { return [] }
+    var links: [LibraryLink] = []
+    var seen: Set<URL> = []
+    func append(_ url: URL, label: String) {
+      guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+        let host = url.host(), !host.isEmpty, url.user() == nil, url.password() == nil,
+        seen.insert(url).inserted
+      else { return }
+      let caption = label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      let title = caption.isEmpty || caption == url.absoluteString ? host : caption
+      links.append(.init(title: String(title.prefix(160)), url: url))
+    }
+
+    if markdown {
+      let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible)
+      guard let parsed = try? AttributedString(markdown: source, options: options) else { return [] }
+      var destination: URL?
+      var label = ""
+      for run in parsed.runs {
+        // AttributedString can split a label around bold/emphasis. Rejoin its
+        // contiguous runs before choosing the caption for that destination.
+        if run.link != destination {
+          if let destination { append(destination, label: label) }
+          destination = run.link
+          label = ""
+        }
+        if destination != nil { label += String(parsed[run.range].characters) }
+      }
+      if let destination { append(destination, label: label) }
+    } else if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+      let range = NSRange(source.startIndex..<source.endIndex, in: source)
+      for match in detector.matches(in: source, range: range) {
+        guard let url = match.url, let range = Range(match.range, in: source) else { continue }
+        let caption = String(source[range])
+        guard caption.lowercased().hasPrefix("http://") || caption.lowercased().hasPrefix("https://")
+        else { continue }
+        append(url, label: "")
+      }
+    }
+    return links
   }
 
   /// One line of plain prose for a roster preview.

@@ -22,12 +22,14 @@ swift test --package-path Packages/IoriCore
 
 ## 使用
 
-1. 侧栏的 **Search**（⌘F）可找会话或直达消息。用 **New Bot…**（⌘N）选名字、角色和颜色，默认用 Pi 和本机主目录。可在 Bot 右键设为 **Main Bot**。自己的消息靠右并默认用橙色，Bot 的头像和署名跟在实际发言下面。
-2. 点击会话标题打开可调宽的右栏。在 **Activity → Computer** 切换 Runtime，点 **This Mac** 调模型、工作目录和 CLI 路径。路径留空时自动寻找 CLI。
+1. 侧栏的搜索（⌘F）可找会话或直达消息。新建 Bot（⌘N）时选择名字、角色和颜色，默认使用 Pi 和本机主目录。右键会话可置顶、分组、标记未读或另开窗口。群聊回复保留发言者标记。
+2. 点击会话标题打开可调宽的右栏。在「设置 → 模型与 Harness」切换模型和运行方式。点「电脑」查看本机工作目录和 CLI 路径。路径留空时自动寻找 CLI。
 3. 输入消息并按 Return（⇧Return 在光标处换行）。聊天正文优先显示，工具细节集中到可展开的 **Activity**。截图可发给 Pi、Claude 和 Codex。群聊输入 `@` 后可用方向键和 Tab 选成员。
 4. Codex 和 Claude 默认在 CLI 自己的免批准模式下运行（Claude `--permission-mode bypassPermissions`，Codex `approvalPolicy: never` + `danger-full-access`），工具直接执行。若某个 CLI 仍然主动请求权限，会话上方会以一句话加可展开细节的形式等待用户批准或拒绝；未知请求只能停止，不能批准。
 
-单聊运行中可补话或排队，输入框旁可停止当前回复。右栏 **Library** 能找本地附件和产物，并跳回原消息。**Create a routine** 建立本机例程，Mac 需保持唤醒且 Iori 仍在运行，窗口可以关闭。CLI 路由、代理和登录仍由各自 CLI 管理。
+单聊运行中按 Return 会排队，不会取消已启动的回合。支持补充当前回复的 Harness 会在输入框 `+` 菜单里提供单独的草稿操作。输入框旁可以停止当前回复，后台任务继续运行。右栏「资料库」可筛选和收藏链接、媒体、本地文件和产物，并跳回原消息。输入框 `+` →「教一个任务」创建例程，在右栏「活动」编辑、暂停或立即运行。定时执行要求 Mac 保持唤醒且 Iori 仍在运行，窗口可以关闭。
+
+首字诊断可用 `open --env IORI_TRACE_REPLY_TIMING=1 .build/xcode/Build/Products/Debug/Iori.app` 启动未运行的 Iori，再查看 `log show --last 10m --predicate 'subsystem == "com.gofenix.Grollia" AND category == "ReplyTiming"'`。日志区分队列等待、进程启动或复用、第一段运行时文本和正文视图出现，只记录本地关联 ID 和时间，不记录对话内容。视图出现时间不是屏幕逐帧采样。
 
 首次启动只创建 agent 目录。升级保留已有历史，原静态示例继续标注 STATIC SAMPLE，其示例 follow-up 被隐藏。当前 CLI 没有本地 follow-up 生成源，因此 live 回复不生成建议 chips。
 

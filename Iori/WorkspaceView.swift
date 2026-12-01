@@ -25,16 +25,42 @@ private enum MessageSearchResult {
   case unavailable
 }
 
+private struct RosterOrganization: Codable, Equatable {
+  struct Group: Codable, Equatable, Identifiable {
+    let id: UUID
+    var name: String
+  }
+
+  var pinned: Set<UUID> = []
+  var groups: [Group] = []
+  var groupByThread: [UUID: UUID] = [:]
+  // A manual reminder stays unread even if the conversation is already open
+  // at the tail. Normal incoming replies still use SessionStore's read marker.
+  var manualUnread: Set<UUID> = []
+}
+
+private struct RosterGroupEdit: Identifiable {
+  let id = UUID()
+  var groupID: UUID?
+  var threadID: UUID?
+}
+
 struct WorkspaceView: View {
   @Environment(\.modelContext) private var modelContext
+  @Environment(\.openWindow) private var openWindow
   @Query(sort: \ChatThread.updatedAt, order: .reverse) private var threads: [ChatThread]
   @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var store: SessionStore
+  let navigation: IoriNavigation
   @State private var selection: UUID?
   @State private var search = ""
   @State private var searchedMessages: (request: MessageSearchRequest, result: MessageSearchResult)?
   @State private var messageJump: (threadID: UUID, jump: SearchMessageJump)?
   @AppStorage("mainBotID") private var mainBotID = ""
+  @AppStorage("rosterOrganization") private var rosterOrganizationData = Data()
+  @State private var groupEdit: RosterGroupEdit?
+  @State private var groupName = ""
+  @FocusState private var namingGroup: Bool
   @State private var showArchived = false
   @State private var showConnections = false
   @State private var showRoom = false
@@ -70,7 +96,10 @@ struct WorkspaceView: View {
     AvatarColor(rawValue: readerColorName)
   }
 
-  init(store: SessionStore) { _store = State(initialValue: store) }
+  init(store: SessionStore, navigation: IoriNavigation) {
+    _store = State(initialValue: store)
+    self.navigation = navigation
+  }
 
   private var selectedThread: ChatThread? { threads.first { $0.id == selection } }
 
@@ -119,6 +148,27 @@ struct WorkspaceView: View {
     store.roster(threads, bots: agents, query: "", archived: showArchived)
   }
 
+  private var rosterOrganization: RosterOrganization {
+    (try? JSONDecoder().decode(RosterOrganization.self, from: rosterOrganizationData)) ?? .init()
+  }
+
+  private func updateRoster(_ change: (inout RosterOrganization) -> Void) {
+    let current = rosterOrganization
+    var updated = current
+    change(&updated)
+    guard current != updated, let data = try? JSONEncoder().encode(updated) else { return }
+    rosterOrganizationData = data
+  }
+
+  private func openGroupEditor(group: RosterOrganization.Group? = nil, threadID: UUID? = nil) {
+    groupName = group?.name ?? ""
+    groupEdit = RosterGroupEdit(groupID: group?.id, threadID: threadID)
+  }
+
+  private func clearManualUnread(for threadID: UUID) {
+    updateRoster { $0.manualUnread.remove(threadID) }
+  }
+
   private var searchRequest: MessageSearchRequest {
     MessageSearchRequest(
       query: search.trimmingCharacters(in: .whitespacesAndNewlines), archived: showArchived)
@@ -165,6 +215,7 @@ struct WorkspaceView: View {
   }
 
   private func openConversation(_ threadID: UUID, at messageID: UUID? = nil) {
+    clearManualUnread(for: threadID)
     messageJump = messageID.map { (threadID, SearchMessageJump(messageID: $0)) }
     selection = threadID
     closeSearch()
@@ -234,6 +285,9 @@ struct WorkspaceView: View {
       Menu {
         Button("创建 Bot", systemImage: "sparkles") { startNewBot() }
         Button("创建群聊", systemImage: "person.2.badge.plus") { showRoom = true }
+        if !showArchived {
+          Button("新建分组…", systemImage: "folder.badge.plus") { openGroupEditor() }
+        }
         Divider()
         Button(showArchived ? "隐藏已归档" : "显示已归档", systemImage: "archivebox") {
           showArchived.toggle()
@@ -446,25 +500,24 @@ struct WorkspaceView: View {
 
   var body: some View {
     let entries = roster
+    let organization = rosterOrganization
     let request = searchRequest
     NavigationSplitView(columnVisibility: $columnVisibility) {
       VStack(spacing: 0) {
         List(selection: Binding(
           get: { selection },
-          set: { if searchRequest.query.isEmpty { selection = $0 } }
+          set: {
+            guard searchRequest.query.isEmpty, $0 != selection else { return }
+            // Moving a selected row between sections does not close its chat.
+            if $0 == nil, selectedThread?.archived == showArchived { return }
+            selection = $0
+            if let threadID = $0 { clearManualUnread(for: threadID) }
+          }
         )) {
           if !request.query.isEmpty {
-            searchRows(request, entries: entries)
+            searchRows(request, entries: entries, organization: organization)
           } else {
-            // One list, most recent first. A room speaks in the same list as a bot.
-            ForEach(entries) { entry in
-              rosterContent(entry)
-                .tag(entry.id)
-                .listRowSeparator(.hidden)
-                .rosterRow(selected: selection == entry.id)
-                .contextMenu { conversationActions(for: entry) }
-                .transition(.opacity)
-            }
+            organizedRows(entries, organization: organization)
           }
         }
         .listStyle(.sidebar)
@@ -583,6 +636,9 @@ struct WorkspaceView: View {
     .sheet(isPresented: $showConnections) {
       AppConnectionsSheet()
     }
+    .sheet(item: $groupEdit) { edit in
+      groupEditor(edit)
+    }
     .sheet(isPresented: $showNewBot) {
       if newBotShowsTemplates {
         BotTemplateGallery { template in
@@ -594,7 +650,7 @@ struct WorkspaceView: View {
     }
     // Leave colour to identities and content rather than system controls.
     .tint(Theme.Palette.accent)
-    .background(WorkspaceNewBotShortcut(enabled: !showNewBot && !showRoom && !showConnections,
+    .background(WorkspaceNewBotShortcut(enabled: !showNewBot && !showRoom && !showConnections && groupEdit == nil,
       create: startNewBot).frame(width: 0, height: 0).accessibilityHidden(true))
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
@@ -606,6 +662,17 @@ struct WorkspaceView: View {
     }
     .onChange(of: selection) { _, active in
       if messageJump?.threadID != active { messageJump = nil }
+    }
+    .onChange(of: navigation.pending, initial: true) { _, request in
+      guard let request else { return }
+      navigation.pending = nil
+      let target = request.destination
+      guard let thread = threads.first(where: { $0.id == target.threadID }) else { return }
+      showArchived = thread.archived
+      let messageID = target.messageID.flatMap { id in
+        thread.messages.first { $0.id == id && !$0.hidden && !$0.isInFlightWorker }?.id
+      }
+      openConversation(thread.id, at: messageID)
     }
     .task(id: request) {
       guard !request.query.isEmpty else {
@@ -628,23 +695,90 @@ struct WorkspaceView: View {
     }
   }
 
-  @ViewBuilder private func rosterContent(_ entry: RosterEntry) -> some View {
+  @ViewBuilder private func organizedRows(
+    _ entries: [RosterEntry], organization: RosterOrganization
+  ) -> some View {
+    if showArchived {
+      rosterRows(entries, organization: organization)
+    } else {
+      let pinned = entries.filter { organization.pinned.contains($0.id) }
+      let otherRows = Dictionary(grouping: entries.lazy.filter { !organization.pinned.contains($0.id) }) {
+        organization.groupByThread[$0.id]
+      }
+      if !pinned.isEmpty {
+        Section("置顶") { rosterRows(pinned, organization: organization) }
+      }
+      ForEach(organization.groups) { group in
+        Section {
+          let grouped = otherRows[group.id] ?? []
+          if grouped.isEmpty {
+            searchStatus("暂无会话")
+          } else {
+            rosterRows(grouped, organization: organization)
+          }
+        } header: {
+          Text(group.name)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .contextMenu {
+              Button("重命名分组…", systemImage: "pencil") { openGroupEditor(group: group) }
+              Button("移除分组（保留会话）", systemImage: "folder.badge.minus") {
+                updateRoster {
+                  $0.groups.removeAll { $0.id == group.id }
+                  $0.groupByThread = $0.groupByThread.filter { $0.value != group.id }
+                }
+              }
+            }
+        }
+      }
+      if let ungrouped = otherRows[nil], !ungrouped.isEmpty {
+        if organization.groups.isEmpty {
+          rosterRows(ungrouped, organization: organization)
+        } else {
+          Section("未分组") { rosterRows(ungrouped, organization: organization) }
+        }
+      }
+    }
+  }
+
+  private func rosterRows(
+    _ entries: [RosterEntry], organization: RosterOrganization
+  ) -> some View {
+    ForEach(entries) { entry in
+      rosterContent(entry, organization: organization)
+        .tag(entry.id)
+        .listRowSeparator(.hidden)
+        .rosterRow(selected: selection == entry.id)
+        .simultaneousGesture(TapGesture().onEnded { clearManualUnread(for: entry.id) })
+        .contextMenu { conversationActions(for: entry, organization: organization) }
+        .transition(.opacity)
+    }
+  }
+
+  @ViewBuilder private func rosterContent(
+    _ entry: RosterEntry, organization: RosterOrganization
+  ) -> some View {
+    let manualUnread = organization.manualUnread.contains(entry.id)
+    let isPinned = !showArchived && organization.pinned.contains(entry.id)
     switch entry {
     case .bot(let bot, let thread):
-      BotRow(bot: bot, thread: thread, store: store, isMainBot: bot.id.uuidString == mainBotID)
+      BotRow(bot: bot, thread: thread, store: store, isMainBot: bot.id.uuidString == mainBotID,
+        isPinned: isPinned, isManuallyUnread: manualUnread)
     case .thread(let thread):
-      ThreadRow(thread: thread, store: store)
+      ThreadRow(thread: thread, store: store, isPinned: isPinned, isManuallyUnread: manualUnread)
     }
   }
 
   @ViewBuilder private func searchRows(
-    _ request: MessageSearchRequest, entries: [RosterEntry]
+    _ request: MessageSearchRequest, entries: [RosterEntry], organization: RosterOrganization
   ) -> some View {
     let conversations = conversationMatches(request.query, in: entries)
     if !conversations.isEmpty {
       Section("会话") {
         ForEach(conversations) { entry in
-          Button { openConversation(entry.id) } label: { rosterContent(entry) }
+          Button { openConversation(entry.id) } label: {
+            rosterContent(entry, organization: organization)
+          }
             .buttonStyle(.plain)
             .listRowSeparator(.hidden)
         }
@@ -690,8 +824,97 @@ struct WorkspaceView: View {
       .listRowSeparator(.hidden)
   }
 
-  @ViewBuilder private func conversationActions(for entry: RosterEntry) -> some View {
+  private func groupEditor(_ edit: RosterGroupEdit) -> some View {
+    let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let duplicateName = rosterOrganization.groups.contains {
+      $0.id != edit.groupID && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+    }
+    return VStack(alignment: .leading, spacing: 14) {
+      Text(edit.groupID == nil ? "新建分组" : "重命名分组").font(Theme.Typography.h2)
+      TextField("分组名称", text: $groupName)
+        .textFieldStyle(.roundedBorder)
+        .focused($namingGroup)
+      if duplicateName {
+        Text("已有同名分组").font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+      }
+      HStack {
+        Spacer()
+        Button("取消") { groupEdit = nil }.keyboardShortcut(.cancelAction)
+        Button("保存") {
+          updateRoster {
+            if let groupID = edit.groupID {
+              if let index = $0.groups.firstIndex(where: { $0.id == groupID }) {
+                $0.groups[index].name = name
+              }
+            } else {
+              let newGroup = RosterOrganization.Group(id: UUID(), name: name)
+              $0.groups.append(newGroup)
+              if let threadID = edit.threadID { $0.groupByThread[threadID] = newGroup.id }
+            }
+          }
+          groupEdit = nil
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(name.isEmpty || duplicateName)
+      }
+    }
+    .padding(22)
+    .frame(width: 340)
+    .defaultFocus($namingGroup, true)
+  }
+
+  @ViewBuilder private func conversationActions(
+    for entry: RosterEntry, organization: RosterOrganization
+  ) -> some View {
     let thread = entry.thread
+    let isPinned = organization.pinned.contains(thread.id)
+    let isUnread = organization.manualUnread.contains(thread.id)
+      || store.hasUnreadReply(in: thread)
+      || thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true
+    if !thread.archived {
+      Button(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin") {
+        updateRoster {
+          if isPinned { $0.pinned.remove(thread.id) } else { $0.pinned.insert(thread.id) }
+        }
+      }
+      Menu("移到分组", systemImage: "folder") {
+        ForEach(organization.groups) { group in
+          Button {
+            updateRoster { $0.groupByThread[thread.id] = group.id }
+          } label: {
+            if organization.groupByThread[thread.id] == group.id {
+              Label(group.name, systemImage: "checkmark")
+            } else {
+              Text(group.name)
+            }
+          }
+        }
+        if organization.groupByThread[thread.id] != nil {
+          Button("移出分组") {
+            updateRoster { $0.groupByThread[thread.id] = nil }
+          }
+        }
+        if !organization.groups.isEmpty { Divider() }
+        Button("新建分组…", systemImage: "folder.badge.plus") {
+          openGroupEditor(threadID: thread.id)
+        }
+      }
+    }
+    Button(isUnread ? "标记为已读" : "标记为未读", systemImage: isUnread ? "envelope.open" : "envelope") {
+      if isUnread {
+        clearManualUnread(for: thread.id)
+        store.markRepliesRead(in: thread, through: .max)
+        store.markTaskUpdatesRead(in: thread)
+      } else {
+        updateRoster { $0.manualUnread.insert(thread.id) }
+      }
+    }
+    Button("在新窗口打开", systemImage: "macwindow") {
+      clearManualUnread(for: thread.id)
+      openWindow(id: DetachedConversationWindow.sceneID, value: thread.id)
+    }
+    Divider()
     if let bot = entry.bot, !thread.archived {
       let isMainBot = bot.id.uuidString == mainBotID
       Button(isMainBot ? "取消主 Bot" : "设为主 Bot", systemImage: "star") {
@@ -703,6 +926,35 @@ struct WorkspaceView: View {
       store.archive(thread, archived: !thread.archived)
       if thread.archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
     }
+  }
+}
+
+/// A data-driven window UUID reuses an existing pop-out for that conversation.
+/// Both scenes receive the same model container and SessionStore from IoriApp.
+struct DetachedConversationWindow: View {
+  static let sceneID = "conversation"
+  @Query private var threads: [ChatThread]
+  @AppStorage("readerColor") private var readerColorName = "default"
+  let store: SessionStore
+
+  init(threadID: UUID, store: SessionStore) {
+    self.store = store
+    _threads = Query(filter: #Predicate<ChatThread> { $0.id == threadID })
+  }
+
+  var body: some View {
+    Group {
+      if let thread = threads.first {
+        ConversationView(thread: thread, store: store, readerColor: AvatarColor(rawValue: readerColorName))
+          .navigationTitle("会话 · \(thread.title)")
+          .id(thread.id)
+      } else {
+        ContentUnavailableView("会话已不存在", systemImage: "bubble.left")
+      }
+    }
+    .frame(minWidth: 520, minHeight: 460)
+    .background(Theme.Palette.canvas)
+    .tint(Theme.Palette.accent)
   }
 }
 
@@ -761,13 +1013,16 @@ private struct BotRow: View {
   let thread: ChatThread
   let store: SessionStore
   let isMainBot: Bool
+  let isPinned: Bool
+  let isManuallyUnread: Bool
   var body: some View {
     RosterRow(
       title: bot.name,
       preview: thread.preview,
       activity: store.activity(for: thread),
       isMainBot: isMainBot,
-      hasUnreadReply: store.hasUnreadReply(in: thread),
+      isPinned: isPinned,
+      hasUnreadReply: isManuallyUnread || store.hasUnreadReply(in: thread),
       hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
       mark: { AvatarView(style: bot.avatarStyle, size: 28) }
@@ -778,12 +1033,15 @@ private struct BotRow: View {
 private struct ThreadRow: View {
   let thread: ChatThread
   let store: SessionStore
+  let isPinned: Bool
+  let isManuallyUnread: Bool
   var body: some View {
     RosterRow(
       title: thread.title,
       preview: thread.preview,
       activity: store.activity(for: thread),
-      hasUnreadReply: store.hasUnreadReply(in: thread),
+      isPinned: isPinned,
+      hasUnreadReply: isManuallyUnread || store.hasUnreadReply(in: thread),
       hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
       mark: {
@@ -814,6 +1072,7 @@ struct RosterRow<Mark: View>: View {
   let preview: String
   let activity: LiveActivity?
   var isMainBot = false
+  var isPinned = false
   var hasUnreadReply = false
   var hasUnreadTask = false
   var hasFailure = false
@@ -841,6 +1100,12 @@ struct RosterRow<Mark: View>: View {
           Text(title).font(Theme.Typography.byline)
             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
           Spacer(minLength: 4)
+          if isPinned {
+            Image(systemName: "pin.fill")
+              .font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textTertiary)
+              .accessibilityLabel("已置顶")
+          }
           if hasUnreadReply || hasUnreadTask || hasFailure {
             Circle()
               .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.textPrimary)

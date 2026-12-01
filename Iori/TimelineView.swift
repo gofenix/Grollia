@@ -16,6 +16,7 @@ struct TimelineView: View {
   let isRunning: Bool
   var stage: RunStage?
   var showsDisclosure = true
+  var showsThinkingPreview = true
   @State private var expanded = false
   @State private var needsBottomCollapse = false
 
@@ -42,7 +43,7 @@ struct TimelineView: View {
   }
 
   private var collapsedThinking: some View {
-    let preview = thinkingPreview
+    let preview = showsThinkingPreview ? thinkingPreview : isRunning ? (stage?.label ?? "思考中") : "思考"
     return Button {
       expanded = true
     } label: {

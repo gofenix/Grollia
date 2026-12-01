@@ -57,9 +57,9 @@ private struct CharacterSilhouette: Shape {
     }
     switch shape {
     case .blob, .circle:
-      move(11, 61); curve(26, 26, 8, 47, 15, 36); curve(58, 14, 36, 16, 44, 12)
-      curve(86, 37, 73, 15, 81, 24); curve(87, 74, 92, 49, 95, 61)
-      curve(52, 89, 79, 87, 66, 90); curve(11, 61, 31, 88, 15, 83)
+      move(8, 61); curve(23, 26, 4, 47, 12, 36); curve(57, 11, 35, 14, 43, 9)
+      curve(87, 33, 73, 12, 82, 22); curve(89, 73, 96, 50, 98, 61)
+      curve(52, 92, 81, 87, 67, 94); curve(8, 61, 31, 91, 13, 84)
     case .cloud:
       move(26, 78); curve(7, 58, 15, 78, 7, 70); curve(25, 36, 7, 47, 15, 39)
       curve(46, 18, 27, 25, 35, 18); curve(69, 34, 58, 18, 66, 24)
@@ -126,15 +126,16 @@ private struct CharacterFace: Shape {
     case .wedge: CGPoint(x: 47, y: 56)
     case .teardrop: CGPoint(x: 52, y: 56)
     case .cloud, .heart, .house, .star: CGPoint(x: 50, y: 52)
-    case .blob: CGPoint(x: 53, y: 47)
+    case .blob: CGPoint(x: 58, y: 44)
     default: CGPoint(x: 50, y: 49)
     }
     var path = Path()
-    for offset in [-8.5, 8.5] {
-      let eye = Path(roundedRect: CGRect(x: -3.3, y: -6.7, width: 6.6, height: 13.4),
-        cornerRadius: 3.3)
-      let transform = CGAffineTransform(translationX: center.x + offset, y: center.y + offset * 0.11)
-        .rotated(by: -0.19)
+    let eyes: [(offset: CGFloat, height: CGFloat)] = [(-9.5, 17), (9.5, 15)]
+    for (offset, height) in eyes {
+      let eye = Path(roundedRect: CGRect(x: -4.1, y: -height / 2, width: 8.2, height: height),
+        cornerRadius: 4.1)
+      let transform = CGAffineTransform(translationX: center.x + offset, y: center.y - offset * 0.16)
+        .rotated(by: -0.30)
       path.addPath(eye, transform: transform)
     }
     if drawsSmile {

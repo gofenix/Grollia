@@ -73,10 +73,10 @@ public enum AvatarShape: String, Codable, CaseIterable, Sendable {
 /// same on every appearance; the app decides how to treat them in dark mode.
 public enum AvatarColor: String, Codable, CaseIterable, Sendable {
   case moss, teal, sky, indigo, violet, orchid, rose, coral, amber, lime, slate, cocoa
-  case black, brown, red, orange, yellow, green, cyan, blue, magenta, gray
+  case black, brown, red, orange, yellow, green, cyan, blue, magenta, gray, lemon
 
   public static let characterChoices: [Self] = [
-    .black, .brown, .red, .orange, .yellow, .green, .cyan, .blue, .violet, .magenta, .gray,
+    .black, .brown, .red, .orange, .yellow, .lemon, .green, .cyan, .blue, .violet, .magenta, .gray,
   ]
 
   /// Existing reader colours do not change when the Bot palette grows.
@@ -118,6 +118,7 @@ public enum AvatarColor: String, Codable, CaseIterable, Sendable {
     case .red: (0.93, 0.34, 0.37)
     case .orange: (1.00, 0.49, 0.19)
     case .yellow: (0.98, 0.78, 0.26)
+    case .lemon: (1, 212.0 / 255, 0)
     case .green: (0.26, 0.76, 0.48)
     case .cyan: (0.18, 0.76, 0.80)
     case .blue: (0.27, 0.55, 0.96)

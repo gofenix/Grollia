@@ -1,3 +1,4 @@
+import AppKit
 import IoriCore
 import SwiftData
 import SwiftUI
@@ -8,10 +9,10 @@ struct IoriApp: App {
   @NSApplicationDelegateAdaptor private var lifecycle: IoriLifecycle
 
   var body: some Scene {
-    WindowGroup {
+    Window("Iori", id: "workspace") {
       switch lifecycle.workspace {
       case .success(let workspace):
-        WorkspaceView(store: workspace.store)
+        WorkspaceView(store: workspace.store, navigation: lifecycle.navigation)
           .modelContainer(workspace.container)
       case .failure(let error):
         ContentUnavailableView(
@@ -30,10 +31,29 @@ struct IoriApp: App {
     // band of its own. The sidebar and the conversation title share the
     // traffic-light row instead of sitting a second strip below it.
     .windowStyle(.hiddenTitleBar)
+
+    WindowGroup("会话窗口", id: DetachedConversationWindow.sceneID, for: UUID.self) { $threadID in
+      if let threadID, case .success(let workspace) = lifecycle.workspace {
+        DetachedConversationWindow(threadID: threadID, store: workspace.store)
+          .modelContainer(workspace.container)
+      }
+    }
+    .defaultSize(width: 760, height: 720)
+    .defaultLaunchBehavior(.suppressed)
+    .commandsRemoved()
   }
 }
 
-@MainActor private final class IoriLifecycle: NSObject, NSApplicationDelegate {
+@MainActor @Observable final class IoriNavigation {
+  struct Request: Equatable {
+    let destination: BotNoticeDestination
+    let id = UUID()
+  }
+  var pending: Request?
+}
+
+@MainActor private final class IoriLifecycle: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+  let navigation = IoriNavigation()
   lazy var workspace: Result<(container: ModelContainer, store: SessionStore), Error> = Result {
     #if DEBUG
     let environment = ProcessInfo.processInfo.environment
@@ -49,6 +69,7 @@ struct IoriApp: App {
   private var automation: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    UNUserNotificationCenter.current().delegate = self
     guard case .success(let workspace) = workspace else { return }
     let store = workspace.store
     store.onNotice = { notice in
@@ -83,8 +104,35 @@ struct IoriApp: App {
     let content = UNMutableNotificationContent()
     content.title = notice.title
     content.body = notice.body
+    if let destination = notice.destination {
+      content.userInfo["thread"] = destination.threadID.uuidString
+      if let messageID = destination.messageID { content.userInfo["message"] = messageID.uuidString }
+    }
     let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
     center.add(request)
+  }
+
+  nonisolated func userNotificationCenter(
+    _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+  ) async {
+    guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+      let thread = response.notification.request.content.userInfo["thread"] as? String,
+      let threadID = UUID(uuidString: thread)
+    else { return }
+    let message = response.notification.request.content.userInfo["message"] as? String
+    let destination = BotNoticeDestination(threadID: threadID, messageID: message.flatMap(UUID.init(uuidString:)))
+    await MainActor.run {
+      navigation.pending = .init(destination: destination)
+      if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.title == "Iori" }) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+      } else {
+        // Standard macOS reopen brings back the primary window without creating
+        // another process. The pending route is consumed when SwiftUI mounts it.
+        NSWorkspace.shared.open(Bundle.main.bundleURL)
+      }
+    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {

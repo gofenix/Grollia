@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OSLog
 import SwiftData
 
 @MainActor public enum Persistence {
@@ -82,6 +83,25 @@ import SwiftData
   /// one by one, so this bounds how much of a reply a crash can lose.
   private var lastFlush: [UUID: Date] = [:]
   private let flushInterval: TimeInterval = 2
+  public static let tracesReplyTiming = ProcessInfo.processInfo.environment["IORI_TRACE_REPLY_TIMING"] == "1"
+  private static let replyTiming = Logger(subsystem: "com.gofenix.Grollia", category: "ReplyTiming")
+  // Only opt-in QA samples. Never record prompts, runtime IDs, paths, or attachments.
+  @ObservationIgnored private var timedReplies: [UUID] = []
+  @ObservationIgnored private var timedOutput: Set<UUID> = []
+  @ObservationIgnored private var timedPresentation: Set<UUID> = []
+
+  private func traceReply(_ phase: String, _ reply: Message, from date: Date? = nil) {
+    guard Self.tracesReplyTiming, timedReplies.contains(reply.id) else { return }
+    let milliseconds = Int(Date.now.timeIntervalSince(date ?? reply.createdAt) * 1000)
+    Self.replyTiming.notice("\(phase, privacy: .public) reply=\(reply.id.uuidString, privacy: .public) ms=\(milliseconds)")
+  }
+
+  /// The reply's first text view appeared. This is not a display-frame timestamp.
+  public func recordReplyPresentation(_ reply: Message) {
+    guard Self.tracesReplyTiming, timedReplies.contains(reply.id),
+      timedPresentation.insert(reply.id).inserted else { return }
+    traceReply("first-text-view", reply)
+  }
 
   public func seedIfNeeded() throws {
     if try context.fetchCount(FetchDescriptor<Agent>()) == 0 {
@@ -350,7 +370,6 @@ import SwiftData
       for attachment in stored { AttachmentStore.remove(attachment) }
       return false
     }
-    supersedeUnspokenRouterTurn(in: thread)
     drain(thread)
     return true
   }
@@ -365,52 +384,6 @@ import SwiftData
       errorMessage = error.localizedDescription
       return nil
     }
-  }
-
-  /// When the reader sends another message while the personal-agent Router is
-  /// still unspoken in `Starting` (no thinking, text, or tool events yet),
-  /// silently replace that turn so the burst is answered together at the bottom
-  /// of the chat instead of stalling behind a quiet or cold turn.
-  private func supersedeUnspokenRouterTurn(in thread: ChatThread) {
-    guard thread.kind == .direct, !thread.archived,
-      let agent = thread.agent,
-      RuntimeCapabilities.supportsPersonalAgent(agent.runtime)
-    else { return }
-    let running = thread.messages.filter {
-      $0.dispatchedTask == nil && $0.scheduleRaw.isEmpty && $0.run?.status == .running
-    }
-    guard running.count == 1, let reply = running.first, let run = reply.run else { return }
-    let sources = Set(reply.sourceMessageIDs ?? [])
-    guard !sources.isEmpty else { return }
-    // Never fold a hidden proactive check-in prompt into a user message burst.
-    guard !thread.messages.contains(where: { $0.isProactive && sources.contains($0.id) }) else {
-      return
-    }
-    guard stages[reply.id] == nil,
-      reply.text.isEmpty,
-      (routerOutput[reply.id] ?? "").isEmpty,
-      reply.thinking.isEmpty,
-      run.steps.isEmpty
-    else { return }
-
-    // Mark cancelled and hidden before terminating the process so any late
-    // callbacks from the cancelled adapter are ignored. Keep `sourceMessageIDs`
-    // as `.pending` (do NOT mark `.failed`) so `drain(thread)` coalesces them
-    // with the new message into one turn at the end of the transcript.
-    run.duration = 0
-    run.status = .cancelled
-    reply.hidden = true
-    discardResident(thread)
-    active.removeValue(forKey: thread.id)?.cancel()
-    started.removeValue(forKey: thread.id)
-    invalidate(thread, reply: reply)
-    stages.removeValue(forKey: reply.id)
-    lastFlush.removeValue(forKey: reply.id)
-    silencePrefixes.removeValue(forKey: reply.id)
-    routerOutput.removeValue(forKey: reply.id)
-    routerStreaming.remove(reply.id)
-    presentedResults.removeValue(forKey: reply.id)
-    _ = save()
   }
 
   private func directBinary(_ runtime: RuntimeKind, in thread: ChatThread) -> String? {
@@ -451,6 +424,15 @@ import SwiftData
     reply.run = run
     thread.messages.append(reply)
     guard save() else { return }
+    if Self.tracesReplyTiming {
+      if timedReplies.count == 64 {
+        let oldest = timedReplies.removeFirst()
+        timedOutput.remove(oldest)
+        timedPresentation.remove(oldest)
+      }
+      timedReplies.append(reply.id)
+      traceReply("accepted-to-dequeue", reply, from: incoming.first?.createdAt)
+    }
 
     let attachments = incoming.flatMap(\.attachments)
     let messages = incoming.map { message in
@@ -544,6 +526,7 @@ import SwiftData
       do {
         try stream.beginTurn(prompt: input, images: images, emit: emit)
         started[thread.id] = .now
+        traceReply("resident-turn-submitted", reply)
         return
       } catch {
         discardResident(thread)
@@ -793,6 +776,11 @@ import SwiftData
       codex.readOnly = side
     }
     if let stream = adapter as? StreamAdapter {
+      if Self.tracesReplyTiming, timedReplies.contains(reply.id) {
+        stream.onProcessLaunch = { [weak self, weak reply] in
+          if let reply { self?.traceReply("process-launched", reply) }
+        }
+      }
       stream.toolsDisabled = side
       if RuntimeCapabilities.keepsProcessAlive(runtime) {
         stream.instructions = spoken
@@ -829,6 +817,7 @@ import SwiftData
         prompt: input, images: images,
         session: { [weak self] id in
           guard run.status == .running else { return }
+          self?.traceReply("session-bound", reply)
           run.cliSessionID = id
           if !isWorker && !side {
             thread.sessionRuntime = runtime.rawValue
@@ -843,6 +832,7 @@ import SwiftData
             else { self?.discardResident(thread) }
           }
         }, emit: emit)
+      traceReply("adapter-start-returned", reply)
     } catch {
       if !isWorker && !side { resident.removeValue(forKey: thread.id) }
       apply(.error(error.localizedDescription), reply: reply, thread: thread)
@@ -875,6 +865,11 @@ import SwiftData
     var persists = false
     switch event {
     case .text(let delta):
+      if Self.tracesReplyTiming, !delta.isEmpty, timedReplies.contains(reply.id),
+        timedOutput.insert(reply.id).inserted
+      {
+        traceReply("first-runtime-text", reply)
+      }
       if isRouter {
         routerOutput[reply.id, default: ""] += delta
         if !delta.isEmpty { stages[reply.id] = .writing }
@@ -1013,6 +1008,7 @@ import SwiftData
         deliverWorkerToTail(reply, in: thread)
         if let agent = thread.agent {
           postNotice(.taskFailed, agent: agent, key: reply.id.uuidString,
+            destination: BotNoticeDestination(threadID: thread.id, messageID: reply.id),
             title: agent.name, body: "无法完成")
         }
       } else {
@@ -1121,6 +1117,7 @@ import SwiftData
         deliverWorkerToTail(reply, in: thread)
         if let agent = thread.agent {
           postNotice(.taskDone, agent: agent, key: reply.id.uuidString,
+            destination: BotNoticeDestination(threadID: thread.id, messageID: reply.id),
             title: agent.name, body: "任务完成")
         }
       } else {
@@ -1707,14 +1704,14 @@ import SwiftData
     // way a growing answer does in any chat.
     let sequence = (thread.messages.map(\.sequence).max() ?? -1) + 1
     let user = Message(role: .user, text: text, sequence: sequence)
-    thread.messages.append(user)
-    thread.updatedAt = .now
-    thread.draft = ""
-    guard save() else { return false }
     do {
       try adapter.steer(text) { [weak self] event in
         self?.apply(event, reply: reply, thread: thread)
       }
+      thread.messages.append(user)
+      thread.updatedAt = .now
+      thread.draft = ""
+      _ = save()
       stages[reply.id] = .thinking
       run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
       return true
@@ -2083,27 +2080,31 @@ import SwiftData
     let threads = (try? context.fetch(FetchDescriptor<ChatThread>())) ?? []
     for (id, adapter) in active {
       guard let request = adapter.permissions.first,
-        let agent = threads.first(where: { $0.id == id })?.agent
+        let thread = threads.first(where: { $0.id == id }), let agent = thread.agent
       else { continue }
       postNotice(.permission, agent: agent, key: request.id.uuidString,
+        destination: BotNoticeDestination(threadID: thread.id),
         title: agent.name, body: "需要你批准一项操作")
     }
     for (replyID, adapter) in workerAdapters {
       guard let request = adapter.permissions.first,
-        let agent = threads.first(where: { $0.messages.contains { $0.id == replyID } })?.agent
+        let thread = threads.first(where: { $0.messages.contains { $0.id == replyID } }),
+        let agent = thread.agent
       else { continue }
       postNotice(.permission, agent: agent, key: request.id.uuidString,
+        destination: BotNoticeDestination(threadID: thread.id),
         title: agent.name, body: "需要你批准一项操作")
     }
   }
 
-  private func postNotice(_ kind: BotNoticeKind, agent: Agent, key: String, title: String,
+  private func postNotice(_ kind: BotNoticeKind, agent: Agent, key: String,
+    destination: BotNoticeDestination, title: String,
     body: String)
   {
     guard postedNoticeKeys.insert("\(kind.rawValue):\(key)").inserted else { return }
     guard BotNotices.allows(kind, mute: agent.notifyMute, permission: agent.notifyPermission,
       taskDone: agent.notifyTaskDone, taskFailed: agent.notifyTaskFailed) else { return }
-    onNotice?(BotNotice(kind: kind, title: title, body: body))
+    onNotice?(BotNotice(kind: kind, title: title, body: body, destination: destination))
   }
 
   /// What the running reply of this thread is doing right now, or nil when idle.

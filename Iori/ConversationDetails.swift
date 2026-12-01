@@ -8,26 +8,40 @@ struct ConversationDetails: View {
   @Binding var tab: Tab
   let close: () -> Void
   let jumpTo: (UUID) -> Void
+  let editMembers: () -> Void
   let openArtifact: (ConversationArtifact) -> Void
   @State private var editingAvatar = false
   @State private var configuringComputer = false
+  @State private var computerCheck: String?
   @State private var searchingLibrary = false
   @State private var libraryQuery = ""
   @State private var newestFirst = true
   @State private var libraryFilter = LibraryFilter.all
+  @State private var favoritesOnly = false
+  @State private var linksByMessage: [UUID: [ReplyMarkdown.LibraryLink]] = [:]
+  @AppStorage("iori.library.favorites") private var libraryFavorites = Data()
   @State private var libraryError: String?
   @FocusState private var librarySearchFocused: Bool
 
   enum Tab: String, CaseIterable {
     case activity = "活动"
     case library = "资料库"
+    case settings = "设置"
+  }
+
+  private var visibleTabs: [Tab] {
+    thread.kind == .direct ? Tab.allCases : [.activity, .library]
   }
 
   private enum LibraryFilter: String, CaseIterable {
     case all = "全部"
     case artifacts = "网页与应用"
     case results = "任务结果"
+    case links = "链接"
+    case media = "媒体"
     case files = "文件"
+
+    var includesLinks: Bool { self == .all || self == .links }
   }
 
   private struct LibraryEntry: Identifiable {
@@ -35,13 +49,19 @@ struct ConversationDetails: View {
       case artifact(ConversationArtifact)
       case result
       case file(Attachment)
+      case link(ReplyMarkdown.LibraryLink)
     }
 
-    let id: UUID
+    let id: String
     let messageID: UUID
     let title: String
     let date: Date
     let content: Content
+
+    var opensSource: Bool {
+      if case .result = content { return true }
+      return false
+    }
   }
 
   private enum LibraryAge: String, CaseIterable {
@@ -118,9 +138,9 @@ struct ConversationDetails: View {
       .padding(.horizontal, 16)
 
       HStack(spacing: 4) {
-        ForEach(Tab.allCases, id: \.self) { tab in
+        ForEach(visibleTabs, id: \.self) { tab in
           Button { self.tab = tab } label: {
-            Text(tabTitle(tab)).font(Theme.Typography.metaMedium)
+            Text(tab.rawValue).font(Theme.Typography.metaMedium)
               .foregroundStyle(self.tab == tab ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
               .padding(.horizontal, 13).padding(.vertical, 6)
               .background(self.tab == tab ? Theme.Palette.surfaceRaised : .clear, in: Capsule())
@@ -143,11 +163,13 @@ struct ConversationDetails: View {
                 Text(filter.rawValue).tag(filter)
               }
             }
+            Toggle("只看收藏", isOn: $favoritesOnly)
           } label: {
             Image(systemName: "arrow.up.arrow.down").font(Theme.Typography.meta)
           }
           .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
           .accessibilityLabel("排序与筛选")
+          .accessibilityValue(favoritesOnly ? "\(libraryFilter.rawValue) · 只看收藏" : libraryFilter.rawValue)
           .help("排序与筛选")
           .padding(.trailing, 15)
         }
@@ -164,6 +186,7 @@ struct ConversationDetails: View {
           switch tab {
           case .activity: activity
           case .library: library
+          case .settings: settings
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -174,7 +197,8 @@ struct ConversationDetails: View {
     .background(Theme.Palette.canvas)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("会话详情")
-    .sheet(isPresented: $configuringComputer) {
+    .task(id: computerKey) { checkComputer() }
+    .sheet(isPresented: $configuringComputer, onDismiss: checkComputer) {
       ConversationAdvancedSettings(thread: thread, store: store)
     }
     .alert("无法保存文件", isPresented: Binding(get: { libraryError != nil },
@@ -183,24 +207,82 @@ struct ConversationDetails: View {
     } message: { Text(libraryError ?? "") }
   }
 
-  private func tabTitle(_ tab: Tab) -> String {
-    if tab == .activity, thread.kind == .direct { return "设置" }
-    return tab.rawValue
-  }
-
   private var activity: some View {
     let workers = store.activeWorkers(in: thread)
     let working = store.isBusy(thread) || !workers.isEmpty
     return VStack(alignment: .leading, spacing: 12) {
-      if thread.kind == .direct, let agent = thread.agent {
-        workerRows(workers)
-        BotSettingsPane(agent: agent, thread: thread, store: store, working: working) {
-          configuringComputer = true
+      sectionTitle("电脑")
+      computerCard(working: working)
+      workerRows(workers)
+      if thread.kind == .direct, thread.agent != nil {
+        RoutineSection(thread: thread, store: store, workers: workers, jumpTo: jumpTo)
+      } else if thread.kind == .group {
+        roomMembers
+      }
+    }
+  }
+
+  private struct ComputerKey: Hashable {
+    let directory: String
+    let binary: String
+    let runtimes: [RuntimeKind]
+  }
+
+  private var computerKey: ComputerKey {
+    let runtimes = thread.agent.map { [$0.runtime] }
+      ?? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.runtime }
+    return ComputerKey(directory: thread.workingDirectory, binary: thread.binaryPath, runtimes: runtimes)
+  }
+
+  private func checkComputer() {
+    let key = computerKey
+    var isDirectory: ObjCBool = false
+    if !key.directory.hasPrefix("/")
+      || !FileManager.default.fileExists(atPath: key.directory, isDirectory: &isDirectory)
+      || !isDirectory.boolValue
+    {
+      computerCheck = "工作目录不可用"
+    } else if key.runtimes.isEmpty {
+      computerCheck = "没有可用成员"
+    } else if Set(key.runtimes).contains(where: { RuntimeDiscovery.find($0, override: key.binary) == nil }) {
+      computerCheck = thread.kind == .group ? "成员缺少 CLI" : "找不到 CLI"
+    } else if key.runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
+      computerCheck = "Harness 尚未验证"
+    } else {
+      computerCheck = "就绪"
+    }
+  }
+
+  private func computerStatus(working: Bool) -> String {
+    thread.archived ? "已归档" : working ? "工作中" : computerCheck ?? "检查中"
+  }
+
+  private var roomMembers: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      sectionTitle("成员")
+      ForEach(thread.members.sorted { $0.position < $1.position }) { member in
+        if let agent = member.agent {
+          HStack(spacing: 8) {
+            AvatarView(style: agent.avatarStyle, size: 24)
+            Text(agent.name).lineLimit(1)
+            Spacer(minLength: 0)
+            Text(agent.runtime.rawValue).foregroundStyle(Theme.Palette.textSecondary)
+          }
+          .font(Theme.Typography.meta)
         }
-      } else {
-        sectionTitle("电脑")
-        computerCard(working: working)
-        workerRows(workers)
+      }
+      Button("添加或管理成员", systemImage: "person.badge.plus", action: editMembers)
+        .buttonStyle(QuietChipStyle())
+        .disabled(store.isBusy(thread) || thread.archived)
+    }
+  }
+
+  @ViewBuilder private var settings: some View {
+    if let agent = thread.agent {
+      let working = store.isBusy(thread) || !store.activeWorkers(in: thread).isEmpty
+      BotSettingsPane(agent: agent, thread: thread, store: store,
+        working: working, computerValue: "本机 · " + computerStatus(working: working)) {
+        configuringComputer = true
       }
     }
   }
@@ -210,7 +292,8 @@ struct ConversationDetails: View {
         VStack(alignment: .leading, spacing: 4) {
           Text(store.originPrompt(for: worker, in: thread)).lineLimit(2)
           HStack {
-            Text(worker.run == nil ? "排队中" : "进行中").foregroundStyle(.secondary)
+            Text(worker.run == nil ? "排队中" : store.activity(for: worker)?.stage.label ?? "进行中")
+              .foregroundStyle(Theme.Palette.textSecondary)
             Spacer()
             if store.canStopWorker(worker) {
               Button("停止") { store.stopWorker(worker) }.buttonStyle(.borderless)
@@ -233,7 +316,8 @@ struct ConversationDetails: View {
             .lineLimit(1)
             .truncationMode(.middle)
           Spacer()
-          Text(working ? "工作中" : "就绪").font(Theme.Typography.meta).foregroundStyle(.secondary)
+          Text(computerStatus(working: working)).font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
           Image(systemName: "chevron.right").font(Theme.Typography.micro)
             .foregroundStyle(.secondary)
         }
@@ -241,7 +325,7 @@ struct ConversationDetails: View {
       }
       .buttonStyle(.plain)
       .accessibilityLabel("电脑")
-      .accessibilityValue(working ? "工作中" : "就绪")
+      .accessibilityValue(computerStatus(working: working))
       .help("工作目录和 CLI")
     }
     .padding(10)
@@ -256,50 +340,30 @@ struct ConversationDetails: View {
 
   private var library: some View {
     let messages = thread.orderedMessages.filter { !$0.hidden && !$0.isInFlightWorker }
+    let linkSources = libraryFilter.includesLinks
+      ? messages.filter { !$0.isWorkerFailure && $0.run?.status != .running } : []
+    let loadingLinks = linkSources.contains { linksByMessage[$0.id] == nil }
+    let favorites = favoriteKeys
+    let entries = libraryEntries(messages, favorites: favorites)
     let query = libraryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
-    let delivered = Set(messages.filter { $0.kind == .workerResult }.compactMap {
-      $0.workerTaskID ?? $0.replyToID
-    })
-    let entries = messages.flatMap { message -> [LibraryEntry] in
-      var entries: [LibraryEntry] = []
-      if libraryFilter == .all || libraryFilter == .results {
-        if message.kind == .workerResult
-          || (message.isWorkerTask && message.run?.status == .completed && !delivered.contains(message.id))
-        {
-          let title = resultTitle(message)
-          if matches(title) {
-            entries.append(.init(id: message.id, messageID: message.id, title: title,
-              date: message.createdAt, content: .result))
-          }
-        }
-      }
-      if libraryFilter == .all || libraryFilter == .artifacts {
-        entries += message.artifacts.filter { matches($0.title) }.map {
-          .init(id: $0.id, messageID: message.id, title: $0.title,
-            date: message.createdAt, content: .artifact($0))
-        }
-      }
-      if libraryFilter == .all || libraryFilter == .files {
-        entries += message.orderedAttachments.filter { matches($0.filename) }.map {
-          .init(id: $0.id, messageID: message.id, title: $0.filename,
-            date: message.createdAt, content: .file($0))
-        }
-      }
-      return entries
-    }
     let now = Date.now
     let groups = Dictionary(grouping: newestFirst ? Array(entries.reversed()) : entries) {
       LibraryAge(date: $0.date, now: now)
     }
     let order = newestFirst ? LibraryAge.allCases : Array(LibraryAge.allCases.reversed())
-    return VStack(alignment: .leading, spacing: 10) {
+    return LazyVStack(alignment: .leading, spacing: 10) {
       if entries.isEmpty {
         VStack(spacing: 10) {
-          FeatureGlyph(symbol: "tray.full.fill", color: .violet, size: 48)
-          Text(query.isEmpty && libraryFilter == .all
-            ? "网页、应用、任务结果和会话文件会出现在这里。"
-            : "没有匹配的项目。")
+          if loadingLinks {
+            ProgressView().controlSize(.small)
+          } else {
+            FeatureGlyph(symbol: favoritesOnly ? "star" : "tray.full.fill",
+              color: .violet, size: 48)
+          }
+          Text(loadingLinks ? "正在整理链接…" : (
+            query.isEmpty && libraryFilter == .all && !favoritesOnly
+              ? "链接、媒体、会话文件和任务结果会出现在这里。"
+              : "没有匹配的项目。"))
             .font(Theme.Typography.meta).foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
         }
@@ -309,19 +373,101 @@ struct ConversationDetails: View {
       ForEach(order, id: \.self) { age in
         if let group = groups[age] {
           sectionTitle(age.rawValue)
-          ForEach(group, content: libraryRow)
+          ForEach(group) { libraryRow($0, isFavorite: favorites.contains($0.id)) }
         }
       }
     }
+    .task(id: linkSources.map(\.id)) {
+      await indexLibraryLinks(linkSources)
+    }
   }
 
-  private func libraryRow(_ entry: LibraryEntry) -> some View {
+  private func libraryEntries(_ messages: [Message], favorites: Set<String>) -> [LibraryEntry] {
+    let query = libraryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
+    let delivered = Set(messages.filter { $0.kind == .workerResult }.compactMap {
+      $0.workerTaskID ?? $0.replyToID
+    })
+    return messages.flatMap { message -> [LibraryEntry] in
+      var entries: [LibraryEntry] = []
+      func add(_ id: String, title: String, content: LibraryEntry.Content, searchDetail: String = "") {
+        guard (!favoritesOnly || favorites.contains(id)),
+          matches(title) || (!searchDetail.isEmpty && matches(searchDetail)) else { return }
+        entries.append(.init(id: id, messageID: message.id, title: title,
+          date: message.createdAt, content: content))
+      }
+      if libraryFilter == .all || libraryFilter == .results {
+        if message.kind == .workerResult
+          || (message.isWorkerTask && message.run?.status == .completed && !delivered.contains(message.id))
+        {
+          let resultID = message.kind == .workerResult
+            ? (message.workerTaskID ?? message.replyToID ?? message.id) : message.id
+          add("result:\(resultID)", title: resultTitle(message), content: .result)
+        }
+      }
+      if libraryFilter == .all || libraryFilter == .artifacts {
+        for artifact in message.artifacts {
+          add("artifact:\(artifact.id)", title: artifact.title, content: .artifact(artifact))
+        }
+      }
+      if libraryFilter == .all || libraryFilter == .files || libraryFilter == .media {
+        for file in message.orderedAttachments {
+          let isMedia = file.isImage || file.mimeType.hasPrefix("video/") || file.mimeType.hasPrefix("audio/")
+          if libraryFilter == .all || (libraryFilter == .media) == isMedia {
+            add("file:\(file.id)", title: file.filename, content: .file(file))
+          }
+        }
+      }
+      if libraryFilter.includesLinks, message.run?.status != .running {
+        for link in linksByMessage[message.id] ?? [] {
+          add("link:\(message.id):\(link.addressKey)", title: link.title, content: .link(link),
+            searchDetail: link.url.absoluteString)
+        }
+      }
+      return entries
+    }
+  }
+
+  @MainActor private func indexLibraryLinks(_ messages: [Message]) async {
+    let snapshots = messages.filter { linksByMessage[$0.id] == nil }.map {
+      (id: $0.id, text: $0.displayReplyText, markdown: $0.role == .assistant)
+    }
+    guard !snapshots.isEmpty else { return }
+    let scan = Task.detached(priority: .utility) {
+      var indexed: [UUID: [ReplyMarkdown.LibraryLink]] = [:]
+      for message in snapshots {
+        guard !Task.isCancelled else { break }
+        indexed[message.id] = ReplyMarkdown.libraryLinks(in: message.text, markdown: message.markdown)
+      }
+      return indexed
+    }
+    let indexed = await withTaskCancellationHandler {
+      await scan.value
+    } onCancel: {
+      scan.cancel()
+    }
+    guard !Task.isCancelled else { return }
+    linksByMessage.merge(indexed) { _, recent in recent }
+  }
+
+  private var favoriteKeys: Set<String> {
+    Set((try? JSONDecoder().decode([String].self, from: libraryFavorites)) ?? [])
+  }
+
+  private func toggleFavorite(_ entry: LibraryEntry) {
+    var keys = favoriteKeys
+    if keys.remove(entry.id) == nil { keys.insert(entry.id) }
+    if let data = try? JSONEncoder().encode(keys.sorted()) { libraryFavorites = data }
+  }
+
+  private func libraryRow(_ entry: LibraryEntry, isFavorite: Bool) -> some View {
     HStack(spacing: 8) {
       Button {
         switch entry.content {
         case .artifact(let artifact): openArtifact(artifact)
         case .result: jumpTo(entry.messageID)
         case .file(let file): NSWorkspace.shared.open(file.url)
+        case .link(let link): NSWorkspace.shared.open(link.url)
         }
       } label: {
         HStack(spacing: 8) {
@@ -332,26 +478,54 @@ struct ConversationDetails: View {
             FeatureGlyph(symbol: "checkmark.seal.fill", color: .moss)
           case .file(let file):
             file.fileGlyph()
+          case .link:
+            FeatureGlyph(symbol: "globe", color: .sky)
           }
-          Text(entry.title).lineLimit(2).multilineTextAlignment(.leading)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(entry.title).lineLimit(2).multilineTextAlignment(.leading)
+            if case .link(let link) = entry.content, let host = link.url.host(), host != entry.title {
+              Text(host).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
+                .lineLimit(1)
+            }
+          }
           Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      Menu {
-        Button("在聊天中查看", systemImage: "arrow.up.right") { jumpTo(entry.messageID) }
-        if case .file(let file) = entry.content {
+      .help(entry.opensSource ? "在聊天中查看" : "打开")
+      libraryAction(isFavorite ? "取消收藏" : "收藏", symbol: isFavorite ? "star.fill" : "star") {
+        toggleFavorite(entry)
+      }
+      if !entry.opensSource {
+        libraryAction("在聊天中查看", symbol: "arrow.up.right") { jumpTo(entry.messageID) }
+      }
+      if case .file(let file) = entry.content {
+        Menu {
           Button("在 Finder 中显示", systemImage: "folder") {
             NSWorkspace.shared.activateFileViewerSelecting([file.url])
           }
           Button("另存为…", systemImage: "arrow.down.to.line") { saveCopy(of: file) }
-        }
-      } label: { Image(systemName: "ellipsis") }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-      .accessibilityLabel("\(entry.title)的更多操作")
+        } label: { Image(systemName: "ellipsis") }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("\(entry.title)的更多操作")
+      }
     }
     .padding(.vertical, 3)
+  }
+
+  private func libraryAction(_ label: String, symbol: String,
+    action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(Theme.Typography.metaMedium)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .frame(width: 20, height: 24)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(PressableButtonStyle())
+    .accessibilityLabel(label)
+    .help(label)
   }
 
   private func saveCopy(of file: Attachment) {
