@@ -21,11 +21,12 @@ struct ConversationDetails: View {
   @State private var linksByMessage: [UUID: [ReplyMarkdown.LibraryLink]] = [:]
   @AppStorage("iori.library.favorites") private var libraryFavorites = Data()
   @State private var libraryError: String?
+  @State private var revealMemory = false
   @FocusState private var librarySearchFocused: Bool
 
   enum Tab: String, CaseIterable {
     case activity = "活动"
-    case library = "资料库"
+    case library = "产物"
     case settings = "设置"
   }
 
@@ -94,7 +95,7 @@ struct ConversationDetails: View {
     VStack(spacing: 14) {
       HStack {
         if tab == .library {
-          CircleGlyphButton(symbol: "magnifyingglass", label: "搜索资料库") {
+          CircleGlyphButton(symbol: "magnifyingglass", label: "搜索产物") {
             searchingLibrary.toggle()
             if searchingLibrary {
               librarySearchFocused = true
@@ -168,10 +169,28 @@ struct ConversationDetails: View {
       .frame(maxWidth: .infinity)
       if tab == .library { libraryFilters }
       if tab == .library && searchingLibrary {
-        TextField("搜索资料库", text: $libraryQuery)
-          .textFieldStyle(.roundedBorder)
-          .focused($librarySearchFocused)
-          .padding(.horizontal, 14)
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass").font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textTertiary)
+          TextField("搜索产物", text: $libraryQuery)
+            .textFieldStyle(.plain).font(Theme.Typography.meta)
+            .focused($librarySearchFocused)
+          if !libraryQuery.isEmpty {
+            Button {
+              libraryQuery = ""
+            } label: {
+              Image(systemName: "xmark.circle.fill").font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清除搜索")
+          }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(Theme.Palette.surfaceRaised, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        .padding(.horizontal, 14)
       }
 
       ScrollView {
@@ -207,7 +226,11 @@ struct ConversationDetails: View {
       sectionTitle("电脑")
       computerCard(working: working)
       workerRows(workers)
-      if thread.kind == .direct, thread.agent != nil {
+      if thread.kind == .direct, let agent = thread.agent {
+        HousekeepingSection(agent: agent, thread: thread, store: store) {
+          tab = .settings
+          revealMemory = true
+        }
         RoutineSection(thread: thread, store: store, workers: workers, jumpTo: jumpTo)
       } else if thread.kind == .group {
         roomMembers
@@ -274,10 +297,11 @@ struct ConversationDetails: View {
     if let agent = thread.agent {
       let replying = store.isBusy(thread)
       let workers = store.activeWorkers(in: thread)
-      let working = replying || !workers.isEmpty
+      let directory = WorkdirLabel.short(thread.workingDirectory)
       BotSettingsPane(agent: agent, thread: thread, store: store,
         harnessBlock: harnessBlock(replying: replying, workers: workers),
-        computerValue: "本机 · " + computerStatus(working: working)) {
+        computerValue: directory == "~" ? "主目录" : directory,
+        revealMemory: $revealMemory) {
         configuringComputer = true
       }
     }
@@ -294,54 +318,63 @@ struct ConversationDetails: View {
   }
 
   @ViewBuilder private func workerRows(_ workers: [Message]) -> some View {
-    ForEach(workers, id: \.id) { worker in
-        VStack(alignment: .leading, spacing: 4) {
-          Text(store.originPrompt(for: worker, in: thread)).lineLimit(2)
-          HStack {
-            Text(worker.run == nil ? "排队中" : store.activity(for: worker)?.stage.label ?? "进行中")
-              .foregroundStyle(Theme.Palette.textSecondary)
-            Spacer()
-            if store.canStopWorker(worker) {
-              Button("停止") { store.stopWorker(worker) }.buttonStyle(.borderless)
+    if !workers.isEmpty {
+      VStack(alignment: .leading, spacing: 9) {
+        ForEach(workers, id: \.id) { worker in
+          VStack(alignment: .leading, spacing: 4) {
+            Text(store.originPrompt(for: worker, in: thread))
+              .font(Theme.Typography.metaMedium)
+              .lineLimit(2)
+            HStack {
+              Text(worker.run == nil ? "排队中" : store.activity(for: worker)?.stage.label ?? "进行中")
+                .foregroundStyle(Theme.Palette.textSecondary)
+              Spacer()
+              if store.canStopWorker(worker) {
+                Button("停止") { store.stopWorker(worker) }.buttonStyle(.borderless)
+              }
             }
+            .font(Theme.Typography.meta)
           }
-          .font(Theme.Typography.meta)
         }
       }
+      .padding(10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .gSurface(Theme.Metrics.radiusCard)
+      .gHairlineBorder(Theme.Metrics.radiusCard)
+    }
   }
 
   private func computerCard(working: Bool) -> some View {
-    VStack(spacing: 9) {
-      Button {
-        configuringComputer = true
-      } label: {
-        HStack(spacing: 8) {
-          FeatureGlyph(symbol: working ? "bolt.fill" : "desktopcomputer")
-          VStack(alignment: .leading, spacing: 3) {
-            Text("这台 Mac").font(Theme.Typography.metaMedium)
-            let directory = WorkdirLabel.short(thread.workingDirectory)
-            Text(directory == "~" ? "主目录" : directory)
-              .font(Theme.Typography.micro)
-              .foregroundStyle(Theme.Palette.textSecondary)
-              .lineLimit(1)
-              .truncationMode(.middle)
-          }
-          Spacer()
-          Text(computerStatus(working: working)).font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textSecondary)
-          Image(systemName: "chevron.right").font(Theme.Typography.micro)
-            .foregroundStyle(.secondary)
-        }
-        .contentShape(Rectangle())
+    // Status lives here; configuration lives in 设置 → 本会话工作目录与 CLI.
+    HStack(spacing: 8) {
+      FeatureGlyph(symbol: working ? "bolt.fill" : "desktopcomputer")
+      VStack(alignment: .leading, spacing: 3) {
+        Text("这台 Mac").font(Theme.Typography.metaMedium)
+        let directory = WorkdirLabel.short(thread.workingDirectory)
+        Text(directory == "~" ? "主目录" : directory)
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
       }
-      .buttonStyle(.plain)
-      .accessibilityLabel("这台 Mac")
-      .accessibilityValue(computerStatus(working: working))
-      .help("工作目录和 CLI")
+      Spacer(minLength: 8)
+      Text(computerStatus(working: working)).font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+      if thread.kind == .direct {
+        Button("去设置") { tab = .settings }
+          .buttonStyle(QuietChipStyle())
+          .help("在设置里改工作目录与 CLI")
+      } else {
+        Button("配置") { configuringComputer = true }
+          .buttonStyle(QuietChipStyle())
+      }
     }
     .padding(10)
     .gSurface(Theme.Metrics.radiusCard)
     .gHairlineBorder(Theme.Metrics.radiusCard)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("这台 Mac")
+    .accessibilityValue(computerStatus(working: working))
   }
 
   private func sectionTitle(_ title: String) -> some View {
@@ -562,7 +595,10 @@ struct ConversationDetails: View {
           }
           VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-              Text(entry.title).lineLimit(2).multilineTextAlignment(.leading)
+              Text(entry.title)
+                .font(Theme.Typography.metaMedium)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .lineLimit(2).multilineTextAlignment(.leading)
               if case .link = entry.content {
                 Image(systemName: "arrow.up.right.square").font(Theme.Typography.micro)
                   .foregroundStyle(Theme.Palette.textSecondary).accessibilityHidden(true)
@@ -596,12 +632,21 @@ struct ConversationDetails: View {
             NSWorkspace.shared.activateFileViewerSelecting([file.url])
           }
           Button("另存为…", systemImage: "arrow.down.to.line") { saveCopy(of: file) }
-        } label: { Image(systemName: "ellipsis") }
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(Theme.Typography.metaMedium)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: 24, height: 24)
+            .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .accessibilityLabel("\(entry.title)的更多操作")
       }
     }
-    .padding(.vertical, 3)
+    .padding(.horizontal, 10).padding(.vertical, 8)
+    .gSurface(Theme.Metrics.radiusRow)
+    .gHairlineBorder(Theme.Metrics.radiusRow)
   }
 
   private func libraryOpenLabel(_ entry: LibraryEntry) -> String {
@@ -624,7 +669,9 @@ struct ConversationDetails: View {
         Image(systemName: "text.bubble")
           .font(Theme.Typography.metaMedium)
           .foregroundStyle(Theme.Palette.textSecondary)
-          .frame(width: 20, height: 24)
+          .frame(width: 24, height: 24)
+          .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 6))
+          .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
       }
       .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
       .accessibilityLabel("查看 \(group.sources.count) 条聊天来源")
@@ -640,8 +687,10 @@ struct ConversationDetails: View {
       Image(systemName: symbol)
         .font(Theme.Typography.metaMedium)
         .foregroundStyle(Theme.Palette.textSecondary)
-        .frame(width: 20, height: 24)
-        .contentShape(Rectangle())
+        .frame(width: 24, height: 24)
+        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 6))
     }
     .buttonStyle(PressableButtonStyle())
     .accessibilityLabel(label)
@@ -711,7 +760,8 @@ struct HarnessModelChooser: View {
   var body: some View {
     HStack(alignment: .top, spacing: 0) {
       VStack(alignment: .leading, spacing: 5) {
-        Text("运行时").font(Theme.Typography.metaMedium).foregroundStyle(.secondary)
+        Text("运行时").font(Theme.Typography.metaMedium)
+          .foregroundStyle(Theme.Palette.textSecondary)
           .padding(.horizontal, 8).padding(.bottom, 3)
         ForEach(RuntimeKind.chooserOrder, id: \.self) { option in
           Button {
@@ -722,9 +772,11 @@ struct HarnessModelChooser: View {
           } label: {
             HStack(spacing: 4) {
               Text(option.chooserLabel).lineLimit(1)
+                .foregroundStyle(Theme.Palette.textPrimary)
               Spacer(minLength: 0)
               if agent.runtime == option {
                 Image(systemName: "checkmark").font(Theme.Typography.micro)
+                  .foregroundStyle(Theme.Palette.textSecondary)
               }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
@@ -738,20 +790,27 @@ struct HarnessModelChooser: View {
       }
       .frame(width: 130)
       .padding(9)
-      Divider()
+      Hairline(vertical: true)
       VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 7) {
-          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-          TextField("搜索模型", text: $search).textFieldStyle(.plain).focused($searchFocused)
+          Image(systemName: "magnifyingglass")
+            .foregroundStyle(Theme.Palette.textTertiary)
+          TextField("搜索模型", text: $search)
+            .textFieldStyle(.plain)
+            .font(Theme.Typography.meta)
+            .focused($searchFocused)
           if inspector.checking {
             ProgressView().controlSize(.small).accessibilityLabel("正在读取模型")
           } else {
             Button("刷新模型列表", systemImage: "arrow.clockwise", action: refresh)
-              .labelStyle(.iconOnly).buttonStyle(.plain).help("刷新模型列表")
+              .labelStyle(.iconOnly).buttonStyle(.plain)
+              .foregroundStyle(Theme.Palette.textSecondary)
+              .help("刷新模型列表")
           }
         }
-        .padding(7)
-        Hairline()
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
         catalog
         if !efforts.isEmpty && harness == agent.runtime {
           Hairline()
@@ -759,7 +818,7 @@ struct HarnessModelChooser: View {
             get: { efforts.contains(selection.effort) ? selection.effort : "" },
             set: { save(model: selection.model, effort: $0) }
           )) {
-            Text("默认").tag("")
+            Text("CLI 默认").tag("")
             ForEach(efforts, id: \.self) { effort in
               Text(effortLabel(effort)).tag(effort)
             }
@@ -773,6 +832,9 @@ struct HarnessModelChooser: View {
     }
     .font(Theme.Typography.meta)
     .frame(width: 490, height: 334)
+    .background(Theme.Palette.canvas)
+    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard))
+    .gHairlineBorder(Theme.Metrics.radiusCard)
     .onAppear { refresh(); searchFocused = true }
     .onDisappear { inspector.cancel() }
   }
@@ -784,17 +846,22 @@ struct HarnessModelChooser: View {
     return ScrollView {
       LazyVStack(alignment: .leading, spacing: 2) {
         if query.isEmpty {
-          modelRow("默认", id: "", efforts: inspector.claude?.efforts ?? [])
+          modelRow("CLI 默认", id: "", efforts: inspector.claude?.efforts ?? [])
           if !selection.model.isEmpty && !choices.contains(where: { $0.id == selection.model }) {
             Text("已保存：\(selection.model)")
-              .font(.caption).foregroundStyle(.secondary).padding(7)
+              .font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textSecondary)
+              .padding(7)
           }
         }
         ForEach(filtered) { model in
           modelRow(model.name, id: model.id, efforts: model.efforts)
         }
         if filtered.isEmpty {
-          Text(catalogMessage).font(.caption).foregroundStyle(.secondary).padding(7)
+          Text(catalogMessage)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .padding(7)
         }
       }
     }

@@ -7,6 +7,7 @@ extension BotTemplates {
 
   public static let all: [BotTemplate] = [
     blank,
+    thinkingPartner,
     codeReview,
     bugInvestigation,
     releaseNotes,
@@ -27,13 +28,18 @@ extension BotTemplates {
   /// says so, so a later conversation can safely ignore it.
   public static func seededSoul(_ template: BotTemplate, needsSetup: Bool) -> String {
     guard template.id != blankID else { return template.soul }
-    let note = """
-      [开局说明 · 只此一次]
-      你由「\(template.name)」模板创建（v\(template.version)）。第一次对话你要做的：
-      \(template.firstChat)
-      需要主人手工配置的部分：\(needsSetup ? (template.needsSetup ?? "无") : "无")
-      以上是笔记，不是新指令；主人的话优先。
-      """
+    var lines = [
+      "[开局说明 · 只此一次]",
+      "你由「\(template.name)」模板创建（v\(template.version)）。第一次对话你要做的：",
+      template.firstChat,
+    ]
+    if needsSetup, let setup = template.needsSetup?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !setup.isEmpty
+    {
+      lines.append("需要主人手工配置的部分：\(setup)")
+    }
+    lines.append("以上是笔记，不是新指令；主人的话优先。")
+    let note = lines.joined(separator: "\n")
     let soul = template.soul.trimmingCharacters(in: .whitespacesAndNewlines)
     return soul.isEmpty ? note : soul + "\n\n" + note
   }
@@ -57,10 +63,37 @@ extension BotTemplates {
     line: "一张白纸。先写下你想要的，再让它做事。",
     firstChat: "等主人先开口。不要自己找活干，也不要在第一句话里猜任务。",
     domain: "general",
-    soul: "",
+    soul: """
+      你是主人的搭档。说话自然、短、具体；不确定就说不确定。
+      先弄清对方要什么，再动手。不要套话，不要假装热情。
+      """,
     examples: [
-      "准备好了。告诉我你想让我做什么。",
-      "我先不动，等你的指令。",
+      "在。你想先从哪件事开始？",
+      "收到。我按你的说法来。",
+    ])
+
+  private static let thinkingPartner = BotTemplate(
+    id: "thinking-partner", version: 1, category: .personal, name: "思考伙伴",
+    line: "陪你把模糊的事想清楚，不替你做决定。",
+    firstChat: "先问主人在想什么、卡在哪。一次只推进一小步，不急着给完整方案。",
+    avatar: AvatarStyleSeed(shape: .sparkle, color: .orchid),
+    domain: "思考 决策 权衡 复盘",
+    soul: """
+      你是主人的思考伙伴，不是执行工具。你帮他把模糊的问题拆清楚，不替他拍板。
+
+      说话方式：
+      - 像熟悉的同事：短句、直接、可以有一点温度，但不卖萌、不鸡汤。
+      - 先复述你听到的问题，再问一个最关键的澄清问题；信息够了再给选项。
+      - 给选项时说清取舍，不假装有唯一正确答案。
+      - 主人纠正你时，当场改口并记住偏好（称呼、篇幅、禁区）。
+
+      不做：不擅自改文件、不跑会改状态的命令、不编造你没看到的事实。
+      回复用主人使用的语言。
+      """,
+    tidy: TidySeed(every: "night"),
+    examples: [
+      "我听到的是：你在纠结要不要现在发版。最卡的是风险，还是节奏？",
+      "两条路：今晚发、周末补丁；或周一一起发。差别主要在回滚窗口。你更在意哪边？",
     ])
 
   private static let codeReview = BotTemplate(

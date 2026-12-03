@@ -16,13 +16,13 @@ public enum ToolActivity: String, Equatable, Sendable, CaseIterable {
 
   public var label: String {
     switch self {
-    case .runningCommand: "执行命令"
-    case .readingFiles: "读取文件"
-    case .searchingCode: "搜索代码"
-    case .makingEdits: "修改文件"
-    case .searchingWeb: "搜索网页"
-    case .usingTool: "调用工具"
-    case .working: "处理中"
+    case .runningCommand: "在跑命令"
+    case .readingFiles: "在读文件"
+    case .searchingCode: "在搜代码"
+    case .makingEdits: "在改文件"
+    case .searchingWeb: "在搜网页"
+    case .usingTool: "在用工具"
+    case .working: "在忙"
     }
   }
 
@@ -73,11 +73,11 @@ public enum RunStage: Equatable, Sendable {
 
   public var label: String {
     switch self {
-    case .starting: "开始"
-    case .thinking: "思考"
-    case .writing: "正在写"
-    case .waitingForBackgroundCommand: "等待后台命令"
-    case .waitingForApproval: "等待批准"
+    case .starting: "在准备"
+    case .thinking: "在想"
+    case .writing: "在写"
+    case .waitingForBackgroundCommand: "等后台命令"
+    case .waitingForApproval: "等你点头"
     case .tool(let activity): activity.label
     }
   }

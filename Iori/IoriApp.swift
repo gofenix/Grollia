@@ -31,17 +31,6 @@ struct IoriApp: App {
     // band of its own. The sidebar and the conversation title share the
     // traffic-light row instead of sitting a second strip below it.
     .windowStyle(.hiddenTitleBar)
-    .commands {
-      CommandGroup(after: .appInfo) {
-        Button("应用连接…") {
-          lifecycle.navigation.openConnections = true
-        }
-        .disabled({
-          if case .success = lifecycle.workspace { return false }
-          return true
-        }())
-      }
-    }
 
     WindowGroup("会话窗口", id: DetachedConversationWindow.sceneID, for: UUID.self) { $threadID in
       if let threadID, case .success(let workspace) = lifecycle.workspace {
@@ -61,8 +50,6 @@ struct IoriApp: App {
     let id = UUID()
   }
   var pending: Request?
-  /// The workspace window opens the connections sheet. The app menu sets this.
-  var openConnections = false
   @ObservationIgnored var openWorkspace: (() -> Void)?
 }
 
@@ -92,13 +79,15 @@ struct IoriApp: App {
         switch settings.authorizationStatus {
         case .notDetermined:
           center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            Task { @MainActor in store.notificationsDenied = !granted }
             guard granted else { return }
             Self.post(notice, center: center)
           }
         case .authorized, .provisional:
+          Task { @MainActor in store.notificationsDenied = false }
           Self.post(notice, center: center)
         default:
-          break
+          Task { @MainActor in store.notificationsDenied = true }
         }
       }
     }

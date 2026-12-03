@@ -43,7 +43,7 @@ struct TimelineView: View {
   }
 
   private var collapsedThinking: some View {
-    let preview = showsThinkingPreview ? thinkingPreview : isRunning ? (stage?.label ?? "思考中") : "思考"
+    let preview = showsThinkingPreview ? thinkingPreview : isRunning ? (stage?.label ?? "在想") : "在想"
     return Button {
       expanded = true
     } label: {
@@ -75,7 +75,7 @@ struct TimelineView: View {
       .buttonStyle(.plain)
       .accessibilityLabel("收起思考")
       .help("收起思考")
-      Text(body.isEmpty ? (stage?.label ?? "思考") : body)
+      Text(body.isEmpty ? (stage?.label ?? "在想") : body)
         .font(Theme.Typography.meta)
         .foregroundStyle(Theme.Palette.textSecondary)
         .lineSpacing(3)
@@ -170,7 +170,9 @@ struct TimelineView: View {
   }
 
   private var thinkingBody: String {
-    rows.compactMap { row -> String? in
+    // Only pay to assemble the full thought when the fold is open (or still live).
+    guard expanded || isRunning || !showsDisclosure else { return "" }
+    return rows.compactMap { row -> String? in
       guard case .thinking(_, let text, _) = row else { return nil }
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
       return trimmed.isEmpty ? nil : trimmed
@@ -178,6 +180,14 @@ struct TimelineView: View {
   }
 
   private var thinkingPreview: String {
+    // Huge completed thoughts (tens of KB) used to pay for sentence scanning on
+    // every body pass while collapsed. Keep a short label unless the reader opens it.
+    if !isRunning, !expanded {
+      let total = rows.reduce(into: 0) { count, row in
+        if case .thinking(_, let text, _) = row { count += text.utf16.count }
+      }
+      if total > 2_000 { return "思考过程" }
+    }
     let limit = 160
     for row in rows {
       guard case .thinking(_, let text, _) = row else { continue }
@@ -193,7 +203,7 @@ struct TimelineView: View {
       let preview = sentence.isEmpty ? bounded : sentence
       return preview.count > limit ? String(preview.prefix(limit)) + "…" : preview
     }
-    return stage?.label ?? "思考"
+    return stage?.label ?? "在想"
   }
 
   private var traceRows: some View {

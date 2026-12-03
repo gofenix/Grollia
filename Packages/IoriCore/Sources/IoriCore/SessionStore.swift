@@ -3,9 +3,13 @@ import Observation
 import OSLog
 import SwiftData
 
-/// The text is already a stored ChatThread field. These unsent pieces are
-/// shared by every window of the conversation, without making a sent record.
+/// Live composer state shared by every window of the conversation.
+///
+/// Text lives here — not on `ChatThread.draft` — while the reader types. Binding
+/// the TextField to a SwiftData field re-observed the whole transcript on every
+/// keystroke and froze the input. Disk still gets `thread.draft` on a pause.
 @MainActor @Observable public final class ComposerDraftContent {
+  public var text: String = ""
   public var attachments: [AttachmentStore.Pending] = []
   public var replyToID: UUID?
 }
@@ -39,7 +43,12 @@ import SwiftData
         at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
       configuration = ModelConfiguration(schema: schema, url: storeURL, cloudKitDatabase: .none)
     }
-    return try ModelContainer(for: schema, configurations: [configuration])
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    // SwiftData defaults to autosave on the main context. Typing used to mutate
+    // models (and still does on send); leaving autosave on meant every pause
+    // could flush the whole store and re-run every @Query in the chat UI.
+    container.mainContext.autosaveEnabled = false
+    return container
   }
 }
 
@@ -49,6 +58,8 @@ import SwiftData
   public var errorMessage: String?
   /// Local notifications. The app delivers them; tests record them.
   public var onNotice: ((BotNotice) -> Void)?
+  /// True when macOS notification permission is denied (or a grant was refused).
+  public var notificationsDenied = false
   private var postedNoticeKeys: Set<String> = []
   private let makeCodex: (String) -> any RuntimeConnection
   public init(
@@ -70,34 +81,76 @@ import SwiftData
   public private(set) var nextRoomResponder: [UUID: String] = [:]
   private var groupInputIDs: [UUID: UUID] = [:]
   /// Threads whose CLI process is being kept between turns.
-  private var resident: [UUID: StreamAdapter] = [:]
-  private let workerLimit = 4
-  private var workerAdapters: [UUID: any RuntimeConnection] = [:]
-  private var workerStarted: [UUID: Date] = [:]
-  @ObservationIgnored private var startingWorkers = false
-  @ObservationIgnored private var shuttingDown = false
-  @ObservationIgnored private var routerOutput: [UUID: String] = [:]
-  @ObservationIgnored private var routerStreaming: Set<UUID> = []
-  @ObservationIgnored private var presentedResults: [UUID: [Run]] = [:]
+  var resident: [UUID: StreamAdapter] = [:]
+  let workerLimit = 4
+  var workerAdapters: [UUID: any RuntimeConnection] = [:]
+  var workerStarted: [UUID: Date] = [:]
+  @ObservationIgnored var startingWorkers = false
+  @ObservationIgnored var shuttingDown = false
+  @ObservationIgnored var routerOutput: [UUID: String] = [:]
+  @ObservationIgnored var routerStreaming: Set<UUID> = []
+  @ObservationIgnored var presentedResults: [UUID: [Run]] = [:]
+  /// Finished workers waiting for a short in-character wrap-up once the chat is free.
+  @ObservationIgnored var pendingWorkerWrapUps: [UUID: UUID] = [:]
   private static let maxUnreportedWorkersOnReset = 8
   private static let maxUnreportedTotalChars = 32_000
   private static let maxSingleWorkerResultChars = 24_000
   private static let interruptionMessage = "Iori 在此轮运行期间关闭，已保留部分输出。"
-  private var silencePrefixes: [UUID: String] = [:]
-  private var started: [UUID: Date] = [:]
+  var silencePrefixes: [UUID: String] = [:]
+  var started: [UUID: Date] = [:]
   /// Live stage per running reply. Ephemeral: a relaunch cannot resume a run.
-  private var stages: [UUID: RunStage] = [:]
+  /// Ignored by Observation so each token writing `.writing` does not invalidate
+  /// every store reader; `liveActivityEpoch` is the throttled signal instead.
+  @ObservationIgnored private var stages: [UUID: RunStage] = [:]
+  /// Bumped when a live stage should reach the UI (throttled during streaming).
+  private var liveActivityEpoch: Int = 0
+  @ObservationIgnored private var lastLiveActivityPublish = Date.distantPast
+  @ObservationIgnored private var liveActivityPublishScheduled = false
+  private let liveActivityInterval: TimeInterval = 0.05
+  /// Coalesced spoken/thinking deltas. Writing every token into SwiftData made
+  /// ConversationView rebuild on each one; flush on a short cadence instead.
+  @ObservationIgnored private var pendingSpoken: [UUID: (reply: Message, run: Run, text: String)] = [:]
+  @ObservationIgnored private var pendingThinking: [UUID: (reply: Message, run: Run, text: String)] = [:]
+  @ObservationIgnored private var streamUIFlushScheduled = false
+  /// ~8 Hz. 20 Hz still forced ConversationView through bubbles/markdown every
+  /// frame while a long reply streamed, which froze scroll and the composer.
+  private let streamUIInterval: TimeInterval = 0.12
   /// When each running reply last reached disk. Streaming deltas are not saved
   /// one by one, so this bounds how much of a reply a crash can lose.
-  private var lastFlush: [UUID: Date] = [:]
+  var lastFlush: [UUID: Date] = [:]
   private let flushInterval: TimeInterval = 2
   @ObservationIgnored private var composerDrafts: [UUID: ComposerDraftContent] = [:]
 
   public func composerDraft(in thread: ChatThread) -> ComposerDraftContent {
-    if let draft = composerDrafts[thread.id] { return draft }
+    if let draft = composerDrafts[thread.id] {
+      // Pick up a draft restored from disk (or written by recall) once.
+      if draft.text.isEmpty, !thread.draft.isEmpty { draft.text = thread.draft }
+      return draft
+    }
     let draft = ComposerDraftContent()
+    draft.text = thread.draft
     composerDrafts[thread.id] = draft
     return draft
+  }
+
+  /// Writes the in-memory composer text onto the persisted thread field.
+  public func syncComposerDraft(in thread: ChatThread) {
+    let text = composerDrafts[thread.id]?.text ?? thread.draft
+    if thread.draft != text { thread.draft = text }
+  }
+
+  /// One-shot roster for `@` suggestions — not a live `@Query`, so typing and
+  /// stream saves do not rebuild the composer.
+  public func mentionCandidates(excluding hostID: UUID?) -> (agents: [Agent], groups: [ChatThread]) {
+    let agents = ((try? context.fetch(FetchDescriptor<Agent>(sortBy: [SortDescriptor(\.name)]))) ?? [])
+      .filter {
+        RuntimeCapabilities.isVerified($0.runtime) && $0.id != hostID
+      }
+    let groups = ((try? context.fetch(
+      FetchDescriptor<ChatThread>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
+    )) ?? [])
+      .filter { $0.kind == .group && !$0.archived }
+    return (agents, groups)
   }
   public static let tracesReplyTiming = ProcessInfo.processInfo.environment["IORI_TRACE_REPLY_TIMING"] == "1"
   private static let replyTiming = Logger(subsystem: "com.gofenix.Grollia", category: "ReplyTiming")
@@ -121,10 +174,17 @@ import SwiftData
 
   public func seedIfNeeded() throws {
     if try context.fetchCount(FetchDescriptor<Agent>()) == 0 {
+      let starterSoul = """
+        你是主人的搭档。说话自然、短、具体；不确定就说不确定。
+        像同事发消息：先应一声，再做事；不要套话，不要假装热情。
+        回复用主人使用的语言。
+        """
       for (name, runtime) in [
-        ("Codex", RuntimeKind.codex), ("Claude Code", .claude), ("Pi / omp", .pi), ("agy", .agy),
+        ("Codex", RuntimeKind.codex), ("Claude", .claude), ("Pi", .pi),
       ] {
-        context.insert(Agent(name: name, runtime: runtime))
+        let bot = Agent(name: name, runtime: runtime)
+        bot.instructions = starterSoul
+        context.insert(bot)
       }
     }
     let legacyInterruption = "Run interrupted when Grollia closed."
@@ -372,22 +432,156 @@ import SwiftData
       return false
     }
 
+    let roster = (try? context.fetch(FetchDescriptor<Agent>())) ?? []
+    let groups = ((try? context.fetch(FetchDescriptor<ChatThread>())) ?? []).filter {
+      $0.kind == .group && !$0.archived
+    }
+    let canonical = CrossMention.canonicalized(text, agents: roster, groups: groups)
+    let visibleNames = RoomPolicy.unambiguousNames(roster)
+    let visible = RoomPolicy.readable(canonical, names: visibleNames)
+    let mentionedAgents = CrossMention.parseAgents(
+      in: canonical, agents: roster, excluding: agent.id)
+    let mentionedGroups = CrossMention.parseGroups(in: canonical, rooms: groups)
+
     guard let stored = storeAttachments(pending) else { return false }
     let sequence = nextSequence(in: thread)
-    let user = Message(role: .user, text: text, sequence: sequence)
+    let user = Message(role: .user, text: visible, sequence: sequence)
     user.attachments = stored
     user.replyToID = replyingTo
     user.delivery = .pending
     thread.messages.append(user)
-    if sequence == 0, agent.botThreadID != thread.id { thread.title = String(text.prefix(60)) }
+    if sequence == 0, agent.botThreadID != thread.id { thread.title = String(visible.prefix(60)) }
     thread.updatedAt = .now
-    if !preservingDraft { thread.draft = "" }
+    if !preservingDraft {
+      thread.draft = ""
+      composerDrafts[thread.id]?.text = ""
+    }
     guard save() else {
       for attachment in stored { AttachmentStore.remove(attachment) }
       return false
     }
-    drain(thread)
+    // `@Other` is a handoff, not a second question for the host — Grok-style.
+    // Only the named Bot answers; their receipt lands back here when done.
+    deliverCrossMentions(
+      from: user, in: thread, host: agent, agents: mentionedAgents, groups: mentionedGroups,
+      task: CrossMention.taskBody(from: visible))
+    if mentionedAgents.isEmpty {
+      drain(thread)
+    } else {
+      user.delivery = .handled
+      _ = save()
+    }
     return true
+  }
+
+  /// Pulls `@Other` into the current chat as that Bot (Grok-style), and mirrors
+  /// `@群` into the named room. The host stays quiet; the named Bot speaks here.
+  func deliverCrossMentions(
+    from origin: Message, in thread: ChatThread, host: Agent, agents: [Agent],
+    groups: [ChatThread], task: String
+  ) {
+    guard !agents.isEmpty || !groups.isEmpty else { return }
+    // Only a tiny aside — full transcripts made targets re-run the other chat.
+    let excerpt = SessionContext.transcript(
+      thread.orderedMessages.filter { !$0.hidden && !$0.isWorkerResult }.suffix(4))
+    var failures: [String] = []
+    for target in agents {
+      guard target.enabled else {
+        failures.append("没叫上 \(target.name)：已停用。")
+        continue
+      }
+      let home = homeThread(for: target)
+      let directory = (home?.workingDirectory).flatMap { path -> String? in
+        path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : path
+      } ?? target.defaultWorkdir
+      let override = home?.binaryPath ?? ""
+      guard let binary = RuntimeDiscovery.find(target.runtime, override: override) else {
+        failures.append("没叫上 \(target.name)：找不到可用的 CLI。")
+        continue
+      }
+      var directoryOK: ObjCBool = false
+      guard directory.hasPrefix("/"),
+        FileManager.default.fileExists(atPath: directory, isDirectory: &directoryOK),
+        directoryOK.boolValue
+      else {
+        failures.append("没叫上 \(target.name)：工作目录不可用。")
+        continue
+      }
+      let prompt = CrossMention.handoffPrompt(
+        task: task, fromBot: host.name, originTitle: thread.title, excerpt: excerpt)
+      // Answer in this chat as the named Bot — not a silent job on their home tab.
+      let reply = newAssistantMessage(in: thread, agent: target)
+      reply.sourceMessageIDs = [origin.id]
+      reply.crossOriginThreadID = thread.id
+      reply.crossOriginMessageID = origin.id
+      if let home { reply.crossRemoteThreadID = home.id }
+      let run = Run(status: .running)
+      reply.run = run
+      thread.messages.append(reply)
+      setStage(.thinking, for: reply.id)
+      guard save() else { continue }
+      let workdir = thread.workingDirectory
+      thread.workingDirectory = directory
+      startTurn(
+        prompt, reply: reply, run: run, in: thread, agent: target,
+        emit: { [weak self] event in self?.apply(event, reply: reply, thread: thread) },
+        binary: binary, runtime: target.runtime, asRouter: false, guest: true)
+      thread.workingDirectory = workdir
+    }
+    for room in groups {
+      _ = sendGroup(
+        task.isEmpty ? origin.text : task, in: room, attachments: [], replyingTo: nil,
+        preservingDraft: true)
+    }
+    if !failures.isEmpty {
+      errorMessage = failures.joined(separator: "\n")
+    }
+    _ = save()
+  }
+
+  /// When a home-thread turn that came from `@` finishes, post a short receipt
+  /// back in the owner's original chat — one hop only.
+  func postCrossBotReceipt(for reply: Message, in thread: ChatThread, failure: String?) {
+    // In-place `@` guests already spoke in the origin chat — no second paste.
+    if reply.crossOriginThreadID == thread.id { return }
+    guard thread.kind == .direct,
+      let sourceID = reply.sourceMessageIDs?.last,
+      let prompt = thread.messages.first(where: { $0.id == sourceID }),
+      let originThreadID = prompt.crossOriginThreadID,
+      let originMessageID = prompt.crossOriginMessageID,
+      let origin = (try? context.fetch(FetchDescriptor<ChatThread>()))?
+        .first(where: { $0.id == originThreadID }),
+      !origin.archived,
+      let agent = thread.agent
+    else { return }
+    if origin.messages.contains(where: {
+      $0.crossRemoteMessageID == reply.id && $0.crossOriginMessageID == originMessageID
+    }) {
+      return
+    }
+    let summary: String
+    if let failure {
+      summary = "没做成：\(TracePrivacy.redact(failure))"
+    } else {
+      let body = reply.displayReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+      summary = body.isEmpty ? "忙完了，没什么可写的。" : String(body.prefix(2000))
+    }
+    let receipt = newAssistantMessage(in: origin, agent: agent)
+    receipt.text = summary
+    receipt.replyToID = originMessageID
+    receipt.crossOriginThreadID = originThreadID
+    receipt.crossOriginMessageID = originMessageID
+    receipt.crossRemoteThreadID = thread.id
+    receipt.crossRemoteMessageID = reply.id
+    if failure != nil {
+      receipt.run = Run(status: .failed)
+      receipt.run?.errorMessage = TracePrivacy.redact(failure ?? "")
+    } else {
+      receipt.run = Run(status: .completed)
+    }
+    markReplyUnread(receipt, in: origin)
+    origin.updatedAt = .now
+    _ = save()
   }
 
   private func storeAttachments(_ pending: [AttachmentStore.Pending]) -> [Attachment]? {
@@ -402,7 +596,7 @@ import SwiftData
     }
   }
 
-  private func directBinary(_ runtime: RuntimeKind, in thread: ChatThread) -> String? {
+  func directBinary(_ runtime: RuntimeKind, in thread: ChatThread) -> String? {
     guard let binary = RuntimeDiscovery.find(runtime, override: thread.binaryPath) else {
       errorMessage = "未找到可用的 CLI。请在详情的「电脑」设置中指定可执行文件的绝对路径。"
       return nil
@@ -418,11 +612,11 @@ import SwiftData
     return binary
   }
 
-  private func nextSequence(in thread: ChatThread) -> Int {
+  func nextSequence(in thread: ChatThread) -> Int {
     (thread.messages.map(\.sequence).max() ?? -1) + 1
   }
 
-  private func drain(_ thread: ChatThread) {
+  func drain(_ thread: ChatThread) {
     guard !shuttingDown, thread.kind == .direct, !thread.archived, !isBusy(thread),
       let agent = thread.agent
     else { return }
@@ -431,14 +625,19 @@ import SwiftData
 
     let runtime = agent.runtime
     let personal = RuntimeCapabilities.supportsPersonalAgent(runtime)
+    // A cross-bot @ is a normal ask relayed into this home thread. Routing it
+    // through the personal-agent Router adds cold-start + protocol overhead and
+    // is what left "在准备" hanging on a one-line question.
+    let isCrossHandoff = incoming.contains { $0.crossOriginThreadID != nil }
     _ = alignSession(thread, to: agent)
 
     let reply = newAssistantMessage(in: thread, agent: agent)
     reply.sourceMessageIDs = incoming.map(\.id)
     let run = Run(status: .running)
-    run.cliSessionID = thread.cliSessionID
+    run.cliSessionID = isCrossHandoff ? nil : thread.cliSessionID
     reply.run = run
     thread.messages.append(reply)
+    setStage(.thinking, for: reply.id)
     guard save() else { return }
     if Self.tracesReplyTiming {
       if timedReplies.count == 64 {
@@ -455,7 +654,7 @@ import SwiftData
       let quoted = message.quotedMessage
       let body = SessionContext.composed(message.text, quoting: quoted,
         files: AttachmentStore.handoff(message.attachments, to: thread.workingDirectory, turn: message.id))
-      guard personal else { return body }
+      guard personal, !isCrossHandoff else { return body }
       let task = quoted?.workerTask.flatMap { worker in
         worker.dispatchedTask.map { "\n[Replying to task \(worker.id): \($0)]" }
       } ?? ""
@@ -526,7 +725,7 @@ import SwiftData
       let summaries = pendingSummaries + unreportedSummaries
       parts.append("Background tasks in this conversation:\n" + summaries.joined(separator: "\n\n"))
     }
-    if personal {
+    if personal && !isCrossHandoff {
       let recent = earlier.filter { $0.isWorkerTask && $0.run != nil }
         .suffix(20).map { "\($0.id) [\(workerStatus($0))] \($0.dispatchedTask ?? "")" }
       if !recent.isEmpty { parts.append("Recent task IDs:\n" + recent.joined(separator: "\n")) }
@@ -538,7 +737,10 @@ import SwiftData
     let emit: (RuntimeEvent) -> Void = { [weak self] event in
       self?.apply(event, reply: reply, thread: thread)
     }
-    if let stream = resident[thread.id], thread.cliSessionID != nil {
+    if isCrossHandoff {
+      // Don't reuse a Router-resident process for a plain handoff turn.
+      discardResident(thread)
+    } else if let stream = resident[thread.id], thread.cliSessionID != nil {
       do {
         try stream.beginTurn(prompt: input, images: images, emit: emit)
         started[thread.id] = .now
@@ -549,10 +751,10 @@ import SwiftData
       }
     }
     startTurn(input, reply: reply, run: run, in: thread, agent: agent, emit: emit,
-      images: images, binary: binary, runtime: runtime, asRouter: personal)
+      images: images, binary: binary, runtime: runtime, asRouter: personal && !isCrossHandoff)
   }
 
-  private func newAssistantMessage(in thread: ChatThread, agent: Agent) -> Message {
+  func newAssistantMessage(in thread: ChatThread, agent: Agent) -> Message {
     let message = Message(role: .assistant, text: "", sequence: nextSequence(in: thread))
     message.senderName = agent.name
     message.senderRuntime = agent.runtime.rawValue
@@ -560,7 +762,7 @@ import SwiftData
     return message
   }
 
-  private func setDelivery(
+  func setDelivery(
     for reply: Message, in thread: ChatThread, to delivery: MessageDelivery,
     onlyPending: Bool = false
   ) {
@@ -572,7 +774,7 @@ import SwiftData
     }
   }
 
-  private func applyDecision(_ decision: RouterDecision, to reply: Message,
+  func applyDecision(_ decision: RouterDecision, to reply: Message,
     in thread: ChatThread
   ) throws -> (stopped: [UUID], steered: [(worker: Message, note: String)]) {
     guard let agent = thread.agent, !thread.archived, let run = reply.run else {
@@ -675,7 +877,7 @@ import SwiftData
     return (stopped, steered)
   }
 
-  private func reconcileText(_ partial: String, with final: String, reply: Message, run: Run) {
+  func reconcileText(_ partial: String, with final: String, reply: Message, run: Run) {
     guard partial != final, reply.text.hasSuffix(partial) else { return }
     if partial.isEmpty {
       reply.text += final
@@ -693,11 +895,28 @@ import SwiftData
     if !final.isEmpty { appendText(final, to: run) }
   }
 
-  private func workerStatus(_ task: Message) -> String {
+  /// Sets the spoken body to an absolute prefix (router buffer), without stacking.
+  func replaceSpokenText(_ text: String, reply: Message, run: Run) {
+    reply.text = text
+    let spoken = run.orderedSegments.filter { $0.kind == .text }
+    if let last = spoken.last, spoken.count == 1, run.orderedSegments.last?.id == last.id {
+      last.text = text
+      return
+    }
+    for segment in spoken { segment.text = "" }
+    if text.isEmpty { return }
+    if let last = run.orderedSegments.last, last.kind == .text {
+      last.text = text
+    } else {
+      appendText(text, to: run)
+    }
+  }
+
+  func workerStatus(_ task: Message) -> String {
     task.run?.status.rawValue ?? "queued"
   }
 
-  private func formatWorkerSummary(
+  func formatWorkerSummary(
     _ task: Message, output: String = "", maxOutputChars: Int = 0
   ) -> String {
     var summary = "\(task.id) [\(workerStatus(task))] \(task.dispatchedTask ?? "")"
@@ -760,14 +979,15 @@ import SwiftData
   ///
   /// Shared by the ordinary send and by the queued-message drain, so both paths
   /// configure the runtime the same way.
-  private func startTurn(
+  func startTurn(
     _ input: String, reply: Message, run: Run, in thread: ChatThread, agent: Agent,
     emit: @escaping (RuntimeEvent) -> Void,
     images: [AttachmentStore.Image] = [],
     binary: String? = nil,
     runtime: RuntimeKind? = nil,
     asRouter: Bool = false,
-    isolated: Bool = false
+    isolated: Bool = false,
+    guest: Bool = false
   ) {
     let runtime = runtime ?? agent.runtime
     guard let binary = binary ?? RuntimeDiscovery.find(runtime, override: thread.binaryPath)
@@ -779,8 +999,12 @@ import SwiftData
     // A worker is not the thread's conversation: it may not claim the resident
     // process slot, and its result must not be recorded as the thread's reply.
     // A look or tidy is the same kind of guest: its own process, no session id.
+    // A cross-bot `@` guest answers in this chat as another Bot — own process,
+    // tools on, never the host's resident CLI.
     let isWorker = reply.dispatchedTask != nil
     let side = isolated || !reply.scheduleRaw.isEmpty
+    let isGuest = guest && !isWorker && !side
+    let ephemeral = isWorker || side || isGuest
     let spoken = BotPrompt.instructions(
       soul: agent.instructions, memory: agent.memory,
       topics: BotTidy.topicText(agent.memoryTopics))
@@ -789,6 +1013,7 @@ import SwiftData
     if let codex = adapter as? CodexAdapter {
       codex.model = agent.model
       codex.effort = agent.effort
+      codex.permissionMode = agent.permissionMode
       codex.readOnly = side
     }
     if let stream = adapter as? StreamAdapter {
@@ -798,23 +1023,23 @@ import SwiftData
         }
       }
       stream.toolsDisabled = side
+      stream.permissionMode = agent.permissionMode
       if RuntimeCapabilities.keepsProcessAlive(runtime) {
         stream.instructions = spoken
         stream.model = agent.model
         stream.effort = agent.effort
-        stream.isRouter = asRouter && !side
-        // A worker is one task and then done: its process must exit when the turn
-        // ends, or every dispatched task would leave a CLI running forever. Only
-        // the thread's own conversation keeps its process between turns.
-        stream.keepsProcessAlive = !isWorker && !side
-        if !isWorker && !side { resident[thread.id] = stream }
+        stream.isRouter = asRouter && !side && !isGuest
+        // A worker/guest is one task and then done: its process must exit when
+        // the turn ends. Only the host conversation keeps a process between turns.
+        stream.keepsProcessAlive = !ephemeral
+        if !ephemeral { resident[thread.id] = stream }
       }
-      if isWorker || side {
+      if ephemeral {
         let id = reply.id
         stream.onProcessExit = { [weak self] in self?.releaseWorker(id) }
       }
     }
-    if isWorker || side {
+    if ephemeral {
       workerAdapters[reply.id] = adapter
       workerStarted[reply.id] = .now
     } else {
@@ -827,15 +1052,15 @@ import SwiftData
     do {
       try adapter.start(
         binary: binary, directory: thread.workingDirectory,
-        // A worker gets its own CLI session. Sharing the thread's would make the
-        // next message resume the worker's conversation instead of the reader's.
-        sessionID: isWorker || side ? nil : thread.cliSessionID,
+        // A worker/guest gets its own CLI session. Sharing the thread's would
+        // make the next host message resume the guest's conversation.
+        sessionID: ephemeral ? nil : thread.cliSessionID,
         prompt: input, images: images,
         session: { [weak self] id in
           guard run.status == .running else { return }
           self?.traceReply("session-bound", reply)
           run.cliSessionID = id
-          if !isWorker && !side {
+          if !ephemeral {
             thread.sessionRuntime = runtime.rawValue
             thread.cliSessionID = id
             thread.rememberRuntimeSession(
@@ -844,13 +1069,13 @@ import SwiftData
                 agent, directory: thread.workingDirectory, binary: thread.binaryPath))
           }
           if self?.save() == false {
-            if isWorker || side { self?.stopWorkerProcess(reply.id) }
+            if ephemeral { self?.stopWorkerProcess(reply.id) }
             else { self?.discardResident(thread) }
           }
         }, emit: emit)
       traceReply("adapter-start-returned", reply)
     } catch {
-      if !isWorker && !side { resident.removeValue(forKey: thread.id) }
+      if !ephemeral { resident.removeValue(forKey: thread.id) }
       apply(.error(error.localizedDescription), reply: reply, thread: thread)
     }
   }
@@ -866,7 +1091,14 @@ import SwiftData
     run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
     let isWorker = reply.dispatchedTask != nil
     let isSchedule = !reply.scheduleRaw.isEmpty
-    let isRouter = thread.kind == .direct && !isWorker && !isSchedule && reply.sourceMessageIDs != nil
+    // `@Other` answering in this chat (sender ≠ host) must not go through the
+    // personal-agent Router — that protocol ate the guest's plain reply.
+    let isGuestReply = reply.senderAgentID != nil && reply.senderAgentID != thread.agent?.id
+    let isCrossHandoff = isGuestReply || (reply.sourceMessageIDs ?? []).contains { id in
+      thread.messages.contains { $0.id == id && $0.crossOriginThreadID != nil }
+    }
+    let isRouter = thread.kind == .direct && !isWorker && !isSchedule && !isCrossHandoff
+      && reply.sourceMessageIDs != nil
       && reply.senderRuntime.flatMap(RuntimeKind.init(rawValue:))
         .map(RuntimeCapabilities.supportsPersonalAgent) == true
     var stoppedWorkers: [UUID] = []
@@ -880,39 +1112,67 @@ import SwiftData
     // reaches one of those or ends.
     var persists = false
     switch event {
+    case .text, .thinking: break
+    default: flushStreamUI()
+    }
+    switch event {
     case .text(let delta):
       if Self.tracesReplyTiming, !delta.isEmpty, timedReplies.contains(reply.id),
         timedOutput.insert(reply.id).inserted
       {
         traceReply("first-runtime-text", reply)
       }
+      // Look/tidy stay hidden until finishSchedule. Streaming them into SwiftData
+      // still rebuilt ConversationView on every token and competed with the chat.
+      if isSchedule {
+        silencePrefixes[reply.id, default: ""] += delta
+        return
+      }
       if isRouter {
         routerOutput[reply.id, default: ""] += delta
-        if !delta.isEmpty { stages[reply.id] = .writing }
+        if !delta.isEmpty { setStage(.writing, for: reply.id) }
         let buffer = routerOutput[reply.id] ?? ""
         if routerStreaming.contains(reply.id) {
-          if delta.contains("⟦") {
+          // Trailing ⟦route⟧…⟦/route⟧ must not appear in the bubble; keep streamed prose only.
+          if let marker = buffer.range(of: "⟦") {
             routerStreaming.remove(reply.id)
+            let prose = String(buffer[..<marker.lowerBound])
+            if reply.text != prose {
+              reconcileText(reply.text, with: prose, reply: reply, run: run)
+            }
             return
           }
           reply.text += delta
           appendText(delta, to: run)
         } else {
           let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-          guard !trimmed.isEmpty, !buffer.contains("⟦") || trimmed.hasPrefix("⟦") else {
+          guard !trimmed.isEmpty else { return }
+          // Hold until we know this is not a protocol-only buffer (route / dispatch / silent).
+          if trimmed.hasPrefix("⟦")
+            || "⟦route⟧".hasPrefix(trimmed)
+            || "⟦dispatch⟧".hasPrefix(trimmed)
+          {
             return
           }
           let isProactive = thread.messages.contains {
             $0.isProactive && reply.sourceMessageIDs?.contains($0.id) == true
           }
-          let mayBeProtocol =
-            "⟦route⟧".hasPrefix(trimmed) || trimmed.hasPrefix("⟦route⟧")
-            || "⟦dispatch⟧".hasPrefix(trimmed) || trimmed.hasPrefix("⟦dispatch⟧")
-            || (isProactive && "grollia_silent".hasPrefix(trimmed.lowercased()))
-          guard !mayBeProtocol else { return }
+          if isProactive && "grollia_silent".hasPrefix(trimmed.lowercased()) {
+            return
+          }
+          // Stream ordinary text immediately; if a route block appears later, trim it above.
+          if let marker = buffer.range(of: "⟦") {
+            let prose = String(buffer[..<marker.lowerBound])
+            guard !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            routerStreaming.insert(reply.id)
+            replaceSpokenText(prose, reply: reply, run: run)
+            routerStreaming.remove(reply.id)
+            return
+          }
           routerStreaming.insert(reply.id)
-          reply.text = buffer
-          appendText(buffer, to: run)
+          // `buffer` is the full prefix — replace spoken segments, never append
+          // the whole prefix onto itself (that stacked the same intro N times).
+          replaceSpokenText(buffer, reply: reply, run: run)
         }
         break
       }
@@ -921,21 +1181,27 @@ import SwiftData
       let mayStaySilent = thread.kind == .group || thread.orderedMessages.contains {
         $0.isProactive
       }
-      if mayStaySilent && reply.text.isEmpty {
+      let spokenPending = pendingSpoken[reply.id]?.text.isEmpty == false
+      if mayStaySilent && reply.text.isEmpty && !spokenPending {
         let pending = (silencePrefixes[reply.id] ?? "") + delta
         if "GROLLIA_SILENT".hasPrefix(pending.trimmingCharacters(in: .whitespacesAndNewlines)) {
           silencePrefixes[reply.id] = pending
         } else {
           silencePrefixes.removeValue(forKey: reply.id)
-          reply.text = pending
-          appendText(pending, to: run)
+          enqueueSpoken(pending, reply: reply, run: run)
         }
       } else {
-        reply.text += delta
-        appendText(delta, to: run)
+        enqueueSpoken(delta, reply: reply, run: run)
       }
-      if !delta.isEmpty { stages[reply.id] = .writing }
+      if !delta.isEmpty { setStage(.writing, for: reply.id) }
     case .replaceTextTail(let partial, let final):
+      if isSchedule {
+        let pending = silencePrefixes[reply.id] ?? ""
+        if pending.hasSuffix(partial) {
+          silencePrefixes[reply.id] = String(pending.dropLast(partial.count)) + final
+        }
+        return
+      }
       if isRouter {
         if let output = routerOutput[reply.id], output.hasSuffix(partial) {
           routerOutput[reply.id] = String(output.dropLast(partial.count)) + final
@@ -947,15 +1213,16 @@ import SwiftData
       }
       reconcileText(partial, with: final, reply: reply, run: run)
     case .thinking(let delta):
-      reply.thinking += delta
-      appendThinking(delta, to: run)
-      stages[reply.id] = .thinking
+      if isSchedule { return }
+      enqueueThinking(delta, reply: reply, run: run)
+      setStage(.thinking, for: reply.id)
     case .thinkingStarted:
+      if isSchedule { return }
       startThinking(run)
-      stages[reply.id] = .thinking
+      setStage(.thinking, for: reply.id)
     case .toolUse(let id, let name, let summary):
       guard !id.isEmpty else { break }
-      stages[reply.id] = .tool(ToolActivity.classify(name: name, summary: summary))
+      setStage(.tool(ToolActivity.classify(name: name, summary: summary)), for: reply.id)
       if let step = run.steps.first(where: { $0.callID == id }) {
         // A late start can enrich an orphan result, never reopen a finished step.
         if !step.observedStart {
@@ -979,7 +1246,7 @@ import SwiftData
         guard existing.finishedAt == nil else { break } // first terminal result wins
         step = existing
       } else {
-        step = ToolStep(callID: id, name: "Tool", summary: "Start event unavailable",
+        step = ToolStep(callID: id, name: "工具", summary: "缺少开始事件",
           duration: 0, sequence: run.steps.count)
         run.steps.append(step)
         appendTool(step, to: run)
@@ -995,15 +1262,19 @@ import SwiftData
         step.durationSource = "Observed"
       }
       // The tool came back; the model is digesting it, not still running the command.
-      stages[reply.id] = .thinking
+      setStage(.thinking, for: reply.id)
       persists = true
     case .error(let message):
       if isSchedule {
-        finishSchedule(reply, in: thread, failure: message)
+        if reply.scheduleRaw == "wrap" {
+          finishWorkerWrapUp(reply, in: thread, failure: message)
+        } else {
+          finishSchedule(reply, in: thread, failure: message)
+        }
         return
       }
       silencePrefixes.removeValue(forKey: reply.id)
-      stages.removeValue(forKey: reply.id)
+      clearStage(for: reply.id)
       lastFlush.removeValue(forKey: reply.id)
       run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
       let redactedError = TracePrivacy.redact(message)
@@ -1022,6 +1293,7 @@ import SwiftData
         thread.hasUnreadTaskUpdate = true
         thread.hasUnreadTaskFailure = true
         deliverWorkerToTail(reply, in: thread)
+        queueWorkerWrapUp(reply, in: thread)
         if let agent = thread.agent {
           postNotice(.taskFailed, agent: agent, key: reply.id.uuidString,
             destination: BotNoticeDestination(threadID: thread.id, messageID: reply.id),
@@ -1033,12 +1305,19 @@ import SwiftData
         resident.removeValue(forKey: thread.id)
         active.removeValue(forKey: thread.id)?.cancel()
         started.removeValue(forKey: thread.id)
+        if thread.kind == .direct {
+          postCrossBotReceipt(for: reply, in: thread, failure: redactedError)
+        }
       }
       turnEnded = true
       persists = true
     case .done:
       if isSchedule {
-        finishSchedule(reply, in: thread, failure: nil)
+        if reply.scheduleRaw == "wrap" {
+          finishWorkerWrapUp(reply, in: thread, failure: nil)
+        } else {
+          finishSchedule(reply, in: thread, failure: nil)
+        }
         return
       }
       if isRouter {
@@ -1112,7 +1391,7 @@ import SwiftData
       }
       run.status = .completed
       run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
-      stages.removeValue(forKey: reply.id)
+      clearStage(for: reply.id)
       lastFlush.removeValue(forKey: reply.id)
       finishTools(run, cancelled: false)
       pruneEmptyThinking(run)
@@ -1125,6 +1404,7 @@ import SwiftData
         }
         thread.hasUnreadTaskUpdate = true
         deliverWorkerToTail(reply, in: thread)
+        queueWorkerWrapUp(reply, in: thread)
         if let agent = thread.agent {
           postNotice(.taskDone, agent: agent, key: reply.id.uuidString,
             destination: BotNoticeDestination(threadID: thread.id, messageID: reply.id),
@@ -1146,6 +1426,9 @@ import SwiftData
         // anything else is done and goes away.
         if resident[thread.id] == nil { active.removeValue(forKey: thread.id) }
         started.removeValue(forKey: thread.id)
+        if thread.kind == .direct {
+          postCrossBotReceipt(for: reply, in: thread, failure: nil)
+        }
       }
       turnEnded = true
       persists = true
@@ -1157,7 +1440,10 @@ import SwiftData
     if !persists {
       let now = Date()
       if let last = lastFlush[reply.id], now.timeIntervalSince(last) < flushInterval { return }
+      flushStreamUI()
       lastFlush[reply.id] = now
+    } else {
+      flushStreamUI()
     }
     guard save() else {
       artifactStore?.discard(publishedArtifacts)
@@ -1172,10 +1458,12 @@ import SwiftData
       else if (workerAdapters[reply.id] as? StreamAdapter)?.awaitingProcessExit != true {
         releaseWorker(reply.id)
       }
+      flushWorkerWrapUp(in: thread)
     }
     if turnEnded, !isWorker, thread.kind == .direct {
       drainWorkers()
       drain(thread)
+      flushWorkerWrapUp(in: thread)
     }
   }
 
@@ -1197,181 +1485,6 @@ import SwiftData
   /// Places a finished or failed worker reply at the end of the transcript as a
   /// single normal reply, quoting the original prompt only when intervening chat
   /// happened while it ran.
-  private func deliverWorkerToTail(_ worker: Message, in thread: ChatThread) {
-    let maxSeq = thread.messages.map(\.sequence).max() ?? -1
-    if worker.sequence < maxSeq {
-      worker.sequence = maxSeq + 1
-    }
-    worker.createdAt = .now
-    let sourceIDs = worker.sourceMessageIDs ?? []
-    let sourceSet = Set(sourceIDs)
-    let originUser = sourceIDs.compactMap { id in
-      thread.messages.first { $0.id == id && $0.role == .user && !$0.hidden }
-    }.first
-    if let originUser {
-      let hasInterveningChat = thread.messages.contains { other in
-        !other.hidden && other.id != worker.id && !other.isInFlightWorker
-          && other.sequence > originUser.sequence && !sourceSet.contains(other.id)
-          && (other.role == .user || other.isWorkerTask)
-      }
-      worker.replyToID = hasInterveningChat ? originUser.id : nil
-    }
-    thread.updatedAt = worker.createdAt
-  }
-
-  private func steerWorker(_ task: Message, note: String) {
-    guard let thread = task.thread, !thread.archived, task.run?.status == .running else { return }
-    if let adapter = workerAdapters[task.id], adapter.acceptsSteering {
-      do {
-        try adapter.steer(note) { [weak self] event in
-          self?.apply(event, reply: task, thread: thread)
-        }
-        stages[task.id] = .thinking
-        return
-      } catch {
-        // Fall through to stop-and-replace if the runtime closed its turn window.
-      }
-    }
-    guard let agent = thread.agent else { return }
-    let updatedTask = (task.dispatchedTask ?? "").isEmpty
-      ? note
-      : (task.dispatchedTask ?? "") + "\n\nAdditional user guidance: " + note
-    markWorkerStopped(task)
-    task.hidden = true
-    _ = makeWorker(updatedTask, sources: task.sourceMessageIDs ?? [], in: thread,
-      agent: agent, previous: task)
-    if save() {
-      stopWorkerProcess(task.id)
-      drainWorkers()
-    }
-  }
-
-  private func makeWorker(_ task: String, sources: [UUID], in thread: ChatThread,
-    agent: Agent, previous: Message? = nil
-  ) -> Message {
-    let worker = newAssistantMessage(in: thread, agent: agent)
-    worker.kind = .workerTask
-    worker.dispatchedTask = task
-    worker.sourceMessageIDs = sources
-    worker.previousWorkerID = previous?.id
-    worker.savedTaskID = previous?.savedTaskID
-    thread.messages.append(worker)
-    thread.updatedAt = .now
-    return worker
-  }
-
-  private func drainWorkers() {
-    guard !startingWorkers, !shuttingDown, workerAdapters.count < workerLimit else { return }
-    startingWorkers = true
-    defer { startingWorkers = false }
-    let descriptor = FetchDescriptor<Message>(
-      predicate: #Predicate { $0.dispatchedTask != nil && $0.run == nil },
-      sortBy: [SortDescriptor(\.createdAt), SortDescriptor(\.sequence)])
-    guard let ready = try? context.fetch(descriptor) else { return }
-    for reply in ready {
-      guard workerAdapters.count < workerLimit else { break }
-      guard reply.requiresWorkerConfirmation != true,
-        let thread = reply.thread, !thread.archived, let agent = thread.agent,
-        let task = reply.dispatchedTask
-      else { continue }
-      if let previousID = reply.previousWorkerID, workerAdapters[previousID] != nil { continue }
-      let run = Run(status: .running)
-      reply.run = run
-      guard save() else { return }
-      let messages = (reply.sourceMessageIDs ?? []).compactMap { id in
-        thread.messages.first { $0.id == id }
-      }
-      let attachments = messages.flatMap { $0.attachments + ($0.quotedMessage?.attachments ?? []) }
-      var input = SessionContext.composed(task, quoting: nil,
-        files: AttachmentStore.handoff(attachments, to: thread.workingDirectory, turn: reply.id))
-      if let output = try? artifactStore?.prepare(for: reply.id) {
-        input += """
-
-
-          If this task requests a web page or app, deliver it to the Iori Library.
-          Under `\(output.path)`, create `Pages/<short-title>/index.html` for a page,
-          or `Apps/<short-title>/index.html` for an interactive web app. Use relative
-          URLs and save all required files in that deliverable's folder. The Library
-          preview is offline, with JavaScript available for apps. If a web deliverable
-          was not requested, continue normally without creating one.
-          """
-      }
-      let emit: (RuntimeEvent) -> Void = { [weak self] event in
-        self?.apply(event, reply: reply, thread: thread)
-      }
-      startTurn(input, reply: reply, run: run, in: thread, agent: agent, emit: emit,
-        images: AttachmentStore.images(of: attachments))
-    }
-  }
-
-  private func releaseWorker(_ id: UUID) {
-    artifactStore?.discardStage(for: id)
-    workerAdapters.removeValue(forKey: id)
-    workerStarted.removeValue(forKey: id)
-    drainWorkers()
-  }
-
-  public func workerPermission(for task: Message) -> PermissionRequest? {
-    workerAdapters[task.id]?.permissions.first
-  }
-
-  public func answerWorkerPermission(_ request: PermissionRequest, for task: Message, approve: Bool) {
-    workerAdapters[task.id]?.answer(request, approve: approve)
-  }
-
-  public func canStopWorker(_ task: Message) -> Bool {
-    task.dispatchedTask != nil && (task.run == nil || task.run?.status == .running)
-  }
-
-  private func markWorkerStopped(_ task: Message) {
-    let run = task.run ?? Run(status: .cancelled)
-    task.run = run
-    run.status = .cancelled
-    task.requiresWorkerConfirmation = nil
-    if let start = workerStarted[task.id] { run.duration = Date.now.timeIntervalSince(start) }
-    finishTools(run, cancelled: true)
-    pruneEmptyThinking(run)
-    stages.removeValue(forKey: task.id)
-    lastFlush.removeValue(forKey: task.id)
-    silencePrefixes.removeValue(forKey: task.id)
-  }
-
-  private func stopWorkerProcess(_ id: UUID) {
-    let adapter = workerAdapters[id]
-    adapter?.cancel()
-    if (adapter as? StreamAdapter)?.awaitingProcessExit != true { releaseWorker(id) }
-  }
-
-  public func stopWorker(_ task: Message) {
-    guard canStopWorker(task) else { return }
-    let id = task.id
-    markWorkerStopped(task)
-    if task.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      task.hidden = true
-    }
-    if save() { stopWorkerProcess(id) }
-  }
-
-  public func canRetryWorker(_ task: Message) -> Bool {
-    guard task.isWorkerTask, let thread = task.thread, !thread.archived,
-      let run = task.run, run.status != .running, !hasActiveReplacement(for: task, in: thread)
-    else { return false }
-    return true
-  }
-
-  public func retryWorker(_ task: Message) {
-    guard canRetryWorker(task), let thread = task.thread, let agent = thread.agent,
-      let description = task.dispatchedTask
-    else { return }
-    _ = makeWorker(description, sources: task.sourceMessageIDs ?? [], in: thread,
-      agent: agent, previous: task)
-    if save() { drainWorkers() }
-  }
-
-  public func activeWorkers(in thread: ChatThread) -> [Message] {
-    thread.orderedMessages.filter { $0.isInFlightWorker && !$0.hidden }
-  }
-
   @discardableResult public func selectHarness(
     _ harness: RuntimeKind, model selection: HarnessModelSelection, in thread: ChatThread
   ) -> Bool {
@@ -1490,29 +1603,8 @@ import SwiftData
     if save() { drainWorkers() }
   }
 
-  private func hasActiveTask(_ id: UUID, in thread: ChatThread) -> Bool {
+  func hasActiveTask(_ id: UUID, in thread: ChatThread) -> Bool {
     thread.messages.contains { $0.savedTaskID == id && $0.isInFlightWorker && !$0.hidden }
-  }
-
-  private func enqueueScheduledTasks(in thread: ChatThread, now: Date) -> Bool {
-    guard thread.savedTasksData != nil, thread.kind == .direct, !thread.archived,
-      let agent = thread.agent, agent.enabled
-    else { return false }
-    var tasks = thread.savedTasks
-    let calendar = Calendar.current
-    var changed = false
-    for index in tasks.indices {
-      guard let due = tasks[index].nextRun, due <= now else { continue }
-      let task = tasks[index]
-      tasks[index].schedule(after: now, calendar: calendar)
-      changed = true
-      if calendar.isDate(due, inSameDayAs: now), !hasActiveTask(task.id, in: thread) {
-        makeWorker(task.prompt, sources: [], in: thread, agent: agent).savedTaskID = task.id
-      }
-    }
-    guard changed else { return false }
-    thread.savedTasks = tasks
-    return save()
   }
 
   public func originPrompt(for worker: Message, in thread: ChatThread) -> String {
@@ -1556,12 +1648,12 @@ import SwiftData
     save()
   }
 
-  private func markReplyUnread(_ reply: Message, in thread: ChatThread) {
+  func markReplyUnread(_ reply: Message, in thread: ChatThread) {
     guard reply.isTranscriptReply else { return }
     thread.firstUnreadReplySequence = min(thread.firstUnreadReplySequence ?? reply.sequence, reply.sequence)
   }
 
-  private func hasActiveReplacement(for task: Message, in thread: ChatThread) -> Bool {
+  func hasActiveReplacement(for task: Message, in thread: ChatThread) -> Bool {
     thread.messages.contains { $0.previousWorkerID == task.id && canStopWorker($0) }
   }
 
@@ -1600,7 +1692,13 @@ import SwiftData
     workerAdapters.removeAll()
     workerStarted.removeAll()
     resident.removeAll()
-    stages.removeAll()
+    if !stages.isEmpty {
+      stages.removeAll()
+      publishLiveActivity()
+    }
+    pendingSpoken.removeAll()
+    pendingThinking.removeAll()
+    streamUIFlushScheduled = false
     routerOutput.removeAll()
     routerStreaming.removeAll()
     presentedResults.removeAll()
@@ -1623,6 +1721,8 @@ import SwiftData
       hideSchedulePrompt(of: reply, in: thread)
       return
     }
+    // Scrub a stacked intro left by a killed stream so reopen doesn't show a wall.
+    reply.text = Message.collapseRepeatedSpeech(reply.text)
     if reply.isWorkerTask { artifactStore?.discardStage(for: reply.id) }
     invalidate(thread, reply: reply)
     // These inputs already belonged to a started attempt. The user can retry
@@ -1636,7 +1736,7 @@ import SwiftData
   /// instructions, model and session it was started with, so it cannot serve a
   /// turn that wants different ones. Killing it is the only correct answer —
   /// keeping it would either answer as the old configuration or leak.
-  private func discardResident(_ thread: ChatThread) {
+  func discardResident(_ thread: ChatThread) {
     guard let stream = resident.removeValue(forKey: thread.id) else { return }
     stream.cancel()
     if active[thread.id] === stream { active.removeValue(forKey: thread.id) }
@@ -1661,12 +1761,14 @@ import SwiftData
       pruneEmptyThinking(run)
       invalidate(thread, reply: reply)
       setDelivery(for: reply, in: thread, to: .failed)
-      stages.removeValue(forKey: reply.id)
+      clearStage(for: reply.id)
       lastFlush.removeValue(forKey: reply.id)
       silencePrefixes.removeValue(forKey: reply.id)
       routerOutput.removeValue(forKey: reply.id)
       routerStreaming.remove(reply.id)
       presentedResults.removeValue(forKey: reply.id)
+      // Guest `@` turns live in workerAdapters — cancel their process too.
+      stopWorkerProcess(reply.id)
     }
     started.removeValue(forKey: thread.id)
   }
@@ -1695,7 +1797,7 @@ import SwiftData
   /// A worker is timed from its own start; the conversation's turns share the
   /// thread's clock, which is what the reader sees as "how long has this been
   /// going".
-  private func clock(for reply: Message, in thread: ChatThread) -> Date {
+  func clock(for reply: Message, in thread: ChatThread) -> Date {
     if reply.dispatchedTask != nil || !reply.scheduleRaw.isEmpty {
       return workerStarted[reply.id] ?? reply.createdAt
     }
@@ -1744,7 +1846,8 @@ import SwiftData
       return false
     }
     let draft = composerDraft(in: thread)
-    guard thread.draft.isEmpty, draft.attachments.isEmpty, draft.replyToID == nil else {
+    guard draft.text.isEmpty, thread.draft.isEmpty, draft.attachments.isEmpty, draft.replyToID == nil
+    else {
       errorMessage = "先发送或清空当前草稿，再收回这条消息。"
       return false
     }
@@ -1759,6 +1862,7 @@ import SwiftData
     let paths = stored.map(\.relativePath)
     let quote = message.replyToID
     thread.draft = message.text
+    draft.text = message.text
     context.delete(message)
     guard save() else { return false }
     draft.attachments = staged
@@ -1802,8 +1906,9 @@ import SwiftData
       thread.messages.append(user)
       thread.updatedAt = .now
       thread.draft = ""
+      composerDrafts[thread.id]?.text = ""
       _ = save()
-      stages[reply.id] = .thinking
+      setStage(.thinking, for: reply.id)
       run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
       return true
     } catch {
@@ -1819,354 +1924,6 @@ import SwiftData
   /// must be idle, its thread must have history to reason about, and the quiet
   /// period must have passed since the last message *or* the last unprompted turn
   /// — otherwise one burst of initiative would feed itself.
-  public func shouldSpeakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
-    guard thread.kind == .direct, !thread.archived, let agent = thread.agent,
-      agent.enabled, agent.proactiveMinutes > 0, !isBusy(thread)
-    else { return false }
-    let quiet = TimeInterval(agent.proactiveMinutes * 60)
-    guard now.timeIntervalSince(thread.updatedAt) >= quiet else { return false }
-    if let last = agent.lastProactiveAt, now.timeIntervalSince(last) < quiet { return false }
-    // Nothing to reason about yet: a fresh conversation waits for the reader.
-    return thread.orderedMessages.contains { $0.role == .user && !$0.hidden }
-  }
-
-  /// Starts a turn the reader did not ask for.
-  ///
-  /// The prompt is the bot's own instructions plus the conversation so far, so it
-  /// can decide whether there is anything worth saying. An empty or silent answer
-  /// leaves the transcript untouched rather than posting "nothing to add".
-  @discardableResult public func speakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
-    guard shouldSpeakUp(thread, now: now), let agent = thread.agent else { return false }
-    let context = SessionContext.transcript(
-      thread.orderedMessages.filter { message in
-        guard !message.hidden, !message.isWorkerResult else { return false }
-        if message.isWorkerTask {
-          return thread.cliSessionID != nil
-            && message.run?.reportedToSessionID == thread.cliSessionID
-        }
-        return true
-      })
-    let prompt = """
-      This is an unprompted moment: the reader has been quiet for a while and you \
-      are checking in on your own initiative, as a colleague would.
-
-      Your saved instructions:
-      \(agent.instructions.isEmpty ? "(none)" : agent.instructions)
-
-      The conversation so far:
-      \(context)
-
-      If there is something genuinely useful to add — a follow-up you promised, a \
-      risk you noticed, a next step worth taking — say it in one short message. \
-      If there is nothing worth interrupting for, reply exactly GROLLIA_SILENT.
-      """
-    agent.lastProactiveAt = now
-    guard send(prompt, in: thread) else { return false }
-    // The unprompted turn is marked so the transcript can label it honestly.
-    thread.orderedMessages.last(where: { $0.role == .user })?.isProactive = true
-    return save()
-  }
-
-  /// Lets every bot that opted in check whether it has something to say.
-  ///
-  /// Called on a slow tick. It is deliberately cheap and silent: bots that never
-  /// asked for initiative, or whose conversation is not quiet yet, cost one guard.
-  public func checkInitiative(now: Date = .now) {
-    guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
-    var advanced = false
-    for thread in threads where enqueueScheduledTasks(in: thread, now: now) { advanced = true }
-    if advanced { drainWorkers() }
-    var tidied: Set<UUID> = []
-    for thread in threads {
-      guard let agent = thread.agent, !tidied.contains(agent.id) else { continue }
-      if tidyMemory(agent, now: now) { tidied.insert(agent.id) }
-    }
-    for thread in threads where shouldLookAround(thread, now: now) {
-      lookAround(thread, now: now)
-    }
-    for thread in threads where shouldSpeakUp(thread, now: now) {
-      speakUp(thread, now: now)
-    }
-    announcePendingPermissions()
-  }
-
-  public func shouldLookAround(_ thread: ChatThread, now: Date = .now) -> Bool {
-    guard thread.kind == .direct, !thread.archived, let agent = thread.agent,
-      agent.enabled, agent.lookAroundOn, !isBusy(thread), thread.id == agent.botThreadID,
-      !scheduleRunning("look", in: thread)
-    else { return false }
-    let talked = thread.messages.contains {
-      $0.role == .user && !$0.hidden && !$0.isProactive && $0.scheduleRaw.isEmpty
-    }
-    let checkout = FileManager.default.fileExists(
-      atPath: URL(fileURLWithPath: thread.workingDirectory).appendingPathComponent(".git").path)
-    guard talked || checkout else { return false }
-    return BotSchedule.lookAroundDue(last: agent.lookAroundLastAt,
-      cadence: agent.lookAroundEvery, now: now, weekdaysOnly: agent.lookAroundWeekdays)
-  }
-
-  /// One read-only pass over the latest daytime slot. The prompt and the raw
-  /// reply stay out of the coding session; suggestions land on the bot.
-  @discardableResult public func lookAround(_ thread: ChatThread, now: Date = .now) -> Bool {
-    guard shouldLookAround(thread, now: now), let agent = thread.agent else { return false }
-    let transcript = String(SessionContext.transcript(thread.orderedMessages.filter {
-      !$0.hidden && $0.scheduleRaw.isEmpty && !$0.isWorkerResult
-    }).suffix(4000))
-    let prompt = BotLook.prompt(
-      directory: thread.workingDirectory,
-      snapshot: BotWorkSnapshot.describe(thread.workingDirectory),
-      focus: agent.lookAroundFocus, transcript: transcript,
-      open: agent.lookSuggestions.map(\.title), dismissed: agent.lookDismissed)
-    let previous = agent.lookAroundLastAt
-    agent.lookAroundLastAt = now
-    guard startSideTurn("look", prompt: prompt, in: thread, agent: agent) else {
-      agent.lookAroundLastAt = previous
-      return false
-    }
-    return true
-  }
-
-  @discardableResult func tidyMemory(_ agent: Agent, now: Date = .now) -> Bool {
-    guard agent.enabled, agent.tidyOn else { return false }
-    let newest = newestConversation(agent)
-    guard BotSchedule.tidyDue(last: agent.tidyLastAt, every: agent.tidyEvery, now: now,
-      newestMessage: newest) else { return false }
-    guard let thread = agent.threads.first(where: { $0.id == agent.botThreadID && !$0.archived })
-      ?? agent.threads.first(where: { $0.kind == .direct && !$0.archived })
-    else { return false }
-    if scheduleRunning("tidy", in: thread) { return false }
-    let since = agent.tidyLastAt
-    let previous = agent.tidyLastAt
-    let prompt = BotTidy.prompt(
-      memory: agent.memory, topics: agent.memoryTopics, archive: agent.memoryArchive,
-      chats: chatsSince(since, agent: agent), today: dayStamp(now))
-    agent.tidyLastAt = now
-    guard startSideTurn("tidy", prompt: prompt, in: thread, agent: agent) else {
-      agent.tidyLastAt = previous
-      noteTidyFailure(agent, errorMessage ?? "未找到可用的 CLI。")
-      return false
-    }
-    return true
-  }
-
-  /// The owner's chat, excluding this bot's own look and tidy notes.
-  private func newestConversation(_ agent: Agent) -> Date? {
-    agent.threads.flatMap(\.messages).filter {
-      !$0.hidden && $0.scheduleRaw.isEmpty && !$0.isProactive
-    }.map(\.createdAt).max()
-  }
-
-  private func chatsSince(_ since: Date?, agent: Agent) -> String {
-    let rows = agent.threads.flatMap(\.messages).filter { message in
-      !message.hidden && message.scheduleRaw.isEmpty && !message.isProactive
-        && (since.map { message.createdAt > $0 } ?? true)
-    }.sorted { $0.createdAt > $1.createdAt }
-    var used = 0
-    var lines: [String] = []
-    for message in rows {
-      if used >= 8000 { break }
-      let line = "[\(message.role.rawValue)] \(message.text)"
-      let clipped = line.count > 8000 - used ? String(line.prefix(8000 - used)) : line
-      lines.append(clipped)
-      used += clipped.count
-    }
-    return lines.joined(separator: "\n")
-  }
-
-  private func dayStamp(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = .current
-    formatter.dateFormat = "yyyy-MM-dd"
-    return formatter.string(from: date)
-  }
-
-  private func scheduleRunning(_ kind: String, in thread: ChatThread) -> Bool {
-    thread.messages.contains {
-      $0.scheduleRaw == kind && $0.role == .assistant && $0.run?.status == .running
-    }
-  }
-
-  /// A hidden prompt plus a hidden reply, on their own process. Drain ignores
-  /// the prompt because its delivery is already handled.
-  private func startSideTurn(_ kind: String, prompt: String, in thread: ChatThread,
-    agent: Agent) -> Bool
-  {
-    guard !scheduleRunning(kind, in: thread), directBinary(agent.runtime, in: thread) != nil
-    else { return false }
-    let user = Message(role: .user, text: prompt, sequence: nextSequence(in: thread))
-    user.isProactive = true
-    user.hidden = true
-    user.delivery = .handled
-    user.scheduleRaw = kind
-    thread.messages.append(user)
-    let reply = newAssistantMessage(in: thread, agent: agent)
-    reply.scheduleRaw = kind
-    reply.hidden = true
-    reply.sourceMessageIDs = [user.id]
-    reply.run = Run(status: .running)
-    thread.messages.append(reply)
-    guard save(), let run = reply.run else { return false }
-    startTurn(prompt, reply: reply, run: run, in: thread, agent: agent,
-      emit: { [weak self] event in self?.apply(event, reply: reply, thread: thread) },
-      isolated: true)
-    return true
-  }
-
-  /// Parses a finished look or tidy without touching the coding turn.
-  private func finishSchedule(_ reply: Message, in thread: ChatThread, failure: String?) {
-    let pending = silencePrefixes.removeValue(forKey: reply.id) ?? ""
-    stages.removeValue(forKey: reply.id)
-    lastFlush.removeValue(forKey: reply.id)
-    routerOutput.removeValue(forKey: reply.id)
-    routerStreaming.remove(reply.id)
-    let body = reply.text.isEmpty ? pending : reply.text
-    if let run = reply.run {
-      run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
-      finishTools(run, cancelled: false)
-      pruneEmptyThinking(run)
-      if let failure {
-        run.errorMessage = TracePrivacy.redact(failure)
-        run.status = .failed
-      } else {
-        run.errorMessage = nil
-        run.status = .completed
-      }
-    }
-    reply.thinking = ""
-    hideSchedulePrompt(of: reply, in: thread)
-    if let failure {
-      reply.hidden = true
-      reply.text = ""
-      if reply.scheduleRaw == "tidy", let agent = thread.agent {
-        noteTidyFailure(agent, TracePrivacy.redact(failure))
-      }
-    } else if reply.scheduleRaw == "tidy" {
-      applyTidyReply(body, reply: reply, in: thread)
-    } else {
-      applyLookReply(body, reply: reply, in: thread)
-    }
-    if !reply.hidden { thread.updatedAt = .now }
-    if thread.contextCursor < reply.sequence {
-      thread.contextCursor = reply.sequence
-      thread.syncRuntimeCursor()
-    }
-    let failed = failure != nil || reply.run?.status == .failed
-    guard save() else {
-      stopWorkerProcess(reply.id)
-      return
-    }
-    if failed { stopWorkerProcess(reply.id) }
-    else if (workerAdapters[reply.id] as? StreamAdapter)?.awaitingProcessExit != true {
-      releaseWorker(reply.id)
-    }
-  }
-
-  private func hideSchedulePrompt(of reply: Message, in thread: ChatThread) {
-    for id in reply.sourceMessageIDs ?? [] {
-      thread.messages.first { $0.id == id }?.hidden = true
-    }
-  }
-
-  private func applyLookReply(_ body: String, reply: Message, in thread: ChatThread) {
-    guard let agent = thread.agent else {
-      reply.hidden = true
-      reply.text = ""
-      return
-    }
-    let fresh = BotLook.parse(body)
-    let merged = BotLook.merge(agent.lookSuggestions, incoming: fresh,
-      dismissed: Set(agent.lookDismissed))
-    let kept = Set(merged.map { BotLook.titleKey($0.title) })
-    let accepted = fresh.filter { kept.contains(BotLook.titleKey($0.title)) }
-    guard !accepted.isEmpty else {
-      reply.hidden = true
-      reply.text = ""
-      return
-    }
-    agent.lookSuggestions = merged
-    reply.text = "巡视 · \(accepted.count) 条建议"
-    reply.hidden = false
-  }
-
-  private func applyTidyReply(_ body: String, reply: Message, in thread: ChatThread) {
-    guard let agent = thread.agent else {
-      reply.hidden = true
-      reply.text = ""
-      return
-    }
-    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty || RoomPolicy.normalized(trimmed) == "grollia_silent" {
-      reply.hidden = true
-      reply.text = ""
-      agent.tidyFailures = 0
-      agent.tidyError = ""
-      return
-    }
-    guard let draft = BotTidy.parse(body) else {
-      reply.hidden = true
-      reply.text = ""
-      reply.run?.status = .failed
-      noteTidyFailure(agent, "整理结果无法读取。")
-      return
-    }
-    let applied = BotTidy.apply(
-      memory: agent.memory, topics: agent.memoryTopics, archive: agent.memoryArchive,
-      draft: draft, today: dayStamp(.now))
-    guard applied.changes > 0 else {
-      reply.hidden = true
-      reply.text = ""
-      agent.tidyFailures = 0
-      agent.tidyError = ""
-      return
-    }
-    agent.tidyUndo = BotTidyUndo(
-      memory: agent.memory, topics: agent.memoryTopics, archive: agent.memoryArchive,
-      noteID: reply.id)
-    agent.memory = applied.memory
-    agent.memoryTopics = applied.topics
-    agent.memoryArchive = applied.archive
-    agent.tidyFailures = 0
-    agent.tidyError = ""
-    reply.text = "整理了 \(applied.changes) 处"
-    reply.hidden = false
-  }
-
-  public func dismissLookSuggestion(_ id: UUID, agent: Agent) {
-    guard let item = agent.lookSuggestions.first(where: { $0.id == id }) else { return }
-    var dismissed = agent.lookDismissed
-    let key = BotLook.titleKey(item.title)
-    if !key.isEmpty && !dismissed.contains(key) { dismissed.append(key) }
-    agent.lookDismissed = dismissed
-    agent.lookSuggestions = agent.lookSuggestions.filter { $0.id != id }
-    save()
-  }
-
-  @discardableResult public func undoTidy(_ agent: Agent) -> Bool {
-    guard let undo = agent.tidyUndo else { return false }
-    agent.memory = undo.memory
-    agent.memoryTopics = undo.topics
-    agent.memoryArchive = undo.archive
-    if let id = undo.noteID {
-      for thread in agent.threads {
-        thread.messages.first { $0.id == id }?.hidden = true
-      }
-    }
-    agent.tidyUndo = nil
-    return save()
-  }
-
-  public func noteTidyFailure(_ agent: Agent, _ error: String) {
-    agent.tidyFailures += 1
-    if agent.tidyFailures >= BotSchedule.tidyFailureLimit {
-      agent.tidyOn = false
-      agent.tidyError = "连续 10 次整理失败，已自动关闭。最近一次错误：\(error)"
-    } else {
-      agent.tidyError = error
-    }
-    save()
-  }
-
   public func announcePendingPermissions() {
     let threads = (try? context.fetch(FetchDescriptor<ChatThread>())) ?? []
     for (id, adapter) in active {
@@ -2188,7 +1945,7 @@ import SwiftData
     }
   }
 
-  private func postNotice(_ kind: BotNoticeKind, agent: Agent, key: String,
+  func postNotice(_ kind: BotNoticeKind, agent: Agent, key: String,
     destination: BotNoticeDestination, title: String,
     body: String)
   {
@@ -2208,8 +1965,20 @@ import SwiftData
 
   /// Reads `stages` and the adapter's pending request so SwiftUI tracks both.
   public func activity(for reply: Message) -> LiveActivity? {
+    // Track the throttled epoch, not the ignored stages dictionary.
+    _ = liveActivityEpoch
     guard let run = reply.run, run.status == .running else { return nil }
     var stage = stages[reply.id] ?? .starting
+    // Don't keep "在准备" after the model has already spoken or thought.
+    if stage == .starting {
+      if reply.text.contains(where: { !$0.isWhitespace }) {
+        stage = .writing
+      } else if run.segments.contains(where: {
+        $0.kind == .thinking && $0.text.contains(where: { !$0.isWhitespace })
+      }) {
+        stage = .thinking
+      }
+    }
     let adapter = reply.dispatchedTask != nil || !reply.scheduleRaw.isEmpty
       ? workerAdapters[reply.id] : reply.thread.flatMap { active[$0.id] }
     if adapter?.permissions.first != nil {
@@ -2221,6 +1990,34 @@ import SwiftData
     }
     return LiveActivity(stage: stage, startedAt: workerStarted[reply.id] ?? reply.createdAt,
       sender: reply.senderName)
+  }
+
+  func setStage(_ stage: RunStage, for replyID: UUID) {
+    if stages[replyID] == stage { return }
+    stages[replyID] = stage
+    publishLiveActivity()
+  }
+
+  func clearStage(for replyID: UUID) {
+    guard stages.removeValue(forKey: replyID) != nil else { return }
+    publishLiveActivity()
+  }
+
+  private func publishLiveActivity() {
+    let now = Date()
+    if now.timeIntervalSince(lastLiveActivityPublish) >= liveActivityInterval {
+      lastLiveActivityPublish = now
+      liveActivityEpoch &+= 1
+      return
+    }
+    guard !liveActivityPublishScheduled else { return }
+    liveActivityPublishScheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + liveActivityInterval) { [weak self] in
+      guard let self else { return }
+      self.liveActivityPublishScheduled = false
+      self.lastLiveActivityPublish = .now
+      self.liveActivityEpoch &+= 1
+    }
   }
 
   public func createRoom(title: String, agents: [Agent]) -> ChatThread? {
@@ -2521,11 +2318,13 @@ import SwiftData
     if let codex = adapter as? CodexAdapter {
       codex.model = agent.model
       codex.effort = agent.effort
+      codex.permissionMode = agent.permissionMode
     }
     if let stream = adapter as? StreamAdapter {
       stream.instructions = instructions
       stream.model = agent.model
       stream.effort = agent.effort
+      stream.permissionMode = agent.permissionMode
     }
     active[room.id] = adapter
     started[room.id] = .now
@@ -2632,7 +2431,7 @@ import SwiftData
   /// Spoken text joins the same segment stream so the reply can be split into
   /// bubbles later. Consecutive deltas fill one segment; a tool call in between
   /// starts the next one, exactly like the reasoning rows.
-  private func appendText(_ delta: String, to run: Run) {
+  func appendText(_ delta: String, to run: Run) {
     let ordered = run.orderedSegments
     if let last = ordered.last, last.kind == .text {
       last.text += delta
@@ -2642,12 +2441,82 @@ import SwiftData
     run.segments.append(segment)
   }
 
+  private func enqueueSpoken(_ delta: String, reply: Message, run: Run) {
+    guard !delta.isEmpty else { return }
+    if var entry = pendingSpoken[reply.id] {
+      entry.text += delta
+      pendingSpoken[reply.id] = entry
+    } else {
+      pendingSpoken[reply.id] = (reply, run, delta)
+    }
+    scheduleStreamUIFlush()
+  }
+
+  private func enqueueThinking(_ delta: String, reply: Message, run: Run) {
+    guard !delta.isEmpty else { return }
+    if var entry = pendingThinking[reply.id] {
+      entry.text += delta
+      pendingThinking[reply.id] = entry
+    } else {
+      pendingThinking[reply.id] = (reply, run, delta)
+    }
+    scheduleStreamUIFlush()
+  }
+
+  /// Production coalesces; tests default off so assertions see state in-turn.
+  /// Flip on in a test to prove many tokens become one SwiftData write.
+  var coalescesStreamUI: Bool = {
+    let env = ProcessInfo.processInfo.environment
+    if env["XCTestConfigurationFilePath"] != nil { return false }
+    let args = ProcessInfo.processInfo.arguments
+    if args.contains(where: {
+      $0.contains("xctest") || $0.contains("IoriCoreTests") || $0.hasSuffix("/swift-testing")
+    }) {
+      return false
+    }
+    return true
+  }()
+
+  private func scheduleStreamUIFlush() {
+    // Unit tests assert transcript state in the same turn as `apply`; coalescing
+    // would leave buffers unflushed. Production keeps the short cadence.
+    if !coalescesStreamUI {
+      flushStreamUI()
+      return
+    }
+    guard !streamUIFlushScheduled else { return }
+    streamUIFlushScheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + streamUIInterval) { [weak self] in
+      guard let self else { return }
+      self.streamUIFlushScheduled = false
+      self.flushStreamUI()
+    }
+  }
+
+  /// Pushes coalesced deltas into SwiftData so the transcript observes ~20 Hz
+  /// instead of once per token.
+  func flushStreamUI() {
+    let spoken = pendingSpoken
+    let thinking = pendingThinking
+    if spoken.isEmpty, thinking.isEmpty { return }
+    pendingSpoken.removeAll(keepingCapacity: true)
+    pendingThinking.removeAll(keepingCapacity: true)
+    for (_, entry) in spoken {
+      entry.reply.text += entry.text
+      appendText(entry.text, to: entry.run)
+    }
+    for (_, entry) in thinking {
+      entry.reply.thinking += entry.text
+      appendThinking(entry.text, to: entry.run)
+    }
+  }
+
   /// Opens an empty reasoning row so the timeline can show "Thinking" before any
   /// text arrives; the following `.thinking` deltas fill the same row.
   /// The live thinking row is an empty placeholder until the runtime reports a
   /// summary. Codex can finish a reasoning item without one, so the placeholder
   /// is dropped when the run stops instead of persisting an empty row.
-  private func pruneEmptyThinking(_ run: Run) {
+  func pruneEmptyThinking(_ run: Run) {
     let empty = run.segments.filter {
       $0.kind == .thinking && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -2657,18 +2526,18 @@ import SwiftData
     for segment in empty { context.delete(segment) }
   }
 
-  private func startThinking(_ run: Run) {
+  func startThinking(_ run: Run) {
     if let last = run.orderedSegments.last, last.kind == .thinking { return }
     let segment = TraceSegment(kind: .thinking, sequence: run.segments.count, text: "")
     run.segments.append(segment)
   }
 
-  private func appendTool(_ step: ToolStep, to run: Run) {
+  func appendTool(_ step: ToolStep, to run: Run) {
     let segment = TraceSegment(kind: .tool, sequence: run.segments.count, step: step)
     run.segments.append(segment)
   }
 
-  private func finishTools(_ run: Run, cancelled: Bool, interrupted: Bool = false) {
+  func finishTools(_ run: Run, cancelled: Bool, interrupted: Bool = false) {
     for step in run.steps where step.outcome == .running {
       step.outcome = cancelled ? .cancelled : .unknown
       step.finishedAt = .now
@@ -2679,7 +2548,7 @@ import SwiftData
     }
   }
 
-  private func invalidate(_ thread: ChatThread, reply: Message) {
+  func invalidate(_ thread: ChatThread, reply: Message) {
     guard reply.dispatchedTask == nil else { return }
     if thread.kind == .group {
       if let member = thread.members.first(where: { $0.agent?.id == reply.senderAgentID }) {
@@ -2700,7 +2569,7 @@ import SwiftData
   /// The same CLI session resumes when this runtime has already seen the chat
   /// and the instructions, directory, and binary are unchanged. Anything else
   /// starts a session and carries only a budgeted handoff.
-  private func alignSession(_ thread: ChatThread, to agent: Agent) -> Bool {
+  func alignSession(_ thread: ChatThread, to agent: Agent) -> Bool {
     let runtime = agent.runtime
     let key = sessionKey(agent, in: thread, runtime: runtime)
     let continuity = SessionContext.continuityKey(

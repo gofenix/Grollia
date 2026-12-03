@@ -87,7 +87,7 @@ public enum RuntimeCapabilities {
   private var pages = 0
   private var cursors = Set<String>()
   private var models: [RuntimeModel] = []
-  private var login = "Login status not checked"
+  private var login = "尚未检查登录状态"
   private var completion: (Result<([RuntimeModel], String), Error>) -> Void = { _ in }
   public init() {}
   public func start(binary: String, directory: String,
@@ -101,10 +101,10 @@ public enum RuntimeCapabilities {
     deadline = Task { [weak self] in
       try? await Task.sleep(for: .seconds(20))
       guard !Task.isCancelled else { return }
-      self?.finish(.failure(RuntimeFailure("Catalog request timed out. Check CLI availability/login in Terminal.")))
+      self?.finish(.failure(RuntimeFailure("读取模型目录超时。请在终端检查 CLI 是否可用、是否已登录。")))
     }
   }
-  public func cancel() { finish(.failure(RuntimeFailure("Catalog request cancelled."))) }
+  public func cancel() { finish(.failure(RuntimeFailure("已取消读取模型目录。"))) }
   private func send(_ value: [String: Any]) throws {
     var data = try JSONSerialization.data(withJSONObject: value)
     data.append(10)
@@ -296,8 +296,14 @@ public enum RuntimeCapabilities {
           guard let self, self.helpProbe === current else { return }
           self.helpProbe = nil; self.checking = false
           switch result {
-          case .success(let capabilities): self.claude = capabilities; self.status = "已读取公开帮助。未检查登录；已宣传选项不保证模型权限。"
-          case .failure: self.status = "无法获取 Claude 帮助。仅支持运行时默认项。"
+          case .success(let capabilities):
+            self.claude = capabilities.withSettingsFallbacks()
+            self.status = "已读取公开帮助。未检查登录；已宣传选项不保证模型权限。"
+          case .failure:
+            self.claude = ClaudeCapabilities(
+              models: ClaudeCapabilities.fallbackModels,
+              efforts: ClaudeCapabilities.fallbackEfforts)
+            self.status = "无法获取 Claude 帮助。已提供常用别名；也可使用 CLI 默认。"
           }
         }
       } catch { current.cancel(); status = "无法启动公开 Claude 帮助。" }

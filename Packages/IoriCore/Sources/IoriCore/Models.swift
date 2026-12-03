@@ -206,6 +206,9 @@ public enum RuntimeEvent: Sendable {
   public var notifyPermission: Bool = true
   public var notifyTaskDone: Bool = true
   public var notifyTaskFailed: Bool = true
+  /// Claude `--permission-mode` / Codex `approvalPolicy`. Empty means YOLO
+  /// (`bypassPermissions`), matching bots created before this field existed.
+  public var permissionMode: String = BotPermissionMode.storedDefault
   @Relationship(deleteRule: .nullify, inverse: \ChatThread.agent)
   public var threads: [ChatThread] = []
   public init(name: String, runtime: RuntimeKind) {
@@ -355,7 +358,9 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   /// sidebar keeps showing the previous result instead of the empty-state label.
   public var preview: String {
     for message in orderedMessages.reversed()
-    where !message.hidden && !(message.isWorkerTask && message.run?.status == .running) {
+    where !message.hidden && !message.isCrossBotStatus
+      && !(message.isWorkerTask && message.run?.status == .running)
+    {
       let plain = ReplyMarkdown.preview(message.displayReplyText)
       if !plain.isEmpty { return plain }
     }
@@ -407,6 +412,12 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   public var requiresWorkerConfirmation: Bool?
   public var kindRaw: String?
   public var workerTaskID: UUID?
+  /// Cross-bot @ handoff: the direct chat where the owner typed `@Other`.
+  public var crossOriginThreadID: UUID?
+  public var crossOriginMessageID: UUID?
+  /// Cross-bot @ receipt: the target home turn that produced this summary.
+  public var crossRemoteThreadID: UUID?
+  public var crossRemoteMessageID: UUID?
   public var followUps: [FollowUp]
   @Relationship(deleteRule: .cascade, inverse: \Attachment.message)
   public var attachments: [Attachment] = []
@@ -441,15 +452,55 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   public var isWorkerTask: Bool { kind == .workerTask }
   public var isWorkerResult: Bool { kind == .workerResult || kind == .workerFailure }
   public var isWorkerFailure: Bool { kind == .workerFailure }
+  /// Legacy cross-bot chrome ("已叫上…") — keep out of the transcript.
+  public var isCrossBotStatus: Bool {
+    kind == .handoff && (
+      text.hasPrefix("已叫上") || text.hasPrefix("已同步到") || text.hasPrefix("没叫上"))
+  }
   /// Whether this background worker is still queued or running and belongs in
   /// the live status capsule rather than in the message transcript.
   public var isInFlightWorker: Bool {
     isWorkerTask && (run == nil || run?.status == .running)
   }
   public var displayReplyText: String {
+    // Look/tidy notes keep the human line on `text`; segments still hold the
+    // raw protocol and must not leak into the roster preview or chat.
+    if !scheduleRaw.isEmpty { return Self.collapseRepeatedSpeech(text) }
     if isWorkerTask && run?.status == .completed {
       let trimmed = workerCompletionText.trimmingCharacters(in: .newlines)
-      return trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : trimmed
+      let body = trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : trimmed
+      return Self.collapseRepeatedSpeech(body)
+    }
+    return Self.collapseRepeatedSpeech(text)
+  }
+
+  /// Collapses a spoken line that was stacked N times (stream bug or model loop).
+  public static func collapseRepeatedSpeech(_ text: String) -> String {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 40 else { return text }
+    let lines = trimmed.split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+    if lines.count >= 2, Set(lines).count == 1 {
+      return String(lines[0])
+    }
+    // Exact tiling of the whole body (no newlines between copies).
+    // Walk by copy-count so we only touch divisors — scanning every length was
+    // O(n²) and ran on every SwiftUI body pass while a reply streamed.
+    let count = trimmed.count
+    let maxUnit = min(count / 2, 400)
+    guard maxUnit >= 20 else { return text }
+    // Most copies first → smallest unit. Starting at 2 would stop at a still-
+    // stacked half (AAAA → AA) and leave the stack in the bubble.
+    let maxCopies = min(count / 20, 64)
+    for copies in stride(from: maxCopies, through: 2, by: -1) {
+      guard count % copies == 0 else { continue }
+      let len = count / copies
+      guard len <= maxUnit else { continue }
+      let unit = String(trimmed.prefix(len))
+      if String(repeating: unit, count: copies) == trimmed {
+        return unit.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
     }
     return text
   }
@@ -564,10 +615,15 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   /// belongs to the sentence it produced, and splitting there would turn one
   /// reply into a stack of fragments.
   public var bubbles: [ReplyBubble] {
+    if !scheduleRaw.isEmpty {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return [] }
+      return [ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(text), rows: [])]
+    }
     guard let run, run.segments.contains(where: { $0.kind == .text }) else {
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return [] }
-      return [ReplyBubble(id: id, text: text, rows: traceRows)]
+      return [ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(text), rows: traceRows)]
     }
     let liveThinkingID = run.status == .running ? run.orderedSegments.last?.id : nil
     var bubbles: [ReplyBubble] = []
@@ -605,7 +661,21 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
         bubbles.append(ReplyBubble(id: id, text: "", rows: pendingRows))
       }
     }
-    return bubbles
+    // Same spoken line after every tool (a repeated intro) collapses into one.
+    var collapsed: [ReplyBubble] = []
+    for bubble in bubbles {
+      let text = bubble.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let last = collapsed.last,
+        !text.isEmpty,
+        last.text.trimmingCharacters(in: .whitespacesAndNewlines) == text
+      {
+        collapsed[collapsed.count - 1] = ReplyBubble(
+          id: last.id, text: last.text, rows: last.rows + bubble.rows)
+      } else {
+        collapsed.append(bubble)
+      }
+    }
+    return collapsed
   }
 
   private func closeBubble(
@@ -614,7 +684,7 @@ public struct BotTask: Identifiable, Codable, Equatable, Sendable {
   ) {
     guard let id = openID else { return }
     if !openText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      bubbles.append(ReplyBubble(id: id, text: openText, rows: openRows))
+      bubbles.append(ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(openText), rows: openRows))
     }
     openID = nil
     openText = ""

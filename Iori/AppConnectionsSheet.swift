@@ -3,7 +3,8 @@ import SwiftUI
 
 struct AppConnectionsSheet: View {
   var currentRuntime: RuntimeKind? = nil
-  private let client = PiConnections()
+  private let piClient = PiConnections()
+  private let claudeClient = ClaudeConnections()
   @Environment(\.dismiss) private var dismiss
   @State private var configuration: PiConnections.Configuration?
   @State private var states: [String: PiConnections.Status] = [:]
@@ -18,6 +19,10 @@ struct AppConnectionsSheet: View {
   @State private var connecting: PiConnector?
   @State private var checking = false
   @State private var error: String?
+
+  private var usesClaude: Bool { currentRuntime == .claude }
+  private var usesPi: Bool { currentRuntime == nil || currentRuntime == .pi }
+  private var managesConnections: Bool { usesClaude || usesPi }
 
   private var filtered: [PiConnector] {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,15 +59,21 @@ struct AppConnectionsSheet: View {
     ) { app in
       Button("断开连接", role: .destructive) { disconnect(app) }
     } message: { _ in
-      Text("将移除此连接并清除本机保存的 Pi 登录凭据。进行中的任务仍可继续完成。")
+      Text(usesClaude
+        ? "将从本机 Claude Code 的 MCP 配置中移除此连接。进行中的任务仍可继续完成。"
+        : "将移除此连接并清除本机保存的 Pi 登录凭据。进行中的任务仍可继续完成。")
     }
   }
 
   private var connectionScope: String {
-    if let currentRuntime, currentRuntime != .pi {
-      return "这些连接器是这台 Mac 上 Pi 的共用配置，当前运行时不使用它们。"
+    switch currentRuntime {
+    case .claude:
+      return "这些连接器写入本机 Claude Code 的用户级 MCP 配置，当前 Claude Bot 下一次对话即可使用。若服务需要登录，请在 Claude 首次调用时完成授权。"
+    case .pi, .none:
+      return "这些连接器由这台 Mac 上的 Pi Bot 共用，可在 Pi 后台任务中使用。"
+    default:
+      return "当前运行时不使用这些连接器。切换到 Claude Code 或 Pi 后可在此管理。"
     }
-    return "这些连接器由这台 Mac 上的 Pi Bot 共用，可在 Pi 后台任务中使用。"
   }
 
   private var header: some View {
@@ -178,9 +189,16 @@ struct AppConnectionsSheet: View {
           .disabled(operation != nil || checking || configuration?.apps.isEmpty != false)
         }
       }
-      Text("连接配置保存在这台 Mac 的 Pi 配置中，新建任务时可由 Pi Bot 使用。")
+      Text(usesClaude
+        ? "连接配置保存在本机 ~/.claude.json，由 Claude Code Bot 共用。"
+        : "连接配置保存在这台 Mac 的 Pi 配置中，新建任务时可由 Pi Bot 使用。")
         .font(Theme.Typography.micro)
         .foregroundStyle(Theme.Palette.textSecondary)
+      if !managesConnections {
+        Text("切换运行时到 Claude Code 或 Pi 后才能添加连接。")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+      }
     }
   }
 
@@ -206,11 +224,17 @@ struct AppConnectionsSheet: View {
       Spacer()
       if let state {
         Text(statusLabel(state)).font(Theme.Typography.meta)
-          .foregroundStyle(state == .connected ? Color.green : .secondary)
+          .foregroundStyle(statusColor(state))
       }
-      if state != .connected {
+      if let state, !isSettled(state) {
         Button(saved ? "重新连接" : "连接") { connect(app) }
+          .buttonStyle(QuietChipStyle())
           .accessibilityLabel("\(saved ? "重新连接" : "连接") \(app.name)")
+          .disabled(operation != nil || checking)
+      } else if state == nil {
+        Button("连接") { connect(app) }
+          .buttonStyle(QuietChipStyle())
+          .accessibilityLabel("连接 \(app.name)")
           .disabled(operation != nil || checking)
       }
       if saved {
@@ -230,7 +254,9 @@ struct AppConnectionsSheet: View {
 
   private var customForm: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("为 Pi 添加远程 MCP 服务器。若服务需要授权，Iori 会打开服务方的登录页面。")
+      Text(usesClaude
+        ? "为 Claude Code 添加远程 MCP 服务器。若服务需要授权，请在 Claude 首次调用时完成登录。"
+        : "为 Pi 添加远程 MCP 服务器。若服务需要授权，Iori 会打开服务方的登录页面。")
         .font(Theme.Typography.meta).foregroundStyle(.secondary)
       VStack(alignment: .leading, spacing: 4) {
         Text("名称").font(Theme.Typography.metaMedium)
@@ -254,7 +280,7 @@ struct AppConnectionsSheet: View {
             {
               adding = false
               query = ""
-              if states[saved.id] != .connected { connect(saved) }
+              if states[saved.id].map(isSettled) != true { connect(saved) }
             } else {
               adding = false
               query = ""
@@ -285,15 +311,37 @@ struct AppConnectionsSheet: View {
     }
   }
 
+  private func statusColor(_ state: PiConnections.Status) -> Color {
+    switch state {
+    case .connected: Theme.Palette.byline(.moss)
+    case .configured, .needsSignIn, .unavailable: Theme.Palette.textSecondary
+    }
+  }
+
+  /// Claude only writes MCP config — file presence is "configured", never a live
+  /// handshake. Pi without status checks falls back the same way.
+  private func isSettled(_ state: PiConnections.Status) -> Bool {
+    switch state {
+    case .connected: true
+    case .configured: configuration?.allowsStatusCheck == false
+    case .needsSignIn, .unavailable: false
+    }
+  }
+
   private func refresh() async {
     guard !checking else { return }
     checking = true
     error = nil
     defer { checking = false }
+    guard managesConnections else {
+      configuration = nil
+      states = [:]
+      return
+    }
     do {
-      configuration = try client.configuration()
-      states = try await client.statuses()
-      configuration = try client.configuration()
+      configuration = try readConfiguration()
+      states = try await readStatuses()
+      configuration = try readConfiguration()
     } catch is CancellationError {
       // Dismissing the sheet also dismisses a refresh.
     } catch {
@@ -303,21 +351,22 @@ struct AppConnectionsSheet: View {
   }
 
   private func connect(_ app: PiConnector) {
-    guard operation == nil, !checking else { return }
+    guard managesConnections, operation == nil, !checking else { return }
     error = nil
     connecting = app
     operation = Task {
       defer { connecting = nil; operation = nil }
       do {
-        try await client.connect(app)
-        configuration = try client.configuration()
-        states[app.id] = .connected
+        try await performConnect(app)
+        configuration = try readConfiguration()
+        // Claude has no live handshake; a successful write is only "configured".
+        states[app.id] = usesClaude ? .configured : .connected
         if app.category == .custom { category = nil }
       } catch is CancellationError {
-        configuration = try? client.configuration()
+        configuration = try? readConfiguration()
         states[app.id] = .configured
       } catch {
-        configuration = try? client.configuration()
+        configuration = try? readConfiguration()
         states[app.id] = .unavailable
         self.error = error.localizedDescription
       }
@@ -325,23 +374,41 @@ struct AppConnectionsSheet: View {
   }
 
   private func disconnect(_ app: PiConnector) {
-    guard operation == nil, !checking else { return }
+    guard managesConnections, operation == nil, !checking else { return }
     error = nil
     operation = Task {
       defer { operation = nil }
       do {
-        try await client.disconnect(app)
-        configuration = try client.configuration()
+        try await performDisconnect(app)
+        configuration = try readConfiguration()
         states.removeValue(forKey: app.id)
       } catch is CancellationError {
-        configuration = try? client.configuration()
+        configuration = try? readConfiguration()
         states.removeValue(forKey: app.id)
       } catch {
-        configuration = try? client.configuration()
+        configuration = try? readConfiguration()
         states.removeValue(forKey: app.id)
         self.error = error.localizedDescription
       }
     }
+  }
+
+  private func readConfiguration() throws -> PiConnections.Configuration {
+    usesClaude ? try claudeClient.configuration() : try piClient.configuration()
+  }
+
+  private func readStatuses() async throws -> [String: PiConnections.Status] {
+    usesClaude ? try await claudeClient.statuses() : try await piClient.statuses()
+  }
+
+  private func performConnect(_ app: PiConnector) async throws {
+    if usesClaude { try await claudeClient.connect(app) }
+    else { try await piClient.connect(app) }
+  }
+
+  private func performDisconnect(_ app: PiConnector) async throws {
+    if usesClaude { try await claudeClient.disconnect(app) }
+    else { try await piClient.disconnect(app) }
   }
 }
 

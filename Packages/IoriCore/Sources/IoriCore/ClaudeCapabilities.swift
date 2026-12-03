@@ -4,6 +4,10 @@ public struct ClaudeCapabilities: Equatable, Sendable {
   public var models: [String]
   public var efforts: [String]
   public var supportsAppendSystemPrompt: Bool = false
+  /// Stable aliases offered when `--help` does not list model names.
+  public static let fallbackModels = ["sonnet", "opus", "haiku"]
+  public static let fallbackEfforts = ["low", "medium", "high", "max"]
+
   public static func parse(help: String) -> Self {
     func section(_ flag: String) -> String {
       let lines = help.components(separatedBy: "\n")
@@ -17,8 +21,21 @@ public struct ClaudeCapabilities: Equatable, Sendable {
     return Self(models: Array(NSOrderedSet(array: aliases)) as? [String] ?? [], efforts: values.filter { !$0.isEmpty },
       supportsAppendSystemPrompt: !section("--append-system-prompt").isEmpty)
   }
+
+  /// Fills empty catalogs so Settings still shows real Claude aliases.
+  public func withSettingsFallbacks() -> Self {
+    var copy = self
+    if copy.models.isEmpty { copy.models = Self.fallbackModels }
+    if copy.efforts.isEmpty { copy.efforts = Self.fallbackEfforts }
+    return copy
+  }
+
   public func permits(model: String, effort: String) -> Bool {
-    (model.isEmpty || models.contains(model)) && (effort.isEmpty || efforts.contains(effort))
+    let knownModels = models.isEmpty ? Self.fallbackModels : models
+    let knownEfforts = efforts.isEmpty ? Self.fallbackEfforts : efforts
+    let modelOK = model.isEmpty || knownModels.contains(model) || Self.fallbackModels.contains(model)
+    let effortOK = effort.isEmpty || knownEfforts.contains(effort) || Self.fallbackEfforts.contains(effort)
+    return modelOK && effortOK
   }
 }
 

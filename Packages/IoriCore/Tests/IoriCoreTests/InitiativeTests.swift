@@ -91,12 +91,12 @@ import Testing
     thread.updatedAt = now.addingTimeInterval(-10 * 60)
     #expect(store.speakUp(thread, now: now))
     #expect(probe.prompts.count == 1)
-    #expect(probe.prompts[0].contains("unprompted"))
-    // The transcript marks the bot's own words so they can never read as the
-    // reader's message.
-    let proactive = thread.orderedMessages.filter(\.isProactive)
-    #expect(proactive.count == 1)
-    #expect(proactive[0].role == .user)
+    #expect(probe.prompts[0].contains("主动开口") || probe.prompts[0].contains("GROLLIA_SILENT"))
+    // The trigger prompt stays hidden; the visible reply carries the proactive mark.
+    let hiddenPrompt = try #require(thread.messages.first { $0.isProactive && $0.role == .user })
+    #expect(hiddenPrompt.hidden)
+    let spoken = try #require(thread.orderedMessages.first { $0.isProactive && $0.role == .assistant })
+    #expect(!spoken.hidden)
     #expect(thread.agent?.lastProactiveAt == now)
   }
 }

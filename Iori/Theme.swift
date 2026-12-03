@@ -456,6 +456,10 @@ extension View {
       .background(
         Theme.Palette.bubbleAssistant,
         in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusReply, style: .continuous))
+      // Keep any AppKit overdraw (inline-code plates, last-line glyphs) inside
+      // the grey plate instead of painting onto the canvas.
+      .clipShape(
+        RoundedRectangle(cornerRadius: Theme.Metrics.radiusReply, style: .continuous))
   }
 }
 

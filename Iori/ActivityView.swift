@@ -103,6 +103,275 @@ struct ElapsedLabel: View {
   }
 }
 
+/// Built-in cadence jobs (look / tidy) live with other things that run, not in
+/// durable Bot settings. Memory text itself stays editable under 设置.
+struct HousekeepingSection: View {
+  @Bindable var agent: Agent
+  let thread: ChatThread
+  let store: SessionStore
+  /// Opens memory where it lives — 设置 — instead of hosting a second editor here.
+  let openMemory: () -> Void
+  @State private var scheduleNote: String?
+  @State private var awaitingTidyResult = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("内务").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+        .accessibilityAddTraits(.isHeader)
+      VStack(alignment: .leading, spacing: 10) {
+        if !thread.archived, !agent.enabled {
+          Text("Bot 已停用，内务已暂停。仍可在设置里改灵魂与记忆。")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+        scheduleJob(
+          title: "巡视",
+          detail: "按节奏扫一眼工作区，把值得跟进的事列出来。",
+          isOn: lookAroundOn,
+          cadence: agent.lookAroundOn
+            ? AnyView(cadenceMenu(LookAroundChoice.short(agent.lookAroundEvery)) {
+              ForEach(LookAroundChoice.all, id: \.stored) { choice in
+                Button(choice.label) { agent.lookAroundEvery = choice.stored }
+              }
+            }) : nil,
+          status: lookStatus,
+          disabled: thread.archived || !agent.enabled
+        ) {
+          Toggle("仅工作日", isOn: $agent.lookAroundWeekdays)
+            .font(Theme.Typography.meta)
+            .toggleStyle(.checkbox)
+            .disabled(thread.archived || !agent.enabled)
+          TextField("巡视重点（可选）", text: $agent.lookAroundFocus)
+            .textFieldStyle(.plain)
+            .font(Theme.Typography.meta)
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+          HStack(spacing: 8) {
+            Button("立即巡视") {
+              scheduleNote = store.runLookAroundNow(thread)
+                ? nil
+                : (store.errorMessage ?? "现在无法巡视。等当前回复结束后再试。")
+            }
+            .buttonStyle(QuietChipStyle())
+            .disabled(thread.archived || !agent.enabled || lookRunning)
+          }
+          if !agent.lookSuggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(Array(agent.lookSuggestions.enumerated()), id: \.element.id) { index, item in
+                if index > 0 { Hairline().padding(.vertical, 6) }
+                lookSuggestionRow(item)
+              }
+            }
+            .padding(.top, 2)
+          }
+        }
+
+        Hairline().padding(.vertical, 2)
+
+        scheduleJob(
+          title: "记忆整理",
+          detail: "从近期对话提炼事实，写入设置里的记忆。",
+          isOn: tidyOn,
+          cadence: agent.tidyOn
+            ? AnyView(cadenceMenu(TidyChoice.label(agent.tidyEvery)) {
+              Button("每晚") { agent.tidyEvery = "night" }
+              Button("每周") { agent.tidyEvery = "week" }
+            }) : nil,
+          status: tidyStatus,
+          disabled: thread.archived || !agent.enabled
+        ) {
+          HStack(spacing: 8) {
+            Button("立即整理") {
+              if store.runTidyNow(agent) {
+                scheduleNote = nil
+                awaitingTidyResult = true
+              } else {
+                scheduleNote = store.errorMessage ?? "现在无法整理。等当前回复结束后再试。"
+              }
+            }
+            .buttonStyle(QuietChipStyle())
+            .disabled(thread.archived || !agent.enabled || tidyRunning)
+            Button("查看记忆") { openMemory() }
+              .buttonStyle(QuietChipStyle())
+              .help("在设置中打开记忆")
+            if agent.tidyUndo != nil {
+              Button("撤销上次") { _ = store.undoTidy(agent) }
+                .buttonStyle(QuietChipStyle())
+            }
+          }
+          if !agent.tidyError.isEmpty {
+            Text(agent.tidyError)
+              .font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.danger)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+
+        if let scheduleNote {
+          Text(scheduleNote)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+      }
+      .padding(10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .gSurface(Theme.Metrics.radiusCard)
+      .gHairlineBorder(Theme.Metrics.radiusCard)
+    }
+    .onChange(of: tidyRunning) { _, running in
+      guard awaitingTidyResult, !running else { return }
+      awaitingTidyResult = false
+      if agent.tidyError.isEmpty { openMemory() }
+    }
+    .onChange(of: agent.lookAroundEvery) { _, _ in store.save() }
+    .onChange(of: agent.lookAroundFocus) { _, _ in store.save() }
+    .onChange(of: agent.lookAroundWeekdays) { _, _ in store.save() }
+    .onChange(of: agent.tidyEvery) { _, _ in store.save() }
+  }
+
+  private func latestScheduleNote(kind: String) -> String? {
+    thread.orderedMessages.last {
+      $0.scheduleRaw == kind && $0.role == .assistant && !$0.hidden && !$0.text.isEmpty
+    }?.text
+  }
+
+  private var lookAroundOn: Binding<Bool> {
+    Binding(get: { agent.lookAroundOn }, set: { on in
+      agent.lookAroundOn = on
+      scheduleNote = nil
+      store.save()
+    })
+  }
+  private var tidyOn: Binding<Bool> {
+    Binding(get: { agent.tidyOn }, set: { on in
+      agent.tidyOn = on
+      if on { agent.tidyError = "" }
+      scheduleNote = nil
+      store.save()
+    })
+  }
+
+  private var lookRunning: Bool {
+    thread.messages.contains {
+      $0.scheduleRaw == "look" && $0.role == .assistant && $0.run?.status == .running
+    }
+  }
+  private var tidyRunning: Bool {
+    thread.messages.contains {
+      $0.scheduleRaw == "tidy" && $0.role == .assistant && $0.run?.status == .running
+    }
+  }
+  private var lookStatus: String? {
+    if lookRunning { return "正在巡视…" }
+    return latestScheduleNote(kind: "look")
+  }
+  private var tidyStatus: String? {
+    if tidyRunning { return "正在整理…" }
+    if let note = latestScheduleNote(kind: "tidy"),
+      note.hasPrefix("记了") || note.hasPrefix("整理") || note.contains("都还在")
+        || note == "记忆无需更新"
+    {
+      return note
+    }
+    return nil
+  }
+
+  @ViewBuilder
+  private func scheduleJob<Extras: View>(
+    title: String, detail: String, isOn: Binding<Bool>, cadence: AnyView?,
+    status: String?, disabled: Bool, @ViewBuilder extras: () -> Extras
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text(title)
+            .font(Theme.Typography.metaMedium)
+            .foregroundStyle(Theme.Palette.textPrimary)
+          Text(detail)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 8)
+        if let cadence, isOn.wrappedValue {
+          cadence
+        }
+        Toggle(title, isOn: isOn).labelsHidden().disabled(disabled)
+      }
+      if isOn.wrappedValue {
+        VStack(alignment: .leading, spacing: 8) { extras() }
+          .transition(.opacity.combined(with: .move(edge: .top)))
+      }
+      if let status {
+        Text(status)
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textTertiary)
+      }
+    }
+  }
+
+  private func cadenceMenu<Content: View>(
+    _ label: String, @ViewBuilder content: () -> Content
+  ) -> some View {
+    Menu(content: content) {
+      HStack(spacing: 4) {
+        Text(label)
+        Image(systemName: "chevron.up.chevron.down")
+          .font(.system(size: 8, weight: .semibold))
+      }
+      .font(Theme.Typography.meta)
+      .foregroundStyle(Theme.Palette.textSecondary)
+      .padding(.horizontal, 8).padding(.vertical, 4)
+      .background(Theme.Palette.surfaceRaised, in: Capsule())
+      .overlay(Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .fixedSize()
+  }
+
+  private func lookSuggestionRow(_ item: BotSuggestion) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(item.title)
+        .font(Theme.Typography.metaMedium)
+        .foregroundStyle(Theme.Palette.textPrimary)
+      if !item.why.isEmpty {
+        Text(item.why)
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      HStack(spacing: 8) {
+        if !item.ask.isEmpty {
+          Button("发给它") { _ = store.send(item.ask, in: thread, preservingDraft: true) }
+            .buttonStyle(QuietChipStyle())
+            .disabled(thread.archived)
+        }
+        Button("忽略") { store.dismissLookSuggestion(item.id, agent: agent) }
+          .buttonStyle(QuietChipStyle())
+      }
+    }
+  }
+}
+
+private enum LookAroundChoice {
+  static let all: [(stored: String, label: String, short: String)] = [
+    ("4h", "每 4 小时 · 8:00–20:00", "每 4 小时"),
+    ("2h", "每 2 小时 · 8:00–20:00", "每 2 小时"),
+    ("twice", "每天两次 · 8:00 / 13:00", "每天两次"),
+    ("morning", "每天早上 · 8:00", "每天早上"),
+  ]
+  static func short(_ stored: String) -> String {
+    all.first { $0.stored == stored }?.short ?? "每 4 小时"
+  }
+}
+
+private enum TidyChoice {
+  static func label(_ stored: String) -> String { stored == "week" ? "每周" : "每晚" }
+}
+
 /// Saved commands live beside the activity they create, not among Bot settings.
 struct RoutineSection: View {
   let thread: ChatThread
@@ -140,14 +409,14 @@ struct RoutineSection: View {
           .font(Theme.Typography.meta)
           .disabled(thread.archived)
       }
-      VStack(alignment: .leading, spacing: 9) {
+      VStack(alignment: .leading, spacing: 7) {
         if !thread.archived, thread.agent?.enabled == false {
           Text("Bot 已停用，自动常用任务已暂停。仍可手动运行。")
-            .font(Theme.Typography.meta).foregroundStyle(.secondary)
+            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         }
         if tasks.isEmpty {
           Text("把常用任务保存下来，随时运行，或在这台 Mac 上每天运行。")
-            .font(Theme.Typography.meta).foregroundStyle(.secondary)
+            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
         }
         ForEach(tasks) { task in
           routineRow(task, running: running.contains(task.id), last: previous[task.id])
@@ -185,12 +454,14 @@ struct RoutineSection: View {
 
   private func routineRow(_ task: BotTask, running: Bool, last: Message?) -> some View {
     HStack(alignment: .top, spacing: 8) {
-      FeatureGlyph(symbol: task.dailyMinute == nil ? "bolt" : "calendar", color: .violet)
-      VStack(alignment: .leading, spacing: 4) {
+      FeatureGlyph(symbol: task.dailyMinute == nil ? "bolt" : "calendar", color: .teal)
+      VStack(alignment: .leading, spacing: 3) {
         Text(task.name).font(Theme.Typography.metaMedium).lineLimit(2)
-        Text(scheduleLabel(task)).font(Theme.Typography.meta).foregroundStyle(.secondary)
+        Text(scheduleLabel(task)).font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
         if running {
-          Text("正在处理此常用任务").font(Theme.Typography.meta).foregroundStyle(.secondary)
+          Text("正在处理此常用任务").font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
         }
         if let last {
           Button { jumpTo(last.id) } label: {
@@ -201,7 +472,8 @@ struct RoutineSection: View {
           .font(Theme.Typography.meta)
           .help("回到聊天中的运行结果")
         } else {
-          Text("尚未运行").font(Theme.Typography.meta).foregroundStyle(.secondary)
+          Text("尚未运行").font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textTertiary)
         }
       }
       Spacer(minLength: 0)
@@ -279,7 +551,7 @@ struct RoutineEditorSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 9) {
-        FeatureGlyph(symbol: "calendar.badge.plus", color: .violet, size: 34)
+        FeatureGlyph(symbol: "calendar.badge.plus", color: .teal, size: 34)
         Text(task == nil ? "添加常用任务" : "编辑常用任务").font(Theme.Typography.h2)
       }
       TextField("任务名称", text: $name)
@@ -304,13 +576,18 @@ struct RoutineEditorSheet: View {
       }
       HStack {
         Spacer()
-        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-        Button("保存", action: save).keyboardShortcut(.defaultAction)
+        Button("取消") { dismiss() }
+          .buttonStyle(QuietChipStyle())
+          .keyboardShortcut(.cancelAction)
+        Button("保存", action: save)
+          .buttonStyle(PrimaryButtonStyle())
+          .keyboardShortcut(.defaultAction)
           .disabled(thread.archived || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
     }
     .padding(22).frame(width: 400)
+    .background(Theme.Palette.canvas)
   }
 
   private func save() {

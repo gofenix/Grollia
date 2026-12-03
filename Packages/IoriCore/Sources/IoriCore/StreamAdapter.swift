@@ -23,20 +23,26 @@ import Observation
 extension CodexAdapter: RuntimeConnection {}
 
 public enum StreamProtocol {
-  public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String, model: String = "", effort: String = "", instructions: String = "") -> [String]
+  public static func arguments(
+    runtime: RuntimeKind, sessionID: String?, prompt: String, model: String = "",
+    effort: String = "", instructions: String = "",
+    permissionMode: String = BotPermissionMode.storedDefault
+  ) -> [String]
   {
     switch runtime {
     case .claude:
-      // Iori runs the CLI the way its owner already runs it: no approval
-      // round-trips. bypassPermissions is the CLI's own YOLO mode - it executes
-      // tools directly, which is why the routing flags
-      // (--permission-prompts host --permission-prompt-tool stdio) are gone.
-      // Keeping them alongside bypassPermissions would leave the prompt path in
-      // argv while never being used, which reads as if the app might still ask.
-      return [
+      // Default stays YOLO (`bypassPermissions`) so existing bots keep their
+      // behaviour. Interactive modes add `--permission-prompt-tool stdio` so
+      // `can_use_tool` reaches the chat permission card.
+      let mode = BotPermissionMode.resolve(permissionMode)
+      var arguments = [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        "--include-partial-messages", "--permission-mode", "bypassPermissions",
+        "--include-partial-messages", "--permission-mode", mode.claudeFlag,
       ]
+      if mode.needsHostPermissionPrompt {
+        arguments += ["--permission-prompt-tool", "stdio"]
+      }
+      return arguments
         + (sessionID.map { ["--resume", $0] } ?? [])
         + (model.isEmpty ? [] : ["--model", model])
         + (effort.isEmpty ? [] : ["--effort", effort])
@@ -165,6 +171,7 @@ public enum StreamProtocol {
   public var instructions = ""
   public var model = ""
   public var effort = ""
+  public var permissionMode = BotPermissionMode.storedDefault
   /// Keeps the CLI alive after a turn ends, so the next message reuses the same
   /// process instead of paying a cold start. Off by default: a caller that does
   /// not keep the connection would otherwise leak a process per turn.
@@ -323,14 +330,31 @@ public enum StreamProtocol {
     } else {
       self.sessionID = sessionID
     }
-    var arguments = StreamProtocol.arguments(runtime: runtime, sessionID: resume, prompt: prompt, model: model, effort: effort, instructions: instructions)
+    var arguments = StreamProtocol.arguments(
+      runtime: runtime, sessionID: resume, prompt: prompt, model: model, effort: effort,
+      instructions: instructions, permissionMode: permissionMode)
     if isRouter || toolsDisabled {
       switch runtime {
       case .claude:
-        arguments = arguments.enumerated().map { index, value in
-          value == "bypassPermissions" && index > 0 && arguments[index - 1] == "--permission-mode"
-            ? "dontAsk" : value
+        // Side turns never wait on the owner: force dontAsk and drop the host
+        // prompt tool so look/tidy/router cannot hang on can_use_tool.
+        var stripped: [String] = []
+        var index = 0
+        while index < arguments.count {
+          let value = arguments[index]
+          if value == "--permission-mode", index + 1 < arguments.count {
+            stripped += [value, "dontAsk"]
+            index += 2
+            continue
+          }
+          if value == "--permission-prompt-tool", index + 1 < arguments.count {
+            index += 2
+            continue
+          }
+          stripped.append(value)
+          index += 1
         }
+        arguments = stripped
         arguments += [
           "--tools", "", "--safe-mode", "--strict-mcp-config", "--mcp-config",
           "{\"mcpServers\":{}}", "--disable-slash-commands", "--no-chrome",
@@ -368,7 +392,7 @@ public enum StreamProtocol {
           self.emit(.done)
         } else {
           self.fail(
-            "CLI exited without a successful, resumable result (status \(status)). Check login and CLI version in Terminal."
+            "CLI 异常退出（状态 \(status)），未得到可续聊的结果。请在终端检查登录与 CLI 版本。"
           )
         }
       })

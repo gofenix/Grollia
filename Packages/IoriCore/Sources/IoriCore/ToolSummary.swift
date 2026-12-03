@@ -15,7 +15,7 @@ public enum ToolSummary {
     switch name {
     case "commandExecution": return "命令"
     case "fileChange": return "编辑"
-    case "mcpToolCall": return "工具"
+    case "mcpToolCall", "Tool": return "工具"
     default: return name
     }
   }

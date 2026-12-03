@@ -37,7 +37,6 @@ struct BotTemplateDetail: View {
               attribute("巡视", lookAroundLabel)
               attribute("记忆整理", tidyLabel)
               attribute("计划", planLabel)
-              attribute("连接器", "需手动连接")
             }
           }
           block("示例输出") {
@@ -73,8 +72,7 @@ struct BotTemplateDetail: View {
       }
       Spacer(minLength: 12)
       Button("用这个模板创建", action: onUse)
-        .font(Theme.Typography.metaMedium)
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(PrimaryButtonStyle(compact: true))
     }
     .padding(.horizontal, 20)
     .padding(.vertical, 16)

@@ -40,12 +40,12 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     return custom(id: "iori-custom-" + UUID().uuidString.lowercased(), name: name, endpoint: endpoint)
   }
 
-  fileprivate static func custom(id: String, name: String, endpoint: URL) -> Self {
+  static func custom(id: String, name: String, endpoint: URL) -> Self {
     Self(id: id, name: name, detail: endpoint.host() ?? "", endpoint: endpoint,
       category: .custom, symbol: "link")
   }
 
-  fileprivate static func validEndpoint(_ input: String) -> URL? {
+  static func validEndpoint(_ input: String) -> URL? {
     guard let parts = URLComponents(string: input),
       let host = parts.host?.lowercased(), !host.isEmpty,
       parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
@@ -65,6 +65,11 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     /// Pi's list command starts every enabled server. A background refresh
     /// must not start servers a user configured elsewhere.
     public let allowsStatusCheck: Bool
+
+    public init(apps: [PiConnector], allowsStatusCheck: Bool) {
+      self.apps = apps
+      self.allowsStatusCheck = allowsStatusCheck
+    }
   }
 
   private let binary: String?

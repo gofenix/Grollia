@@ -10,20 +10,19 @@ Every colour comes from `Theme.Palette` in `Theme.swift`, resolved through a dyn
 
 | Role | Light | Dark | Use |
 |---|---|---|---|
-| canvas | `#FAFAFA` | `#0A0A0B` | conversation, window floor |
-| sidebar | `#F4F4F5` | `#0B0C0E` | roster plane |
-| surface | `#F1F2F4` | `#131417` | code, quotes, trace groups, cards, search |
-| surfaceRaised | `#FFFFFF` | `#191C20` | cards and chips sitting above the surface |
-| selection | `#DCDEE2` | `#31353A` | roster selection plate |
+| canvas | `#FFFFFF` | `#121212` | conversation, window floor (`Theme.Palette.canvas`) |
+| sidebar | near-canvas grey | near-canvas grey | roster plane |
+| surface / surfaceRaised | quiet greys | quiet greys | code, quotes, cards, search |
+| selection | muted plate | muted plate | roster selection |
 | accent | `#5A6067` | `#9AA1A9` | window accent: focus rings, pickers, menus |
-| bubbleUser | `#1A1A1A` | `#33383F` | the reader's own message |
-| bubbleAssistant | `#EDEEF1` | `#1F2226` | a reply |
-| composer | `#F3F4F6` | `#16181B` | the composer bar |
+| bubbleUser | avatar ink via `readerBubble` | same | the reader's own message (coloured, Grok-aligned) |
+| bubbleAssistant | ink 6% wash | ink 4% wash | a reply |
+| composer | `#FCFCFC` + soft shadow | `#1F1F1F` | the composer bar |
 | hairline / hairlineStrong | `black 8%` / `14%` | `white 8%` / `14%` | separators; frames and focus |
-| textPrimary / Secondary / Tertiary | `#0D0E10` / `#55595F` / `#6F747A` | `#F2F3F5` / `#9BA0A6` / `#7A7F85` | body; metadata; timestamps and trace detail |
+| textPrimary / Secondary / Tertiary | `#1C1C1C` / 68% / `#707070` | `#F5F5F5` / 66% / `#858585` | body; metadata; timestamps |
 | link / danger / warning | `#1D6FD0` / `#C8352F` / `#965A00` | `#4C9EFF` / `#FF6B6B` / `#E3B341` | links; failures; unverified |
 
-The interface is nearly achromatic. The primary action is the page's own foreground pressed into a plate — near-black on light, near-white on dark — never a coloured button. Colour appears in exactly three places: a bot's mark, the sender's name in the byline, and a link. Bot marks use the fixed palette in `Avatar.swift`, nudged per appearance so the same choice stays legible on either floor; the byline colour is the same hue pushed further (35% toward black on light, 35% toward white on dark) so 12.5 pt text clears 4.5:1. No decorative backgrounds, gradients, shadows or blur materials.
+**Source of truth is `Theme.swift`.** This table is a summary; when they disagree, update the doc, not the code. The primary action is still an inversion plate (`PrimaryButtonStyle`). Colour appears in bot marks, bylines, coloured user bubbles, links, and intentional glyphs (`FeatureGlyph` may use a soft gradient wash). Composer may use a short soft shadow / specular rim; avoid decorative glow elsewhere.
 
 Contrast is budgeted, not guessed: body 17.8:1 / 18.5:1, secondary 7.5:1 / 6.8:1, tertiary 4.9:1 / 4.5:1, link 7.2:1 / 4.8:1 (dark / light). Byline colour is the worst case at 6.8:1 dark / 5.3:1 light.
 
@@ -33,7 +32,7 @@ Apple system fonts for native legibility and CJK fallback, on one scale (`Theme.
 ## Components
 Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 6 pt chips, 8 pt rows, 10 pt blocks, 12 pt cards, 16 pt bubbles, 22 pt composer. Every roster row is one 30 pt mark, a name and the last thing said — no clock: the list is already ordered by recency, and a column of times down the sidebar competes with the names.
 
-The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. Search expands into a capsule when pressed and collapses back. The roster footer keeps the reader identity and the Connect apps grid button apart from the conversation rows. Connect apps has a searchable catalog, Your plugins, and a custom MCP form. Pi opens browser sign-in when required and verifies the connection before the row says Connected. Bot editing stays with the individual bot, in its row or conversation menu.
+The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. Search expands into a capsule when pressed and collapses back. Connect apps is deferred for now and not shown in the roster or settings. Bot editing stays with the individual bot, in its row or conversation menu.
 
 A reply bubble is fill only: no border, no shadow, 16 pt radius, 16 × 12 pt padding. It hugs its words — a two-word answer is a small bubble, a long reply grows to `replyBubbleMax` (620 pt) rather than to the reading column — because a plate the full width of the column behind one sentence reads as a form field, not an answer, and a wall-to-wall slab behind a whole answer reads as a panel. Tables and code keep the full column. The renderer fills whatever width it is offered, so the cap is measured from the text itself.
 

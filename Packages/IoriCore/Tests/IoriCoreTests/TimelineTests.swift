@@ -222,4 +222,50 @@ import Testing
       Issue.record("Expected a stored thinking row")
     }
   }
+
+  @Test func streamUICoalescesManyTokensIntoOneModelWrite() async throws {
+    let (container, run, reply, thread) = try makeRun()
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    store.coalescesStreamUI = true
+    for _ in 0..<40 {
+      store.apply(.text("a"), reply: reply, thread: thread)
+    }
+    // First apply may flush for the crash-bound save; the rest stay buffered
+    // until the UI cadence — so this is far fewer than 40 SwiftData writes.
+    #expect(reply.text.count < 40)
+    #expect((run.segments.first?.text.utf16.count ?? 0) < 40)
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(reply.text == String(repeating: "a", count: 40))
+    #expect(run.segments.count == 1)
+    #expect(run.orderedSegments[0].text == reply.text)
+  }
+
+  /// Verifiable throughput evidence for stream coalescing: same 800 tokens with
+  /// coalesce on must finish the apply loop faster than writing every token.
+  @Test func streamUICoalesceApplyLoopIsFasterThanImmediateWrites() async throws {
+    func applySeconds(coalesce: Bool) async throws -> Double {
+      let (container, _, reply, thread) = try makeRun()
+      let store = SessionStore(context: container.mainContext)
+      store.coalescesStreamUI = coalesce
+      let start = ContinuousClock.now
+      for i in 0..<800 {
+        store.apply(.text("\(i % 10)"), reply: reply, thread: thread)
+      }
+      let elapsed = ContinuousClock.now - start
+      if coalesce {
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(reply.text.count == 800)
+      }
+      withExtendedLifetime(container) {}
+      return Double(elapsed.components.seconds)
+        + Double(elapsed.components.attoseconds) / 1e18
+    }
+    // Warm once so SwiftData / toolchain cost does not dominate the first sample.
+    _ = try await applySeconds(coalesce: false)
+    let immediate = try await applySeconds(coalesce: false)
+    let coalesced = try await applySeconds(coalesce: true)
+    #expect(coalesced < immediate)
+    #expect(immediate > 0)
+  }
 }

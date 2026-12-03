@@ -30,7 +30,10 @@ struct ReplyMarkdownView: View {
         pending = text
         guard refreshTask == nil else { return }
         refreshTask = Task { @MainActor in
-          try? await Task.sleep(for: .milliseconds(40))
+          // Tables are expensive to re-split and remeasure; give them a longer
+          // coalescing window than plain prose.
+          let delay = pending.contains("|") ? 80 : 40
+          try? await Task.sleep(for: .milliseconds(delay))
           guard !Task.isCancelled else { return }
           displayed = pending
           refreshTask = nil
@@ -76,23 +79,25 @@ struct MarkdownView: View, Equatable {
   var body: some View {
     let segments = segments
     let hasWideBlock = ReplyBlockWidth.isWide(source, segments: segments)
-    ReplyLayout {
-      ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-        switch segment {
-        case .markdown(let text):
-          prose(text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .table(let table):
-          ReplyTableView(table: table)
+    let cap = hasWideBlock
+      ? Theme.Metrics.structuredReplyMax - 24
+      : ReplyWidth.cap(for: source, cachesWidth: cachesWidth)
+    // Propose a concrete width into the text view. A plain `maxWidth` left
+    // AppKit measuring height at a wider size than the grey plate, so the last
+    // line painted past the bubble.
+    ReplyWidthCap(cap: cap) {
+      ReplyLayout {
+        ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+          switch segment {
+          case .markdown(let text):
+            prose(text)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          case .table(let table):
+            ReplyTableView(table: table)
+          }
         }
       }
     }
-    // Prose hugs its measured width. Code and tables can use a wider canvas
-    // without asking the rest of the conversation to read like a document.
-    .frame(
-      maxWidth: hasWideBlock ? Theme.Metrics.structuredReplyMax - 24
-        : ReplyWidth.cap(for: source, cachesWidth: cachesWidth),
-      alignment: .leading)
   }
 
   private func prose(_ text: String) -> some View {
@@ -155,6 +160,46 @@ private struct ReplyMarkupPolicy: MarkupRewriter {
   }
 }
 
+/// Caps the reply at a measured width while still shrinking when the column is
+/// narrower. Always forwards that concrete width to children so AppKit wraps
+/// and reports height for the same plate the background draws.
+private struct ReplyWidthCap<Content: View>: View {
+  let cap: CGFloat
+  @ViewBuilder let content: Content
+
+  var body: some View {
+    ReplyWidthCapLayout(cap: cap) { content }
+  }
+}
+
+private struct ReplyWidthCapLayout: Layout {
+  var cap: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let child = subviews.first else { return .zero }
+    let width = resolvedWidth(proposal: proposal)
+    let size = child.sizeThatFits(ProposedViewSize(width: width, height: proposal.height))
+    return CGSize(width: width, height: size.height)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    guard let child = subviews.first else { return }
+    let width = bounds.width
+    child.place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY),
+      anchor: .topLeading,
+      proposal: ProposedViewSize(width: width, height: bounds.height))
+  }
+
+  private func resolvedWidth(proposal: ProposedViewSize) -> CGFloat {
+    let offered = proposal.width ?? .infinity
+    if offered.isFinite { return min(max(0, offered), cap) }
+    return max(0, cap)
+  }
+}
+
 /// Give each section the same width during measurement and placement. The
 /// native text view wraps at that width and reports its natural height.
 private struct ReplyLayout: Layout {
@@ -211,9 +256,18 @@ enum ReplyBlockWidth {
     return min(width, limit)
   }
 
+  /// Matches `.markdownListIndent(18)` plus a bullet/number gutter so a list
+  /// line is not measured narrower than what AppKit actually draws.
+  private static let listGutter: CGFloat = 28
+  /// Inline-code plate pads 4 pt each side (`radiusInlineCode`).
+  private static let inlineCodePad: CGFloat = 8
+
   private static func measure(_ source: String) -> CGFloat {
-    let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
+    let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .regular)
+    let strong = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
     let mono = NSFont.monospacedSystemFont(ofSize: Theme.Typography.codeSize, weight: .regular)
+    let inlineMono = NSFont.monospacedSystemFont(
+      ofSize: Theme.Typography.inlineCodeSize, weight: .regular)
     var widest: CGFloat = 0
     var inFence = false
     for raw in source.components(separatedBy: "\n") {
@@ -222,25 +276,63 @@ enum ReplyBlockWidth {
         inFence.toggle()
         continue
       }
-      let line = inFence ? raw : plain(raw)
-      let face = inFence ? mono : font
-      // The fence's own 12 pt insets sit inside the text column.
-      let extra: CGFloat = inFence ? 24 : 0
-      widest = max(widest, (line as NSString).size(withAttributes: [.font: face]).width + extra)
+      if inFence {
+        let extra: CGFloat = 24
+        widest = max(
+          widest, (raw as NSString).size(withAttributes: [.font: mono]).width + extra)
+        continue
+      }
+      let list = listIndent(trimmed)
+      let face = headingFace(trimmed) ? strong : font
+      let width = proseWidth(trimmed, font: face, inlineMono: inlineMono) + list
+      widest = max(widest, width)
     }
-    return ceil(widest) + 4
+    // A few points of slack so glyph rounding and CJK punctuation cannot spill
+    // past the grey plate.
+    return ceil(widest) + 8
   }
 
-  private static func plain(_ line: String) -> String {
+  private static func listIndent(_ line: String) -> CGFloat {
+    let pattern = #"^\s{0,3}([-*+]\s+|\d+[.)]\s+|>\s?)"#
+    guard line.range(of: pattern, options: .regularExpression) != nil else { return 0 }
+    return listGutter
+  }
+
+  private static func headingFace(_ line: String) -> Bool {
+    line.range(of: #"^\s{0,3}#{1,6}\s+"#, options: .regularExpression) != nil
+  }
+
+  /// Strip markdown marks, but measure inline code with the mono face and plate.
+  private static func proseWidth(_ line: String, font: NSFont, inlineMono: NSFont) -> CGFloat {
     var text = line
     text = text.replacingOccurrences(
       of: #"^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)"#,
       with: "", options: .regularExpression)
     text = text.replacingOccurrences(
       of: #"!?\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
-    text = text.replacingOccurrences(
-      of: #"(?<!\\)[*_~`]{1,3}"#, with: "", options: .regularExpression)
-    return text.trimmingCharacters(in: .whitespaces)
+    var total: CGFloat = 0
+    var remaining = text[...]
+    while let open = remaining.firstIndex(of: "`") {
+      total += markedWidth(String(remaining[..<open]), font: font)
+      let afterOpen = remaining[remaining.index(after: open)...]
+      if let close = afterOpen.firstIndex(of: "`") {
+        let code = String(afterOpen[..<close])
+        total += (code as NSString).size(withAttributes: [.font: inlineMono]).width
+          + inlineCodePad
+        remaining = afterOpen[afterOpen.index(after: close)...]
+      } else {
+        total += markedWidth("`", font: font)
+        remaining = afterOpen
+      }
+    }
+    total += markedWidth(String(remaining), font: font)
+    return total
+  }
+
+  private static func markedWidth(_ text: String, font: NSFont) -> CGFloat {
+    let plain = text.replacingOccurrences(
+      of: #"(?<!\\)[*_~]{1,3}"#, with: "", options: .regularExpression)
+    return (plain as NSString).size(withAttributes: [.font: font]).width
   }
 }
 
@@ -333,17 +425,35 @@ struct ReplyTableView: View {
   /// the chosen column widths back in as the budget and let the table ratchet
   /// wider than the bubble it sits in.
   @State private var available: CGFloat = 0
+  @State private var widthMemo = ColumnWidthMemo()
 
   var body: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
+    // SwiftUI's horizontal ScrollView eats vertical wheels over a wide table and
+    // freezes the transcript. Forward vertical-dominant gestures to the outer
+    // chat scroll; only pan the table when the gesture is mostly sideways.
+    TableHorizontalScroll(
+      panning: !fits,
+      contentKey: tableContentKey &* 31 &+ Int((available * 2).rounded())
+    ) {
       grid(fitting: max(0, available - 24))
     }
-    .scrollDisabled(fits)
     .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
       if abs(width - available) > 0.5 { available = width }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .textSelection(.enabled)
+  }
+
+  private var tableContentKey: Int {
+    var hash = table.headers.count &* 31 &+ table.rows.count
+    for header in table.headers { hash = hash &* 31 &+ header.hashValue }
+    if let first = table.rows.first {
+      for cell in first { hash = hash &* 31 &+ cell.hashValue }
+    }
+    if table.rows.count > 1, let last = table.rows.last {
+      for cell in last { hash = hash &* 31 &+ cell.hashValue }
+    }
+    return hash
   }
 
   /// Whether the content fits the width offered, in which case the table must
@@ -385,6 +495,10 @@ struct ReplyTableView: View {
 
   private func cell(_ value: String, column: Int, width: CGFloat) -> some View {
     Text(inlineText(value))
+      // Prose cells wrap inside the column. Truncating with "…" hid the point of
+      // comparison tables — the words themselves.
+      .lineLimit(nil)
+      .fixedSize(horizontal: false, vertical: true)
       .frame(width: max(0, width - 20), alignment: alignment(for: column))
       .padding(.horizontal, 10).padding(.vertical, 8)
       .textSelection(.enabled)
@@ -409,44 +523,41 @@ struct ReplyTableView: View {
     return text
   }
 
+  /// Soft cap for a prose column. Wider than this and the cell wraps; the table
+  /// pans horizontally instead of crushing text into "…".
+  private static let wrapColumn: CGFloat = 260
+  private static let minColumn: CGFloat = 96
+
   /// Column widths from what each column actually says.
   ///
-  /// Equal columns crushed a prose column into three or four characters a line
-  /// in a narrow window, so each column starts at the width of its own widest
-  /// cell and the spare width is shared in proportion. When the table has to
-  /// shrink, the squeeze is water-filled: no column goes below an equal share
-  /// until the ones that can still use more have taken the rest. A date or a
-  /// name therefore keeps its own width and the sentence column absorbs the
-  /// loss, instead of every column wrapping mid-token.
+  /// Short label columns stay tight. Long prose is capped at `wrapColumn` so it
+  /// wraps rather than stretching one line across the window. If the sum still
+  /// exceeds the bubble, keep those widths and pan — never squeeze cells until
+  /// the words disappear behind an ellipsis.
   private func columnWidths(fitting available: CGFloat) -> [CGFloat] {
     let count = table.headers.count
     guard count > 0 else { return [] }
+    let key = tableContentKey
+    if widthMemo.key == key, abs(widthMemo.available - available) < 0.5, !widthMemo.widths.isEmpty {
+      return widthMemo.widths
+    }
     let natural = (0..<count).map { naturalWidth(of: $0) }
-    guard available > 0 else { return natural }
-    let total = natural.reduce(0, +)
-    if total <= available {
-      let extra = available - total
-      return natural.map { $0 + extra * ($0 / total) }
-    }
-    var widths = natural
-    var remaining = available
-    var open = Set(0..<count)
-    // Each round gives every open column a fair share; a column that fits inside
-    // its share closes at its natural width and hands the rest back.
-    while !open.isEmpty {
-      let share = remaining / CGFloat(open.count)
-      let closing = open.filter { natural[$0] <= share }
-      guard !closing.isEmpty else {
-        for index in open { widths[index] = share }
-        break
+    let widths: [CGFloat]
+    if available > 0 {
+      let total = natural.reduce(0, +)
+      if total <= available {
+        let extra = available - total
+        widths = natural.map { $0 + extra * ($0 / max(total, 1)) }
+      } else {
+        widths = natural
       }
-      for index in closing {
-        widths[index] = natural[index]
-        remaining -= natural[index]
-        open.remove(index)
-      }
+    } else {
+      widths = natural
     }
-    return widths.map { max(56, $0) }
+    widthMemo.key = key
+    widthMemo.available = available
+    widthMemo.widths = widths
+    return widths
   }
 
   private func naturalWidth(of column: Int) -> CGFloat {
@@ -459,7 +570,7 @@ struct ReplyTableView: View {
     }
     if table.headers.indices.contains(column) { measure(table.headers[column], strong) }
     for row in table.rows where row.indices.contains(column) { measure(row[column], body) }
-    return ceil(widest) + 20
+    return min(Self.wrapColumn, max(Self.minColumn, ceil(widest) + 20))
   }
 
   private func alignment(for column: Int) -> Alignment {
@@ -468,6 +579,99 @@ struct ReplyTableView: View {
     case .center: return .center
     case .trailing: return .trailing
     }
+  }
+}
+
+/// Horizontal pan for wide tables that still lets the transcript scroll.
+///
+/// A SwiftUI `ScrollView(.horizontal)` claims every wheel/trackpad event over
+/// the table, so a tall comparison grid freezes vertical reading. This scroll
+/// view only keeps sideways gestures; vertical-dominant ones go to the enclosing
+/// chat `NSScrollView`.
+private final class ColumnWidthMemo {
+  var key = 0
+  var available: CGFloat = -1
+  var widths: [CGFloat] = []
+}
+
+private struct TableHorizontalScroll<Content: View>: NSViewRepresentable {
+  var panning: Bool
+  var contentKey: Int
+  @ViewBuilder var content: () -> Content
+
+  final class Coordinator {
+    var host: NSHostingView<Content>?
+    var contentKey = Int.min
+    var panning = true
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeNSView(context: Context) -> PreferVerticalOuterScrollView {
+    let scroll = PreferVerticalOuterScrollView()
+    let host = NSHostingView(rootView: content())
+    host.translatesAutoresizingMaskIntoConstraints = true
+    context.coordinator.host = host
+    context.coordinator.contentKey = contentKey
+    context.coordinator.panning = panning
+    scroll.documentView = host
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = false
+    scroll.hasHorizontalScroller = true
+    scroll.autohidesScrollers = true
+    scroll.horizontalScrollElasticity = .allowed
+    scroll.verticalScrollElasticity = .none
+    scroll.scrollerStyle = .overlay
+    scroll.forwardsAllWheels = !panning
+    return scroll
+  }
+
+  func updateNSView(_ scroll: PreferVerticalOuterScrollView, context: Context) {
+    scroll.forwardsAllWheels = !panning
+    let sameContent = context.coordinator.contentKey == contentKey
+      && context.coordinator.panning == panning
+    context.coordinator.panning = panning
+    guard let host = context.coordinator.host else { return }
+    guard !sameContent else { return }
+    context.coordinator.contentKey = contentKey
+    host.rootView = content()
+    host.layoutSubtreeIfNeeded()
+    let size = host.fittingSize
+    let next = CGSize(width: max(size.width, 1), height: max(size.height, 1))
+    if abs(host.frame.width - next.width) > 0.5 || abs(host.frame.height - next.height) > 0.5 {
+      host.frame = CGRect(origin: .zero, size: next)
+    }
+    scroll.noteDocumentResized()
+  }
+}
+
+private final class PreferVerticalOuterScrollView: NSScrollView {
+  /// When true the table fits, so every wheel goes to the transcript.
+  var forwardsAllWheels = true
+
+  override var intrinsicContentSize: NSSize {
+    let height = documentView?.fittingSize.height
+      ?? documentView?.frame.height
+      ?? 1
+    return NSSize(width: NSView.noIntrinsicMetric, height: max(1, ceil(height)))
+  }
+
+  override func scrollWheel(with event: NSEvent) {
+    let dy = abs(event.scrollingDeltaY)
+    let dx = abs(event.scrollingDeltaX)
+    if forwardsAllWheels || dy > dx {
+      if let outer = enclosingScrollView {
+        outer.scrollWheel(with: event)
+      } else {
+        nextResponder?.scrollWheel(with: event)
+      }
+      return
+    }
+    super.scrollWheel(with: event)
+  }
+
+  func noteDocumentResized() {
+    invalidateIntrinsicContentSize()
   }
 }
 

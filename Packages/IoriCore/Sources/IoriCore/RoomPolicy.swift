@@ -105,15 +105,22 @@ public enum RoomPolicy {
         }
       }.map { $0 }
     }
-    let words = Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+    let lowered = text.lowercased()
+    let words = Set(lowered.split { !$0.isLetter && !$0.isNumber }.map(String.init))
     // `general` accepts every topic, so it is never dropped and never promoted:
     // it keeps its scheduling position among the equally relevant.
+    // Chinese messages rarely have spaces, so domain tokens also match as
+    // substrings of the raw text (e.g. domain「审阅」 inside「帮我审阅这段」).
     return ordered
       .compactMap { member -> (score: Int, position: Int, member: RoomMember)? in
         guard let agent = member.agent else { return nil }
         let domains = agent.domain.lowercased()
           .split { !$0.isLetter && !$0.isNumber }.map(String.init)
-        return (domains.filter { words.contains($0) }.count, member.position, member)
+        let score = domains.filter { token in
+          guard token != "general", !token.isEmpty else { return false }
+          return words.contains(token) || lowered.contains(token)
+        }.count
+        return (score, member.position, member)
       }
       .sorted { $0.score == $1.score ? $0.position < $1.position : $0.score > $1.score }
       .map { $0.member }
@@ -212,43 +219,24 @@ public enum SessionContext {
     let runtime = runtime ?? agent.runtime
     var values = [
       agent.id.uuidString, agent.name, runtime.rawValue, agent.instructions,
-      agent.domain, agent.model, agent.effort, directory, binary,
+      agent.domain, agent.model, agent.effort, agent.permissionMode, directory, binary,
     ]
     if runtime == .claude && !agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       values.append("claude-append-instructions-v1")
     }
-    appendMemory(agent.memory, to: &values)
-    appendTopics(agent.memoryTopics, to: &values)
+    // Memory and topics inject as prompt context; they must not kill the CLI
+    // session fingerprint, or every tidy would force a cold restart ("amnesia").
     return fingerprint(values)
   }
 
   /// Identity of a conversation apart from which runtime is answering it.
   /// A runtime switch can resume; an instructions or directory change cannot.
   public static func continuityKey(_ agent: Agent, directory: String, binary: String) -> String {
-    var values = [
+    let values = [
       agent.id.uuidString, agent.name, agent.instructions, agent.domain, agent.model,
-      agent.effort, directory, binary,
+      agent.effort, agent.permissionMode, directory, binary,
     ]
-    appendMemory(agent.memory, to: &values)
-    appendTopics(agent.memoryTopics, to: &values)
     return fingerprint(values)
-  }
-
-  /// Empty memory stays out of the fingerprint, so a bot that has never stored
-  /// any keeps the session it already has.
-  private static func appendMemory(_ memory: String, to values: inout [String]) {
-    let memory = memory.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !memory.isEmpty else { return }
-    values.append("memory-v1")
-    values.append(memory)
-  }
-
-  /// Empty topics stay out, same as memory. The archive is never part of a session.
-  private static func appendTopics(_ topics: [String: String], to values: inout [String]) {
-    let text = BotTidy.topicText(topics).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-    values.append("topics-v1")
-    values.append(text)
   }
 
   private static func fingerprint(_ values: [String]) -> String {
@@ -259,9 +247,10 @@ public enum SessionContext {
     _ messages: [Message], body: (Message) -> String = { $0.text }
   ) -> String {
     messages.filter { !$0.hidden }.map { message in
+      let reaction = message.reaction.map { " 〔主人回应：\($0)〕" } ?? ""
       let state = message.run.map { " (" + $0.status.rawValue + ")" } ?? ""
       return
-        "[\(message.sequence) \(message.senderName ?? message.role.rawValue)\(state)] \(body(message))"
+        "[\(message.sequence) \(message.senderName ?? message.role.rawValue)\(state)] \(body(message))\(reaction)"
     }.joined(separator: "\n")
   }
 

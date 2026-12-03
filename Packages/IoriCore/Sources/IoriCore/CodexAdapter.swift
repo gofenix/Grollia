@@ -39,8 +39,10 @@ public struct PermissionRequest: Identifiable {
 }
 
 public enum CodexProtocol {
-  public static func threadRequest(sessionID: String?, directory: String,
-    sandbox: String = "danger-full-access") -> (String, [String: Any])
+  public static func threadRequest(
+    sessionID: String?, directory: String, sandbox: String = "danger-full-access",
+    approvalPolicy: String = "never"
+  ) -> (String, [String: Any])
   {
     var params: [String: Any] = [
       "cwd": directory,
@@ -48,7 +50,7 @@ public enum CodexProtocol {
       // them, with no approval round-trip. "untrusted" + read-only sandbox sent
       // every command to the permission panel and blocked writes. A look-around
       // passes "read-only" so that turn cannot write.
-      "approvalPolicy": "never", "sandbox": sandbox,
+      "approvalPolicy": approvalPolicy, "sandbox": sandbox,
     ]
     if let sessionID { params["threadId"] = sessionID }
     return (sessionID == nil ? "thread/start" : "thread/resume", params)
@@ -141,6 +143,7 @@ public enum CodexProtocol {
 
   public var model = ""
   public var effort = ""
+  public var permissionMode = BotPermissionMode.storedDefault
   /// A look-around turn. The coding turn stays on danger-full-access.
   public var readOnly = false
   private let instructions: String
@@ -165,7 +168,7 @@ public enum CodexProtocol {
         self.process.didExit()
         if !self.terminal {
           self.fail(
-            "Codex exited before completing the turn (status \(status)). Check CLI login and availability in Terminal."
+            "Codex 在完成本轮前退出（状态 \(status)）。请在终端检查登录与 CLI 是否可用。"
           )
         }
       })
@@ -280,9 +283,13 @@ public enum CodexProtocol {
         fail("Codex needs login. Run codex login in Terminal, then retry.")
         return
       }
+      let policy = readOnly
+        ? "never"
+        : BotPermissionMode.resolve(permissionMode).codexApprovalPolicy
       let (method, baseParams) = CodexProtocol.threadRequest(
         sessionID: sessionID, directory: directory,
-        sandbox: readOnly ? "read-only" : "danger-full-access")
+        sandbox: readOnly ? "read-only" : "danger-full-access",
+        approvalPolicy: policy)
       var params = baseParams
       if !instructions.isEmpty { params["developerInstructions"] = instructions }
       try request(3, method, params)

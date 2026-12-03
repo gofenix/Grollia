@@ -9,12 +9,12 @@ struct BotSettingsPane: View {
   let store: SessionStore
   let harnessBlock: String?
   let computerValue: String
+  @Binding var revealMemory: Bool
   let openComputer: () -> Void
   @State private var showSoul = false
   @State private var showMemory = false
-  @State private var showConnectors = false
   @State private var showHarness = false
-  @State private var connectorCount: Int?
+  @State private var showPermissions = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -41,173 +41,209 @@ struct BotSettingsPane: View {
             .foregroundStyle(Theme.Palette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
         }
-        row("权限", value: "对话内审批", chevron: false)
-          .help("超出这个范围的操作会在对话里请求批准。")
-        Button(action: openComputer) {
-          row("电脑", value: computerValue, chevron: true)
+        Button { showPermissions = true } label: {
+          row("权限", value: BotPermissionMode.resolve(agent.permissionMode).label, chevron: true)
         }
         .buttonStyle(.plain)
-        .help(computerValue)
+        .disabled(thread.archived)
+        .popover(isPresented: $showPermissions, arrowEdge: .leading) {
+          permissionChooser
+        }
+        .help(BotPermissionMode.resolve(agent.permissionMode).detail)
+        Button(action: openComputer) {
+          row("本会话工作目录与 CLI", value: computerValue, chevron: true)
+        }
+        .buttonStyle(.plain)
+        .help("只改本会话。Bot 默认目录在下方「行为」。运行状态在「活动」。")
         toggle("启用 Bot",
           detail: "关闭后从名单隐藏并暂停自动运行。仍可搜索、聊天和手动运行常用任务。",
           isOn: botEnabled)
       }
-      section("计划") {
+      section("行为") {
+        settingsField("领域关键词", text: $agent.domain, placeholder: "general 接收全部")
+        Text("群聊里按关键词决定先问谁；general 表示都可接。")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+        settingsField("Bot 默认工作目录", text: $agent.defaultWorkdir, placeholder: "绝对路径")
+        Text("新会话默认用这里。已打开的会话有自己的工作目录，互不影响。")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
         HStack(spacing: 8) {
-          Text("巡视").font(Theme.Typography.meta)
+          Text("主动开口")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textPrimary)
           Spacer(minLength: 8)
-          Menu {
-            ForEach(LookAroundChoice.all, id: \.stored) { choice in
-              Button(choice.label) { agent.lookAroundEvery = choice.stored }
-            }
-          } label: {
-            Text(LookAroundChoice.label(agent.lookAroundEvery))
-              .font(Theme.Typography.meta).foregroundStyle(.secondary)
+          Picker("主动开口", selection: $agent.proactiveMinutes) {
+            Text("从不").tag(0)
+            Text("安静 15 分钟").tag(15)
+            Text("安静 1 小时").tag(60)
+            Text("安静 1 天").tag(1440)
           }
-          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-          Toggle("巡视", isOn: lookAroundOn).labelsHidden()
-            .disabled(thread.archived || !agent.enabled)
+          .labelsHidden()
+          .fixedSize()
+          .disabled(thread.archived)
         }
-        if agent.lookAroundOn {
-          Toggle("仅工作日", isOn: $agent.lookAroundWeekdays)
-            .font(Theme.Typography.meta)
-            .disabled(thread.archived || !agent.enabled)
-          TextField("巡视重点", text: $agent.lookAroundFocus)
-            .textFieldStyle(.roundedBorder)
-            .font(Theme.Typography.meta)
-        }
-        if !agent.lookSuggestions.isEmpty {
-          ForEach(agent.lookSuggestions) { item in
-            VStack(alignment: .leading, spacing: 2) {
-              Text(item.title).font(Theme.Typography.meta)
-                .foregroundStyle(Theme.Palette.textPrimary)
-              if !item.why.isEmpty {
-                Text(item.why).font(Theme.Typography.meta).foregroundStyle(.secondary)
-              }
-              HStack(spacing: 12) {
-                if !item.ask.isEmpty {
-                  Button("发给它") { _ = store.send(item.ask, in: thread, preservingDraft: true) }
-                    .disabled(thread.archived)
-                }
-                Button("忽略") { store.dismissLookSuggestion(item.id, agent: agent) }
-              }
-              .font(Theme.Typography.meta)
-              .buttonStyle(.plain)
-              .foregroundStyle(.secondary)
-            }
-          }
-        }
-        HStack(spacing: 8) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text("记忆整理").font(Theme.Typography.meta)
-            Text("读取上次整理后的对话并更新记忆。")
-              .font(Theme.Typography.meta).foregroundStyle(.secondary)
-          }
-          Spacer(minLength: 8)
-          Menu {
-            Button("每晚") { agent.tidyEvery = "night" }
-            Button("每周") { agent.tidyEvery = "week" }
-          } label: {
-            Text(TidyChoice.label(agent.tidyEvery))
-              .font(Theme.Typography.meta).foregroundStyle(.secondary)
-          }
-          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-          Toggle("记忆整理", isOn: tidyOn).labelsHidden()
-            .disabled(thread.archived || !agent.enabled)
-        }
-        if agent.tidyUndo != nil {
-          Button("撤销上次整理") { _ = store.undoTidy(agent) }
-            .font(Theme.Typography.meta)
-            .buttonStyle(.plain)
-        }
-        if !agent.tidyError.isEmpty {
-          Text(agent.tidyError).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger)
-        }
+        Text("默认关闭。打开后，对话安静够久，它会自己找话说；没话说就安静。自己开口的消息会标成「自己说的」。")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
       section("灵魂与记忆") {
         Button { showSoul = true } label: { row("灵魂", value: soulValue, chevron: true) }
           .buttonStyle(.plain)
         Button { showMemory = true } label: { row("记忆", value: memoryValue, chevron: true) }
           .buttonStyle(.plain)
-      }
-      section("访问权限") {
-        Button { showConnectors = true } label: {
-          row("连接器", value: connectorValue, chevron: true)
+        if !agent.memoryTopics.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("话题").font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textSecondary)
+            ForEach(agent.memoryTopics.keys.sorted(), id: \.self) { key in
+              VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                  Text(key).font(Theme.Typography.metaMedium)
+                    .foregroundStyle(Theme.Palette.textPrimary)
+                  Spacer(minLength: 8)
+                  Button("删除") {
+                    var topics = agent.memoryTopics
+                    topics.removeValue(forKey: key)
+                    agent.memoryTopics = topics
+                    store.save()
+                  }
+                  .buttonStyle(QuietChipStyle())
+                  .disabled(thread.archived)
+                }
+                Text(agent.memoryTopics[key] ?? "")
+                  .font(Theme.Typography.meta)
+                  .foregroundStyle(Theme.Palette.textSecondary)
+                  .fixedSize(horizontal: false, vertical: true)
+                  .textSelection(.enabled)
+              }
+              if key != agent.memoryTopics.keys.sorted().last {
+                Hairline()
+              }
+            }
+          }
         }
-        .buttonStyle(.plain)
       }
       section("通知") {
+        if store.notificationsDenied {
+          Text("系统通知权限已关闭。可在「系统设置 → 通知 → Iori」重新打开；未读圆点不受影响。")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.warning)
+            .fixedSize(horizontal: false, vertical: true)
+        }
         toggle("静音通知", detail: "不再发送系统通知。未读圆点仍会显示。", isOn: $agent.notifyMute)
         toggle("操作审批通知", detail: "当 Bot 或后台任务需要你批准时通知。", isOn: $agent.notifyPermission)
         toggle("任务完成", detail: "当后台任务完成时。", isOn: $agent.notifyTaskDone)
         toggle("任务失败通知", detail: "当后台任务失败时通知。", isOn: $agent.notifyTaskFailed)
       }
     }
-    .onChange(of: agent.lookAroundEvery) { _, _ in store.save() }
-    .onChange(of: agent.lookAroundFocus) { _, _ in store.save() }
-    .onChange(of: agent.lookAroundWeekdays) { _, _ in store.save() }
-    .onChange(of: agent.tidyEvery) { _, _ in store.save() }
+    .onChange(of: agent.domain) { _, _ in store.save() }
+    .onChange(of: agent.defaultWorkdir) { _, _ in store.save() }
+    .onChange(of: agent.proactiveMinutes) { _, _ in store.save() }
     .onChange(of: agent.notifyMute) { _, _ in store.save() }
     .onChange(of: agent.notifyPermission) { _, _ in store.save() }
     .onChange(of: agent.notifyTaskDone) { _, _ in store.save() }
     .onChange(of: agent.notifyTaskFailed) { _, _ in store.save() }
     .sheet(isPresented: $showSoul) {
-      BotTextSheet(title: "灵魂",
+      BotTextSheet(
+        title: "灵魂",
         help: "会追加到系统提示中。修改后从下一次发送起生效，并重新建立底层上下文（当前聊天记录会保留）。",
-        text: $agent.instructions, save: { store.save() })
+        text: $agent.instructions,
+        importTitle: "从工作区导入 CLAUDE.md",
+        importText: { WorkspaceSoulImport.claudeMarkdown(in: thread.workingDirectory) },
+        save: { store.save() })
     }
     .sheet(isPresented: $showMemory) {
-      BotTextSheet(title: "记忆",
-        help: "和灵魂分开保存。之后的回合能读到它，空的时候不会注入。",
-        text: $agent.memory, save: { store.save() })
+      BotTextSheet(
+        title: "记忆",
+        help: "和灵魂分开保存。之后的回合能读到它，空的时候不会注入。自动整理与「立即整理」在「活动 → 内务」。",
+        text: $agent.memory,
+        save: { store.save() })
     }
-    .sheet(isPresented: $showConnectors, onDismiss: refreshConnectors) {
-      AppConnectionsSheet(currentRuntime: agent.runtime)
+    .onAppear { presentRevealedMemory() }
+    .onChange(of: revealMemory) { _, on in
+      if on { presentRevealedMemory() }
     }
-    .task { refreshConnectors() }
+  }
+
+  private func presentRevealedMemory() {
+    guard revealMemory else { return }
+    showMemory = true
+    revealMemory = false
+  }
+
+  private var permissionChooser: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("权限").font(Theme.Typography.metaMedium).foregroundStyle(.secondary)
+        .padding(.horizontal, 8).padding(.bottom, 2)
+      ForEach(BotPermissionMode.allCases, id: \.rawValue) { mode in
+        Button {
+          agent.permissionMode = mode.rawValue
+          store.save()
+          showPermissions = false
+        } label: {
+          VStack(alignment: .leading, spacing: 2) {
+            HStack {
+              Text(mode.label)
+              Spacer(minLength: 8)
+              if BotPermissionMode.resolve(agent.permissionMode) == mode {
+                Image(systemName: "checkmark").font(Theme.Typography.micro)
+              }
+            }
+            Text(mode.detail)
+              .font(Theme.Typography.micro)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .padding(.horizontal, 8).padding(.vertical, 7)
+          .background(
+            BotPermissionMode.resolve(agent.permissionMode) == mode
+              ? Theme.Palette.selection : .clear,
+            in: RoundedRectangle(cornerRadius: 6))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      if agent.runtime == .codex {
+        Text("Codex 只区分「跳过」与「询问」：跳过审批 / 拒绝需审批 → never；其余 → on-request。")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 8).padding(.top, 4)
+      } else if agent.runtime != .claude {
+        Text("当前运行时不会读取此设置。")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .padding(.horizontal, 8).padding(.top, 4)
+      }
+    }
+    .font(Theme.Typography.meta)
+    .padding(10)
+    .frame(width: 280)
+    .background(Theme.Palette.canvas)
   }
 
   private var memory: String {
     agent.memory.trimmingCharacters(in: .whitespacesAndNewlines)
   }
-  private var soulValue: String { agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "无" : "已写" }
+  private var soulValue: String {
+    let text = agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return "无 · 可导入 CLAUDE.md" }
+    return "已写 · \(text.count) 字"
+  }
   private var memoryValue: String {
-    let file = memory.isEmpty ? "无" : "1 个文件"
+    let file = memory.isEmpty ? "无 · 整理会写入「记住…」" : "已写 · \(memory.count) 字"
     let topics = agent.memoryTopics.count
     guard topics > 0 else { return file }
     return "\(file) · \(topics) 个话题"
   }
-  private var connectorValue: String {
-    guard agent.runtime == .pi else { return "当前运行时不使用" }
-    return connectorCount.map { "本机 Pi · \($0) 个" } ?? "本机 Pi 共用"
-  }
   private var harnessValue: String {
-    let model = agent.model.isEmpty ? "默认" : agent.model
+    let model = agent.model.isEmpty ? "CLI 默认" : agent.model
     return "\(agent.runtime.chooserLabel) · \(model)"
   }
   private var botEnabled: Binding<Bool> {
     Binding(get: { agent.enabled }, set: { store.setBotEnabled($0, for: agent) })
-  }
-  private var lookAroundOn: Binding<Bool> {
-    Binding(get: { agent.lookAroundOn }, set: { on in
-      agent.lookAroundOn = on
-      if on { agent.lookAroundLastAt = .now }
-      store.save()
-    })
-  }
-  private var tidyOn: Binding<Bool> {
-    Binding(get: { agent.tidyOn }, set: { on in
-      agent.tidyOn = on
-      if on {
-        agent.tidyLastAt = .now
-        agent.tidyError = ""
-      }
-      store.save()
-    })
-  }
-
-  private func refreshConnectors() {
-    connectorCount = (try? PiConnections().configuration().apps.count) ?? 0
   }
 
   private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -243,6 +279,19 @@ struct BotSettingsPane: View {
       Toggle(title, isOn: isOn).labelsHidden().disabled(thread.archived)
     }
   }
+
+  private func settingsField(_ title: String, text: Binding<String>, placeholder: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      TextField(placeholder, text: text)
+        .textFieldStyle(.plain)
+        .font(Theme.Typography.meta)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        .disabled(thread.archived)
+    }
+  }
 }
 
 enum WorkdirLabel {
@@ -265,40 +314,49 @@ enum WorkdirLabel {
   }
 }
 
-private enum LookAroundChoice {
-  static let all: [(stored: String, label: String)] = [
-    ("4h", "每 4 小时 8:00–20:00"),
-    ("2h", "每 2 小时 8:00–20:00"),
-    ("twice", "每天两次 8:00 和 13:00"),
-    ("morning", "每天早上 8:00"),
-  ]
-  static func label(_ stored: String) -> String {
-    all.first { $0.stored == stored }?.label ?? "每 4 小时 8:00–20:00"
-  }
-}
-
-private enum TidyChoice {
-  static func label(_ stored: String) -> String { stored == "week" ? "每周" : "每晚" }
-}
-
 private struct BotTextSheet: View {
   let title: String
   let help: String
   @Binding var text: String
+  var importTitle: String? = nil
+  var importText: (() -> String?)? = nil
   let save: () -> Void
   @Environment(\.dismiss) private var dismiss
+  @State private var importNote: String?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text(title).font(Theme.Typography.h2)
       Text(help).font(Theme.Typography.meta).foregroundStyle(.secondary)
+      if let importTitle, let importText {
+        HStack {
+          Button(importTitle) {
+            if let imported = importText() {
+              text = imported
+              importNote = "已导入，点完成保存。"
+            } else {
+              importNote = "工作区里没有找到 CLAUDE.md。"
+            }
+          }
+          .font(Theme.Typography.meta)
+          if let importNote {
+            Text(importNote).font(Theme.Typography.meta).foregroundStyle(.secondary)
+          }
+        }
+      }
       TextEditor(text: $text).font(Theme.Typography.body)
+        .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .gSurface(Theme.Metrics.radiusCard)
+        .gHairlineBorder(Theme.Metrics.radiusCard)
       HStack {
         Spacer()
-        Button("完成") { save(); dismiss() }.keyboardShortcut(.defaultAction)
+        Button("完成") { save(); dismiss() }
+          .buttonStyle(PrimaryButtonStyle())
+          .keyboardShortcut(.defaultAction)
       }
     }
     .padding(22).frame(width: 460, height: 420)
+    .background(Theme.Palette.canvas)
   }
 }

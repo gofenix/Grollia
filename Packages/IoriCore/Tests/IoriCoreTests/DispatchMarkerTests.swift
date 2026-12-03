@@ -77,6 +77,22 @@ import Testing
     #expect(decision.actions?.first?.taskID == id)
     #expect(decision.actions?.first?.note == "X 上很热门的人")
   }
+
+  @Test func proseThenTrailingRouteUsesSpokenText() throws {
+    let decision = try RouterDecision.parse(
+      #"我先去查一下。⟦route⟧{"actions":[{"kind":"start","task":"查日历"}]}⟦/route⟧"#)
+    #expect(decision.reply == "我先去查一下。")
+    #expect(decision.actions?.count == 1)
+    #expect(decision.actions?.first?.kind == .start)
+    #expect(decision.actions?.first?.task == "查日历")
+  }
+
+  @Test func trailingProseWinsOverJSONReply() throws {
+    let decision = try RouterDecision.parse(
+      #"已经在查了。⟦route⟧{"reply":"会被覆盖","actions":[]}⟦/route⟧"#)
+    #expect(decision.reply == "已经在查了。")
+    #expect(decision.actions?.isEmpty == true)
+  }
 }
 
 /// Revisions replace running tasks immediately without confirmation prompts, and
@@ -233,6 +249,36 @@ import Testing
     store.apply(.done, reply: routeReply, thread: thread)
     #expect(routeReply.text == "已安排")
     #expect(thread.orderedMessages.contains { $0.isWorkerTask && $0.dispatchedTask == "查日志" })
+  }
+
+  @Test func routerStreamsProseBeforeTrailingActions() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    let agent = Agent(name: "Router", runtime: .claude)
+    container.mainContext.insert(agent)
+    let thread = try #require(store.createThread(agent: agent))
+
+    let reply = Message(role: .assistant, text: "", sequence: 0)
+    reply.senderName = agent.name
+    reply.senderRuntime = agent.runtime.rawValue
+    reply.senderAgentID = agent.id
+    reply.sourceMessageIDs = []
+    reply.run = Run(status: .running)
+    thread.messages.append(reply)
+
+    store.apply(.text("我去查一下"), reply: reply, thread: thread)
+    #expect(reply.text == "我去查一下")
+    store.apply(.text("日历。"), reply: reply, thread: thread)
+    #expect(reply.text == "我去查一下日历。")
+    store.apply(.text("⟦route⟧{\"actions\":[{\"kind\":\"start\",\"task\":\"查下周三日历\"}]}⟦/route⟧"),
+      reply: reply, thread: thread)
+    #expect(reply.text == "我去查一下日历。")
+    store.apply(.done, reply: reply, thread: thread)
+    #expect(reply.text == "我去查一下日历。")
+    #expect(thread.orderedMessages.contains {
+      $0.isWorkerTask && $0.dispatchedTask == "查下周三日历"
+    })
   }
 
   @Test func startActionAcceptsPriorTurnUserMessageSources() throws {

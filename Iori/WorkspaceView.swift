@@ -48,6 +48,7 @@ private struct RosterGroupEdit: Identifiable {
 struct WorkspaceView: View {
   @Environment(\.modelContext) private var modelContext
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.scenePhase) private var scenePhase
   @Query(sort: \ChatThread.updatedAt, order: .reverse) private var threads: [ChatThread]
   @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var store: SessionStore
@@ -62,12 +63,12 @@ struct WorkspaceView: View {
   @State private var groupName = ""
   @FocusState private var namingGroup: Bool
   @State private var showArchived = false
-  @State private var showConnections = false
   @State private var showRoom = false
   @State private var showNewBot = false
   @State private var newBotShowsTemplates = false
   @State private var newBotTemplate: BotTemplate?
   @State private var newBotName = ""
+  @State private var newBotRuntime: RuntimeKind = .claude
   @State private var newBotShape: AvatarShape = .blob
   @State private var newBotColor: AvatarColor = .orange
   @FocusState private var namingBot: Bool
@@ -98,11 +99,20 @@ struct WorkspaceView: View {
 
   private func createBot() {
     guard let bot = store.createBot(
-      name: newBotName, runtime: .pi, workdir: FileManager.default.homeDirectoryForCurrentUser.path,
+      name: newBotName, runtime: newBotRuntime,
+      workdir: FileManager.default.homeDirectoryForCurrentUser.path,
       shape: newBotShape, color: newBotColor, template: newBotTemplate) else { return }
     showNewBot = false
     newBotTemplate = nil
     if let thread = store.homeThread(for: bot) { selection = thread.id }
+  }
+
+  /// Prefer a CLI that is actually on this Mac; fall back to Claude.
+  private static func preferredRuntime() -> RuntimeKind {
+    for kind in [RuntimeKind.claude, .codex, .pi] where RuntimeDiscovery.find(kind) != nil {
+      return kind
+    }
+    return .claude
   }
 
   /// Keeps one live conversation per bot even if an older build archived it.
@@ -113,6 +123,7 @@ struct WorkspaceView: View {
   private func startNewBot() {
     newBotTemplate = nil
     newBotName = ""
+    newBotRuntime = Self.preferredRuntime()
     // Grok rolls a character for each new Bot instead of opening on one fixed mark.
     newBotShape = AvatarShape.characterChoices.randomElement() ?? .blob
     newBotColor = AvatarColor.characterChoices.randomElement() ?? .orange
@@ -346,6 +357,18 @@ struct WorkspaceView: View {
         .gHairlineBorder(Theme.Metrics.radiusRow)
         .accessibilityLabel("Bot 名称")
         .onSubmit { createBot() }
+      HStack(spacing: 8) {
+        Text("运行时").font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+        Picker("运行时", selection: $newBotRuntime) {
+          ForEach(RuntimeKind.chooserOrder.filter(RuntimeCapabilities.isVerified), id: \.self) { kind in
+            Text(kind.chooserLabel).tag(kind)
+          }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        Spacer(minLength: 0)
+      }
       HStack {
         Spacer(minLength: 0)
         AvatarPicker(shape: $newBotShape, color: $newBotColor, previewSize: 0)
@@ -353,16 +376,13 @@ struct WorkspaceView: View {
       }
       HStack(spacing: 12) {
         if newBotTemplate == nil {
-          Button("模板") { newBotShowsTemplates = true }
-            .buttonStyle(.plain)
-            .font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textSecondary)
+          Button("从模板开始") { newBotShowsTemplates = true }
+            .buttonStyle(QuietChipStyle())
         }
         Spacer(minLength: 0)
         Button("取消") { showNewBot = false }
           .keyboardShortcut(.cancelAction)
-          .buttonStyle(.plain)
-          .foregroundStyle(Theme.Palette.textSecondary)
+          .buttonStyle(QuietChipStyle())
         Button("创建") { createBot() }
           .keyboardShortcut(.defaultAction)
           .buttonStyle(PrimaryButtonStyle(compact: true))
@@ -371,7 +391,13 @@ struct WorkspaceView: View {
     }
     .padding(24)
     .frame(width: 440)
-    .onAppear { namingBot = true }
+    .background(Theme.Palette.canvas)
+    .onAppear {
+      namingBot = true
+      if RuntimeDiscovery.find(newBotRuntime) == nil {
+        newBotRuntime = Self.preferredRuntime()
+      }
+    }
   }
 
   private func closeSearch() {
@@ -379,32 +405,6 @@ struct WorkspaceView: View {
     searchedMessages = nil
     searching = false
     searchOpen = false
-  }
-
-  /// App-level connectors sit under the roster. There is no signed-in account
-  /// here, so the row is the action itself, not a name and a workspace.
-  private var rosterFooter: some View {
-    VStack(spacing: 0) {
-      Hairline()
-      Button {
-        showConnections = true
-      } label: {
-        HStack(spacing: 8) {
-          Image(systemName: "square.grid.2x2")
-            .font(.system(size: 11, weight: .medium))
-          Text("应用连接")
-            .font(Theme.Typography.meta)
-          Spacer(minLength: 0)
-        }
-        .foregroundStyle(Theme.Palette.textTertiary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("应用连接")
-    }
-    .background(Theme.Palette.sidebar)
   }
 
   var body: some View {
@@ -455,7 +455,6 @@ struct WorkspaceView: View {
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding()
         }
         Spacer(minLength: 0)
-        rosterFooter
       }
       // Draw into the title-bar band. The circles stay on the trailing edge of
       // that row; only an open search field keeps clear of the lights.
@@ -510,6 +509,13 @@ struct WorkspaceView: View {
     // through AppKit; the traffic lights stay where they are.
     .modifier(HideSidebarToggleModifier())
     .background(SidebarToggleRemover(trafficLightClearance: $trafficLightClearance))
+    .onChange(of: scenePhase) { _, phase in
+      guard phase != .active else { return }
+      for thread in threads {
+        store.syncComposerDraft(in: thread)
+      }
+      _ = store.save()
+    }
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
         Text("创建群聊").font(Theme.Typography.h2)
@@ -531,6 +537,8 @@ struct WorkspaceView: View {
         }
         HStack {
           Button("取消") { showRoom = false }
+            .buttonStyle(QuietChipStyle())
+          Spacer()
           Button("创建") {
             if let room = store.createRoom(
               title: "群聊", agents: agents.filter { chosen.contains($0.id) })
@@ -539,12 +547,13 @@ struct WorkspaceView: View {
               chosen = []
               showRoom = false
             }
-          }.disabled(chosen.count < 2)
+          }
+          .buttonStyle(PrimaryButtonStyle())
+          .disabled(chosen.count < 2)
         }
-      }.padding(24).frame(width: 460)
-    }
-    .sheet(isPresented: $showConnections) {
-      AppConnectionsSheet()
+      }
+      .padding(24).frame(width: 460)
+      .background(Theme.Palette.canvas)
     }
     .sheet(item: $groupEdit) { edit in
       groupEditor(edit)
@@ -560,7 +569,7 @@ struct WorkspaceView: View {
     }
     // Leave colour to identities and content rather than system controls.
     .tint(Theme.Palette.accent)
-    .background(WorkspaceNewBotShortcut(enabled: !showNewBot && !showRoom && !showConnections && groupEdit == nil,
+    .background(WorkspaceNewBotShortcut(enabled: !showNewBot && !showRoom && groupEdit == nil,
       create: startNewBot).frame(width: 0, height: 0).accessibilityHidden(true))
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
@@ -574,11 +583,6 @@ struct WorkspaceView: View {
     }
     .onChange(of: selection) { _, active in
       if messageJump?.threadID != active { messageJump = nil }
-    }
-    .onChange(of: navigation.openConnections, initial: true) { _, open in
-      guard open else { return }
-      showConnections = true
-      navigation.openConnections = false
     }
     .onChange(of: navigation.pending, initial: true) { _, request in
       guard let request else { return }
@@ -1011,28 +1015,28 @@ struct RosterRow<Mark: View>: View {
       }
       // A name and its last line are two thoughts, not one paragraph: the gap
       // between them is what lets the eye stop at the name first.
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 6) {
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 5) {
           Text(title).font(Theme.Typography.byline)
             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
           Spacer(minLength: 4)
           if isPinned {
             Image(systemName: "pin.fill")
-              .font(Theme.Typography.micro)
+              .font(.system(size: 8, weight: .semibold))
               .foregroundStyle(Theme.Palette.textTertiary)
               .accessibilityLabel("已置顶")
           }
           if hasUnreadReply || hasUnreadTask || hasFailure {
             Circle()
               .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.textPrimary)
-              .frame(width: 7, height: 7)
+              .frame(width: 6, height: 6)
               .accessibilityLabel(hasFailure ? "后台任务失败"
                 : hasUnreadReply ? "有未读回复" : "有新的任务结果")
           }
         }
         if let activity {
           LiveStatusLine(activity: activity)
-        } else {
+        } else if !preview.isEmpty {
           Text(preview).font(Theme.Typography.micro)
             .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
         }
@@ -1045,7 +1049,7 @@ struct RosterRow<Mark: View>: View {
     // The plate behind this row is inset by 6, so the content carries the same
     // inset: without it the avatar would sit on the plate's edge.
     .padding(.horizontal, 6)
-    .padding(.vertical, 7)
+    .padding(.vertical, 8)
     .accessibilityElement(children: .combine)
   }
 }
@@ -1300,35 +1304,36 @@ struct ConversationAdvancedSettings: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("电脑").font(.title2)
+      Text("电脑").font(Theme.Typography.h2)
+      Text("只改本会话的工作目录与 CLI。")
+        .font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
       ScrollView {
-        VStack(alignment: .leading, spacing: 12) {
-          if let agent = thread.agent, thread.kind == .direct {
-            BotRuntimeOptions(agent: agent)
-            Divider()
-          } else if thread.kind == .group {
-            LabeledContent("群聊名称") {
-              TextField("名称", text: $roomTitle)
+        VStack(alignment: .leading, spacing: 14) {
+          if thread.kind == .group {
+            settingsCard("群聊") {
+              sheetField("群聊名称", text: $roomTitle, placeholder: "名称")
             }
           }
-          LabeledContent("当前工作目录") {
-            TextField("绝对路径", text: $thread.workingDirectory)
-          }
-          LabeledContent("CLI 路径") {
-            TextField("留空则自动查找", text: $thread.binaryPath)
-          }
-          if let agent = thread.agent, thread.kind == .direct {
-            RuntimeSettingsView(
-              agent: agent, override: thread.binaryPath, directory: thread.workingDirectory
-            )
+          settingsCard("本会话") {
+            sheetField("工作目录", text: $thread.workingDirectory, placeholder: "绝对路径")
+            Text("只影响本会话。新会话默认用 Bot 设置里的默认目录。")
+              .font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+            sheetField("CLI 路径", text: $thread.binaryPath, placeholder: "留空则自动查找")
+            if let agent = thread.agent, thread.kind == .direct {
+              Hairline().padding(.vertical, 2)
+              RuntimeSettingsView(
+                agent: agent, override: thread.binaryPath, directory: thread.workingDirectory)
+            }
           }
         }
-        .padding(1)
         .disabled(busy)
       }
       if busy {
         Text("这轮结束之后才能改。")
-          .font(.caption).foregroundStyle(.secondary)
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
       }
       HStack {
         Spacer()
@@ -1338,82 +1343,125 @@ struct ConversationAdvancedSettings: View {
           }
           if store.save() { dismiss() }
         }
+        .buttonStyle(PrimaryButtonStyle())
         .keyboardShortcut(.defaultAction)
       }
     }
-    .padding(24).frame(width: 540, height: 490)
+    .padding(22).frame(width: 520, height: 420)
+    .background(Theme.Palette.canvas)
     .onDisappear { store.save() }
   }
-}
 
-private struct BotRuntimeOptions: View {
-  @Bindable var agent: Agent
-  var body: some View {
+  private func settingsCard<Content: View>(
+    _ title: String, @ViewBuilder content: () -> Content
+  ) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      LabeledContent("领域关键词") {
-        TextField("general 接收全部", text: $agent.domain)
-      }
-      Text("灵魂和记忆在右侧设置里。").font(.caption).foregroundStyle(.secondary)
-      LabeledContent("Bot 默认工作目录") {
-        TextField("绝对路径", text: $agent.defaultWorkdir)
-      }
-      HStack(spacing: 8) {
-        Text("主动开口").font(.system(size: 12)).foregroundStyle(.secondary)
-        Picker("主动开口", selection: $agent.proactiveMinutes) {
-          Text("从不").tag(0)
-          Text("安静 15 分钟").tag(15)
-          Text("安静 1 小时").tag(60)
-          Text("安静 1 天").tag(1440)
-        }
-        .labelsHidden().fixedSize()
-        Spacer()
-      }
-      Text(
-        "默认关闭。打开后，对话安静够久，Bot 可以自己开口，但只在有话说的时候。主动发的消息会在对话里标出来。"
-      )
-      .font(.caption).foregroundStyle(.secondary)
+      Text(title).font(Theme.Typography.metaMedium)
+        .foregroundStyle(Theme.Palette.textSecondary)
+      VStack(alignment: .leading, spacing: 10) { content() }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .gSurface(Theme.Metrics.radiusCard)
+        .gHairlineBorder(Theme.Metrics.radiusCard)
+    }
+  }
+
+  private func sheetField(_ title: String, text: Binding<String>, placeholder: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      TextField(placeholder, text: text)
+        .textFieldStyle(.plain)
+        .font(Theme.Typography.meta)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
     }
   }
 }
 
-/// CLI diagnostics live here. The everyday Harness and Model controls are in Computer.
+/// CLI readiness summary; diagnostics stay folded until asked.
 private struct RuntimeSettingsView: View {
   let agent: Agent
   var override = ""
   let directory: String
   @State private var inspector = RuntimeInspector()
+  @State private var expanded = false
+
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(RuntimeCapabilities.verification(agent.runtime)).font(.caption)
-      HStack {
-        Text(inspector.status).font(.caption).foregroundStyle(.secondary)
-        Spacer()
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(summaryLine)
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 8)
         if inspector.checking {
-          Button("取消检查") { inspector.cancel() }
+          Button("取消") { inspector.cancel() }
+            .buttonStyle(QuietChipStyle())
         } else {
-          Button("刷新可用性") {
-            inspector.refresh(runtime: agent.runtime, override: override, directory: directory)
-          }
+          Button(expanded ? "收起" : "诊断") { expanded.toggle() }
+            .buttonStyle(QuietChipStyle())
         }
       }
-      if let binary = inspector.binary {
-        Text(binary).font(.caption.monospaced()).textSelection(.enabled)
-      }
-      Text(RuntimeCapabilities.controlReason(agent.runtime, available: inspector.binary != nil))
-        .font(.caption).foregroundStyle(.secondary)
-      if agent.runtime == .claude {
-        if inspector.claude?.supportsAppendSystemPrompt == true {
-          Text("已保存的说明会在每轮（含续聊）追加到 Claude 默认系统提示。修改说明会用本地对话上下文新建 CLI 会话。")
-            .font(.caption).foregroundStyle(.secondary)
-        } else {
-          Text("尚未确认说明支持。请刷新以检查 --append-system-prompt。若所选 CLI 未声明支持，非空说明会阻止发送。")
-            .font(.caption).foregroundStyle(.secondary)
+      if expanded {
+        Text(RuntimeCapabilities.verification(agent.runtime))
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+        HStack {
+          Text(inspector.status)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 8)
+          Button("刷新") {
+            inspector.refresh(runtime: agent.runtime, override: override, directory: directory)
+          }
+          .buttonStyle(QuietChipStyle())
+          .disabled(inspector.checking)
+        }
+        if let binary = inspector.binary {
+          Text(binary)
+            .font(Theme.Typography.monoSmall)
+            .textSelection(.enabled)
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+        Text(RuntimeCapabilities.controlReason(agent.runtime, available: inspector.binary != nil))
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+        if agent.runtime == .claude {
+          Text(claudeNote)
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
     }
-    .onChange(of: agent.runtime) { _, _ in inspector.reset() }
+    .onAppear {
+      guard inspector.binary == nil, !inspector.checking else { return }
+      inspector.refresh(runtime: agent.runtime, override: override, directory: directory)
+    }
+    .onChange(of: agent.runtime) { _, _ in inspector.reset(); expanded = false }
     .onChange(of: override) { _, _ in inspector.reset() }
     .onChange(of: directory) { _, _ in inspector.reset() }
     .onDisappear { inspector.cancel() }
+  }
+
+  private var summaryLine: String {
+    let label = agent.runtime.chooserLabel
+    if inspector.checking { return "\(label) · 正在检查…" }
+    if let binary = inspector.binary {
+      return "\(label) · 已找到 \(URL(filePath: binary).lastPathComponent)"
+    }
+    if inspector.status.contains("尚未") { return "\(label) · 未检查 CLI" }
+    return "\(label) · 未找到 CLI"
+  }
+
+  private var claudeNote: String {
+    if inspector.claude?.supportsAppendSystemPrompt == true {
+      return "已保存的说明会在每轮（含续聊）追加到 Claude 默认系统提示。修改说明会用本地对话上下文新建 CLI 会话。"
+    }
+    return "尚未确认说明支持。请刷新以检查 --append-system-prompt。若所选 CLI 未声明支持，非空说明会阻止发送。"
   }
 }
