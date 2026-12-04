@@ -225,7 +225,6 @@ struct ConversationDetails: View {
     let workers = store.activeWorkers(in: thread)
     let working = store.isBusy(thread) || !workers.isEmpty
     // Grok Activity: Suggested (routines) → Computer → (Voice excluded).
-    // Housekeeping stays Iori-side after Computer.
     return VStack(alignment: .leading, spacing: 12) {
       if thread.kind == .direct {
         RoutineSection(thread: thread, store: store, workers: workers, jumpTo: jumpTo)
@@ -233,9 +232,7 @@ struct ConversationDetails: View {
       sectionTitle("电脑")
       computerCard(working: working)
       workerRows(workers)
-      if thread.kind == .direct, let agent = thread.agent {
-        HousekeepingSection(agent: agent, thread: thread, store: store)
-      } else if thread.kind == .group {
+      if thread.kind == .group {
         roomMembers
       }
     }

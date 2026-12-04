@@ -34,8 +34,6 @@ struct BotTemplateDetail: View {
           }
           block("默认配置") {
             VStack(spacing: 8) {
-              attribute("巡视", lookAroundLabel)
-              attribute("记忆整理", tidyLabel)
               attribute("计划", planLabel)
             }
           }
@@ -97,33 +95,12 @@ struct BotTemplateDetail: View {
     }
   }
 
-  /// The switches stay off until the owner turns them on, so the cadence is what
-  /// the template carries and the default is said out loud.
-  private var lookAroundLabel: String {
-    guard let look = template.lookAround else { return "关" }
-    return "\(cadence(look.every)) · 默认关"
-  }
-
-  private var tidyLabel: String {
-    guard let tidy = template.tidy else { return "关" }
-    return (tidy.every == "week" ? "每周" : "每晚") + " · 默认关"
-  }
-
   private var planLabel: String {
     guard !template.tasks.isEmpty else { return "无" }
     return template.tasks.compactMap { task -> String? in
       guard let minute = task.dailyMinute else { return task.name }
       return "每天 " + String(format: "%02d:%02d", minute / 60, minute % 60)
     }.joined(separator: "、")
-  }
-
-  private func cadence(_ stored: String) -> String {
-    switch stored {
-    case "2h": return "每 2 小时"
-    case "twice": return "每天两次"
-    case "morning": return "每天早上"
-    default: return "每 4 小时"
-    }
   }
 
   private func clipped(_ text: String) -> String {

@@ -421,3 +421,29 @@ swift test 128 项 / 16 suites 全绿
 **界面**：`+` 菜单的 New Bot…（⌘N）打开 880×600 的模板 gallery：左侧自动聚焦的搜索、类目 chips、按类目分组的 30 pt 名册行；右侧详情固定头（avatar 44 + 名字 + 一句话 + 「用这个模板创建」）与四段正文（它会先做什么 / 需要你配置 / 自带 / 示例输出）。↑↓ 选择、Enter 使用、Esc 先清搜索再关闭；窄宽度下详情原地替换列表。gallery 只预填新建 sheet，点 Create 才落库；新建 sheet 顶部只读显示「模板 · 名字」并可「更换」。Bot 设置的「智能体」段在 `originTemplateID` 非空时显示只读「来自」。
 
 **验证**：`swift test --package-path Packages/IoriCore` 全量 **277 tests / 36 suites** 通过（新增 `BotTemplateTests` 7 项 + `SessionTests.creatingABotFromATemplateSupersedesNothing`，覆盖 id 稳定、示例/节奏/计划合法、soul+domain+avatar+origin 播种、空白无溯源、同名加后缀、以及创建模板 Bot 不覆盖已有 Bot 与会话）；`xcodebuild -scheme Iori -destination 'platform=macOS,arch=arm64'` build 通过；`plutil -lint` 通过。gallery 的键盘路径与自动聚焦未做窗口级实测（无法在不抢焦点的情况下驱动 sheet）。
+
+## Bot 是拟人的，不是工具 (2026-12-04)
+
+对照 grok bot 之后，把三类「把 Bot 内部机制做成控制面板」的东西从界面上拿掉。原则：Bot 的灵魂、记忆和主动性属于 Bot 自己，用户在聊天里用自然语言交代，不在设置页里改参数。上面各节里对这些功能的描述是当时的实现，以本节为准。
+
+**群聊不再按领域排序，也没有交接协议**
+
+- `RoomPolicy.select` 在没有 mention 时按成员顺序返回全部成员，不再用 domain 关键词打分排序。每个成员依次被询问，自己决定有没有新的有用内容；没有就回 `GROLLIA_SILENT`。
+- `GROLLIA_HANDOFF` 交接协议已移除：`RoomPolicy.takeHandoff`、`Handoff` 和 `SessionStore` 里的一跳交接逻辑一并删除。`RoomDispatch.allowsHandoff` 改为可选并恒为 `nil`，只为让移除前排队的消息仍能解码。
+- 群聊提示词里不再出现「你的领域」，改为说明「每位成员都会被依次询问，已有人答过或没有新内容就沉默」。
+- `Agent.domain` 字段保留在数据模型里：它仍参与会话指纹和 Bot 搜索，但界面上没有任何地方能修改它。
+- `GROLLIA_SILENT` 保留。主动开口和常用任务也在用它。
+
+**设置页不再暴露灵魂、记忆和领域关键词**
+
+- 会话详情栏的「设置」页删掉「灵魂」「记忆」「领域关键词」三行，以及它们的编辑弹窗。页面现在是：模型与运行时、权限、默认工作目录、主动开口、通知、启用 Bot。
+- 现在没有任何界面能手动编辑 `Agent.instructions`（灵魂）或 `Agent.memory`（记忆）。灵魂只在创建 Bot 时从模板带入一次；记忆只由「记忆整理」写入。聊天回合没有写入记忆或灵魂的工具，所以用户在对话里说「记住 X」目前不会保存。
+
+**「内务」板块已移除**
+
+- 「活动」页删掉「内务」板块（巡视开关、节奏、仅工作日、巡视重点、立即巡视、记忆整理开关、立即整理、撤销上次）。页面现在是：常用任务、电脑。
+- 模板详情删掉「巡视」「记忆整理」两行，只留「计划」。
+- 聊天里的巡视注记保留：Bot 巡视的结果仍以消息形式出现在对话里，和 grok bot 的做法一致（它的详情栏只有一句「Routines are recurring tasks this Bot runs on a schedule. Ask it in chat to set one up.」，没有开关）。
+- 底层的定时巡视和记忆整理调度没有改动，只是不再有界面入口。新建的 Bot 这两个开关默认是关的；以前手动开过的 Bot 会继续按原节奏运行，但现在没有地方关掉。
+
+**验证**：`swift build` 通过；`swift test` 309 个测试，失败的 4 个用例（`speakUpDoesNotDuplicateWorkerResults`、`stageFollowsTheRunEventByEvent`、`pendingPermissionOverridesTheStoredStage`、`diskPersistsCLISessionAndNewSeedHasNoSamples`）在改动前同样失败；`xcodebuild … build` 通过；重启 app 后在「活动」页和「设置」页截图确认。未验证：真实 CLI 下的群聊表现、模板详情页的实际显示、深色外观。

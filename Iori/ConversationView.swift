@@ -2711,8 +2711,8 @@ private struct MessageView: View {
         }
         Spacer(minLength: 0)
       }
-      // Open look items also live under 活动 → 内务; surface them here so the
-      // chat note is not a count with nowhere to go.
+      // Open look items live in the chat note itself, so the note is never a
+      // count with nowhere to go.
       if !openLooks.isEmpty {
         VStack(alignment: .leading, spacing: 8) {
           ForEach(openLooks) { item in
