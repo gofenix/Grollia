@@ -129,10 +129,7 @@ struct HousekeepingSection: View {
   @Bindable var agent: Agent
   let thread: ChatThread
   let store: SessionStore
-  /// Opens memory where it lives — 设置 — instead of hosting a second editor here.
-  let openMemory: () -> Void
   @State private var scheduleNote: String?
-  @State private var awaitingTidyResult = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -140,7 +137,7 @@ struct HousekeepingSection: View {
         .accessibilityAddTraits(.isHeader)
       VStack(alignment: .leading, spacing: 10) {
         if !thread.archived, !agent.enabled {
-          Text("Bot 已停用，内务已暂停。仍可在设置里改灵魂与记忆。")
+          Text("Bot 已停用，内务已暂停。")
             .font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textSecondary)
         }
@@ -192,7 +189,7 @@ struct HousekeepingSection: View {
 
         scheduleJob(
           title: "记忆整理",
-          detail: "从近期对话提炼事实，写入设置里的记忆。",
+          detail: "从近期对话提炼事实，记下来。",
           isOn: tidyOn,
           cadence: agent.tidyOn
             ? AnyView(cadenceMenu(TidyChoice.label(agent.tidyEvery)) {
@@ -206,16 +203,12 @@ struct HousekeepingSection: View {
             Button("立即整理") {
               if store.runTidyNow(agent) {
                 scheduleNote = nil
-                awaitingTidyResult = true
               } else {
                 scheduleNote = store.errorMessage ?? "现在无法整理。等当前回复结束后再试。"
               }
             }
             .buttonStyle(QuietChipStyle())
             .disabled(thread.archived || !agent.enabled || tidyRunning)
-            Button("查看记忆") { openMemory() }
-              .buttonStyle(QuietChipStyle())
-              .help("在设置中打开记忆")
             if agent.tidyUndo != nil {
               Button("撤销上次") { _ = store.undoTidy(agent) }
                 .buttonStyle(QuietChipStyle())
@@ -239,11 +232,6 @@ struct HousekeepingSection: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .gSurface(Theme.Metrics.radiusCard)
       .gHairlineBorder(Theme.Metrics.radiusCard)
-    }
-    .onChange(of: tidyRunning) { _, running in
-      guard awaitingTidyResult, !running else { return }
-      awaitingTidyResult = false
-      if agent.tidyError.isEmpty { openMemory() }
     }
     .onChange(of: agent.lookAroundEvery) { _, _ in store.save() }
     .onChange(of: agent.lookAroundFocus) { _, _ in store.save() }

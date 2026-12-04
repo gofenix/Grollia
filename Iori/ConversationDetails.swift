@@ -22,7 +22,6 @@ struct ConversationDetails: View {
   @State private var linksByMessage: [UUID: [ReplyMarkdown.LibraryLink]] = [:]
   @AppStorage("iori.library.favorites") private var libraryFavorites = Data()
   @State private var libraryError: String?
-  @State private var revealMemory = false
   @FocusState private var librarySearchFocused: Bool
 
   enum Tab: String, CaseIterable {
@@ -235,10 +234,7 @@ struct ConversationDetails: View {
       computerCard(working: working)
       workerRows(workers)
       if thread.kind == .direct, let agent = thread.agent {
-        HousekeepingSection(agent: agent, thread: thread, store: store) {
-          tab = .settings
-          revealMemory = true
-        }
+        HousekeepingSection(agent: agent, thread: thread, store: store)
       } else if thread.kind == .group {
         roomMembers
       }
@@ -305,8 +301,7 @@ struct ConversationDetails: View {
       let replying = store.isBusy(thread)
       let workers = store.activeWorkers(in: thread)
       BotSettingsPane(agent: agent, thread: thread, store: store,
-        harnessBlock: harnessBlock(replying: replying, workers: workers),
-        revealMemory: $revealMemory)
+        harnessBlock: harnessBlock(replying: replying, workers: workers))
     }
   }
 
