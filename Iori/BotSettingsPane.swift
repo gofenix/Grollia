@@ -8,9 +8,7 @@ struct BotSettingsPane: View {
   let thread: ChatThread
   let store: SessionStore
   let harnessBlock: String?
-  let computerValue: String
   @Binding var revealMemory: Bool
-  let openComputer: () -> Void
   @State private var showSoul = false
   @State private var showMemory = false
   @State private var showHarness = false
@@ -18,15 +16,9 @@ struct BotSettingsPane: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      section("智能体") {
-        if !agent.originTemplateID.isEmpty {
-          row(
-            "来自模板",
-            value: BotTemplates.name(id: agent.originTemplateID) ?? "手动创建",
-            chevron: false
-          )
-          .help("从模板 v\(agent.originTemplateVersion) 复制而来；模板之后的变化不会改这个 Bot。")
-        }
+      // The page is split by what a setting reaches: this conversation, the
+      // Bot, or the notices Iori sends about it.
+      section {
         Button { showHarness = true } label: {
           row("模型与运行时", value: harnessValue, chevron: true)
         }
@@ -50,24 +42,20 @@ struct BotSettingsPane: View {
           permissionChooser
         }
         .help(BotPermissionMode.resolve(agent.permissionMode).detail)
-        Button(action: openComputer) {
-          row("本会话工作目录与 CLI", value: computerValue, chevron: true)
+        Button { showSoul = true } label: { row("灵魂", value: soulValue, chevron: true) }
+          .buttonStyle(.plain)
+        Button { showMemory = true } label: { row("记忆", value: memoryValue, chevron: true) }
+          .buttonStyle(.plain)
+          .help("和灵魂分开保存。整理记忆时会写入「记住…」。")
+        if !agent.memoryTopics.isEmpty {
+          topics
         }
-        .buttonStyle(.plain)
-        .help("只改本会话。Bot 默认目录在下方「行为」。运行状态在「活动」。")
-        toggle("启用 Bot",
-          detail: "关闭后从名单隐藏并暂停自动运行。仍可搜索、聊天和手动运行常用任务。",
-          isOn: botEnabled)
       }
-      section("行为") {
-        settingsField("领域关键词", text: $agent.domain, placeholder: "general 接收全部")
-        Text("群聊里按关键词决定先问谁；general 表示都可接。")
-          .font(Theme.Typography.meta)
-          .foregroundStyle(Theme.Palette.textSecondary)
-        settingsField("Bot 默认工作目录", text: $agent.defaultWorkdir, placeholder: "绝对路径")
-        Text("新会话默认用这里。已打开的会话有自己的工作目录，互不影响。")
-          .font(Theme.Typography.meta)
-          .foregroundStyle(Theme.Palette.textSecondary)
+      section("这个 Bot") {
+        fieldRow("领域关键词", text: $agent.domain, placeholder: "general 接收全部")
+          .help("群聊里按关键词决定先问谁；general 表示都可接。")
+        fieldRow("默认工作目录", text: $agent.defaultWorkdir, placeholder: "绝对路径")
+          .help("新会话默认用这里。已打开的会话有自己的工作目录，在「活动 → 这台 Mac」里改。")
         HStack(spacing: 8) {
           Text("主动开口")
             .font(Theme.Typography.meta)
@@ -85,47 +73,9 @@ struct BotSettingsPane: View {
           .fixedSize()
           .disabled(thread.archived)
         }
-        Text("默认关闭。打开后，对话安静够久，它会自己找话说；没话说就安静。自己开口的消息会标成「自己说的」。")
-          .font(Theme.Typography.meta)
-          .foregroundStyle(Theme.Palette.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      section("灵魂与记忆") {
-        Button { showSoul = true } label: { row("灵魂", value: soulValue, chevron: true) }
-          .buttonStyle(.plain)
-        Button { showMemory = true } label: { row("记忆", value: memoryValue, chevron: true) }
-          .buttonStyle(.plain)
-        if !agent.memoryTopics.isEmpty {
-          VStack(alignment: .leading, spacing: 8) {
-            Text("话题").font(Theme.Typography.meta)
-              .foregroundStyle(Theme.Palette.textSecondary)
-            ForEach(agent.memoryTopics.keys.sorted(), id: \.self) { key in
-              VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                  Text(key).font(Theme.Typography.metaMedium)
-                    .foregroundStyle(Theme.Palette.textPrimary)
-                  Spacer(minLength: 8)
-                  Button("删除") {
-                    var topics = agent.memoryTopics
-                    topics.removeValue(forKey: key)
-                    agent.memoryTopics = topics
-                    store.save()
-                  }
-                  .buttonStyle(QuietChipStyle())
-                  .disabled(thread.archived)
-                }
-                Text(agent.memoryTopics[key] ?? "")
-                  .font(Theme.Typography.meta)
-                  .foregroundStyle(Theme.Palette.textSecondary)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .textSelection(.enabled)
-              }
-              if key != agent.memoryTopics.keys.sorted().last {
-                Hairline()
-              }
-            }
-          }
-        }
+        .help("默认关闭。打开后，对话安静够久，它会自己找话说；没话说就安静。自己开口的消息会标成「自己说的」。")
+        toggle("启用 Bot", isOn: botEnabled)
+          .help("关闭后从名单隐藏并暂停自动运行。仍可搜索、聊天和手动运行常用任务。")
       }
       section("通知") {
         if store.notificationsDenied {
@@ -134,10 +84,14 @@ struct BotSettingsPane: View {
             .foregroundStyle(Theme.Palette.warning)
             .fixedSize(horizontal: false, vertical: true)
         }
-        toggle("静音通知", detail: "不再发送系统通知。未读圆点仍会显示。", isOn: $agent.notifyMute)
-        toggle("操作审批通知", detail: "当 Bot 或后台任务需要你批准时通知。", isOn: $agent.notifyPermission)
-        toggle("任务完成", detail: "当后台任务完成时。", isOn: $agent.notifyTaskDone)
-        toggle("任务失败通知", detail: "当后台任务失败时通知。", isOn: $agent.notifyTaskFailed)
+        toggle("通知", isOn: notificationsOn)
+        Group {
+          toggle("需要你批准时", isOn: $agent.notifyPermission)
+          toggle("任务完成", isOn: $agent.notifyTaskDone)
+          toggle("任务失败", isOn: $agent.notifyTaskFailed)
+        }
+        .disabled(!notificationsOn.wrappedValue)
+        .padding(.leading, 16)
       }
     }
     .onChange(of: agent.domain) { _, _ in store.save() }
@@ -154,6 +108,8 @@ struct BotSettingsPane: View {
         text: $agent.instructions,
         importTitle: "从工作区导入 CLAUDE.md",
         importText: { WorkspaceSoulImport.claudeMarkdown(in: thread.workingDirectory) },
+        note: agent.originTemplateID.isEmpty ? nil
+          : "来自模板「\(BotTemplates.name(id: agent.originTemplateID) ?? "手动创建")」v\(agent.originTemplateVersion)；模板之后的变化不会改这个 Bot。",
         save: { store.save() })
     }
     .sheet(isPresented: $showMemory) {
@@ -249,6 +205,40 @@ struct BotSettingsPane: View {
     }
   }
 
+  /// What the Bot has been told to remember, one block per topic. It sits
+  /// under the memory row it belongs to and only appears once there is one.
+  private var topics: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("话题").font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+      ForEach(agent.memoryTopics.keys.sorted(), id: \.self) { key in
+        VStack(alignment: .leading, spacing: 4) {
+          HStack {
+            Text(key).font(Theme.Typography.metaMedium)
+              .foregroundStyle(Theme.Palette.textPrimary)
+            Spacer(minLength: 8)
+            Button("删除") {
+              var topics = agent.memoryTopics
+              topics.removeValue(forKey: key)
+              agent.memoryTopics = topics
+              store.save()
+            }
+            .buttonStyle(QuietChipStyle())
+            .disabled(thread.archived)
+          }
+          Text(agent.memoryTopics[key] ?? "")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        }
+        if key != agent.memoryTopics.keys.sorted().last {
+          Hairline()
+        }
+      }
+    }
+  }
+
   private var memory: String {
     agent.memory.trimmingCharacters(in: .whitespacesAndNewlines)
   }
@@ -258,7 +248,7 @@ struct BotSettingsPane: View {
     return "已写 · \(text.count) 字"
   }
   private var memoryValue: String {
-    let file = memory.isEmpty ? "无 · 整理会写入「记住…」" : "已写 · \(memory.count) 字"
+    let file = memory.isEmpty ? "无" : "已写 · \(memory.count) 字"
     let topics = agent.memoryTopics.count
     guard topics > 0 else { return file }
     return "\(file) · \(topics) 个话题"
@@ -270,10 +260,17 @@ struct BotSettingsPane: View {
   private var botEnabled: Binding<Bool> {
     Binding(get: { agent.enabled }, set: { store.setBotEnabled($0, for: agent) })
   }
+  /// `notifyMute` is stored as the negative; the page shows one switch that
+  /// turns the three notices under it on and off.
+  private var notificationsOn: Binding<Bool> {
+    Binding(get: { !agent.notifyMute }, set: { agent.notifyMute = !$0 })
+  }
 
-  private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+  private func section<Content: View>(_ title: String? = nil, @ViewBuilder content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(title).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+      if let title {
+        Text(title).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+      }
       VStack(alignment: .leading, spacing: 8) { content() }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -294,48 +291,36 @@ struct BotSettingsPane: View {
     .contentShape(Rectangle())
   }
 
-  private func toggle(_ title: String, detail: String, isOn: Binding<Bool>) -> some View {
+  private func toggle(_ title: String, detail: String? = nil, isOn: Binding<Bool>) -> some View {
     HStack(alignment: .center, spacing: 8) {
       VStack(alignment: .leading, spacing: 2) {
         Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textPrimary)
-        Text(detail).font(Theme.Typography.meta).foregroundStyle(.secondary)
+        if let detail {
+          Text(detail).font(Theme.Typography.meta).foregroundStyle(.secondary)
+        }
       }
       Spacer(minLength: 8)
-      Toggle(title, isOn: isOn).labelsHidden().disabled(thread.archived)
+      Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).disabled(thread.archived)
     }
   }
 
-  private func settingsField(_ title: String, text: Binding<String>, placeholder: String) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+  /// One line, title on the left and the field on the right, so a field reads
+  /// like the rows around it instead of a form block.
+  private func fieldRow(_ title: String, text: Binding<String>, placeholder: String) -> some View {
+    HStack(spacing: 8) {
+      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textPrimary)
+        .fixedSize()
+      Spacer(minLength: 8)
       TextField(placeholder, text: text)
         .textFieldStyle(.plain)
         .font(Theme.Typography.meta)
+        .multilineTextAlignment(.trailing)
+        .frame(maxWidth: 190)
         .padding(.horizontal, 8).padding(.vertical, 6)
         .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
         .disabled(thread.archived)
     }
-  }
-}
-
-enum WorkdirLabel {
-  /// The row is one line. A home path reads as `~`, and a long path keeps its last two parts.
-  static func short(_ raw: String) -> String {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return "本地 Mac" }
-    let home = NSHomeDirectory()
-    let shown: String
-    if trimmed == home {
-      shown = "~"
-    } else if trimmed.hasPrefix(home + "/") {
-      shown = "~" + trimmed.dropFirst(home.count)
-    } else {
-      shown = trimmed
-    }
-    if shown.count <= 32 { return shown }
-    let parts = shown.split(separator: "/").suffix(2)
-    return "…/" + parts.joined(separator: "/")
   }
 }
 
@@ -345,6 +330,8 @@ private struct BotTextSheet: View {
   @Binding var text: String
   var importTitle: String? = nil
   var importText: (() -> String?)? = nil
+  /// One quiet line of provenance under the help text, such as where a Bot came from.
+  var note: String? = nil
   let save: () -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var importNote: String?
@@ -353,6 +340,9 @@ private struct BotTextSheet: View {
     VStack(alignment: .leading, spacing: 12) {
       Text(title).font(Theme.Typography.h2)
       Text(help).font(Theme.Typography.meta).foregroundStyle(.secondary)
+      if let note {
+        Text(note).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
+      }
       if let importTitle, let importText {
         HStack {
           Button(importTitle) {

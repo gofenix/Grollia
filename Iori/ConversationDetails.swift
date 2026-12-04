@@ -304,13 +304,9 @@ struct ConversationDetails: View {
     if let agent = thread.agent {
       let replying = store.isBusy(thread)
       let workers = store.activeWorkers(in: thread)
-      let directory = WorkdirLabel.short(thread.workingDirectory)
       BotSettingsPane(agent: agent, thread: thread, store: store,
         harnessBlock: harnessBlock(replying: replying, workers: workers),
-        computerValue: directory == "~" ? "主目录" : directory,
-        revealMemory: $revealMemory) {
-        configuringComputer = true
-      }
+        revealMemory: $revealMemory)
     }
   }
 
@@ -353,10 +349,9 @@ struct ConversationDetails: View {
 
   private func computerCard(working: Bool) -> some View {
     // Grok: title over status, a computer thumbnail on the trailing edge, no
-    // button. Configuration lives in 设置 → 本会话工作目录与 CLI.
-    Button {
-      if thread.kind == .direct { tab = .settings } else { configuringComputer = true }
-    } label: {
+    // button. The card opens the work directory and CLI sheet itself: the
+    // settings page no longer carries a second way in.
+    Button { configuringComputer = true } label: {
       HStack(spacing: 8) {
         VStack(alignment: .leading, spacing: 3) {
           Text("这台 Mac").font(Theme.Typography.metaMedium)
@@ -380,11 +375,11 @@ struct ConversationDetails: View {
       .contentShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard))
     }
     .buttonStyle(PressableButtonStyle())
-    .help(thread.kind == .direct ? "在设置里改工作目录与 CLI" : "配置工作目录与 CLI")
+    .help("配置工作目录与 CLI")
     .accessibilityElement(children: .combine)
     .accessibilityLabel("这台 Mac")
     .accessibilityValue(computerStatus(working: working))
-    .accessibilityHint(thread.kind == .direct ? "打开设置" : "打开配置")
+    .accessibilityHint("打开配置")
   }
 
   private func sectionTitle(_ title: String) -> some View {
