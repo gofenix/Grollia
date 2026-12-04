@@ -744,10 +744,39 @@ private final class TranscriptScrollView: NSScrollView {
 
   private final class TranscriptScroller: NSScroller {
     var tracking = false
+    /// Grok Bot's scroller is only there while the reader scrolls. With a mouse
+    /// attached, AppKit keeps an overlay scroller on screen for good, parked
+    /// against the details divider; so the scroller fades itself out instead.
+    private var hideWork: DispatchWorkItem?
+
+    func reveal() {
+      hideWork?.cancel()
+      guard alphaValue < 1 else { return }
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.12
+        animator().alphaValue = 1
+      }
+    }
+
+    func conceal() {
+      hideWork?.cancel()
+      let work = DispatchWorkItem { [weak self] in
+        guard let self, !self.tracking else { return }
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = 0.4
+          self.animator().alphaValue = 0
+        }
+      }
+      hideWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
 
     override func mouseDown(with event: NSEvent) {
       tracking = true
-      defer { tracking = false }
+      defer {
+        tracking = false
+        conceal()
+      }
       super.mouseDown(with: event)
     }
   }
@@ -799,7 +828,12 @@ private final class TranscriptScrollView: NSScrollView {
     drawsBackground = false
     hasVerticalScroller = true
     verticalScroller = TranscriptScroller()
+    verticalScroller?.alphaValue = 0
     autohidesScrollers = true
+    // Grok Bot's scroller floats over the transcript and leaves when idle. The
+    // legacy style reserves a grey track beside the details divider, which read
+    // as a thick separator between the chat and the details column.
+    scrollerStyle = .overlay
     NotificationCenter.default.addObserver(
       self, selector: #selector(didLiveScroll), name: NSScrollView.didLiveScrollNotification, object: self)
   }
@@ -848,11 +882,13 @@ private final class TranscriptScrollView: NSScrollView {
   }
 
   private func markScrollActivity() {
+    (verticalScroller as? TranscriptScroller)?.reveal()
     scrollSettling = true
     scrollSettleWork?.cancel()
     let work = DispatchWorkItem { [weak self] in
       guard let self else { return }
       self.scrollSettling = false
+      (self.verticalScroller as? TranscriptScroller)?.conceal()
       if !self.provisionalHeights.isEmpty {
         for id in self.provisionalHeights { self.heights.removeValue(forKey: id) }
         self.provisionalHeights.removeAll(keepingCapacity: true)
