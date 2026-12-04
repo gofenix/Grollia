@@ -95,6 +95,10 @@ enum Theme {
     static let textTertiary = adaptive(light: 0x707070, dark: 0x858585)
 
     static let link = adaptive(light: 0x1D6FD0, dark: 0x4C9EFF)
+    /// The unread mark on a roster row. Grok Bot's blue dot: the one bit of
+    /// colour in the roster, so "something new is waiting" is legible at a
+    /// glance without reading every preview line.
+    static let unread = adaptive(light: 0x1D6FD0, dark: 0x4C9EFF)
     static let danger = adaptive(light: 0xC8352F, dark: 0xFF6B6B)
     static let warning = adaptive(light: 0x965A00, dark: 0xE3B341)
 
@@ -211,6 +215,9 @@ enum Theme {
     /// A reply's mark, sized to sit beside a 12.5 pt byline without crowding it.
     static let avatar: CGFloat = 26
     static let rosterAvatar: CGFloat = 34
+    /// The roster collapsed to marks only, for a small window. Wide enough for
+    /// the 34 pt mark plus the row inset on either side.
+    static let rosterCompactWidth: CGFloat = 68
 
     /// The list row inset the roster uses. The row's own background has to pad
     /// back out by this much to cover the list's highlight.

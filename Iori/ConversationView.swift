@@ -2320,6 +2320,12 @@ private struct MessageView: View {
                 in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble))
               .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
             }
+            // Grok Bot prints the time under every message, the reader's own
+            // included, so a turn can be dated without hovering for it.
+            Text(message.createdAt.formatted(date: .omitted, time: .shortened))
+              .font(Theme.Typography.micro).monospacedDigit()
+              .foregroundStyle(Theme.Palette.textTertiary)
+              .padding(.top, 1)
             if let recallQueued {
               HStack(spacing: 8) {
                 Label("已排队", systemImage: "clock")
@@ -2497,10 +2503,20 @@ private struct MessageView: View {
             // hides "说完了" with opacity until hover; the old
             // `status != .completed` gate dropped the whole row for finished
             // short replies, so hover never revealed it.
-            if !hasSpoken || running || message.isWorkerTask || message.isWorkerResult
+            // The row also carries the message clock, so it stays for anything
+            // that was said, even without a run.
+            if hasSpoken || running || message.isWorkerTask || message.isWorkerResult
                 || message.run != nil || !message.followUps.isEmpty {
             HStack(spacing: 10) {
               if !(message.isWorkerTask && workerOutcome != nil) { statusCaption }
+              // Grok Bot dates every message. The clock sits in the caption row
+              // and stays put, so the row never appears or disappears on hover.
+              if hasSpoken && !showSpeakerIdentity {
+                Text(message.createdAt.formatted(date: .omitted, time: .shortened))
+                  .font(Theme.Typography.micro).monospacedDigit()
+                  .foregroundStyle(Theme.Palette.textTertiary)
+                  .accessibilityLabel("发送于 \(message.createdAt.formatted(date: .abbreviated, time: .shortened))")
+              }
               if message.isWorkerFailure || (message.isWorkerTask && message.run?.status == .failed && workerOutcome == nil) {
                 if let retry {
                   Button("重试", action: retry)
@@ -2589,13 +2605,11 @@ private struct MessageView: View {
         if running, let activity {
           LiveCaption(activity: activity)
         } else {
+          // Always on, like Grok Bot's per-message clock.
           Text(message.createdAt.formatted(date: .omitted, time: .shortened))
             .font(Theme.Typography.micro).monospacedDigit()
             .foregroundStyle(Theme.Palette.textTertiary)
-            .opacity(hovering ? 1 : 0)
-            .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal)
-              .delay(hovering ? Theme.Motion.hoverIntent : 0), value: hovering)
-            .accessibilityHidden(true)
+            .accessibilityLabel("发送于 \(message.createdAt.formatted(date: .abbreviated, time: .shortened))")
         }
         Spacer(minLength: 8)
         actions

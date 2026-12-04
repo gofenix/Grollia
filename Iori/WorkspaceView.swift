@@ -80,6 +80,9 @@ struct WorkspaceView: View {
   /// so without an explicit binding a collapsed roster would have no way back:
   /// the split view remembers the collapse and nothing on screen reopens it.
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  /// Grok Bot's compact sidebar: marks only, no names or previews. A toggle,
+  /// not a shortcut — the roster's own button switches between the two widths.
+  @AppStorage("rosterCompact") private var rosterCompact = false
   @State private var searchOpen = false
   @State private var showKeyboardShortcuts = false
   @FocusState private var searching: Bool
@@ -171,6 +174,26 @@ struct WorkspaceView: View {
     updateRoster { $0.manualUnread.remove(threadID) }
   }
 
+  /// Grok Bot's "View Unread": open the next conversation with something
+  /// waiting. The list is already in recency order, so the first unread row is
+  /// the newest one; opening it clears the mark, and a second pass moves on.
+  private func openNextUnread() {
+    guard let entry = nextUnreadEntry else { return }
+    openConversation(entry.thread.id)
+  }
+
+  private var nextUnreadEntry: RosterEntry? {
+    let organization = rosterOrganization
+    return roster.first { entry in
+      let thread = entry.thread
+      return organization.manualUnread.contains(thread.id)
+        || store.hasUnreadReply(in: thread)
+        || thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true
+    }
+  }
+
+  private var hasUnreadConversations: Bool { nextUnreadEntry != nil }
+
   private var searchRequest: MessageSearchRequest {
     MessageSearchRequest(
       query: search.trimmingCharacters(in: .whitespacesAndNewlines), archived: showArchived)
@@ -242,8 +265,34 @@ struct WorkspaceView: View {
   /// Search stays a circle. Opening it raises a Grok-style command palette
   /// over the workspace instead of stretching an inline field into the roster.
   /// Leading order matches Grok: traffic lights · sidebar toggle · search · +.
+  /// In the compact roster the traffic lights own the whole first row, so the
+  /// circles move below them, the way Grok Bot's compact rail does.
   private var rosterHeader: some View {
     HStack(spacing: 10) {
+      if rosterCompact {
+        VStack(spacing: 10) {
+          Button {
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+          } label: {
+            RosterChromeGlyph(symbol: "sidebar.left")
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
+          .help(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
+          Button {
+            searchOpen = true
+            searching = true
+          } label: {
+            RosterChromeGlyph(symbol: "magnifyingglass")
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("搜索")
+          .keyboardShortcut("f", modifiers: .command)
+          .help("搜索 (⌘F)")
+          newMenu
+        }
+        .padding(.top, 28)
+      } else {
       Spacer(minLength: trafficLightClearance)
       Button {
         columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
@@ -263,7 +312,17 @@ struct WorkspaceView: View {
       .accessibilityLabel("搜索")
       .keyboardShortcut("f", modifiers: .command)
       .help("搜索 (⌘F)")
-      Menu {
+      newMenu
+      }
+    }
+    .padding(.trailing, 16)
+    .padding(.top, 10)
+    .padding(.bottom, 8)
+    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+  }
+
+  private var newMenu: some View {
+    Menu {
         Button("创建 Bot", systemImage: "sparkles") { startNewBot() }
         Button("创建群聊", systemImage: "person.2.badge.plus") { showRoom = true }
         if !showArchived {
@@ -272,6 +331,12 @@ struct WorkspaceView: View {
         Divider()
         Button(showArchived ? "隐藏已归档" : "显示已归档", systemImage: "archivebox") {
           showArchived.toggle()
+        }
+        Button("查看未读", systemImage: "circle.fill") { openNextUnread() }
+          .disabled(!hasUnreadConversations)
+        Divider()
+        Button(rosterCompact ? "展开侧栏" : "紧凑侧栏", systemImage: "sidebar.left") {
+          rosterCompact.toggle()
         }
         Divider()
         Button("应用连接…", systemImage: "link") { showConnections = true }
@@ -291,11 +356,6 @@ struct WorkspaceView: View {
       .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
       .accessibilityLabel("新建与更多")
       .help("新建 Bot、群聊或分组（⌘N 新建 Bot）")
-    }
-    .padding(.trailing, 16)
-    .padding(.top, 10)
-    .padding(.bottom, 8)
-    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
   }
 
   private var newBotSheet: some View {
@@ -488,23 +548,31 @@ struct WorkspaceView: View {
         Spacer(minLength: 0)
         // Grok: a quiet account bar closes the roster. Iori has no account, so
         // the leading mark is the app's own and the circles are existing actions.
+        // The compact rail keeps only the archive toggle: three circles do not
+        // fit under the traffic lights in one column.
         HStack(spacing: 10) {
-          HStack(spacing: 8) {
-            Image(systemName: "circle.hexagongrid.fill")
-              .font(.system(size: 15, weight: .medium))
-              .foregroundStyle(Theme.Palette.textSecondary)
-              .frame(width: 26, height: 26)
-            Text("Iori")
-              .font(Theme.Typography.metaMedium)
-              .foregroundStyle(Theme.Palette.textPrimary)
+          if !rosterCompact {
+            HStack(spacing: 8) {
+              Image(systemName: "circle.hexagongrid.fill")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .frame(width: 26, height: 26)
+              Text("Iori")
+                .font(Theme.Typography.metaMedium)
+                .foregroundStyle(Theme.Palette.textPrimary)
+            }
+            Spacer(minLength: 0)
+          } else {
+            Spacer(minLength: 0)
           }
-          Spacer(minLength: 0)
-          Button { showKeyboardShortcuts = true } label: {
-            RosterChromeGlyph(symbol: "command.square")
+          if !rosterCompact {
+            Button { showKeyboardShortcuts = true } label: {
+              RosterChromeGlyph(symbol: "command.square")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("键盘快捷键")
+            .help("键盘快捷键")
           }
-          .buttonStyle(.plain)
-          .accessibilityLabel("键盘快捷键")
-          .help("键盘快捷键")
           Button { showArchived.toggle() } label: {
             RosterChromeGlyph(symbol: showArchived ? "archivebox.fill" : "archivebox")
           }
@@ -512,16 +580,20 @@ struct WorkspaceView: View {
           .accessibilityLabel(showArchived ? "隐藏已归档" : "显示已归档")
           .help(showArchived ? "隐藏已归档" : "显示已归档")
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 16)
+        .padding(.leading, rosterCompact ? 0 : 16)
+        .padding(.trailing, rosterCompact ? 0 : 16)
         .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
         .background(Theme.Palette.sidebar)
       }
       // Draw into the title-bar band. The circles stay on the trailing edge of
       // that row; only an open search field keeps clear of the lights.
       .background(Theme.Palette.sidebar)
       .ignoresSafeArea(edges: .top)
-      .navigationSplitViewColumnWidth(min: 245, ideal: 270, max: 340)
+      .navigationSplitViewColumnWidth(
+        min: rosterCompact ? Theme.Metrics.rosterCompactWidth : 245,
+        ideal: rosterCompact ? Theme.Metrics.rosterCompactWidth : 270,
+        max: rosterCompact ? Theme.Metrics.rosterCompactWidth : 340)
     } detail: {
       // With the system toggle removed, a hidden roster needs its own way back.
       // The control only exists while the column is collapsed, so it never adds
@@ -745,7 +817,12 @@ struct WorkspaceView: View {
         organization.groupByThread[$0.id]
       }
       if !pinned.isEmpty {
-        Section("置顶") { rosterRows(pinned, organization: organization) }
+        Section {
+          rosterRows(pinned, organization: organization)
+        } header: {
+          // A 68 pt rail has no room for a section title; the order still holds.
+          if rosterCompact { EmptyView() } else { Text("置顶") }
+        }
       }
       ForEach(organization.groups) { group in
         Section {
@@ -756,25 +833,31 @@ struct WorkspaceView: View {
             rosterRows(grouped, organization: organization)
           }
         } header: {
-          Text(group.name)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .contextMenu {
-              Button("重命名分组…", systemImage: "pencil") { openGroupEditor(group: group) }
-              Button("移除分组（保留会话）", systemImage: "folder.badge.minus") {
-                updateRoster {
-                  $0.groups.removeAll { $0.id == group.id }
-                  $0.groupByThread = $0.groupByThread.filter { $0.value != group.id }
+          if rosterCompact { EmptyView() } else {
+            Text(group.name)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .contentShape(Rectangle())
+              .contextMenu {
+                Button("重命名分组…", systemImage: "pencil") { openGroupEditor(group: group) }
+                Button("移除分组（保留会话）", systemImage: "folder.badge.minus") {
+                  updateRoster {
+                    $0.groups.removeAll { $0.id == group.id }
+                    $0.groupByThread = $0.groupByThread.filter { $0.value != group.id }
+                  }
                 }
               }
-            }
+          }
         }
       }
       if let ungrouped = otherRows[nil], !ungrouped.isEmpty {
         if organization.groups.isEmpty {
           rosterRows(ungrouped, organization: organization)
         } else {
-          Section("未分组") { rosterRows(ungrouped, organization: organization) }
+          Section {
+            rosterRows(ungrouped, organization: organization)
+          } header: {
+            if rosterCompact { EmptyView() } else { Text("未分组") }
+          }
         }
       }
     }
@@ -802,9 +885,10 @@ struct WorkspaceView: View {
     switch entry {
     case .bot(let bot, let thread):
       BotRow(bot: bot, thread: thread, store: store, isMainBot: bot.id.uuidString == mainBotID,
-        isPinned: isPinned, isManuallyUnread: manualUnread)
+        isPinned: isPinned, isManuallyUnread: manualUnread, compact: rosterCompact)
     case .thread(let thread):
-      ThreadRow(thread: thread, store: store, isPinned: isPinned, isManuallyUnread: manualUnread)
+      ThreadRow(thread: thread, store: store, isPinned: isPinned, isManuallyUnread: manualUnread,
+        compact: rosterCompact)
     }
   }
 
@@ -1285,6 +1369,7 @@ private struct BotRow: View {
   let isMainBot: Bool
   let isPinned: Bool
   let isManuallyUnread: Bool
+  var compact = false
   var body: some View {
     RosterRow(
       title: bot.name,
@@ -1296,6 +1381,7 @@ private struct BotRow: View {
       hasUnreadReply: isManuallyUnread || store.hasUnreadReply(in: thread),
       hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
+      compact: compact,
       mark: { AvatarView(style: bot.avatarStyle, size: Theme.Metrics.rosterAvatar) }
     )
   }
@@ -1306,6 +1392,7 @@ private struct ThreadRow: View {
   let store: SessionStore
   let isPinned: Bool
   let isManuallyUnread: Bool
+  var compact = false
   var body: some View {
     RosterRow(
       title: thread.title,
@@ -1316,6 +1403,7 @@ private struct ThreadRow: View {
       hasUnreadReply: isManuallyUnread || store.hasUnreadReply(in: thread),
       hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
+      compact: compact,
       mark: {
         if thread.kind == .group {
           RoomMark(members: thread.members, size: Theme.Metrics.rosterAvatar)
@@ -1349,9 +1437,56 @@ struct RosterRow<Mark: View>: View {
   var hasUnreadReply = false
   var hasUnreadTask = false
   var hasFailure = false
+  /// Marks only: the compact rail has no room for a name or a preview.
+  var compact = false
   @ViewBuilder let mark: () -> Mark
 
+  private var isUnread: Bool { hasUnreadReply || hasUnreadTask || hasFailure }
+
   var body: some View {
+    if compact {
+      mark()
+        .overlay(alignment: .topTrailing) {
+          if isUnread {
+            Circle()
+              .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.unread)
+              .frame(width: 8, height: 8)
+              .overlay(Circle().strokeBorder(Theme.Palette.sidebar, lineWidth: 1.5))
+              .offset(x: 2, y: -2)
+              .accessibilityLabel(hasFailure ? "后台任务失败"
+                : hasUnreadReply ? "有未读回复" : "有新的任务结果")
+          }
+        }
+        .overlay(alignment: .bottomTrailing) {
+          if isMainBot {
+            Image(systemName: "star.fill")
+              .font(.system(size: 6, weight: .bold))
+              .foregroundStyle(.white)
+              .frame(width: 12, height: 12)
+              .background(Theme.Palette.readerBubble(.amber), in: Circle())
+              .overlay(Circle().strokeBorder(Theme.Palette.sidebar, lineWidth: 1))
+              .offset(x: 2, y: 1)
+              .accessibilityLabel("主 Bot")
+          }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityTitle)
+        // Same cell fill as a full row, centred: the mark sits in the middle of
+        // the rail and the selection plate still covers the whole cell.
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 8)
+    } else {
+      fullBody
+    }
+  }
+
+  private var accessibilityTitle: String {
+    [title, isPinned ? "已置顶" : nil, isMainBot ? "主 Bot" : nil,
+     hasFailure ? "后台任务失败" : hasUnreadReply ? "有未读回复"
+      : hasUnreadTask ? "有新的任务结果" : nil].compactMap { $0 }.joined(separator: "，")
+  }
+
+  private var fullBody: some View {
     HStack(alignment: .center, spacing: 10) {
       ZStack(alignment: .bottomTrailing) {
         mark()
@@ -1381,7 +1516,7 @@ struct RosterRow<Mark: View>: View {
           }
           if hasUnreadReply || hasUnreadTask || hasFailure {
             Circle()
-              .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.textPrimary)
+              .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.unread)
               .frame(width: 6, height: 6)
               .accessibilityLabel(hasFailure ? "后台任务失败"
                 : hasUnreadReply ? "有未读回复" : "有新的任务结果")

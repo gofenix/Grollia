@@ -20,7 +20,7 @@ Every colour comes from `Theme.Palette` in `Theme.swift`, resolved through a dyn
 | composer | `#FCFCFC` + soft shadow | `#1F1F1F` | the composer bar |
 | hairline / hairlineStrong | `black 8%` / `14%` | `white 8%` / `14%` | separators; frames and focus |
 | textPrimary / Secondary / Tertiary | `#1C1C1C` / 68% / `#707070` | `#F5F5F5` / 66% / `#858585` | body; metadata; timestamps |
-| link / danger / warning | `#1D6FD0` / `#C8352F` / `#965A00` | `#4C9EFF` / `#FF6B6B` / `#E3B341` | links; failures; unverified |
+| link / unread / danger / warning | `#1D6FD0` / `#1D6FD0` / `#C8352F` / `#965A00` | `#4C9EFF` / `#4C9EFF` / `#FF6B6B` / `#E3B341` | links; the unread mark; failures; unverified |
 
 **Source of truth is `Theme.swift`.** This table is a summary; when they disagree, update the doc, not the code. The primary action is still an inversion plate (`PrimaryButtonStyle`). Colour appears in bot marks, bylines, coloured user bubbles, links, and intentional glyphs (`FeatureGlyph` may use a soft gradient wash). Composer may use a short soft shadow / specular rim; avoid decorative glow elsewhere.
 
@@ -30,7 +30,9 @@ Contrast is budgeted, not guessed: body 17.8:1 / 18.5:1, secondary 7.5:1 / 6.8:1
 Apple system fonts for native legibility and CJK fallback, on one scale (`Theme.Typography`): h1 20 semibold (−0.2 tracking), h2 16 semibold, h3 14.5 semibold, body 15 with 7 pt line spacing, byline 12.5 medium, meta 11.5, micro 10.5 medium, mono 12.5 SF Mono. Timings and every clock use tabular figures. Code uses the system monospaced face. No view picks a size that is not on this scale.
 
 ## Components
-Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 6 pt chips, 8 pt rows, 10 pt blocks, 12 pt cards, 16 pt bubbles, 22 pt composer. Every roster row is one 30 pt mark, a name and the last thing said — no clock: the list is already ordered by recency, and a column of times down the sidebar competes with the names.
+Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 6 pt chips, 8 pt rows, 10 pt blocks, 12 pt cards, 16 pt bubbles, 22 pt composer. Every roster row is one 30 pt mark, a name and the last thing said — no clock: the list is already ordered by recency, and a column of times down the sidebar competes with the names. A row with something unread carries a blue dot (`unread`) at the end of its name; a failed background task turns the same dot red. Opening the conversation clears it, and `+` → View Unread opens the next unread row.
+
+The roster has a compact form, switched from the `+` menu and not from a shortcut: a 68 pt rail of marks only, with the unread dot on the mark's corner. It is for a small window, where names and previews are the first thing to give up.
 
 The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. Search expands into a capsule when pressed and collapses back. Connect apps sits at the end of the `+` menu and in the search palette's Actions, opening a sheet. Bot editing stays with the individual bot, in its row or conversation menu.
 
@@ -52,7 +54,9 @@ A table keeps the app's block geometry — hairline grid, 10 pt radius, 8 pt cel
 
 The trace fold is a line of muted text, not a filled card: a chevron, the step count and, while the turn runs, a small spinner. The rows hang underneath in a lightly inset block — surface fill, hairline frame, 10 pt radius. The fold shares the reading column with the reply text, one 10 pt chevron column carries every disclosure, and row detail sits one 16 pt step inside it, so the whole timeline reads as one indentation grid. A row shows a human summary — the command, the file, the pattern — never the runtime's raw JSON payload, which belongs in the expanded detail behind its own disclosure.
 
-The day separator is a centred date with no rules beside it: two lines across the column would read as a section break in a document rather than a day in a conversation.
+The day separator is a centred date with no rules beside it: two lines across the column would read as a section break in a document rather than a day in a conversation. It carries the time of the first message of the stretch (`Today 10:34`), and a gap of an hour or more starts a new one.
+
+Every message prints its own time in the caption row under it, the reader's own message included. The clock is always on: a turn can be dated without hovering for it.
 
 ## Motion
 Motion explains a change of state; it never decorates one. Every duration and curve lives in `Theme.Motion`, and every animation is applied through `.gAnimation` or `.gEntrance`, which collapse to an instant change when the reader turns on Reduce Motion.
@@ -61,7 +65,7 @@ Motion explains a change of state; it never decorates one. Every duration and cu
 |---|---|
 | a message arriving | 4–6 pt rise with a 0.99→1 scale, `spring(response: 0.28, damping: 0.86)`; only messages newer than two seconds animate, so scrolling back never replays entrances |
 | a reply streaming | the bubble fades in over 0.18 s; no per-token animation |
-| hover (roster row, action glyph, chip, timestamp) | fill or colour over 0.12 s, no movement |
+| hover (roster row, action glyph, chip) | fill or colour over 0.12 s, no movement |
 | press | `scaleEffect(0.97)` (0.94 for the send key), 0.08 s down, 0.12 s back |
 | composer focus | a hairline fades in over 0.15 s; the bar never changes height or weight |
 | roster search | the field expands and collapses over 0.18 s, moving in from the trailing edge |
