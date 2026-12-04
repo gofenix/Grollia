@@ -115,9 +115,10 @@ import SwiftData
         throw RuntimeFailure("Persisted member session changed during reopen")
       }
     }
-    guard RoomPolicy.select("violet recall", members: room.members).map(\.agent?.name) == ["Birch"]
+    // Without a mention every member is asked, in room order.
+    guard RoomPolicy.select("violet recall", members: room.members).map(\.agent?.name) == ["Atlas", "Birch"]
     else {
-      throw RuntimeFailure("Unexpected default target after reopen")
+      throw RuntimeFailure("Unexpected room order after reopen")
     }
     guard
       store.send(
@@ -155,8 +156,6 @@ import SwiftData
     let store = SessionStore(context: container.mainContext)
     let a = Agent(name: "Atlas", runtime: .codex)
     let b = Agent(name: "Birch", runtime: .codex)
-    a.domain = "amber"
-    b.domain = "violet"
     for agent in [a, b] {
       agent.defaultWorkdir = directory
       agent.instructions =
@@ -165,8 +164,8 @@ import SwiftData
     }
     guard let room = store.createRoom(title: "Current default-one acceptance", agents: [a, b])
     else { throw RuntimeFailure("Room creation failed") }
-    guard RoomPolicy.select("amber greeting", members: room.members).map(\.agent?.id) == [a.id],
-      store.send("amber: Reply exactly AMBER_READY. No tools.", in: room)
+    guard RoomPolicy.select(RoomPolicy.mention(a), members: room.members).map(\.agent?.id) == [a.id],
+      store.send(RoomPolicy.mention(a) + " Reply exactly AMBER_READY. No tools.", in: room)
     else { throw RuntimeFailure("Default selection failed") }
     try await waitRoom(store, room)
     let first = room.messages.filter { $0.role == .assistant }

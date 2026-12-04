@@ -30,47 +30,6 @@ import Testing
     #expect(SessionContext.composed("Hello.", quoting: nil, files: []) == "Hello.")
   }
 
-  @Test func aHandoffIsCutOutOfTheReplyAndReturned() {
-    var text = "I drafted the copy.\nGROLLIA_HANDOFF: @Reviewer check the tone"
-    let handoff = RoomPolicy.takeHandoff(from: &text)
-    #expect(text == "I drafted the copy.")
-    #expect(handoff?.name == "Reviewer")
-    #expect(handoff?.task == "check the tone")
-    #expect(handoff?.agentID == nil)
-  }
-
-  @Test func aCanonicalMentionCarriesTheAgentID() throws {
-    let agent = Agent(name: "Reviewer", runtime: .claude)
-    var text = "Done.\nGROLLIA_HANDOFF: \(RoomPolicy.mention(agent)) read it"
-    let handoff = RoomPolicy.takeHandoff(from: &text)
-    #expect(handoff?.agentID == agent.id)
-    #expect(handoff?.task == "read it")
-  }
-
-  @Test func onlyTheLastHandoffCounts() {
-    var text = """
-      GROLLIA_HANDOFF: @Alpha first idea
-      Actually, better:
-      GROLLIA_HANDOFF: @Beta second idea
-      """
-    let handoff = RoomPolicy.takeHandoff(from: &text)
-    #expect(handoff?.name == "Beta")
-    #expect(!text.contains("GROLLIA_HANDOFF"))
-  }
-
-  @Test func anOrdinaryReplyKeepsItsText() {
-    var text = "Nothing to hand off here."
-    #expect(RoomPolicy.takeHandoff(from: &text) == nil)
-    #expect(text == "Nothing to hand off here.")
-  }
-
-  @Test func aReplyThatOnlyHandsOffLeavesNoWords() {
-    var text = "GROLLIA_HANDOFF: @Reviewer take it from here"
-    let handoff = RoomPolicy.takeHandoff(from: &text)
-    #expect(handoff != nil)
-    #expect(text.isEmpty)
-  }
-
   @Test func onlyVerifiedRuntimesMayJoinARoom() {
     #expect(RuntimeCapabilities.isVerified(.claude))
     #expect(RuntimeCapabilities.isVerified(.codex))
@@ -78,25 +37,6 @@ import Testing
     // levels were each exercised against the real CLI.
     #expect(RuntimeCapabilities.isVerified(.pi))
     #expect(!RuntimeCapabilities.isVerified(.agy))
-  }
-
-  @Test func aHandoffToANameWithASpaceKeepsTheWholeName() {
-    let container = try! Persistence.makeContainer(inMemory: true)
-    defer { withExtendedLifetime(container) {} }
-    let code = Agent(name: "Claude Code", runtime: .claude)
-    let scout = Agent(name: "Scout", runtime: .claude)
-    container.mainContext.insert(code)
-    container.mainContext.insert(scout)
-    let room = ChatThread(title: "Room", agent: code, kind: .group)
-    container.mainContext.insert(room)
-    room.members = [RoomMember(agent: code, position: 0), RoomMember(agent: scout, position: 1)]
-
-    var text = "Drafted.\nGROLLIA_HANDOFF: @Claude Code read the draft"
-    let handoff = RoomPolicy.takeHandoff(from: &text, members: room.members)
-    #expect(handoff?.name == "Claude Code")
-    #expect(handoff?.task == "read the draft")
-    #expect(handoff?.agentID == nil)
-    #expect(text == "Drafted.")
   }
 
   @Test func aMentionInADraftReadsAsTheNameNotTheID() {

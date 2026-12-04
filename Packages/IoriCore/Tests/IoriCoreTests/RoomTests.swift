@@ -155,19 +155,16 @@ import Testing
       RoomPolicy.select(RoomPolicy.mention(beta), members: room.members).map(\.agent?.id) == [
         beta.id
       ])
-    alpha.domain = "storage"
-    beta.domain = "design"
-    // Without a mention the whole room is asked: a member whose domain does not
-    // match is still a candidate and declines for itself.
+    // Without a mention the whole room is asked, in the order the reader arranged.
     #expect(
       RoomPolicy.select("unrelated weather", members: room.members).map(\.agent?.id)
         == [alpha.id, beta.id])
-    #expect(RoomPolicy.select("storage", members: room.members).first?.agent?.id == alpha.id)
   }
 
-  /// A room is a group chat, not a queue: one message reaches everyone, and the
-  /// member whose domain words appear in it answers first.
-  @Test func everyoneIsAskedWithTheBestMatchFirst() throws {
+  /// A room is a group chat, not a queue: one message reaches everyone. The
+  /// words of the message do not reorder the room; each member decides for
+  /// itself whether it has something to add.
+  @Test func everyoneIsAskedInRoomOrderWhateverTheWords() throws {
     let (container, _, _, room, alpha, beta) = try setup()
     defer { withExtendedLifetime(container) {} }
     alpha.domain = "storage"
@@ -175,15 +172,14 @@ import Testing
     #expect(
       RoomPolicy.select("how is storage doing", members: room.members).map(\.agent?.id)
         == [alpha.id, beta.id])
-    // `general` is a candidate for every topic, never a fallback that is dropped.
     #expect(
       RoomPolicy.select("how is the weather", members: room.members).map(\.agent?.id)
         == [alpha.id, beta.id])
-    // Scheduling order breaks a tie, so the room keeps a predictable first voice.
-    beta.domain = "storage"
+    // A reordered roster answers in its new order.
+    room.members.first { $0.agent?.id == beta.id }?.position = -1
     #expect(
       RoomPolicy.select("storage", members: room.members).map(\.agent?.id)
-        == [alpha.id, beta.id])
+        == [beta.id, alpha.id])
   }
   @Test func serialBoundedRepliesSeparateSessionsAndSendOnlyNewContext() async throws {
     let (container, store, recorder, room, alpha, beta) = try setup()
@@ -290,7 +286,7 @@ import Testing
       filename: "retry-note.txt", mimeType: "text/plain", data: Data("note".utf8))
     recorder.hold = true
     recorder.outputs = ["Alpha partial", "Beta successful",
-      "Alpha retry successful\nGROLLIA_HANDOFF: @Beta duplicate work"]
+      "Alpha retry successful"]
     let submitted = store.send("Original group request", in: room, attachments: [file], replyingTo: quoted.id)
     try #require(submitted)
     defer { room.messages.flatMap(\.attachments).forEach(AttachmentStore.remove) }
@@ -405,70 +401,6 @@ import Testing
     try await Task.sleep(for: .milliseconds(60))
     #expect(recorder.prompts.count == count)
   }
-  @Test func aHandoffQueuesTheOtherMemberAndTheTranscriptSaysSo() async throws {
-    let (container, store, recorder, room, _, _) = try setup()
-    defer { withExtendedLifetime(container) {} }
-    recorder.outputs = ["Drafted it.\nGROLLIA_HANDOFF: @Beta check it", "Looks fine."]
-    #expect(store.send("@Alpha draft", in: room))
-    try await wait(store, room)
-    #expect(recorder.prompts.count == 2)  // Alpha, then the member it named.
-    let bubbles = room.messages.filter { $0.role == .assistant && $0.run != nil }
-    // The marker is protocol: it must never survive into a bubble.
-    #expect(!bubbles.contains { $0.text.contains("GROLLIA_HANDOFF") })
-    #expect(bubbles.contains { $0.text.hasPrefix("Drafted it.") })
-    // The transcript records the handoff, and only where one happened.
-    let lines = room.messages.filter { $0.role == .assistant && $0.run == nil }
-    #expect(lines.count == 1)
-    #expect(lines.first?.text.contains("将此步骤转交给 Beta") == true)
-  }
-
-  /// Everyone is already queued, so handing off to a peer announces a pass that
-  /// changes nothing and pulls the target out of its turn order.
-  @Test func aBroadcastHandoffToAQueuedMemberIsDropped() async throws {
-    let (container, store, recorder, room, _, _) = try setup()
-    defer { withExtendedLifetime(container) {} }
-    recorder.outputs = ["Drafted it.\nGROLLIA_HANDOFF: @Beta check it", "Looks fine."]
-    #expect(store.send("draft", in: room))
-    try await wait(store, room)
-    #expect(recorder.prompts.count == 2)  // Alpha, then Beta in room order.
-    #expect(room.messages.filter { $0.role == .assistant && $0.run == nil }.isEmpty)
-    // Both members spoke, and neither bubble carries the marker. The order is
-    // the recorder's, not the transcript's: two turns can land in the same
-    // millisecond and the store sorts by sequence, which the fixture assigns on
-    // completion rather than on start.
-    let bubbles = room.messages.filter { $0.role == .assistant && !$0.hidden }
-    #expect(Set(bubbles.map(\.text)) == ["Drafted it.", "Looks fine."])
-    #expect(!bubbles.contains { $0.text.contains("GROLLIA_HANDOFF") })
-  }
-
-  @Test func aSecondHopIsRecordedButNotActedOn() async throws {
-    let (container, store, recorder, room, _, _) = try setup()
-    defer { withExtendedLifetime(container) {} }
-    recorder.outputs = [
-      "Drafted it.\nGROLLIA_HANDOFF: @Beta check it",
-      "Checked.\nGROLLIA_HANDOFF: @Alpha rewrite it",
-    ]
-    #expect(store.send("@Alpha draft", in: room))
-    try await wait(store, room)
-    // Alpha, Beta, and nothing after: a bot that can hand back would otherwise
-    // trade the same task forever.
-    #expect(recorder.prompts.count == 2)
-    let lines = room.messages.filter { $0.role == .assistant && $0.run == nil }
-    // Only the hop that was actually taken is announced.
-    #expect(lines.count == 1)
-    #expect(lines.first?.text.contains("将此步骤转交给 Beta") == true)
-  }
-
-  @Test func aSilentReplyHandsNothingOn() async throws {
-    let (container, store, recorder, room, _, _) = try setup()
-    defer { withExtendedLifetime(container) {} }
-    recorder.outputs = ["GROLLIA_SILENT\nGROLLIA_HANDOFF: @Beta check it"]
-    #expect(store.send("@Alpha draft", in: room))
-    try await wait(store, room)
-    #expect(recorder.prompts.count == 1)
-    #expect(room.messages.filter { $0.role == .assistant && $0.run == nil }.isEmpty)
-  }
-
   @Test func archiveRenameSearchAndMembershipSurviveReopen() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -556,6 +488,7 @@ import Testing
     #expect(reorderedIDs == [initial[1].id, alphaMembership])
     #expect(store.updateRoomMembers(room, agents: [beta, gamma], expectedMemberIDs: reorderedIDs))
     #expect(room.members.first { $0.agent?.id == beta.id }?.cursor == betaCursor)
+    // Beta is first in the edited roster, so it is asked first whatever the words.
     #expect(RoomPolicy.select("default", members: room.members).first?.agent?.id == beta.id)
     recorder.outputs = ["Beta after edit", "Gamma joins"]
     #expect(store.send("@Beta @Gamma next marker", in: room))
