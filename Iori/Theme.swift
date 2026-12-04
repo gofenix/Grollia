@@ -215,9 +215,15 @@ enum Theme {
     /// A reply's mark, sized to sit beside a 12.5 pt byline without crowding it.
     static let avatar: CGFloat = 26
     static let rosterAvatar: CGFloat = 34
-    /// The roster collapsed to marks only, for a small window. Wide enough for
-    /// the 34 pt mark plus the row inset on either side.
-    static let rosterCompactWidth: CGFloat = 68
+    /// The roster collapsed to marks only, for a small window. Measured from
+    /// Grok Bot's compact rail: 84 pt wide, a 40 pt mark, controls 34 pt apart.
+    static let rosterCompactWidth: CGFloat = 84
+    static let rosterCompactAvatar: CGFloat = 40
+    /// One row per control at the foot of the rail, 34 pt apart as in Grok Bot.
+    static let rosterCompactControlPitch: CGFloat = 34
+    /// Grok Bot's rail sets its marks about 58 pt apart. A 40 pt mark with this
+    /// padding measures 58 pt per row in the running app.
+    static let rosterCompactRowPadding: CGFloat = 5
 
     /// The list row inset the roster uses. The row's own background has to pad
     /// back out by this much to cover the list's highlight.

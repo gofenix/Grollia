@@ -265,60 +265,67 @@ struct WorkspaceView: View {
   /// Search stays a circle. Opening it raises a Grok-style command palette
   /// over the workspace instead of stretching an inline field into the roster.
   /// Leading order matches Grok: traffic lights · sidebar toggle · search · +.
-  /// In the compact roster the traffic lights own the whole first row, so the
-  /// circles move below them, the way Grok Bot's compact rail does.
-  private var rosterHeader: some View {
-    HStack(spacing: 10) {
-      if rosterCompact {
-        VStack(spacing: 10) {
-          Button {
-            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-          } label: {
-            RosterChromeGlyph(symbol: "sidebar.left")
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
-          .help(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
-          Button {
-            searchOpen = true
-            searching = true
-          } label: {
-            RosterChromeGlyph(symbol: "magnifyingglass")
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("搜索")
-          .keyboardShortcut("f", modifiers: .command)
-          .help("搜索 (⌘F)")
-          newMenu
-        }
-        .padding(.top, 28)
-      } else {
-      Spacer(minLength: trafficLightClearance)
-      Button {
-        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-      } label: {
-        RosterChromeGlyph(symbol: "sidebar.left")
+  /// The compact rail has no header at all: its marks start under the traffic
+  /// lights and every control sits at the bottom, as in Grok Bot.
+  @ViewBuilder private var rosterHeader: some View {
+    if rosterCompact {
+      EmptyView()
+    } else {
+      HStack(spacing: 10) {
+        Spacer(minLength: trafficLightClearance)
+        sidebarToggle
+        searchButton
+        newMenu
       }
-      .buttonStyle(.plain)
-      .accessibilityLabel(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
-      .help(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
-      Button {
-        searchOpen = true
-        searching = true
-      } label: {
-        RosterChromeGlyph(symbol: "magnifyingglass")
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("搜索")
-      .keyboardShortcut("f", modifiers: .command)
-      .help("搜索 (⌘F)")
-      newMenu
-      }
+      .padding(.trailing, 16)
+      .padding(.top, 10)
+      .padding(.bottom, 8)
+      .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
     }
-    .padding(.trailing, 16)
-    .padding(.top, 10)
-    .padding(.bottom, 8)
-    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+  }
+
+  private var sidebarToggle: some View {
+    Button {
+      columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+    } label: {
+      RosterChromeGlyph(symbol: "sidebar.left")
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
+    .help(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
+  }
+
+  private var searchButton: some View {
+    Button {
+      searchOpen = true
+      searching = true
+    } label: {
+      RosterChromeGlyph(symbol: "magnifyingglass")
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("搜索")
+    .keyboardShortcut("f", modifiers: .command)
+    .help("搜索 (⌘F)")
+  }
+
+  /// The compact rail's controls, top to bottom: sidebar toggle, new, search,
+  /// archive. Grok Bot keeps the same four at the foot of its rail.
+  @ViewBuilder private func railControl(_ index: Int) -> some View {
+    switch index {
+    case 0: sidebarToggle
+    case 1: newMenu
+    case 2: searchButton
+    default: archiveButton
+    }
+  }
+
+  private var archiveButton: some View {
+    Button { showArchived.toggle() } label: {
+      RosterChromeGlyph(symbol: showArchived ? "archivebox.fill" : "archivebox")
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(showArchived ? "隐藏已归档" : "显示已归档")
+    .help(showArchived ? "隐藏已归档" : "显示已归档")
   }
 
   private var newMenu: some View {
@@ -548,41 +555,47 @@ struct WorkspaceView: View {
         Spacer(minLength: 0)
         // Grok: a quiet account bar closes the roster. Iori has no account, so
         // the leading mark is the app's own and the circles are existing actions.
-        // The compact rail keeps only the archive toggle: three circles do not
-        // fit under the traffic lights in one column.
-        HStack(spacing: 10) {
-          if !rosterCompact {
-            HStack(spacing: 8) {
-              Image(systemName: "circle.hexagongrid.fill")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(Theme.Palette.textSecondary)
-                .frame(width: 26, height: 26)
-              Text("Iori")
-                .font(Theme.Typography.metaMedium)
-                .foregroundStyle(Theme.Palette.textPrimary)
+        // The compact rail has no header, so every control sits here instead,
+        // stacked and centred the way Grok Bot's rail stacks them.
+        Group {
+          if rosterCompact {
+            VStack(spacing: 0) {
+              ForEach(0..<4, id: \.self) { index in
+                railControl(index)
+                  .frame(height: Theme.Metrics.rosterCompactControlPitch)
+              }
             }
-            Spacer(minLength: 0)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
           } else {
-            Spacer(minLength: 0)
-          }
-          if !rosterCompact {
-            Button { showKeyboardShortcuts = true } label: {
-              RosterChromeGlyph(symbol: "command.square")
+            HStack(spacing: 10) {
+              HStack(spacing: 8) {
+                Image(systemName: "circle.hexagongrid.fill")
+                  .font(.system(size: 15, weight: .medium))
+                  .foregroundStyle(Theme.Palette.textSecondary)
+                  .frame(width: 26, height: 26)
+                Text("Iori")
+                  .font(Theme.Typography.metaMedium)
+                  .foregroundStyle(Theme.Palette.textPrimary)
+              }
+              Spacer(minLength: 0)
+              Button { showKeyboardShortcuts = true } label: {
+                RosterChromeGlyph(symbol: "command.square")
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel("键盘快捷键")
+              .help("键盘快捷键")
+              Button { showArchived.toggle() } label: {
+                RosterChromeGlyph(symbol: showArchived ? "archivebox.fill" : "archivebox")
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel(showArchived ? "隐藏已归档" : "显示已归档")
+              .help(showArchived ? "隐藏已归档" : "显示已归档")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("键盘快捷键")
-            .help("键盘快捷键")
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
           }
-          Button { showArchived.toggle() } label: {
-            RosterChromeGlyph(symbol: showArchived ? "archivebox.fill" : "archivebox")
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel(showArchived ? "隐藏已归档" : "显示已归档")
-          .help(showArchived ? "隐藏已归档" : "显示已归档")
         }
-        .padding(.leading, rosterCompact ? 0 : 16)
-        .padding(.trailing, rosterCompact ? 0 : 16)
-        .padding(.vertical, 10)
         .frame(maxWidth: .infinity)
         .background(Theme.Palette.sidebar)
       }
@@ -1382,7 +1395,9 @@ private struct BotRow: View {
       hasUnreadTask: thread.hasUnreadTaskUpdate == true,
       hasFailure: thread.hasUnreadTaskFailure == true,
       compact: compact,
-      mark: { AvatarView(style: bot.avatarStyle, size: Theme.Metrics.rosterAvatar) }
+      mark: {
+        AvatarView(style: bot.avatarStyle, size: compact ? Theme.Metrics.rosterCompactAvatar : Theme.Metrics.rosterAvatar)
+      }
     )
   }
 }
@@ -1405,14 +1420,15 @@ private struct ThreadRow: View {
       hasFailure: thread.hasUnreadTaskFailure == true,
       compact: compact,
       mark: {
+        let markSize = compact ? Theme.Metrics.rosterCompactAvatar : Theme.Metrics.rosterAvatar
         if thread.kind == .group {
-          RoomMark(members: thread.members, size: Theme.Metrics.rosterAvatar)
+          RoomMark(members: thread.members, size: markSize)
         } else if let agent = thread.agent {
-          AvatarView(style: agent.avatarStyle, size: Theme.Metrics.rosterAvatar)
+          AvatarView(style: agent.avatarStyle, size: markSize)
         } else {
           Image(systemName: "bubble.left.fill").font(.system(size: 11.5))
             .foregroundStyle(Theme.Palette.textSecondary)
-            .frame(width: Theme.Metrics.rosterAvatar, height: Theme.Metrics.rosterAvatar)
+            .frame(width: markSize, height: markSize)
             .background(Theme.Palette.surfaceRaised, in: Circle())
             .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
         }
@@ -1474,7 +1490,7 @@ struct RosterRow<Mark: View>: View {
         // Same cell fill as a full row, centred: the mark sits in the middle of
         // the rail and the selection plate still covers the whole cell.
         .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.vertical, 8)
+        .padding(.vertical, Theme.Metrics.rosterCompactRowPadding)
     } else {
       fullBody
     }
@@ -1514,15 +1530,21 @@ struct RosterRow<Mark: View>: View {
               .foregroundStyle(Theme.Palette.textTertiary)
               .accessibilityLabel("已置顶")
           }
-          if hasUnreadReply || hasUnreadTask || hasFailure {
+        }
+        if isUnread {
+          // Grok Bot's "Unread activity": the row says so in words, not only
+          // with a dot, and the old preview gives way to it.
+          HStack(spacing: 5) {
             Circle()
               .fill(hasFailure ? Theme.Palette.danger : Theme.Palette.unread)
               .frame(width: 6, height: 6)
-              .accessibilityLabel(hasFailure ? "后台任务失败"
-                : hasUnreadReply ? "有未读回复" : "有新的任务结果")
+            Text(hasFailure ? "后台任务失败" : hasUnreadReply ? "有未读回复" : "有新的任务结果")
+              .font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.unread)
+              .lineLimit(1)
           }
-        }
-        if let activity, !draftPreview {
+          .accessibilityElement(children: .combine)
+        } else if let activity, !draftPreview {
           LiveStatusLine(activity: activity)
         } else if !preview.isEmpty {
           Text(preview).font(Theme.Typography.micro)
