@@ -72,6 +72,8 @@ struct BotSettingsPane: View {
           Text("主动开口")
             .font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textPrimary)
+            .lineLimit(1)
+            .fixedSize()
           Spacer(minLength: 8)
           Picker("主动开口", selection: $agent.proactiveMinutes) {
             Text("从不").tag(0)
@@ -174,34 +176,46 @@ struct BotSettingsPane: View {
   }
 
   private var permissionChooser: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Text("权限").font(Theme.Typography.metaMedium).foregroundStyle(.secondary)
-        .padding(.horizontal, 8).padding(.bottom, 2)
+    let current = BotPermissionMode.resolve(agent.permissionMode)
+    let rowShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+    return VStack(alignment: .leading, spacing: 0) {
+      Text("权限")
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(Theme.Palette.textTertiary)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
       ForEach(BotPermissionMode.allCases, id: \.rawValue) { mode in
         Button {
           agent.permissionMode = mode.rawValue
           store.save()
           showPermissions = false
         } label: {
-          VStack(alignment: .leading, spacing: 2) {
-            HStack {
+          HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
               Text(mode.label)
-              Spacer(minLength: 8)
-              if BotPermissionMode.resolve(agent.permissionMode) == mode {
-                Image(systemName: "checkmark").font(Theme.Typography.micro)
-              }
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(Theme.Palette.textPrimary)
+              Text(mode.detail)
+                .font(Theme.Typography.micro)
+                .foregroundStyle(Theme.Palette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            Text(mode.detail)
-              .font(Theme.Typography.micro)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if current == mode {
+              Image(systemName: "checkmark")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .padding(.top, 2)
+            }
           }
-          .padding(.horizontal, 8).padding(.vertical, 7)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 8)
+          .frame(maxWidth: .infinity, alignment: .leading)
           .background(
-            BotPermissionMode.resolve(agent.permissionMode) == mode
-              ? Theme.Palette.selection : .clear,
-            in: RoundedRectangle(cornerRadius: 6))
-          .contentShape(Rectangle())
+            current == mode ? Theme.Palette.menuSelection.opacity(0.92) : Color.clear,
+            in: rowShape)
+          .contentShape(rowShape)
         }
         .buttonStyle(.plain)
       }
@@ -210,18 +224,29 @@ struct BotSettingsPane: View {
           .font(Theme.Typography.micro)
           .foregroundStyle(Theme.Palette.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
-          .padding(.horizontal, 8).padding(.top, 4)
+          .padding(.horizontal, 12)
+          .padding(.top, 6)
+          .padding(.bottom, 4)
       } else if agent.runtime != .claude {
         Text("当前运行时不会读取此设置。")
           .font(Theme.Typography.micro)
           .foregroundStyle(Theme.Palette.textSecondary)
-          .padding(.horizontal, 8).padding(.top, 4)
+          .padding(.horizontal, 12)
+          .padding(.top, 6)
+          .padding(.bottom, 4)
       }
     }
-    .font(Theme.Typography.meta)
-    .padding(10)
-    .frame(width: 280)
-    .background(Theme.Palette.canvas)
+    .padding(.horizontal, 4)
+    .padding(.bottom, 4)
+    .frame(width: 288, alignment: .leading)
+    .background {
+      // Opaque plate above the material: without it light text behind bleeds
+      // through in dark mode.
+      ZStack {
+        RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.regularMaterial)
+        RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.Palette.surfaceRaised)
+      }
+    }
   }
 
   private var memory: String {

@@ -121,12 +121,12 @@ import SwiftData
   private let flushInterval: TimeInterval = 2
   @ObservationIgnored private var composerDrafts: [UUID: ComposerDraftContent] = [:]
 
+  /// The in-memory draft is the source of truth once it exists. An empty text
+  /// means the reader cleared the composer, so it must not be refilled from
+  /// `thread.draft`: that resurrected a deleted draft on every later read, and
+  /// the roster kept showing a `Draft:` line for an empty box.
   public func composerDraft(in thread: ChatThread) -> ComposerDraftContent {
-    if let draft = composerDrafts[thread.id] {
-      // Pick up a draft restored from disk (or written by recall) once.
-      if draft.text.isEmpty, !thread.draft.isEmpty { draft.text = thread.draft }
-      return draft
-    }
+    if let draft = composerDrafts[thread.id] { return draft }
     let draft = ComposerDraftContent()
     draft.text = thread.draft
     composerDrafts[thread.id] = draft

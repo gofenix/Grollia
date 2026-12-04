@@ -67,9 +67,21 @@ struct IoriApp: App {
     try store.seedIfNeeded()
     return (container, store)
   }
+  /// Debug-only: `IORI_APPEARANCE=dark|light` forces this process's appearance,
+  /// so the dark palette can be checked without switching the whole system.
+  private func applyAppearanceOverride() {
+    #if DEBUG
+    switch ProcessInfo.processInfo.environment["IORI_APPEARANCE"] {
+    case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+    case "light": NSApp.appearance = NSAppearance(named: .aqua)
+    default: break
+    }
+    #endif
+  }
   private var automation: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    applyAppearanceOverride()
     UNUserNotificationCenter.current().delegate = self
     guard case .success(let workspace) = workspace else { return }
     let store = workspace.store

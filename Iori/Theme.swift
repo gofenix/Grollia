@@ -40,6 +40,16 @@ enum Theme {
     static let accent = adaptive(light: 0x5A6067, dark: 0x9AA1A9)
     /// A row's fill under the pointer, before it is selected.
     static let rowHover = adaptive(light: 0x000000, dark: 0xFFFFFF).opacity(0.05)
+    /// Grok Bot menu selection (`#ECEBE8` light). A real wash plate, not a 6% tint.
+    static let menuSelection = adaptive(light: 0xECEBE8, dark: 0x2A2A2A)
+    /// Elevated menu / popover shadow — ambient then contact, matching Grok's
+    /// `--grok-elevation-menu` more than the composer's short lift.
+    static let menuShadowAmbient = adaptive(
+      light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.10),
+      dark: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.42))
+    static let menuShadowContact = adaptive(
+      light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.06),
+      dark: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
     /// The reader's own message. Near-black on light; on the near-black floor it
     /// steps *up* instead, because a darker bubble there would disappear into
     /// the canvas. Text on it is always near-white, so both values stay dark

@@ -8,23 +8,17 @@ struct AvatarView: View {
   @Environment(\.colorScheme) private var appearance
 
   var body: some View {
-    let shape = style.shape.characterChoice
+    // Grok: a solid colour plate with a white mark on it. No face.
+    let mark = style.shape.characterChoice
     ZStack {
-      CharacterSilhouette(shape: shape).fill(characterFill(style.color, appearance: appearance))
-      CharacterFace(shape: shape, drawsSmile: size >= 26)
-        .fill(usesLightInk ? Color.white.opacity(0.94) : Color(white: 0.12))
+      RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+        .fill(characterFill(style.color, appearance: appearance))
+      CharacterSilhouette(shape: mark)
+        .fill(Color.white)
+        .frame(width: size * 0.56, height: size * 0.56)
     }
     .frame(width: size, height: size)
     .accessibilityHidden(true)
-  }
-
-  private var usesLightInk: Bool {
-    if style.color == .black { return appearance != .dark }
-    let (r, g, b) = style.color.rgb
-    func linear(_ value: Double) -> Double {
-      value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-    }
-    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) < 0.179
   }
 }
 
@@ -40,8 +34,8 @@ private func characterTransform(in rect: CGRect) -> CGAffineTransform {
     tx: rect.midX - 50 * scale, ty: rect.midY - 50 * scale)
 }
 
-/// Hand-drawn on a shared 100-point grid. Faces stay separate so the same
-/// artwork works at a transcript's 22 pt and the editor's 64 pt.
+/// Hand-drawn on a shared 100-point grid, so the same artwork works at a
+/// transcript's 22 pt and the editor's 64 pt.
 private struct CharacterSilhouette: Shape {
   var shape: AvatarShape
 
@@ -120,37 +114,6 @@ private struct CharacterSilhouette: Shape {
   }
 }
 
-private struct CharacterFace: Shape {
-  var shape: AvatarShape
-  var drawsSmile: Bool
-
-  func path(in rect: CGRect) -> Path {
-    let center: CGPoint = switch shape {
-    case .wedge: CGPoint(x: 47, y: 56)
-    case .teardrop: CGPoint(x: 52, y: 56)
-    case .cloud, .heart, .house, .star: CGPoint(x: 50, y: 52)
-    case .blob: CGPoint(x: 58, y: 44)
-    default: CGPoint(x: 50, y: 49)
-    }
-    var path = Path()
-    let eyes: [(offset: CGFloat, height: CGFloat)] = [(-9.5, 17), (9.5, 15)]
-    for (offset, height) in eyes {
-      let eye = Path(roundedRect: CGRect(x: -4.1, y: -height / 2, width: 8.2, height: height),
-        cornerRadius: 4.1)
-      let transform = CGAffineTransform(translationX: center.x + offset, y: center.y - offset * 0.16)
-        .rotated(by: -0.30)
-      path.addPath(eye, transform: transform)
-    }
-    if drawsSmile {
-      let y = center.y + 11
-      path.move(to: CGPoint(x: center.x - 3.5, y: y))
-      path.addQuadCurve(to: CGPoint(x: center.x + 3.5, y: y), control: CGPoint(x: center.x, y: y + 4))
-      path.addQuadCurve(to: CGPoint(x: center.x - 3.5, y: y), control: CGPoint(x: center.x, y: y + 8))
-      path.closeSubpath()
-    }
-    return path.applying(characterTransform(in: rect))
-  }
-}
 
 struct RoomMark: View {
   let members: [RoomMember]

@@ -23,6 +23,26 @@ struct BreathingDot: View {
   }
 }
 
+/// Grok-like caret at the tip of a streaming reply.
+struct StreamingCaret: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var on = true
+
+  var body: some View {
+    RoundedRectangle(cornerRadius: 1, style: .continuous)
+      .fill(Theme.Palette.textPrimary.opacity(0.72))
+      .frame(width: 2, height: 14)
+      .opacity(reduceMotion ? 0.7 : (on ? 1 : 0.15))
+      .onAppear {
+        guard !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+          on = false
+        }
+      }
+      .accessibilityHidden(true)
+  }
+}
+
 /// The one line that answers "what is it doing right now".
 ///
 /// It sits in the caption slot of the reply that is streaming, so the stage it
@@ -404,10 +424,12 @@ struct RoutineSection: View {
         Text("常用任务").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
           .accessibilityAddTraits(.isHeader)
         Spacer(minLength: 8)
-        Button("添加常用任务", systemImage: "plus") { editor = .create }
-          .buttonStyle(.borderless)
+        Button("添加") { editor = .create }
+          .buttonStyle(.plain)
           .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
           .disabled(thread.archived)
+          .accessibilityLabel("添加常用任务")
       }
       VStack(alignment: .leading, spacing: 7) {
         if !thread.archived, thread.agent?.enabled == false {
@@ -415,8 +437,25 @@ struct RoutineSection: View {
             .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         }
         if tasks.isEmpty {
-          Text("把常用任务保存下来，随时运行，或在这台 Mac 上每天运行。")
-            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
+          // Grok: an empty routine list is one "Create a routine" row.
+          Button { editor = .create } label: {
+            HStack(spacing: 10) {
+              Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.Palette.textSecondary)
+              Text("创建常用任务")
+                .font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textPrimary)
+              Spacer(minLength: 8)
+              Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.Palette.textTertiary)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 12)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(PressableButtonStyle())
+          .disabled(thread.archived)
         }
         ForEach(tasks) { task in
           routineRow(task, running: running.contains(task.id), last: previous[task.id])

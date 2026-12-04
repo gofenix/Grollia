@@ -183,7 +183,8 @@ struct ConversationView: View {
   private var chatColumn: some View {
     VStack(spacing: 0) {
       ZStack {
-        // Keep the title centred even when a runtime status is present.
+        // Grok: a centred identity pill opens conversation details — not a
+        // left-flush title with a loose chevron.
         Button { showDetails.toggle() } label: {
           HStack(spacing: 7) {
             if let bot {
@@ -193,11 +194,13 @@ struct ConversationView: View {
             }
             Text(thread.title).font(Theme.Typography.headerTitle)
               .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-            Image(systemName: showDetails ? "chevron.right" : "chevron.down").font(Theme.Typography.micro)
-              .foregroundStyle(Theme.Palette.textTertiary)
           }
-          .padding(.horizontal, 4).padding(.vertical, 4)
-          .contentShape(Rectangle())
+          .padding(.leading, 6)
+          .padding(.trailing, 12)
+          .padding(.vertical, 5)
+          .background(Theme.Palette.surfaceRaised, in: Capsule())
+          .overlay(Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+          .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(showDetails ? "收起会话详情" : "查看会话详情")
@@ -208,7 +211,8 @@ struct ConversationView: View {
           if bot != nil { statusBadge }
         }
       }
-      .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 6)
+      .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 8)
+      // Grok keeps the header floating; a hairline only appears after scroll.
       Hairline()
         .opacity(scrolled ? 1 : 0)
         .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: scrolled)
@@ -252,9 +256,13 @@ struct ConversationView: View {
         .gHairlineBorder(Theme.Metrics.radiusCard)
         .padding(.horizontal, 20).padding(.bottom, 10)
       }
-      // Group rooms keep member chips; direct chats only surface @ via typeahead,
-      // like Grok — a permanent roster strip reads as chrome, not conversation.
-      if thread.kind == .group {
+      let activeWorkers = store.activeWorkers(in: thread)
+      let visible = thread.orderedMessages.filter {
+        !$0.hidden && !$0.isInFlightWorker && !$0.isCrossBotStatus
+      }
+      // Grok leaves a new room blank — member @ chips only after the first turn,
+      // so the empty transcript stays invitation-free like a 1:1.
+      if thread.kind == .group, !visible.isEmpty {
         HStack(alignment: .top) {
           ScrollView(.horizontal) {
             HStack {
@@ -271,10 +279,6 @@ struct ConversationView: View {
             }
           }
         }.padding(.horizontal, 20).padding(.bottom, 8)
-      }
-      let activeWorkers = store.activeWorkers(in: thread)
-      let visible = thread.orderedMessages.filter {
-        !$0.hidden && !$0.isInFlightWorker && !$0.isCrossBotStatus
       }
       let outcomes = visible.filter(\.isWorkerResult)
       let outcomeByTaskID = outcomes.reduce(into: [UUID: Message]()) { map, outcome in
@@ -300,7 +304,8 @@ struct ConversationView: View {
       let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
       let busy = store.isBusy(thread)
       let queuedIDs = store.queuedMessageIDs(in: thread)
-      // A direct chat takes its accent from the Bot. Rooms keep one stable accent.
+      // A direct chat takes its accent from the Bot — same as Grok's per-agent
+      // `fill-*-bubble-user`. Rooms keep one stable accent.
       let userBubbleHue = bot?.avatarStyle.color
       let userBubbleRevision = userBubbleHue?.hashValue ?? 0
       let rowIDs = visible.isEmpty && thread.messages.isEmpty ? [thread.id] : visible.map(\.id)
@@ -1348,12 +1353,26 @@ private enum MentionCandidate: Identifiable {
     }
   }
 
-  var subtitle: String? {
+  var groupMembers: [RoomMember]? {
+    if case .group(let room) = self { return room.members }
+    return nil
+  }
+
+  /// Trailing kind mark, the way Grok labels each row `Bot` / `Group`.
+  var kindLabel: String {
     switch self {
-    case .member(let member): return member.agent?.domain
-    case .agent(let agent): return agent.domain
+    case .member, .agent: return "Bot"
     case .group: return "群聊"
     }
+  }
+
+  /// Grok puts `3 Bots` beside group titles as secondary status.
+  var kindDetail: String? {
+    if case .group(let room) = self {
+      let n = room.members.count
+      return n == 1 ? "1 Bot" : "\(n) Bots"
+    }
+    return nil
   }
 }
 
@@ -1375,10 +1394,19 @@ private struct ComposerView: View {
   @State private var dropping = false
   @State private var selection: TextSelection?
   @State private var selectedMention = 0
+  /// Measured so the float can clear the island instead of covering it.
+  /// Seeded from the row count so the first frame is already above the island.
+  @State private var mentionMenuHeight: CGFloat = 0
   /// First appearance only. Focus and drop-target changes must not replay it.
   @State private var appeared = false
   @State private var teachingRoutine = false
+  @State private var showComposerActions = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  /// Grok menu rows are ~36 pt; header + pad ≈ 32. Prefer this until GeometryReader reports.
+  private func estimatedMentionHeight(count: Int) -> CGFloat {
+    32 + CGFloat(min(max(count, 1), 8)) * 36
+  }
 
   /// Return is the send key, and it is always available.
   ///
@@ -1428,11 +1456,21 @@ private struct ComposerView: View {
     }
   }
 
+  private func chooseImages() {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.message = "添加图片"
+    panel.allowedContentTypes = [.image]
+    guard panel.runModal() == .OK else { return }
+    addFiles(panel.urls)
+  }
+
   private func chooseFiles() {
     let panel = NSOpenPanel()
     panel.allowsMultipleSelection = true
     panel.canChooseDirectories = false
-    panel.message = "添加附件"
+    panel.message = "添加文件"
     guard panel.runModal() == .OK else { return }
     addFiles(panel.urls)
   }
@@ -1441,8 +1479,9 @@ private struct ComposerView: View {
     let isBusy = store.isBusy(thread)
     let mention = mentionTarget
     let offered = mention.map { suggestions(for: $0.prefix) } ?? []
-    VStack(alignment: .leading, spacing: 0) {
-      VStack(alignment: .leading, spacing: 8) {
+    // Grok floats the @ menu over the transcript, anchored to the top of the
+    // composer island — never a second card stacked above that pushes it down.
+    VStack(alignment: .leading, spacing: 8) {
         if let replyingTo, let quoted = thread.messages.first(where: { $0.id == replyingTo }) {
           HStack(spacing: 6) {
             Image(systemName: "arrowshape.turn.up.left")
@@ -1495,31 +1534,46 @@ private struct ComposerView: View {
           .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: pending.count)
         }
         HStack(alignment: .bottom, spacing: 8) {
-          Menu {
-            Button("添加附件", systemImage: "paperclip", action: chooseFiles)
-            if thread.kind == .direct, thread.agent != nil {
-              Button("添加常用任务", systemImage: "calendar.badge.plus") { teachingRoutine = true }
-            }
-            if isBusy, store.canSteer(thread) {
-              Button("将草稿补充到当前回复", systemImage: "arrow.turn.down.right") {
-                store.syncComposerDraft(in: thread)
-                _ = store.steer(draft.text, in: thread)
-              }
-              .disabled(!canSend || !pending.isEmpty || replyingTo != nil)
-            }
+          Button {
+            showComposerActions.toggle()
           } label: {
             Image(systemName: "plus").font(.system(size: 13, weight: .medium))
               .foregroundStyle(Theme.Palette.textSecondary)
               .frame(width: 28, height: 28)
               .contentShape(Circle())
           }
-          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+          .buttonStyle(.plain)
           .frame(width: 28, height: 28)
           .background(Theme.Palette.rowHover, in: Circle())
           .padding(.bottom, 1)
           .help("输入框操作")
           .accessibilityLabel("输入框操作")
           .disabled(thread.archived)
+          // Grok: `+` opens a centred panel with a title, a close control and
+          // one described row per action — not a bare context menu.
+          .sheet(isPresented: $showComposerActions) {
+            ComposerActionsMenu(
+              canTeach: thread.kind == .direct && thread.agent != nil,
+              canSteer: isBusy && store.canSteer(thread)
+                && canSend && pending.isEmpty && replyingTo == nil,
+              chooseImages: {
+                showComposerActions = false
+                chooseImages()
+              },
+              chooseFiles: {
+                showComposerActions = false
+                chooseFiles()
+              },
+              teach: {
+                showComposerActions = false
+                teachingRoutine = true
+              },
+              steer: {
+                showComposerActions = false
+                store.syncComposerDraft(in: thread)
+                _ = store.steer(draft.text, in: thread)
+              })
+          }
           TextField(
             composerPlaceholder,
             text: $draft.text, selection: $selection, axis: .vertical
@@ -1535,7 +1589,7 @@ private struct ComposerView: View {
           .background(
             ReturnToSend(
               isActive: composing, canSend: canSend, send: sendDraft,
-              lineBreak: insertLineBreak)
+              lineBreak: insertLineBreak, acceptMention: acceptMention)
           )
           .background(
             ComposerImagePaste(
@@ -1552,7 +1606,10 @@ private struct ComposerView: View {
           Button {
             sendDraft()
           } label: {
-            SendGlyph(canSend: canSend)
+            // Grok tints the ready send disc with the bot's bubble ink.
+            SendGlyph(
+              canSend: canSend,
+              fill: Theme.Palette.readerBubble(thread.agent?.avatarStyle.color))
           }
           .buttonStyle(PressableButtonStyle())
           .disabled(!canSend)
@@ -1570,13 +1627,6 @@ private struct ComposerView: View {
             .font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textSecondary)
             .padding(.leading, 38)
-        }
-        if let mention, !offered.isEmpty {
-          MentionSuggestions(
-            candidates: offered, selected: min(selectedMention, offered.count - 1)
-          ) { candidate in
-            complete(candidate, replacing: mention.range)
-          }
         }
         if let attachmentError {
           Label(attachmentError, systemImage: "exclamationmark.circle")
@@ -1657,7 +1707,30 @@ private struct ComposerView: View {
           }
         }
       }
-    }
+      .overlay(alignment: .topLeading) {
+        if let mention, !offered.isEmpty {
+          MentionSuggestions(
+            candidates: offered, selected: min(selectedMention, offered.count - 1)
+          ) { candidate in
+            complete(candidate, replacing: mention.range)
+          }
+          .background(
+            GeometryReader { geo in
+              Color.clear.preference(key: MentionMenuHeightKey.self, value: geo.size.height)
+            }
+          )
+          // Lift by measured (or estimated) height so the sheet clears the
+          // island on the first frame — covering transcript, not the composer.
+          .offset(y: -(max(mentionMenuHeight, estimatedMentionHeight(count: offered.count)) + 4))
+          .padding(.leading, 36)
+          .transition(reduceMotion ? .identity : .opacity)
+        }
+      }
+      .onPreferenceChange(MentionMenuHeightKey.self) { mentionMenuHeight = $0 }
+      .onChange(of: offered.count) { _, count in
+        if count == 0 { mentionMenuHeight = 0 }
+      }
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: offered.map(\.id))
     .frame(maxWidth: Theme.Metrics.composerWidth)
     .frame(maxWidth: .infinity)
     .padding(.horizontal, Theme.Metrics.gutter).padding(.top, 4).padding(.bottom, 12)
@@ -1933,46 +2006,136 @@ private struct PendingAttachmentChip: View {
   }
 }
 
+private struct MentionMenuHeightKey: PreferenceKey {
+  static let defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+    value = max(value, nextValue())
+  }
+}
+
 /// Offered as the reader types an `@` — room members, or other Bots / groups
 /// when the current chat is a 1:1.
+///
+/// Grok's menu reads as a *vertical* list (~0.8–1.2 width/height when full).
+/// Two short names in a 320-wide plate made a ~3:1 landscape strip — empty
+/// middle, wrong proportion. Width tracks roster size; rows stay 36 pt.
 private struct MentionSuggestions: View {
   let candidates: [MentionCandidate]
   let selected: Int
   let pick: (MentionCandidate) -> Void
 
-  var body: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
-      HStack(spacing: 5) {
-        ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
-          Button {
-            pick(candidate)
-          } label: {
-            HStack(spacing: 5) {
-              if let style = candidate.avatarStyle {
-                AvatarView(style: style, size: 14)
-              } else {
-                Image(systemName: "person.3")
-                  .font(.system(size: 10, weight: .medium))
-                  .foregroundStyle(Theme.Palette.textSecondary)
-                  .frame(width: 14, height: 14)
-              }
-              Text(candidate.title).font(Theme.Typography.meta)
+  /// Width follows the longest title so a 2-row roster of "Codex"/"Pi"
+  /// stays a compact popover (~1.8:1), not a 252pt banner with a hollow middle.
+  private var panelWidth: CGFloat {
+    let hasGroup = candidates.contains {
+      if case .group = $0 { return true }
+      return false
+    }
+    let titleW = candidates.map { candidate -> CGFloat in
+      let title = Self.measureTitle(candidate.title)
+      // Grok keeps `3 Bots` fully visible beside the group title.
+      let detail = candidate.kindDetail.map { Self.measureTitle($0) + 8 } ?? 0
+      return title + detail
+    }.max() ?? 48
+    let kindW = Self.measureTitle(hasGroup ? "群聊" : "Bot") + 4
+    // outer 4+4, row pad 8+8, avatar 22, gap 10, min spacer 12, kind
+    let chrome: CGFloat = 4 + 16 + 22 + 10 + 12 + kindW + 4
+    // Groups need a wider floor so `3 Bots` is not clipped to `3 B…`.
+    let floor: CGFloat = hasGroup ? 248 : 168
+    return min(360, max(floor, chrome + titleW))
+  }
+
+  private static func measureTitle(_ title: String) -> CGFloat {
+    let font = NSFont.systemFont(ofSize: 14)
+    return ceil((title as NSString).size(withAttributes: [.font: font]).width)
+  }
+
+  private var panelShape: RoundedRectangle {
+    RoundedRectangle(cornerRadius: 14, style: .continuous)
+  }
+
+  private var rowShape: RoundedRectangle {
+    RoundedRectangle(cornerRadius: 8, style: .continuous)
+  }
+
+  private var list: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
+        Button {
+          pick(candidate)
+        } label: {
+          HStack(spacing: 10) {
+            if let members = candidate.groupMembers {
+              RoomMark(members: members, size: 22)
+            } else if let style = candidate.avatarStyle {
+              AvatarView(style: style, size: 22)
+            } else {
+              Image(systemName: "person.3")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(Theme.Palette.surface.opacity(0.8), in: Circle())
+            }
+            HStack(spacing: 6) {
+              Text(candidate.title)
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(Theme.Palette.textPrimary)
-              if let subtitle = candidate.subtitle, case .group = candidate {
-                Text(subtitle).font(Theme.Typography.micro)
+                .lineLimit(1)
+              if let detail = candidate.kindDetail {
+                Text(detail)
+                  .font(.system(size: 12, weight: .regular))
                   .foregroundStyle(Theme.Palette.textTertiary)
+                  .lineLimit(1)
               }
             }
+            Spacer(minLength: 8)
+            Text(candidate.kindLabel)
+              .font(.system(size: 12, weight: .regular))
+              .foregroundStyle(Theme.Palette.textTertiary)
           }
-          .buttonStyle(QuietChipStyle())
-          .overlay(RoundedRectangle(cornerRadius: Theme.Metrics.radiusChip)
-            .strokeBorder(index == selected ? Theme.Palette.textSecondary : .clear)
-            .allowsHitTesting(false))
-          .accessibilityAddTraits(index == selected ? .isSelected : [])
-          .accessibilityLabel(candidate.title)
+          .padding(.horizontal, 8)
+          .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+          .background(
+            index == selected ? Theme.Palette.menuSelection.opacity(0.92) : Color.clear,
+            in: rowShape
+          )
+          .contentShape(rowShape)
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(index == selected ? .isSelected : [])
+        .accessibilityLabel("\(candidate.title)，\(candidate.kindLabel)")
       }
     }
+  }
+
+  var body: some View {
+    // Grok's @ menu has no section header — just the roster rows.
+    Group {
+      if candidates.count > 8 {
+        ScrollView(.vertical, showsIndicators: false) {
+          list
+        }
+        .frame(maxHeight: 288)
+      } else {
+        list
+      }
+    }
+    .padding(.horizontal, 4)
+    .padding(.top, 4)
+    .padding(.bottom, 4)
+    .frame(width: panelWidth, alignment: .leading)
+    .background {
+      // Opaque plate above the material: without it light text behind bleeds
+      // through in dark mode.
+      ZStack {
+        panelShape.fill(.regularMaterial)
+        panelShape.fill(Theme.Palette.surfaceRaised)
+      }
+    }
+    .overlay(panelShape.strokeBorder(Theme.Palette.composerRestingBorder, lineWidth: 1))
+    .clipShape(panelShape)
+    .shadow(color: Theme.Palette.menuShadowAmbient, radius: 16, y: 10)
+    .shadow(color: Theme.Palette.menuShadowContact, radius: 2, y: 1)
   }
 }
 
@@ -2285,14 +2448,29 @@ private struct MessageView: View {
                         showsThinkingPreview: false)
                     }
                     if spoken {
-                      ReplyMarkdownView(
-                        source: bubble.text,
-                        isStreaming: running && bubble.id == speech.last?.id)
-                      .replyBubble()
+                      let streaming = running && bubble.id == speech.last?.id
+                      ReplyMarkdownView(source: bubble.text, isStreaming: streaming)
+                        .overlay(alignment: .bottomTrailing) {
+                          if streaming {
+                            StreamingCaret()
+                              .padding(.trailing, 2)
+                              .padding(.bottom, 1)
+                          }
+                        }
+                        .replyBubble()
+                    } else if running && bubble.id == turns.last?.id {
+                      // Grok shows a caret plate before the first spoken token.
+                      StreamingCaret()
+                        .padding(.trailing, 2)
+                        .replyBubble()
                     }
                   }
                 }
                 .onAppear { recordTextAppearance?() }
+              } else if running {
+                StreamingCaret()
+                  .padding(.trailing, 2)
+                  .replyBubble()
               }
             }
             if hasSpoken && showSpeakerIdentity {
@@ -2315,8 +2493,12 @@ private struct MessageView: View {
                   .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
               }
             }
+            // Keep this row whenever a run exists. `statusCaption` already
+            // hides "说完了" with opacity until hover; the old
+            // `status != .completed` gate dropped the whole row for finished
+            // short replies, so hover never revealed it.
             if !hasSpoken || running || message.isWorkerTask || message.isWorkerResult
-                || message.run?.status != .completed || !message.followUps.isEmpty {
+                || message.run != nil || !message.followUps.isEmpty {
             HStack(spacing: 10) {
               if !(message.isWorkerTask && workerOutcome != nil) { statusCaption }
               if message.isWorkerFailure || (message.isWorkerTask && message.run?.status == .failed && workerOutcome == nil) {
@@ -2613,18 +2795,121 @@ private struct MessageView: View {
 /// The send control: a plate that inverts the page, and a glyph that dims when
 /// there is nothing to send.
 ///
-/// It draws itself rather than borrowing `.borderedProminent`, so the accent
-/// stays out of the conversation: the button reads as the page's own foreground
-/// pressed into a circle, in both appearances.
+/// Grok's composer + menu: material plate, ~36 pt rows, Attach / Teach.
+/// Grok's `+` panel: a centred sheet, a title with a trailing close, and one
+/// described row per action. Iori has no app catalogue to list, so the rows are
+/// the composer's own actions.
+private struct ComposerActionsMenu: View {
+  let canTeach: Bool
+  let canSteer: Bool
+  let chooseImages: () -> Void
+  let chooseFiles: () -> Void
+  let teach: () -> Void
+  let steer: () -> Void
+  @Environment(\.dismiss) private var dismiss
+
+  private struct Action: Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+    let symbol: String
+    let run: () -> Void
+  }
+
+  private var actions: [Action] {
+    var list = [
+      Action(id: "images", title: "添加图片", detail: "截图或图片，随这条消息一起发",
+        symbol: "photo", run: chooseImages),
+      Action(id: "files", title: "添加文件", detail: "本地文件，作为附件发给它",
+        symbol: "paperclip", run: chooseFiles),
+    ]
+    if canTeach {
+      list.append(Action(id: "teach", title: "添加常用任务", detail: "存成可复用的任务，随时或每天运行",
+        symbol: "record.circle", run: teach))
+    }
+    if canSteer {
+      list.append(Action(id: "steer", title: "补充到当前回复", detail: "把草稿作为补充，并入正在进行的回复",
+        symbol: "arrow.turn.down.right", run: steer))
+    }
+    return list
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 18) {
+      HStack(spacing: 10) {
+        Text("添加到消息")
+          .font(Theme.Typography.h2)
+          .accessibilityAddTraits(.isHeader)
+        Spacer()
+        Button { dismiss() } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: 28, height: 28)
+            .background(Theme.Palette.surface, in: Circle())
+            .contentShape(Circle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("关闭")
+      }
+      VStack(spacing: 0) {
+        ForEach(actions) { action in
+          Button {
+            dismiss()
+            action.run()
+          } label: {
+            HStack(spacing: 12) {
+              Image(systemName: action.symbol)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .frame(width: 34, height: 34)
+                .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 9))
+              VStack(alignment: .leading, spacing: 2) {
+                Text(action.title)
+                  .font(Theme.Typography.body)
+                  .foregroundStyle(Theme.Palette.textPrimary)
+                Text(action.detail)
+                  .font(Theme.Typography.meta)
+                  .foregroundStyle(Theme.Palette.textSecondary)
+                  .lineLimit(1)
+              }
+              Spacer(minLength: 8)
+              Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.Palette.textTertiary)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(PressableButtonStyle())
+          if action.id != actions.last?.id { Hairline() }
+        }
+      }
+      .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+    }
+    .padding(24)
+    .frame(width: 460)
+    .background(Theme.Palette.canvas)
+  }
+}
+
+/// Ready send disc. Direct chats use the bot's bubble ink (Grok Nest green /
+/// 论文解析 purple); rooms fall back to the page foreground when there is no
+/// single agent.
 private struct SendGlyph: View {
   let canSend: Bool
+  var fill: Color = Theme.Palette.actionFill
 
   var body: some View {
     Image(systemName: "arrow.up")
       .font(.system(size: 13, weight: .bold))
       .foregroundStyle(canSend ? Theme.Palette.actionGlyph : Theme.Palette.textTertiary)
       .frame(width: 30, height: 30)
-      .background(canSend ? Theme.Palette.actionFill : Theme.Palette.surface, in: Circle())
+      .background(canSend ? fill : Theme.Palette.surface, in: Circle())
       .contentShape(Circle())
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
   }
@@ -2870,6 +3155,9 @@ private struct ReturnToSend: NSViewRepresentable {
   var canSend: Bool
   var send: () -> Void
   var lineBreak: () -> Void
+  /// When the `@` menu is open, Return picks the highlighted Bot instead of
+  /// sending a half-typed mention — the same priority Grok gives the menu.
+  var acceptMention: () -> Bool = { false }
 
   func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -2884,6 +3172,7 @@ private struct ReturnToSend: NSViewRepresentable {
     context.coordinator.canSend = canSend
     context.coordinator.send = send
     context.coordinator.lineBreak = lineBreak
+    context.coordinator.acceptMention = acceptMention
   }
 
   static func dismantleNSView(_ view: NSView, coordinator: Coordinator) { coordinator.stop() }
@@ -2894,6 +3183,7 @@ private struct ReturnToSend: NSViewRepresentable {
     var canSend = false
     var send: () -> Void = {}
     var lineBreak: () -> Void = {}
+    var acceptMention: () -> Bool = { false }
     private var monitor: Any?
 
     func start() {
@@ -2933,6 +3223,7 @@ private struct ReturnToSend: NSViewRepresentable {
         return true
       }
       if event.isARepeat { return true }
+      if acceptMention() { return true }
       if canSend { send() }
       return true
     }

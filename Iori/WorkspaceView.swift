@@ -64,6 +64,7 @@ struct WorkspaceView: View {
   @FocusState private var namingGroup: Bool
   @State private var showArchived = false
   @State private var showRoom = false
+  @State private var showConnections = false
   @State private var showNewBot = false
   @State private var newBotShowsTemplates = false
   @State private var newBotTemplate: BotTemplate?
@@ -80,6 +81,7 @@ struct WorkspaceView: View {
   /// the split view remembers the collapse and nothing on screen reopens it.
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var searchOpen = false
+  @State private var showKeyboardShortcuts = false
   @FocusState private var searching: Bool
   /// How far an open search field stays from the leading edge so it clears
   /// the traffic lights. The resting circles sit on the trailing edge and do
@@ -237,51 +239,30 @@ struct WorkspaceView: View {
     }
   }
 
-  /// Search stays a circle until it is wanted. Both circles sit on the trailing
-  /// edge of the traffic-light row; a field only appears once search is opened,
-  /// and it grows left until it meets the lights.
+  /// Search stays a circle. Opening it raises a Grok-style command palette
+  /// over the workspace instead of stretching an inline field into the roster.
+  /// Leading order matches Grok: traffic lights · sidebar toggle · search · +.
   private var rosterHeader: some View {
     HStack(spacing: 10) {
       Spacer(minLength: trafficLightClearance)
-      if searchOpen {
-        HStack(spacing: 6) {
-          Image(systemName: "magnifyingglass")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(Theme.Palette.textTertiary)
-          TextField("搜索", text: $search)
-            .textFieldStyle(.plain).font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textPrimary)
-            .focused($searching)
-          .onSubmit { submitSearch() }
-          .onExitCommand { closeSearch() }
-          Button {
-            closeSearch()
-          } label: {
-            Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
-              .foregroundStyle(Theme.Palette.textTertiary)
-              .frame(width: 16, height: 16)
-          }
-          .buttonStyle(PressableButtonStyle())
-          .accessibilityLabel("关闭搜索")
-          .help("关闭搜索")
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 36)
-        .background(Theme.Palette.surfaceRaised, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 1))
-        .transition(.opacity.combined(with: .move(edge: .trailing)))
-      } else {
-        Button {
-          searchOpen = true
-          searching = true
-        } label: {
-          RosterChromeGlyph(symbol: "magnifyingglass")
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("搜索")
-        .keyboardShortcut("f", modifiers: .command)
-        .help("搜索 (⌘F)")
+      Button {
+        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+      } label: {
+        RosterChromeGlyph(symbol: "sidebar.left")
       }
+      .buttonStyle(.plain)
+      .accessibilityLabel(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
+      .help(columnVisibility == .detailOnly ? "显示侧栏" : "折叠侧栏")
+      Button {
+        searchOpen = true
+        searching = true
+      } label: {
+        RosterChromeGlyph(symbol: "magnifyingglass")
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("搜索")
+      .keyboardShortcut("f", modifiers: .command)
+      .help("搜索 (⌘F)")
       Menu {
         Button("创建 Bot", systemImage: "sparkles") { startNewBot() }
         Button("创建群聊", systemImage: "person.2.badge.plus") { showRoom = true }
@@ -292,6 +273,8 @@ struct WorkspaceView: View {
         Button(showArchived ? "隐藏已归档" : "显示已归档", systemImage: "archivebox") {
           showArchived.toggle()
         }
+        Divider()
+        Button("应用连接…", systemImage: "link") { showConnections = true }
       } label: {
         // A borderless menu drops the label's own plate, so the circle is the
         // control's background and the glyph stays a plain image inside it.
@@ -316,22 +299,28 @@ struct WorkspaceView: View {
   }
 
   private var newBotSheet: some View {
-    VStack(alignment: .leading, spacing: 18) {
-      HStack {
-        Text("创建 Bot").font(Theme.Typography.h2)
-        Spacer()
-        Button {
-          showNewBot = false
-        } label: {
-          Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-            .frame(width: 22, height: 22)
-            .background(Theme.Palette.surface, in: Circle())
-            .foregroundStyle(Theme.Palette.textSecondary)
+    let canCreate = !newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return VStack(alignment: .leading, spacing: 18) {
+      // Grok: centred title + trailing close, face, name, icon/color grid, Cancel/Create.
+      ZStack {
+        Text("创建 Bot")
+          .font(Theme.Typography.h2)
+          .frame(maxWidth: .infinity)
+        HStack {
+          Spacer(minLength: 0)
+          Button {
+            showNewBot = false
+          } label: {
+            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+              .frame(width: 22, height: 22)
+              .background(Theme.Palette.surface, in: Circle())
+              .foregroundStyle(Theme.Palette.textSecondary)
+          }
+          .buttonStyle(PressableButtonStyle())
+          .keyboardShortcut(.cancelAction)
+          .accessibilityLabel("关闭")
+          .help("关闭")
         }
-        .buttonStyle(PressableButtonStyle())
-        .keyboardShortcut(.cancelAction)
-        .accessibilityLabel("关闭")
-        .help("关闭")
       }
       if let template = newBotTemplate {
         HStack(spacing: 8) {
@@ -342,14 +331,14 @@ struct WorkspaceView: View {
             .font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textSecondary)
         }
+        .frame(maxWidth: .infinity)
       }
-      // The face is the identity. The name sits under it, then the choices
-      // that change the face, which is the order Grok's create dialog uses.
       AvatarView(style: AvatarStyle(shape: newBotShape, color: newBotColor), size: 96)
         .frame(maxWidth: .infinity)
         .accessibilityHidden(true)
       TextField("给你的 Bot 起个名字", text: $newBotName)
         .textFieldStyle(.plain).font(.system(size: 15))
+        .multilineTextAlignment(.center)
         .focused($namingBot)
         .defaultFocus($namingBot, true)
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -386,7 +375,8 @@ struct WorkspaceView: View {
         Button("创建") { createBot() }
           .keyboardShortcut(.defaultAction)
           .buttonStyle(PrimaryButtonStyle(compact: true))
-          .disabled(newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          .disabled(!canCreate)
+          .opacity(canCreate ? 1 : 0.45)
       }
     }
     .padding(24)
@@ -407,6 +397,43 @@ struct WorkspaceView: View {
     searchOpen = false
   }
 
+  private var keyboardShortcutsSheet: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text("键盘快捷键").font(Theme.Typography.h2)
+        Spacer()
+        Button("完成") { showKeyboardShortcuts = false }
+          .keyboardShortcut(.cancelAction)
+          .buttonStyle(QuietChipStyle())
+      }
+      VStack(alignment: .leading, spacing: 8) {
+        shortcutRow("搜索", keys: "⌘F")
+        shortcutRow("新建 Bot", keys: "⌘N")
+        shortcutRow("发送", keys: "Return")
+        shortcutRow("换行", keys: "⇧Return")
+        shortcutRow("关闭面板", keys: "Esc")
+      }
+    }
+    .padding(24)
+    .frame(width: 360)
+    .background(Theme.Palette.canvas)
+    // The button's own cancel shortcut only fires while it is focused; the
+    // sheet opens with focus nowhere, so Esc has to be caught at the root.
+    .onExitCommand { showKeyboardShortcuts = false }
+  }
+
+  private func shortcutRow(_ title: String, keys: String) -> some View {
+    HStack {
+      Text(title).font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textPrimary)
+      Spacer()
+      Text(keys).font(Theme.Typography.metaMedium)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 6))
+    }
+  }
+
   var body: some View {
     let entries = roster
     let organization = rosterOrganization
@@ -416,18 +443,15 @@ struct WorkspaceView: View {
         List(selection: Binding(
           get: { selection },
           set: {
-            guard searchRequest.query.isEmpty, $0 != selection else { return }
+            guard $0 != selection else { return }
             // Moving a selected row between sections does not close its chat.
             if $0 == nil, selectedThread?.archived == showArchived { return }
             selection = $0
             if let threadID = $0 { clearManualUnread(for: threadID) }
           }
         )) {
-          if !request.query.isEmpty {
-            searchRows(request, entries: entries, organization: organization)
-          } else {
-            organizedRows(entries, organization: organization)
-          }
+          // Search lives in the command palette overlay; the roster stays intact.
+          organizedRows(entries, organization: organization)
         }
         .listStyle(.sidebar)
         .gAnimation(Theme.Motion.rosterFade, value: entries.map(\.id))
@@ -448,13 +472,50 @@ struct WorkspaceView: View {
           rosterHeader.background(Theme.Palette.sidebar)
         }
         if request.query.isEmpty, entries.isEmpty {
-          Text(
-            showArchived
-              ? "没有已归档的会话" : "还没有会话"
-          )
-          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding()
+          VStack(alignment: .leading, spacing: 6) {
+            Text(showArchived ? "没有已归档的会话" : "还没有 Bot")
+              .font(Theme.Typography.metaMedium)
+              .foregroundStyle(Theme.Palette.textPrimary)
+            if !showArchived {
+              Text("点右上角 + 创建第一个。")
+                .font(Theme.Typography.micro)
+                .foregroundStyle(Theme.Palette.textSecondary)
+            }
+          }
+          .padding(.horizontal, 18)
+          .padding(.vertical, 12)
         }
         Spacer(minLength: 0)
+        // Grok: a quiet account bar closes the roster. Iori has no account, so
+        // the leading mark is the app's own and the circles are existing actions.
+        HStack(spacing: 10) {
+          HStack(spacing: 8) {
+            Image(systemName: "circle.hexagongrid.fill")
+              .font(.system(size: 15, weight: .medium))
+              .foregroundStyle(Theme.Palette.textSecondary)
+              .frame(width: 26, height: 26)
+            Text("Iori")
+              .font(Theme.Typography.metaMedium)
+              .foregroundStyle(Theme.Palette.textPrimary)
+          }
+          Spacer(minLength: 0)
+          Button { showKeyboardShortcuts = true } label: {
+            RosterChromeGlyph(symbol: "command.square")
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("键盘快捷键")
+          .help("键盘快捷键")
+          Button { showArchived.toggle() } label: {
+            RosterChromeGlyph(symbol: showArchived ? "archivebox.fill" : "archivebox")
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(showArchived ? "隐藏已归档" : "显示已归档")
+          .help(showArchived ? "隐藏已归档" : "显示已归档")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 16)
+        .padding(.vertical, 10)
+        .background(Theme.Palette.sidebar)
       }
       // Draw into the title-bar band. The circles stay on the trailing edge of
       // that row; only an open search field keeps clear of the lights.
@@ -487,15 +548,20 @@ struct WorkspaceView: View {
             searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil)
             .id(thread.id)
         } else {
-          ContentUnavailableView {
-            Label {
-              Text("选择一个会话")
-            } icon: {
-              FeatureGlyph(symbol: "bubble.left.and.bubble.right.fill", size: 56)
-            }
-          } description: {
-            Text("点击侧栏右上角「+」创建 Bot，或新建一个群聊。")
+          // Grok leaves the pane quiet — invitation lives in the empty roster /
+          // create affordances, not a hero illustration.
+          VStack(spacing: 10) {
+            Spacer(minLength: 0)
+            Text("选择一个会话")
+              .font(Theme.Typography.h3)
+              .foregroundStyle(Theme.Palette.textPrimary)
+            Text("或点侧栏「+」创建 Bot / 群聊")
+              .font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textSecondary)
+            Spacer(minLength: 0)
           }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .accessibilityElement(children: .combine)
         }
       }
       .background(Theme.Palette.canvas)
@@ -567,9 +633,61 @@ struct WorkspaceView: View {
         newBotSheet
       }
     }
+    .overlay {
+      if searchOpen {
+        SearchCommandPalette(
+          query: $search,
+          searching: $searching,
+          entries: entries,
+          organization: organization,
+          request: request,
+          searchedMessages: searchedMessages,
+          selectedThreadID: selection,
+          onSubmit: submitSearch,
+          onClose: closeSearch,
+          openConversation: { id in openConversation(id) },
+          openMessage: { threadID, messageID in openConversation(threadID, at: messageID) },
+          newBot: {
+            closeSearch()
+            startNewBot()
+          },
+          newGroup: {
+            closeSearch()
+            showRoom = true
+          },
+          markUnread: {
+            if let id = selection {
+              updateRoster { $0.manualUnread.insert(id) }
+            }
+            closeSearch()
+          },
+          showShortcuts: {
+            closeSearch()
+            showKeyboardShortcuts = true
+          },
+          openConnections: {
+            closeSearch()
+            showConnections = true
+          },
+          rosterContent: { entry in
+            AnyView(rosterContent(entry, organization: organization))
+          }
+        )
+        .transition(.opacity)
+      }
+    }
+    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+    .sheet(isPresented: $showKeyboardShortcuts) {
+      keyboardShortcutsSheet
+    }
+    .sheet(isPresented: $showConnections) {
+      AppConnectionsSheet()
+    }
     // Leave colour to identities and content rather than system controls.
     .tint(Theme.Palette.accent)
-    .background(WorkspaceNewBotShortcut(enabled: !showNewBot && !showRoom && groupEdit == nil,
+    // ⌘N stays inert while the search palette is up: the palette owns the keyboard.
+    .background(WorkspaceNewBotShortcut(
+      enabled: !showNewBot && !showRoom && groupEdit == nil && !searchOpen,
       create: startNewBot).frame(width: 0, height: 0).accessibilityHidden(true))
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
@@ -687,54 +805,6 @@ struct WorkspaceView: View {
         isPinned: isPinned, isManuallyUnread: manualUnread)
     case .thread(let thread):
       ThreadRow(thread: thread, store: store, isPinned: isPinned, isManuallyUnread: manualUnread)
-    }
-  }
-
-  @ViewBuilder private func searchRows(
-    _ request: MessageSearchRequest, entries: [RosterEntry], organization: RosterOrganization
-  ) -> some View {
-    let conversations = conversationMatches(request.query, in: entries)
-    if !conversations.isEmpty {
-      Section("会话") {
-        ForEach(conversations) { entry in
-          Button { openConversation(entry.id) } label: {
-            rosterContent(entry, organization: organization)
-          }
-            .buttonStyle(.plain)
-            .listRowSeparator(.hidden)
-        }
-      }
-    }
-    if let searchedMessages, searchedMessages.request == request {
-      switch searchedMessages.result {
-      case .matches(let matches) where !matches.isEmpty:
-        Section("消息") {
-          ForEach(matches) { match in
-            Button { openConversation(match.threadID, at: match.id) } label: {
-              VStack(alignment: .leading, spacing: 4) {
-                Text(match.title).font(Theme.Typography.byline)
-                  .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-                Text(match.excerpt).font(Theme.Typography.meta)
-                  .foregroundStyle(Theme.Palette.textSecondary).lineLimit(2)
-              }
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.horizontal, 6).padding(.vertical, 7)
-              .contentShape(Rectangle())
-              .accessibilityElement(children: .combine)
-            }
-            .buttonStyle(.plain)
-            .listRowSeparator(.hidden)
-          }
-        }
-      case .matches:
-        if conversations.isEmpty {
-          searchStatus("没有匹配的会话或消息")
-        }
-      case .unavailable:
-        searchStatus("本地搜不到消息")
-      }
-    } else {
-      searchStatus("正在搜索…")
     }
   }
 
@@ -928,6 +998,286 @@ private struct WorkspaceNewBotShortcut: NSViewRepresentable {
 /// A chat list, not a dashboard: the title and the last line are the whole row,
 /// because that is what tells two conversations apart. Anything else — a
 /// runtime badge, a count, a second status line — is noise at this size.
+/// Grok-style ⌘F palette: Bots / chats up top, then Actions.
+private struct SearchCommandPalette: View {
+  @Binding var query: String
+  var searching: FocusState<Bool>.Binding
+  let entries: [RosterEntry]
+  let organization: RosterOrganization
+  let request: MessageSearchRequest
+  let searchedMessages: (request: MessageSearchRequest, result: MessageSearchResult)?
+  let selectedThreadID: UUID?
+  let onSubmit: () -> Void
+  let onClose: () -> Void
+  let openConversation: (UUID) -> Void
+  let openMessage: (UUID, UUID) -> Void
+  let newBot: () -> Void
+  let newGroup: () -> Void
+  let markUnread: () -> Void
+  let showShortcuts: () -> Void
+  let openConnections: () -> Void
+  let rosterContent: (RosterEntry) -> AnyView
+  /// Which row ↑ / ↓ have moved to. -1 is the field itself, so Return there
+  /// still submits the search.
+  @State private var cursor = -1
+
+  /// Every row the pointer keys can reach, in the order they are drawn.
+  private enum Row: Identifiable {
+    case conversation(RosterEntry)
+    case message(threadID: UUID, messageID: UUID)
+    case action(id: String, run: () -> Void)
+
+    var id: String {
+      switch self {
+      case .conversation(let entry): return "c:\(entry.id)"
+      case .message(_, let messageID): return "m:\(messageID)"
+      case .action(let id, _): return "a:\(id)"
+      }
+    }
+  }
+
+  private var messageMatches: [MessageSearchMatch] {
+    guard let searchedMessages, searchedMessages.request == request,
+      case .matches(let matches) = searchedMessages.result
+    else { return [] }
+    return Array(matches.prefix(12))
+  }
+
+  private var rows: [Row] {
+    var rows: [Row] = filteredEntries.map { .conversation($0) }
+    rows += messageMatches.map { .message(threadID: $0.threadID, messageID: $0.id) }
+    if request.query.isEmpty {
+      rows += [
+        .action(id: "newBot", run: newBot),
+        .action(id: "newGroup", run: newGroup),
+        .action(id: "markUnread", run: markUnread),
+        .action(id: "shortcuts", run: showShortcuts),
+        .action(id: "connections", run: openConnections),
+      ]
+    }
+    return rows
+  }
+
+  private func move(_ step: Int) -> KeyPress.Result {
+    guard !rows.isEmpty else { return .ignored }
+    cursor = cursor < 0
+      ? (step > 0 ? 0 : rows.count - 1)
+      : (cursor + step + rows.count) % rows.count
+    return .handled
+  }
+
+  private func open(_ row: Row) {
+    switch row {
+    case .conversation(let entry): openConversation(entry.id)
+    case .message(let threadID, let messageID): openMessage(threadID, messageID)
+    case .action(_, let run): run()
+    }
+  }
+
+  private var filteredEntries: [RosterEntry] {
+    let q = request.query
+    guard !q.isEmpty else { return Array(entries.prefix(8)) }
+    return entries.filter { entry in
+      entry.thread.title.localizedCaseInsensitiveContains(q)
+        || entry.bot?.name.localizedCaseInsensitiveContains(q) == true
+        || entry.thread.preview.localizedCaseInsensitiveContains(q)
+    }
+  }
+
+  private var panelShape: RoundedRectangle {
+    RoundedRectangle(cornerRadius: 16, style: .continuous)
+  }
+
+  var body: some View {
+    ZStack {
+      Theme.Palette.textPrimary.opacity(0.18)
+        .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onClose)
+
+      VStack(spacing: 0) {
+        HStack(spacing: 10) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(Theme.Palette.textTertiary)
+          TextField("搜索 Bot、会话、设置…", text: $query)
+            .textFieldStyle(.plain)
+            .font(.system(size: 15))
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .focused(searching)
+            .onSubmit {
+              // Return on a highlighted row opens it; otherwise it searches.
+              if rows.indices.contains(cursor) { open(rows[cursor]) } else { onSubmit() }
+            }
+            .onExitCommand(perform: onClose)
+            .onKeyPress(.downArrow) { move(1) }
+            .onKeyPress(.upArrow) { move(-1) }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+
+        Hairline()
+
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            sectionLabel("Bot")
+            if filteredEntries.isEmpty {
+              Text(request.query.isEmpty ? "暂无会话" : "没有匹配的会话")
+                .font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            } else {
+              ForEach(filteredEntries) { entry in
+                Button { openConversation(entry.id) } label: {
+                  rosterContent(entry)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(
+                      highlighted(Row.conversation(entry).id),
+                      in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in if inside { cursor = -1 } }
+              }
+            }
+
+            if let searchedMessages, searchedMessages.request == request {
+              switch searchedMessages.result {
+              case .matches(let matches) where !matches.isEmpty:
+                sectionLabel("消息")
+                ForEach(messageMatches) { match in
+                  let id = Row.message(threadID: match.threadID, messageID: match.id).id
+                  Button { openMessage(match.threadID, match.id) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                      Text(match.title).font(Theme.Typography.byline)
+                        .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                      Text(match.excerpt).font(Theme.Typography.meta)
+                        .foregroundStyle(Theme.Palette.textSecondary).lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                      highlighted(id), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(Rectangle())
+                  }
+                  .buttonStyle(.plain)
+                  .onHover { inside in if inside { cursor = -1 } }
+                }
+              case .unavailable:
+                Text("本地搜不到消息")
+                  .font(Theme.Typography.meta)
+                  .foregroundStyle(Theme.Palette.textSecondary)
+                  .padding(.horizontal, 14)
+                  .padding(.vertical, 8)
+              case .matches:
+                EmptyView()
+              }
+            }
+
+            if request.query.isEmpty {
+              sectionLabel("操作")
+              actionRow("新建 Bot", symbol: "plus", detail: nil, id: "newBot", action: newBot)
+              actionRow(
+                "新建群聊", symbol: "person.badge.plus", detail: nil, id: "newGroup",
+                action: newGroup)
+              actionRow(
+                "标为未读", symbol: "bell", detail: "当前会话", id: "markUnread",
+                action: markUnread)
+              actionRow(
+                "键盘快捷键", symbol: "keyboard", detail: "帮助", id: "shortcuts",
+                action: showShortcuts)
+              actionRow(
+                "应用连接", symbol: "link", detail: "MCP 连接器", id: "connections",
+                action: openConnections)
+            }
+          }
+          .padding(.bottom, 8)
+        }
+        .frame(maxHeight: 420)
+      }
+      .frame(width: 520)
+      .background {
+        // Opaque plate above the material: without it light text behind bleeds
+        // through in dark mode.
+        ZStack {
+          panelShape.fill(.regularMaterial)
+          panelShape.fill(Theme.Palette.surfaceRaised)
+        }
+      }
+      .overlay(panelShape.strokeBorder(Theme.Palette.composerRestingBorder, lineWidth: 1))
+      .clipShape(panelShape)
+      .shadow(color: Theme.Palette.menuShadowAmbient, radius: 28, y: 16)
+      .shadow(color: Theme.Palette.menuShadowContact, radius: 2, y: 1)
+      .padding(.top, 72)
+      .frame(maxHeight: .infinity, alignment: .top)
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("搜索")
+    .onChange(of: request.query) { _, _ in cursor = -1 }
+  }
+
+  private func sectionLabel(_ title: String) -> some View {
+    Text(title)
+      .font(.system(size: 11, weight: .medium))
+      .foregroundStyle(Theme.Palette.textTertiary)
+      .padding(.horizontal, 14)
+      .padding(.top, 12)
+      .padding(.bottom, 4)
+  }
+
+  private func highlighted(_ id: String) -> Color {
+    cursor >= 0 && rows.indices.contains(cursor) && rows[cursor].id == id
+      ? Theme.Palette.menuSelection.opacity(0.92) : Color.clear
+  }
+
+  private func actionRow(
+    _ title: String, symbol: String, detail: String?, id: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 12) {
+        Image(systemName: symbol)
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .frame(width: 22)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(title).font(Theme.Typography.body)
+            .foregroundStyle(Theme.Palette.textPrimary)
+          if let detail {
+            Text(detail).font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textTertiary)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 9)
+      .background(highlighted(id), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { inside in if inside { cursor = -1 } }
+  }
+}
+
+/// Grok shows `Draft: …` in the roster when the composer still holds text.
+///
+/// Reads the persisted `thread.draft`, not the in-memory composer. The in-memory
+/// draft changes on every keystroke, and a roster row that observed it would
+/// re-evaluate the whole list per key — the stutter this app already fixed once.
+/// The field is written when the reader leaves the chat, sends, or leaves the
+/// scene, so the preview lags a little and typing stays cheap.
+@MainActor
+private func rosterDraftPreview(thread: ChatThread) -> String? {
+  let draft = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !draft.isEmpty else { return nil }
+  let clipped = draft.count > 36 ? String(draft.prefix(36)) + "…" : draft
+  return "Draft: \(clipped)"
+}
+
 private struct BotRow: View {
   let bot: Agent
   let thread: ChatThread
@@ -938,7 +1288,8 @@ private struct BotRow: View {
   var body: some View {
     RosterRow(
       title: bot.name,
-      preview: thread.preview,
+      preview: rosterDraftPreview(thread: thread) ?? thread.preview,
+      draftPreview: rosterDraftPreview(thread: thread) != nil,
       activity: store.activity(for: thread),
       isMainBot: isMainBot,
       isPinned: isPinned,
@@ -958,7 +1309,8 @@ private struct ThreadRow: View {
   var body: some View {
     RosterRow(
       title: thread.title,
-      preview: thread.preview,
+      preview: rosterDraftPreview(thread: thread) ?? thread.preview,
+      draftPreview: rosterDraftPreview(thread: thread) != nil,
       activity: store.activity(for: thread),
       isPinned: isPinned,
       hasUnreadReply: isManuallyUnread || store.hasUnreadReply(in: thread),
@@ -990,6 +1342,7 @@ private struct ThreadRow: View {
 struct RosterRow<Mark: View>: View {
   let title: String
   let preview: String
+  var draftPreview = false
   let activity: LiveActivity?
   var isMainBot = false
   var isPinned = false
@@ -1034,11 +1387,14 @@ struct RosterRow<Mark: View>: View {
                 : hasUnreadReply ? "有未读回复" : "有新的任务结果")
           }
         }
-        if let activity {
+        if let activity, !draftPreview {
           LiveStatusLine(activity: activity)
         } else if !preview.isEmpty {
           Text(preview).font(Theme.Typography.micro)
-            .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+            .foregroundStyle(
+              draftPreview ? Theme.Palette.warning : Theme.Palette.textTertiary
+            )
+            .lineLimit(1)
         }
       }
     }

@@ -18,6 +18,7 @@ struct ConversationDetails: View {
   @State private var newestFirst = true
   @State private var libraryFilter = LibraryFilter.all
   @State private var favoritesOnly = false
+  @State private var hoveredLibraryEntry: String?
   @State private var linksByMessage: [UUID: [ReplyMarkdown.LibraryLink]] = [:]
   @AppStorage("iori.library.favorites") private var libraryFavorites = Data()
   @State private var libraryError: String?
@@ -25,8 +26,9 @@ struct ConversationDetails: View {
   @FocusState private var librarySearchFocused: Bool
 
   enum Tab: String, CaseIterable {
+    /// Grok: Activity / Library. Keep Chinese labels; settings stays Iori-side.
     case activity = "活动"
-    case library = "产物"
+    case library = "资料库"
     case settings = "设置"
   }
 
@@ -35,12 +37,14 @@ struct ConversationDetails: View {
   }
 
   private enum LibraryFilter: String, CaseIterable {
+    /// Chip labels track Grok Library: All / Pages / Links / Files.
+    /// Iori keeps 任务结果 + 媒体 as extra chips past that core set.
     case all = "全部"
-    case artifacts = "网页与应用"
-    case results = "任务结果"
+    case artifacts = "网页"
     case links = "链接"
-    case media = "媒体"
     case files = "文件"
+    case media = "媒体"
+    case results = "任务结果"
 
     var includesLinks: Bool { self == .all || self == .links }
   }
@@ -95,7 +99,7 @@ struct ConversationDetails: View {
     VStack(spacing: 14) {
       HStack {
         if tab == .library {
-          CircleGlyphButton(symbol: "magnifyingglass", label: "搜索产物") {
+          CircleGlyphButton(symbol: "magnifyingglass", label: "搜索资料库") {
             searchingLibrary.toggle()
             if searchingLibrary {
               librarySearchFocused = true
@@ -149,21 +153,20 @@ struct ConversationDetails: View {
       }
       .padding(.horizontal, 16)
 
+      // Grok: centred pill tabs (Activity / Library), the active one on a grey plate.
       HStack(spacing: 4) {
         ForEach(visibleTabs, id: \.self) { tab in
+          let on = self.tab == tab
           Button { self.tab = tab } label: {
-            Text(tab.rawValue).font(Theme.Typography.metaMedium)
-              .foregroundStyle(self.tab == tab ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-              .padding(.horizontal, 13).padding(.vertical, 6)
-              .background(self.tab == tab ? Theme.Palette.selection : .clear, in: Capsule())
-              .overlay {
-                Capsule().strokeBorder(self.tab == tab ? Theme.Palette.hairline : .clear)
-                  .allowsHitTesting(false)
-              }
+            Text(tab.rawValue)
+              .font(Theme.Typography.metaMedium)
+              .foregroundStyle(on ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+              .padding(.horizontal, 12).padding(.vertical, 6)
+              .background(on ? Theme.Palette.menuSelection : .clear, in: Capsule())
               .contentShape(Capsule())
           }
           .buttonStyle(PressableButtonStyle())
-          .accessibilityAddTraits(self.tab == tab ? .isSelected : [])
+          .accessibilityAddTraits(on ? .isSelected : [])
         }
       }
       .frame(maxWidth: .infinity)
@@ -172,7 +175,7 @@ struct ConversationDetails: View {
         HStack(spacing: 6) {
           Image(systemName: "magnifyingglass").font(Theme.Typography.meta)
             .foregroundStyle(Theme.Palette.textTertiary)
-          TextField("搜索产物", text: $libraryQuery)
+          TextField("搜索资料库", text: $libraryQuery)
             .textFieldStyle(.plain).font(Theme.Typography.meta)
             .focused($librarySearchFocused)
           if !libraryQuery.isEmpty {
@@ -222,7 +225,12 @@ struct ConversationDetails: View {
   private var activity: some View {
     let workers = store.activeWorkers(in: thread)
     let working = store.isBusy(thread) || !workers.isEmpty
+    // Grok Activity: Suggested (routines) → Computer → (Voice excluded).
+    // Housekeeping stays Iori-side after Computer.
     return VStack(alignment: .leading, spacing: 12) {
+      if thread.kind == .direct {
+        RoutineSection(thread: thread, store: store, workers: workers, jumpTo: jumpTo)
+      }
       sectionTitle("电脑")
       computerCard(working: working)
       workerRows(workers)
@@ -231,7 +239,6 @@ struct ConversationDetails: View {
           tab = .settings
           revealMemory = true
         }
-        RoutineSection(thread: thread, store: store, workers: workers, jumpTo: jumpTo)
       } else if thread.kind == .group {
         roomMembers
       }
@@ -345,36 +352,39 @@ struct ConversationDetails: View {
   }
 
   private func computerCard(working: Bool) -> some View {
-    // Status lives here; configuration lives in 设置 → 本会话工作目录与 CLI.
-    HStack(spacing: 8) {
-      FeatureGlyph(symbol: working ? "bolt.fill" : "desktopcomputer")
-      VStack(alignment: .leading, spacing: 3) {
-        Text("这台 Mac").font(Theme.Typography.metaMedium)
-        let directory = WorkdirLabel.short(thread.workingDirectory)
-        Text(directory == "~" ? "主目录" : directory)
-          .font(Theme.Typography.micro)
+    // Grok: title over status, a computer thumbnail on the trailing edge, no
+    // button. Configuration lives in 设置 → 本会话工作目录与 CLI.
+    Button {
+      if thread.kind == .direct { tab = .settings } else { configuringComputer = true }
+    } label: {
+      HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("这台 Mac").font(Theme.Typography.metaMedium)
+            .foregroundStyle(Theme.Palette.textPrimary)
+          Text(computerStatus(working: working))
+            .font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 8)
+        Image(systemName: working ? "bolt.fill" : "desktopcomputer")
+          .font(.system(size: 15, weight: .medium))
           .foregroundStyle(Theme.Palette.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+          .frame(width: 52, height: 36)
+          .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+              .strokeBorder(Theme.Palette.hairline, lineWidth: 1))
       }
-      Spacer(minLength: 8)
-      Text(computerStatus(working: working)).font(Theme.Typography.meta)
-        .foregroundStyle(Theme.Palette.textSecondary)
-      if thread.kind == .direct {
-        Button("去设置") { tab = .settings }
-          .buttonStyle(QuietChipStyle())
-          .help("在设置里改工作目录与 CLI")
-      } else {
-        Button("配置") { configuringComputer = true }
-          .buttonStyle(QuietChipStyle())
-      }
+      .padding(10)
+      .contentShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard))
     }
-    .padding(10)
-    .gSurface(Theme.Metrics.radiusCard)
-    .gHairlineBorder(Theme.Metrics.radiusCard)
+    .buttonStyle(PressableButtonStyle())
+    .help(thread.kind == .direct ? "在设置里改工作目录与 CLI" : "配置工作目录与 CLI")
     .accessibilityElement(children: .combine)
     .accessibilityLabel("这台 Mac")
     .accessibilityValue(computerStatus(working: working))
+    .accessibilityHint(thread.kind == .direct ? "打开设置" : "打开配置")
   }
 
   private func sectionTitle(_ title: String) -> some View {
@@ -383,43 +393,61 @@ struct ConversationDetails: View {
   }
 
   private var libraryFilters: some View {
-    HStack(spacing: 8) {
-      Menu {
-        Picker("显示", selection: $libraryFilter) {
-          ForEach(LibraryFilter.allCases, id: \.self) { filter in
-            Text(filter.rawValue).tag(filter)
+    // Grok: All / Pages / Links / Files chips (selected = ink plate), then a
+    // sort control. Favorites stay a trailing star. The pane can be as narrow
+    // as 212pt, so the chips wrap instead of scrolling out of sight.
+    VStack(alignment: .leading, spacing: 8) {
+      FlowLayout(spacing: 6) {
+        ForEach(LibraryFilter.allCases, id: \.self) { filter in
+          let on = libraryFilter == filter
+          Button {
+            libraryFilter = filter
+          } label: {
+            Text(filter.rawValue)
+              .font(Theme.Typography.metaMedium)
+              .foregroundStyle(on ? Theme.Palette.actionGlyph : Theme.Palette.textSecondary)
+              .padding(.horizontal, 11).padding(.vertical, 6)
+              .background(on ? Theme.Palette.actionFill : Theme.Palette.surfaceRaised, in: Capsule())
+              .overlay(
+                Capsule().strokeBorder(
+                  on ? Color.clear : Theme.Palette.hairline, lineWidth: 1))
+              .contentShape(Capsule())
           }
+          .buttonStyle(PressableButtonStyle())
+          .accessibilityAddTraits(on ? .isSelected : [])
         }
-        Picker("排序", selection: $newestFirst) {
-          Text("最新在前").tag(true)
-          Text("最早在前").tag(false)
-        }
-      } label: {
-        HStack(spacing: 5) {
-          Image(systemName: "line.3.horizontal.decrease")
-          Text(libraryFilter.rawValue)
-          Image(systemName: "chevron.down")
-            .font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
-        }
-        .font(Theme.Typography.metaMedium)
       }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-      .accessibilityLabel("排序与筛选")
-      .accessibilityValue(libraryFilter.rawValue)
-      .help(newestFirst ? "当前最新在前" : "当前最早在前")
-      Spacer(minLength: 0)
-      Button {
-        favoritesOnly.toggle()
-      } label: {
-        Label("只看收藏", systemImage: favoritesOnly ? "star.fill" : "star")
-          .font(Theme.Typography.metaMedium)
-          .foregroundStyle(favoritesOnly ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-          .padding(.horizontal, 7).padding(.vertical, 4)
-          .background(favoritesOnly ? Theme.Palette.surfaceRaised : .clear, in: Capsule())
-          .contentShape(Capsule())
+      HStack(spacing: 4) {
+        Menu {
+          Picker("排序", selection: $newestFirst) {
+            Text("最新在前").tag(true)
+            Text("最早在前").tag(false)
+          }
+        } label: {
+          Image(systemName: "arrow.up.arrow.down")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: 28, height: 28)
+            .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("排序")
+        .help(newestFirst ? "当前最新在前" : "当前最早在前")
+        Button {
+          favoritesOnly.toggle()
+        } label: {
+          Image(systemName: favoritesOnly ? "star.fill" : "star")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(favoritesOnly ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+            .frame(width: 28, height: 28)
+            .background(favoritesOnly ? Theme.Palette.menuSelection.opacity(0.92) : .clear, in: Circle())
+            .contentShape(Circle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("只看收藏")
+        .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
       }
-      .buttonStyle(PressableButtonStyle())
-      .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
+      .padding(.leading, 2)
     }
     .padding(.horizontal, 14)
   }
@@ -460,7 +488,17 @@ struct ConversationDetails: View {
       ForEach(order, id: \.self) { age in
         if let group = groups[age] {
           sectionTitle(age.rawValue)
-          ForEach(group) { libraryRow($0, isFavorite: $0.isFavorite(in: favorites)) }
+          // Grok: one card per age group, rows split by hairlines.
+          VStack(spacing: 0) {
+            ForEach(Array(group.enumerated()), id: \.element.id) { index, entry in
+              libraryRow(entry, isFavorite: entry.isFavorite(in: favorites))
+              if index < group.count - 1 { Hairline().padding(.leading, 10) }
+            }
+          }
+          .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard, style: .continuous)
+              .strokeBorder(Theme.Palette.hairline, lineWidth: 1))
         }
       }
     }
@@ -583,22 +621,14 @@ struct ConversationDetails: View {
         }
       } label: {
         HStack(spacing: 8) {
-          switch entry.content {
-          case .artifact(let artifact):
-            FeatureGlyph(symbol: artifact.kind.symbol, color: artifact.kind.iconColor)
-          case .result:
-            FeatureGlyph(symbol: "checkmark.seal.fill", color: .moss)
-          case .file(let file):
-            file.fileGlyph()
-          case .link:
-            FeatureGlyph(symbol: "globe", color: .sky)
-          }
+          // Grok: a small monochrome glyph, not a coloured plate.
+          libraryGlyph(entry)
           VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
               Text(entry.title)
                 .font(Theme.Typography.metaMedium)
                 .foregroundStyle(Theme.Palette.textPrimary)
-                .lineLimit(2).multilineTextAlignment(.leading)
+                .lineLimit(1).truncationMode(.tail)
               if case .link = entry.content {
                 Image(systemName: "arrow.up.right.square").font(Theme.Typography.micro)
                   .foregroundStyle(Theme.Palette.textSecondary).accessibilityHidden(true)
@@ -611,42 +641,70 @@ struct ConversationDetails: View {
                 .joined(separator: " · ")
               if !subtitle.isEmpty {
                 Text(subtitle).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
-                  .lineLimit(1)
+                  .lineLimit(1).truncationMode(.tail)
               }
             }
           }
           Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .help(libraryOpenLabel(entry))
       .accessibilityHint(libraryOpenLabel(entry))
-      libraryAction(isFavorite ? "取消收藏" : "收藏", symbol: isFavorite ? "star.fill" : "star") {
-        toggleFavorite(entry)
-      }
-      librarySourceAction(entry)
-      if case .file(let file) = entry.content {
-        Menu {
-          Button("在 Finder 中显示", systemImage: "folder") {
-            NSWorkspace.shared.activateFileViewerSelecting([file.url])
+      // Grok: the row is glyph + title; its actions only show under the pointer.
+      // At the pane's narrowest the title needs the whole row, so hidden actions
+      // take no width. Shown, they sit tight so the title keeps one line.
+      if hoveredLibraryEntry == entry.id || isFavorite {
+        HStack(spacing: 2) {
+          libraryAction(isFavorite ? "取消收藏" : "收藏", symbol: isFavorite ? "star.fill" : "star") {
+            toggleFavorite(entry)
           }
-          Button("另存为…", systemImage: "arrow.down.to.line") { saveCopy(of: file) }
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(Theme.Typography.metaMedium)
-            .foregroundStyle(Theme.Palette.textSecondary)
-            .frame(width: 24, height: 24)
-            .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+          librarySourceAction(entry)
+          if case .file(let file) = entry.content {
+            Menu {
+              Button("在 Finder 中显示", systemImage: "folder") {
+                NSWorkspace.shared.activateFileViewerSelecting([file.url])
+              }
+              Button("另存为…", systemImage: "arrow.down.to.line") { saveCopy(of: file) }
+            } label: {
+              Image(systemName: "ellipsis")
+                .font(Theme.Typography.metaMedium)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("\(entry.title)的更多操作")
+          }
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("\(entry.title)的更多操作")
+        .fixedSize()
       }
     }
     .padding(.horizontal, 10).padding(.vertical, 8)
-    .gSurface(Theme.Metrics.radiusRow)
-    .gHairlineBorder(Theme.Metrics.radiusRow)
+    .contentShape(Rectangle())
+    .onHover { hoveredLibraryEntry = $0 ? entry.id : (hoveredLibraryEntry == entry.id ? nil : hoveredLibraryEntry) }
+  }
+
+  private func libraryGlyph(_ entry: LibraryEntry) -> some View {
+    let symbol: String
+    switch entry.content {
+    case .artifact(let artifact): symbol = artifact.kind.symbol
+    case .result: symbol = "checkmark.seal"
+    case .file(let file):
+      if file.isImage { symbol = "photo" }
+      else if file.mimeType.hasPrefix("audio/") { symbol = "waveform" }
+      else if file.mimeType.hasPrefix("video/") { symbol = "film" }
+      else if file.mimeType == "application/pdf" { symbol = "doc.richtext" }
+      else { symbol = "doc" }
+    case .link: symbol = "globe"
+    }
+    return Image(systemName: symbol)
+      .font(.system(size: 13, weight: .medium))
+      .foregroundStyle(Theme.Palette.textTertiary)
+      .frame(width: 18)
+      .accessibilityHidden(true)
   }
 
   private func libraryOpenLabel(_ entry: LibraryEntry) -> String {
@@ -669,9 +727,8 @@ struct ConversationDetails: View {
         Image(systemName: "text.bubble")
           .font(Theme.Typography.metaMedium)
           .foregroundStyle(Theme.Palette.textSecondary)
-          .frame(width: 24, height: 24)
-          .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 6))
-          .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+          .frame(width: 20, height: 20)
+          .contentShape(Rectangle())
       }
       .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
       .accessibilityLabel("查看 \(group.sources.count) 条聊天来源")
@@ -687,10 +744,8 @@ struct ConversationDetails: View {
       Image(systemName: symbol)
         .font(Theme.Typography.metaMedium)
         .foregroundStyle(Theme.Palette.textSecondary)
-        .frame(width: 24, height: 24)
-        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
-        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .frame(width: 20, height: 20)
+        .contentShape(Rectangle())
     }
     .buttonStyle(PressableButtonStyle())
     .accessibilityLabel(label)
@@ -947,5 +1002,42 @@ struct BotNameField: View {
   private func commit() {
     if draft != bot.name { store.renameBot(bot, to: draft) }
     draft = bot.name
+  }
+}
+
+/// Left-to-right chips that move to the next line once the row is full.
+private struct FlowLayout: Layout {
+  var spacing: CGFloat = 6
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let width = proposal.width ?? .infinity
+    var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+    for subview in subviews {
+      let size = subview.sizeThatFits(.unspecified)
+      if x > 0, x + spacing + size.width > width {
+        y += rowHeight + spacing
+        x = 0
+        rowHeight = 0
+      }
+      x += (x > 0 ? spacing : 0) + size.width
+      rowHeight = max(rowHeight, size.height)
+    }
+    return CGSize(width: proposal.width ?? x, height: y + rowHeight)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+    for subview in subviews {
+      let size = subview.sizeThatFits(.unspecified)
+      if x > 0, x + spacing + size.width > bounds.width {
+        y += rowHeight + spacing
+        x = 0
+        rowHeight = 0
+      }
+      if x > 0 { x += spacing }
+      subview.place(at: CGPoint(x: bounds.minX + x, y: bounds.minY + y), anchor: .topLeading, proposal: .unspecified)
+      x += size.width
+      rowHeight = max(rowHeight, size.height)
+    }
   }
 }
