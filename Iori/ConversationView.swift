@@ -1437,6 +1437,7 @@ private struct ComposerView: View {
   @State private var appeared = false
   @State private var teachingRoutine = false
   @State private var showComposerActions = false
+  @State private var showHarnessPicker = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   /// Grok menu rows are ~36 pt; header + pad ≈ 32. Prefer this until GeometryReader reports.
@@ -1652,6 +1653,37 @@ private struct ComposerView: View {
           .keyboardShortcut(.return, modifiers: .command)
           .accessibilityLabel("发送")
           .help("发送（Return，⇧Return 换行）")
+        }
+        if thread.kind == .direct, let agent = thread.agent {
+          // Grok keeps the current model out in the open, one tap away. The
+          // value sits under the input line, not beside the conversation title.
+          let block = harnessSwitchBlock(thread, store: store)
+          Button { showHarnessPicker = true } label: {
+            HStack(spacing: 4) {
+              Text("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
+                .lineLimit(1)
+              Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(Theme.Palette.surface, in: Capsule())
+            .contentShape(Capsule())
+          }
+          .buttonStyle(PressableButtonStyle())
+          .disabled(block != nil)
+          .help(block ?? "切换这个 Bot 的运行时和模型")
+          .accessibilityLabel("模型与运行时")
+          .accessibilityValue("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
+          .popover(isPresented: $showHarnessPicker, arrowEdge: .top) {
+            HarnessModelChooser(agent: agent, thread: thread, store: store)
+          }
+          if let block {
+            Text(block)
+              .font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textTertiary)
+              .padding(.leading, 38)
+          }
         }
         if queued > 0 {
           Text(queued == 1 ? "1 条消息在排队" : "\(queued) 条消息在排队")
