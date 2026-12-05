@@ -41,6 +41,12 @@ struct IoriApp: App {
     .defaultSize(width: 760, height: 720)
     .defaultLaunchBehavior(.suppressed)
     .commandsRemoved()
+
+    Settings {
+      if case .success(let workspace) = lifecycle.workspace {
+        AppSettingsView(store: workspace.store)
+      }
+    }
   }
 }
 
@@ -70,6 +76,10 @@ struct IoriApp: App {
   /// Debug-only: `IORI_APPEARANCE=dark|light` forces this process's appearance,
   /// so the dark palette can be checked without switching the whole system.
   private func applyAppearanceOverride() {
+    // The owner's choice from the settings window, applied on every launch.
+    if let chosen = AppAppearance.saved() {
+      NSApp.appearance = chosen
+    }
     #if DEBUG
     switch ProcessInfo.processInfo.environment["IORI_APPEARANCE"] {
     case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
