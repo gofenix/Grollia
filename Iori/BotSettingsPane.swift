@@ -1,8 +1,9 @@
 import IoriCore
 import SwiftUI
 
-/// The direct-chat details page. Each row is a file or a switch that already
-/// does something; a row with nowhere to go is not on this page.
+/// A Bot's own settings, shown on the Activity page of its conversation.
+/// Each row is a field or a switch that already does something; a row with
+/// nowhere to go is not on this page.
 struct BotSettingsPane: View {
   @Bindable var agent: Agent
   let thread: ChatThread
@@ -13,10 +14,9 @@ struct BotSettingsPane: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      // The page is split by what a setting reaches: this conversation, the
-      // Bot, or the notices Iori sends about it. Each row carries its own
-      // one-line reason, as the settings pages of chat apps do; nothing here
-      // is explained only on hover.
+      // The page is split by what a setting reaches: this conversation or the
+      // Bot. Each row carries its own one-line reason, as the settings pages of
+      // chat apps do; nothing here is explained only on hover.
       section {
         Button { showHarness = true } label: {
           row("模型与运行时", detail: "这个 Bot 用哪个 CLI 和模型", value: harnessValue, chevron: true)
@@ -45,6 +45,8 @@ struct BotSettingsPane: View {
         }
       }
       section("这个 Bot") {
+        fieldRow("一句话描述", detail: "它负责什么，一句话", text: $agent.about, placeholder: "例如：帮我盯发布")
+        Hairline()
         fieldRow("默认工作目录", detail: "新会话从这里开始", text: $agent.defaultWorkdir, placeholder: "绝对路径")
           .help("已打开的会话有自己的工作目录，在「活动 → 这台 Mac」里改。")
         Hairline()
@@ -56,35 +58,10 @@ struct BotSettingsPane: View {
         }
         .help("自己开口的消息会标成「自己说的」。")
       }
-      section("通知") {
-        if store.notificationsDenied {
-          Text("系统通知权限已关闭。可在「系统设置 → 通知 → Iori」重新打开；未读圆点不受影响。")
-            .font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.warning)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        toggle("通知", detail: "Iori 不在前台时，用系统通知告诉你", isOn: notificationsOn)
-        Hairline()
-        Group {
-          toggle("需要你批准时", detail: "它想执行一项需要你点同意的操作", isOn: $agent.notifyPermission)
-          toggle("任务完成", detail: "后台任务跑完了", isOn: $agent.notifyTaskDone)
-          toggle("任务失败", detail: "后台任务没跑完", isOn: $agent.notifyTaskFailed)
-        }
-        .disabled(!notificationsOn.wrappedValue)
-        .padding(.leading, 16)
-      }
-      // Turning the Bot off is the one row here that takes something away, so
-      // it stands apart at the foot of the page.
-      section {
-        toggle("启用 Bot", detail: "关掉后从名单隐藏并暂停自动运行，仍可搜索和聊天", isOn: botEnabled)
-      }
     }
     .onChange(of: agent.defaultWorkdir) { _, _ in store.save() }
     .onChange(of: agent.proactiveMinutes) { _, _ in store.save() }
-    .onChange(of: agent.notifyMute) { _, _ in store.save() }
-    .onChange(of: agent.notifyPermission) { _, _ in store.save() }
-    .onChange(of: agent.notifyTaskDone) { _, _ in store.save() }
-    .onChange(of: agent.notifyTaskFailed) { _, _ in store.save() }
+    .onChange(of: agent.about) { _, _ in store.save() }
   }
 
   private var permissionChooser: some View {
@@ -164,14 +141,6 @@ struct BotSettingsPane: View {
   private var harnessValue: String {
     let model = agent.model.isEmpty ? "CLI 默认" : agent.model
     return "\(agent.runtime.chooserLabel) · \(model)"
-  }
-  private var botEnabled: Binding<Bool> {
-    Binding(get: { agent.enabled }, set: { store.setBotEnabled($0, for: agent) })
-  }
-  /// `notifyMute` is stored as the negative; the page shows one switch that
-  /// turns the three notices under it on and off.
-  private var notificationsOn: Binding<Bool> {
-    Binding(get: { !agent.notifyMute }, set: { agent.notifyMute = !$0 })
   }
 
   /// A titled group of rows on the page itself, with no plate around it. The

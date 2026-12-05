@@ -25,14 +25,10 @@ struct ConversationDetails: View {
   @FocusState private var librarySearchFocused: Bool
 
   enum Tab: String, CaseIterable {
-    /// Grok: Activity / Library. Keep Chinese labels; settings stays Iori-side.
+    /// Grok: Activity / Library. Keep Chinese labels. A Bot's settings live on
+    /// the Activity page, as they do in Grok.
     case activity = "活动"
     case library = "资料库"
-    case settings = "设置"
-  }
-
-  private var visibleTabs: [Tab] {
-    thread.kind == .direct ? Tab.allCases : [.activity, .library]
   }
 
   private enum LibraryFilter: String, CaseIterable {
@@ -154,7 +150,7 @@ struct ConversationDetails: View {
 
       // Grok: centred pill tabs (Activity / Library), the active one on a grey plate.
       HStack(spacing: 4) {
-        ForEach(visibleTabs, id: \.self) { tab in
+        ForEach(Tab.allCases, id: \.self) { tab in
           let on = self.tab == tab
           Button { self.tab = tab } label: {
             Text(tab.rawValue)
@@ -200,7 +196,6 @@ struct ConversationDetails: View {
           switch tab {
           case .activity: activity
           case .library: library
-          case .settings: settings
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -234,6 +229,9 @@ struct ConversationDetails: View {
       workerRows(workers)
       if thread.kind == .group {
         roomMembers
+      }
+      if thread.kind == .direct {
+        settings
       }
     }
   }
@@ -293,23 +291,14 @@ struct ConversationDetails: View {
     }
   }
 
+  /// Grok puts a Bot's own settings on the Activity page. Iori keeps them in
+  /// one titled group at the foot of that page.
   @ViewBuilder private var settings: some View {
     if let agent = thread.agent {
-      let replying = store.isBusy(thread)
-      let workers = store.activeWorkers(in: thread)
+      sectionTitle("这个 Bot")
       BotSettingsPane(agent: agent, thread: thread, store: store,
-        harnessBlock: harnessBlock(replying: replying, workers: workers))
+        harnessBlock: harnessSwitchBlock(thread, store: store))
     }
-  }
-
-  private func harnessBlock(replying: Bool, workers: [Message]) -> String? {
-    if thread.archived { return "恢复会话后才能切换。" }
-    if replying { return "等当前回复结束，或停止回复后再切换。" }
-    guard let worker = workers.first else { return nil }
-    if workers.count > 1 { return "还有 \(workers.count) 个后台任务，等任务结束或停止后再切换。" }
-    let title = thread.savedTasks.first(where: { $0.id == worker.savedTaskID })?.name
-      ?? String(store.originPrompt(for: worker, in: thread).prefix(32))
-    return "「\(title)」还未结束。任务结束或停止后可以切换。"
   }
 
   @ViewBuilder private func workerRows(_ workers: [Message]) -> some View {
@@ -1027,4 +1016,19 @@ private struct FlowLayout: Layout {
       rowHeight = max(rowHeight, size.height)
     }
   }
+}
+
+/// Why the harness and model cannot be switched in this conversation right
+/// now, or `nil` when they can. The composer chip and the settings row share
+/// this one reason so the two never disagree.
+@MainActor
+func harnessSwitchBlock(_ thread: ChatThread, store: SessionStore) -> String? {
+  if thread.archived { return "恢复会话后才能切换。" }
+  if store.isBusy(thread) { return "等当前回复结束，或停止回复后再切换。" }
+  let workers = store.activeWorkers(in: thread)
+  guard let worker = workers.first else { return nil }
+  if workers.count > 1 { return "还有 \(workers.count) 个后台任务，等任务结束或停止后再切换。" }
+  let title = thread.savedTasks.first(where: { $0.id == worker.savedTaskID })?.name
+    ?? String(store.originPrompt(for: worker, in: thread).prefix(32))
+  return "「\(title)」还未结束。任务结束或停止后可以切换。"
 }
