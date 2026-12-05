@@ -341,7 +341,7 @@ import Testing
     defer { withExtendedLifetime(container) {} }
     let bot = try #require(store.createBot(name: "Notifier", runtime: .codex, workdir: "/tmp"))
     let thread = try #require(store.homeThread(for: bot))
-    bot.notifyMute = true
+    store.noticePreferences.mute = true
     var notices: [BotNotice] = []
     store.onNotice = { notices.append($0) }
     let reply = Message(role: .assistant, text: "done", sequence: 1)
@@ -351,7 +351,7 @@ import Testing
     store.apply(.done, reply: reply, thread: thread)
     #expect(notices.isEmpty)
     #expect(thread.hasUnreadTaskUpdate == true)
-    bot.notifyMute = false
+    store.noticePreferences.mute = false
     let failed = Message(role: .assistant, text: "", sequence: 2)
     failed.dispatchedTask = "again"
     failed.run = Run(status: .running)

@@ -159,6 +159,10 @@ public enum RuntimeEvent: Sendable {
   public var effort: String = ""
   var inactiveHarnessModels: Data?
   public var instructions: String = ""
+  /// One line, written by the owner, saying what this Bot is for. Grok's Bot
+  /// page has the same line. It is shown in the Bot's settings and is not part
+  /// of the prompt.
+  public var about: String = ""
   public var domain: String = "general"
   public var defaultWorkdir: String = FileManager.default.homeDirectoryForCurrentUser.path
   public var runtime: RuntimeKind

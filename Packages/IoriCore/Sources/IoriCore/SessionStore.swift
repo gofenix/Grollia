@@ -58,6 +58,9 @@ import SwiftData
   public var errorMessage: String?
   /// Local notifications. The app delivers them; tests record them.
   public var onNotice: ((BotNotice) -> Void)?
+  /// App-wide notice switches. Grok keeps notifications in its settings window,
+  /// not on each Bot, so these are no longer per Bot.
+  public var noticePreferences: BotNoticePreferences
   /// True when macOS notification permission is denied (or a grant was refused).
   public var notificationsDenied = false
   private var postedNoticeKeys: Set<String> = []
@@ -74,6 +77,7 @@ import SwiftData
         .appending(path: "Artifacts", directoryHint: .isDirectory))
     }
     self.makeCodex = makeCodex
+    self.noticePreferences = BotNoticePreferences.load()
   }
 
   public var active: [UUID: any RuntimeConnection] = [:]
@@ -1950,8 +1954,8 @@ import SwiftData
     body: String)
   {
     guard postedNoticeKeys.insert("\(kind.rawValue):\(key)").inserted else { return }
-    guard BotNotices.allows(kind, mute: agent.notifyMute, permission: agent.notifyPermission,
-      taskDone: agent.notifyTaskDone, taskFailed: agent.notifyTaskFailed) else { return }
+    guard BotNotices.allows(kind, mute: noticePreferences.mute, permission: noticePreferences.permission,
+      taskDone: noticePreferences.taskDone, taskFailed: noticePreferences.taskFailed) else { return }
     onNotice?(BotNotice(kind: kind, title: title, body: body, destination: destination))
   }
 

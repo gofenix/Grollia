@@ -44,6 +44,35 @@ public struct BotNotice: Equatable, Sendable {
   }
 }
 
+/// App-wide switches for the notices Iori sends. They used to sit on each Bot.
+public struct BotNoticePreferences: Equatable {
+  public var mute: Bool = false
+  public var permission: Bool = true
+  public var taskDone: Bool = true
+  public var taskFailed: Bool = true
+  public init() {}
+
+  private static let prefix = "iori.notices."
+
+  /// Reads the app-wide switches from the app's defaults.
+  public static func load(defaults: UserDefaults = .standard) -> BotNoticePreferences {
+    var prefs = BotNoticePreferences()
+    prefs.mute = defaults.bool(forKey: prefix + "mute")
+    prefs.permission = defaults.object(forKey: prefix + "permission") as? Bool ?? true
+    prefs.taskDone = defaults.object(forKey: prefix + "taskDone") as? Bool ?? true
+    prefs.taskFailed = defaults.object(forKey: prefix + "taskFailed") as? Bool ?? true
+    return prefs
+  }
+
+  /// Writes the app-wide switches back to the app's defaults.
+  public func save(defaults: UserDefaults = .standard) {
+    defaults.set(mute, forKey: Self.prefix + "mute")
+    defaults.set(permission, forKey: Self.prefix + "permission")
+    defaults.set(taskDone, forKey: Self.prefix + "taskDone")
+    defaults.set(taskFailed, forKey: Self.prefix + "taskFailed")
+  }
+}
+
 public enum BotNotices {
   public static func allows(_ kind: BotNoticeKind, mute: Bool, permission: Bool,
     taskDone: Bool, taskFailed: Bool) -> Bool
