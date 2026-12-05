@@ -66,10 +66,7 @@ struct WorkspaceView: View {
   @State private var showRoom = false
   @State private var showConnections = false
   @State private var showNewBot = false
-  @State private var newBotShowsTemplates = false
-  @State private var newBotTemplate: BotTemplate?
   @State private var newBotName = ""
-  @State private var newBotRuntime: RuntimeKind = .claude
   @State private var newBotShape: AvatarShape = .blob
   @State private var newBotColor: AvatarColor = .orange
   @FocusState private var namingBot: Bool
@@ -104,11 +101,10 @@ struct WorkspaceView: View {
 
   private func createBot() {
     guard let bot = store.createBot(
-      name: newBotName, runtime: newBotRuntime,
+      name: newBotName, runtime: Self.preferredRuntime(),
       workdir: FileManager.default.homeDirectoryForCurrentUser.path,
-      shape: newBotShape, color: newBotColor, template: newBotTemplate) else { return }
+      shape: newBotShape, color: newBotColor) else { return }
     showNewBot = false
-    newBotTemplate = nil
     if let thread = store.homeThread(for: bot) { selection = thread.id }
   }
 
@@ -126,26 +122,10 @@ struct WorkspaceView: View {
   }
 
   private func startNewBot() {
-    newBotTemplate = nil
     newBotName = ""
-    newBotRuntime = Self.preferredRuntime()
     // Grok rolls a character for each new Bot instead of opening on one fixed mark.
     newBotShape = AvatarShape.characterChoices.randomElement() ?? .blob
     newBotColor = AvatarColor.characterChoices.randomElement() ?? .orange
-    newBotShowsTemplates = false
-    showNewBot = true
-  }
-
-  /// A template only prefills this sheet. The bot itself is created when the
-  /// owner presses 创建, so opening the gallery never leaves a row behind.
-  private func startNewBot(from template: BotTemplate) {
-    newBotTemplate = template
-    newBotName = template.id == BotTemplates.blankID ? "" : template.name
-    if let avatar = template.avatar {
-      newBotShape = avatar.shape
-      newBotColor = avatar.color
-    }
-    newBotShowsTemplates = false
     showNewBot = true
   }
 
@@ -389,17 +369,6 @@ struct WorkspaceView: View {
           .help("关闭")
         }
       }
-      if let template = newBotTemplate {
-        HStack(spacing: 8) {
-          Text(template.name).font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
-          Button("更换") { newBotShowsTemplates = true }
-            .buttonStyle(.plain)
-            .font(Theme.Typography.meta)
-            .foregroundStyle(Theme.Palette.textSecondary)
-        }
-        .frame(maxWidth: .infinity)
-      }
       AvatarView(style: AvatarStyle(shape: newBotShape, color: newBotColor), size: 96)
         .frame(maxWidth: .infinity)
         .accessibilityHidden(true)
@@ -413,28 +382,12 @@ struct WorkspaceView: View {
         .gHairlineBorder(Theme.Metrics.radiusRow)
         .accessibilityLabel("Bot 名称")
         .onSubmit { createBot() }
-      HStack(spacing: 8) {
-        Text("运行时").font(Theme.Typography.meta)
-          .foregroundStyle(Theme.Palette.textSecondary)
-        Picker("运行时", selection: $newBotRuntime) {
-          ForEach(RuntimeKind.chooserOrder.filter(RuntimeCapabilities.isVerified), id: \.self) { kind in
-            Text(kind.chooserLabel).tag(kind)
-          }
-        }
-        .labelsHidden()
-        .pickerStyle(.menu)
-        Spacer(minLength: 0)
-      }
       HStack {
         Spacer(minLength: 0)
         AvatarPicker(shape: $newBotShape, color: $newBotColor, previewSize: 0)
         Spacer(minLength: 0)
       }
       HStack(spacing: 12) {
-        if newBotTemplate == nil {
-          Button("从模板开始") { newBotShowsTemplates = true }
-            .buttonStyle(QuietChipStyle())
-        }
         Spacer(minLength: 0)
         Button("取消") { showNewBot = false }
           .keyboardShortcut(.cancelAction)
@@ -449,12 +402,7 @@ struct WorkspaceView: View {
     .padding(24)
     .frame(width: 440)
     .background(Theme.Palette.canvas)
-    .onAppear {
-      namingBot = true
-      if RuntimeDiscovery.find(newBotRuntime) == nil {
-        newBotRuntime = Self.preferredRuntime()
-      }
-    }
+    .onAppear { namingBot = true }
   }
 
   private func closeSearch() {
@@ -709,15 +657,7 @@ struct WorkspaceView: View {
     .sheet(item: $groupEdit) { edit in
       groupEditor(edit)
     }
-    .sheet(isPresented: $showNewBot) {
-      if newBotShowsTemplates {
-        BotTemplateGallery { template in
-          startNewBot(from: template)
-        }
-      } else {
-        newBotSheet
-      }
-    }
+    .sheet(isPresented: $showNewBot) { newBotSheet }
     .overlay {
       if searchOpen {
         SearchCommandPalette(
