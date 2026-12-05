@@ -436,8 +436,8 @@ swift test 128 项 / 16 suites 全绿
 
 **设置页不再暴露灵魂、记忆和领域关键词**
 
-- 会话详情栏的「设置」页删掉「灵魂」「记忆」「领域关键词」三行，以及它们的编辑弹窗。页面现在是：模型与运行时、权限、默认工作目录、主动开口、通知、启用 Bot。
-- 现在没有任何界面能手动编辑 `Agent.instructions`（灵魂）或 `Agent.memory`（记忆）。灵魂只在创建 Bot 时从模板带入一次；记忆只由「记忆整理」写入。聊天回合没有写入记忆或灵魂的工具，所以用户在对话里说「记住 X」目前不会保存。
+- 会话详情栏不再有「设置」页签，只留「活动」「资料库」两个，和 grok bot 一致。Bot 自己的设置放在「活动」页底部：模型与运行时、权限、一句话描述、默认工作目录、主动开口。
+- 现在没有任何界面能手动编辑 `Agent.instructions`（灵魂）或 `Agent.memory`（记忆）。灵魂只在创建 Bot 时从模板带入一次；记忆只由「记忆整理」写入。用户在对话里说「记住 X」能保存，但要等下一次记忆整理才落下来。
 
 **「内务」板块已移除**
 
@@ -447,3 +447,16 @@ swift test 128 项 / 16 suites 全绿
 - 底层的定时巡视和记忆整理调度没有改动，只是不再有界面入口。新建的 Bot 这两个开关默认是关的；以前手动开过的 Bot 会继续按原节奏运行，但现在没有地方关掉。
 
 **验证**：`swift build` 通过；`swift test` 309 个测试，失败的 4 个用例（`speakUpDoesNotDuplicateWorkerResults`、`stageFollowsTheRunEventByEvent`、`pendingPermissionOverridesTheStoredStage`、`diskPersistsCLISessionAndNewSeedHasNoSamples`）在改动前同样失败；`xcodebuild … build` 通过；重启 app 后在「活动」页和「设置」页截图确认。未验证：真实 CLI 下的群聊表现、模板详情页的实际显示、深色外观。
+
+## 对齐 grok bot 的设置与切换入口 (2026-12-05)
+
+对照 grok bot，把「当前用什么、随手能改什么」放到聊天界面上，把 app 级的设置从 Bot 身上拿走。原则不变：一个 Bot 对应一个 harness，harness 和 model 可以随时切换；Bot 的内部机制不做成设置项。
+
+- **输入框下方显示当前运行时和模型**：输入框下面多了一行「Pi · 模型名」胶囊，点开就是模型与运行时选择器，不用再进详情栏。会话标题旁边没有加任何东西。Bot 正在回复或有后台任务时，胶囊变灰并在旁边说明原因。
+- **详情栏只留两个页签**：「活动」「资料库」，和 grok bot 一致。原来的「设置」页签去掉了，Bot 自己的设置（模型与运行时、权限、一句话描述、默认工作目录、主动开口）放在「活动」页底部。
+- **Bot 设置去掉「通知」和「启用 Bot」**：这两项是 app 级的，不再按 Bot 存。新增「一句话描述」，由用户自己写，不进入提示词。
+- **通知改成 app 级开关**：`SessionStore.noticePreferences` 存在 `UserDefaults`（`iori.notices.*`）。原来每个 Bot 上的四个通知字段保留在数据里，不再被读取。
+- **新建全局设置窗口**（菜单「Iori → 设置…」）：外观（跟随系统 / 浅色 / 深色）、已停用的 Bot（可在这里重新启用）、通知开关。没有加任何快捷键。
+- **新建 Bot 只需要名字和头像**：去掉了运行时选择和「从模板开始」。运行时自动选本机已安装的一个（Claude → Codex → Pi），工作目录用主目录。`BotTemplateGallery` 和 `BotTemplateDetail` 两个视图因此没有入口了，文件暂时保留。
+
+**验证**：`xcodebuild … build` 通过；`swift test` 309 个测试，失败的 4 个用例与改动前相同（`speakUpDoesNotDuplicateWorkerResults`、`stageFollowsTheRunEventByEvent`、`pendingPermissionOverridesTheStoredStage`、`diskPersistsCLISessionAndNewSeedHasNoSamples`）。界面：新构建启动后截图确认输入框下方出现「Pi · CLI 默认」胶囊、会话标题旁没有变化。其余界面（点开选择器、详情栏两个页签、全局设置窗口、新建 Bot）在验收时屏幕处于锁定状态，还没有实际操作过。
