@@ -19,13 +19,14 @@ enum Theme {
     static let menuSelection = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.065, 0.10))
     static let menuShadowAmbient = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.10, 0.42))
     static let menuShadowContact = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.06, 0.28))
-    static let bubbleAssistant = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.048, 0.065))
-    static let bubbleAssistantRim = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.04, 0.08))
+    static let glassTint = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.72, 0.04))
+    static let bubbleAssistant = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.048, 0.068))
+    static let bubbleAssistantRim = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0, 0.07))
     static let composer = surfaceRaised
     static let composerShadow = adaptive(light: 0x1C1C1C, dark: 0x000000, alpha: (0.12, 0.36))
     static let composerSpecular = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.56, 0.08))
     static let composerRestingBorder = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5, alpha: (0.06, 0.08))
-    static let onBubble = Color(red: 0.97, green: 0.97, blue: 0.98)
+    static let onBubble = Color.white
 
     static let hairline = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.075, 0.085))
     static let hairlineStrong = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.15, 0.16))
@@ -55,8 +56,8 @@ enum Theme {
         let rgb = color.bubbleRGB
         return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
       } ?? NSColor(srgb: 0xD2550A)
-      // Cache the first shade that meets 4.5:1 contrast against near-white text.
-      let maxLuminance = (linearSRGB(0.95) + 0.05) / 4.5 - 0.05
+      // Cache the first shade that meets 4.5:1 contrast against pure white text.
+      let maxLuminance = (1.0 + 0.05) / 4.5 - 0.05
       for step in 0...100 {
         guard let fill = base.blended(withFraction: CGFloat(step) / 100, of: .black),
           let rgb = fill.usingColorSpace(.sRGB) else { continue }
@@ -115,8 +116,8 @@ enum Theme {
     }
 
     static let gutter: CGFloat = 16
-    static let readingWidth: CGFloat = 1000
-    static let composerWidth: CGFloat = 1000
+    static let readingWidth: CGFloat = 760
+    static let composerWidth: CGFloat = 780
     static let bubbleMax: CGFloat = 620
     static let replyMax: CGFloat = 640
     static let structuredReplyMax: CGFloat = 780
@@ -133,16 +134,16 @@ enum Theme {
     static let radiusRow: CGFloat = 9
     static let radiusBlock: CGFloat = 10
     static let radiusCard: CGFloat = 12
-    static let radiusBubble: CGFloat = 22
-    static let radiusReply: CGFloat = 14
+    static let radiusBubble: CGFloat = 18
+    static let radiusReply: CGFloat = 16
     static let radiusInlineCode: CGFloat = 4
     static let radiusCode: CGFloat = 8
     static let radiusComposer: CGFloat = 24
 
-    static let turnSpacing: CGFloat = 24
-    static let sameSenderSpacing: CGFloat = 6
-    static let consecutiveReplySpacing: CGFloat = 12
-    static let bubbleSpacing: CGFloat = 14
+    static let turnSpacing: CGFloat = 14
+    static let sameSenderSpacing: CGFloat = 14
+    static let consecutiveReplySpacing: CGFloat = 14
+    static let bubbleSpacing: CGFloat = 8
   }
 
   enum Motion {
@@ -271,10 +272,14 @@ extension View {
 
   func replyBubble() -> some View {
     let radius = Theme.Metrics.radiusReply
-    return padding(.horizontal, 12).padding(.vertical, 10)
-      .background(Theme.Palette.bubbleAssistant, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-      .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-      .gHairlineBorder(radius, color: Theme.Palette.bubbleAssistantRim)
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+    return padding(.horizontal, 14).padding(.vertical, 9)
+      .background(Theme.Palette.bubbleAssistant, in: shape)
+      .clipShape(shape)
+      .overlay {
+        shape.strokeBorder(Theme.Palette.bubbleAssistantRim, lineWidth: 0.5)
+          .allowsHitTesting(false)
+      }
   }
 }
 
@@ -410,6 +415,7 @@ extension Attachment {
 struct CircleGlyphStyle: ButtonStyle {
   @Environment(\.displayScale) private var displayScale
   var plated = false
+  var showsHoverBorder = true
 
   func makeBody(configuration: Configuration) -> some View {
     HoverButtonLabel { hovering in
@@ -421,7 +427,7 @@ struct CircleGlyphStyle: ButtonStyle {
       configuration.label
         .background(fill, in: Circle())
         .overlay {
-          Circle().strokeBorder(hovering || plated ? Theme.Palette.hairline : .clear,
+          Circle().strokeBorder((hovering && showsHoverBorder) || plated ? Theme.Palette.hairline : .clear,
             lineWidth: Theme.Metrics.hairlineWidth(at: displayScale)).allowsHitTesting(false)
         }
         .opacity(configuration.isPressed ? 0.75 : 1)

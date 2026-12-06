@@ -257,19 +257,26 @@ struct WorkspaceView: View {
   }
 
   private var searchButton: some View {
-    chromeButton("magnifyingglass", label: "搜索", help: "搜索 (⌘F)") {
+    chromeButton("magnifyingglass", label: "搜索", help: "搜索 (⌘F)", glass: true) {
       searchOpen = true
       searching = true
     }.keyboardShortcut("f", modifiers: .command)
   }
 
   private func chromeButton(_ symbol: String, label: String, help: String? = nil,
-    action: @escaping () -> Void
+    glass: Bool = false, action: @escaping () -> Void
   ) -> some View {
-    Button(action: action) { RosterChromeGlyph(symbol: symbol) }
-      .buttonStyle(.plain)
-      .glassEffect(.regular.interactive(), in: .circle)
-      .accessibilityLabel(label).help(help ?? label)
+    Group {
+      if glass {
+        Button(action: action) { RosterChromeGlyph(symbol: symbol) }
+          .buttonStyle(.plain)
+          .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle)
+      } else {
+        Button(action: action) { RosterChromeGlyph(symbol: symbol, highlightsOnHover: false) }
+          .buttonStyle(CircleGlyphStyle(showsHoverBorder: false))
+      }
+    }
+    .accessibilityLabel(label).help(help ?? label)
   }
 
   @ViewBuilder private func railControl(_ index: Int, hasUnread: Bool) -> some View {
@@ -307,8 +314,8 @@ struct WorkspaceView: View {
     } label: {
       RosterChromeGlyph(symbol: "plus")
     }
-    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 30, height: 30)
-    .glassEffect(.regular.interactive(), in: .circle).accessibilityLabel("新建与更多")
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28, height: 28)
+    .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle).accessibilityLabel("新建与更多")
     .help("新建 Bot、群聊或分组（⌘N 新建 Bot）")
   }
 
@@ -389,28 +396,28 @@ struct WorkspaceView: View {
     let hasUnread = nextUnreadEntry(in: entries, organization: organization) != nil
     NavigationSplitView(columnVisibility: $columnVisibility) {
       VStack(spacing: 0) {
-        List(selection: Binding(
-          get: { selection },
-          set: {
-            guard $0 != selection else { return }
-            // Keep the conversation selected across section changes.
-            if $0 == nil, selectedThread?.archived == showArchived { return }
-            selection = $0
-            if let threadID = $0 { clearManualUnread(for: threadID) }
+        ScrollViewReader { proxy in
+          ScrollView {
+            LazyVStack(spacing: 2) {
+              organizedRows(entries, organization: organization)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 4)
           }
-        )) {
-          organizedRows(entries, organization: organization)
+          .focusable()
+          .onMoveCommand { direction in
+            guard direction == .up || direction == .down else { return }
+            let ids = rosterOrder(entries, organization: organization)
+            guard !ids.isEmpty else { return }
+            let offset = direction == .up ? -1 : 1
+            let current = selection.flatMap { ids.firstIndex(of: $0) }
+            let next = current.map { min(max($0 + offset, 0), ids.count - 1) }
+              ?? (direction == .up ? ids.count - 1 : 0)
+            selectRosterThread(ids[next])
+            proxy.scrollTo(ids[next])
+          }
+          .gAnimation(Theme.Motion.rosterFade, value: entries.map(\.id))
+          .safeAreaBar(edge: .top) { rosterHeader(hasUnread: hasUnread) }
         }
-        .listStyle(.sidebar)
-        .gAnimation(Theme.Motion.rosterFade, value: entries.map(\.id))
-        .scrollContentBackground(.hidden)
-        .environment(\.defaultMinListRowHeight, 0)
-        .listRowSeparator(.hidden)
-        .listRowInsets(
-          EdgeInsets(
-            top: 2, leading: Theme.Metrics.rosterInset, bottom: 2,
-            trailing: Theme.Metrics.rosterInset))
-        .safeAreaBar(edge: .top) { rosterHeader(hasUnread: hasUnread) }
         if request.query.isEmpty, entries.isEmpty {
           VStack(spacing: 8) {
             if !rosterCompact || !showArchived { LokiMark(size: 26).accessibilityHidden(true) }
@@ -430,7 +437,6 @@ struct WorkspaceView: View {
           .padding(.horizontal, rosterCompact ? 4 : 18).padding(.vertical, 12)
         }
         Spacer(minLength: 0)
-        Hairline()
         Group {
           if rosterCompact {
             LokiMark(size: 21).padding(.vertical, 10).accessibilityLabel("Loki")
@@ -670,7 +676,7 @@ struct WorkspaceView: View {
         Section {
           rosterRows(pinned, organization: organization)
         } header: {
-          if rosterCompact { EmptyView() } else { Text("置顶") }
+          if rosterCompact { EmptyView() } else { rosterSectionTitle("置顶") }
         }
       }
       ForEach(organization.groups) { group in
@@ -683,7 +689,7 @@ struct WorkspaceView: View {
           }
         } header: {
           if rosterCompact { EmptyView() } else {
-            Text(group.name).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            rosterSectionTitle(group.name).contentShape(Rectangle())
               .contextMenu {
                 Button("重命名分组…", systemImage: "pencil") { openGroupEditor(group: group) }
                 Button("移除分组（保留会话）", systemImage: "folder.badge.minus") {
@@ -703,25 +709,40 @@ struct WorkspaceView: View {
           Section {
             rosterRows(ungrouped, organization: organization)
           } header: {
-            if rosterCompact { EmptyView() } else { Text("未分组") }
+            if rosterCompact { EmptyView() } else { rosterSectionTitle("未分组") }
           }
         }
       }
     }
   }
 
+  private func rosterOrder(_ entries: [RosterEntry], organization: RosterOrganization) -> [UUID] {
+    guard !showArchived else { return entries.map(\.id) }
+    let pinned = entries.filter { organization.pinned.contains($0.id) }
+    let other = Dictionary(grouping: entries.filter { !organization.pinned.contains($0.id) }) {
+      organization.groupByThread[$0.id]
+    }
+    return (pinned + organization.groups.flatMap { other[$0.id] ?? [] } + (other[nil] ?? [])).map(\.id)
+  }
+
+  private func selectRosterThread(_ id: UUID) {
+    selection = id
+    clearManualUnread(for: id)
+  }
+
   private func rosterRows(
     _ entries: [RosterEntry], organization: RosterOrganization
   ) -> some View {
     ForEach(entries) { entry in
-      rosterContent(entry, organization: organization)
-        .tag(entry.id)
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-        .rosterRow(selected: selection == entry.id)
-        .simultaneousGesture(TapGesture().onEnded { clearManualUnread(for: entry.id) })
-        .contextMenu { conversationActions(for: entry, organization: organization) }
-        .transition(.opacity)
+      Button { selectRosterThread(entry.id) } label: {
+        rosterContent(entry, organization: organization)
+          .rosterRow(selected: selection == entry.id)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityAddTraits(selection == entry.id ? .isSelected : [])
+      .contextMenu { conversationActions(for: entry, organization: organization) }
+      .transition(.opacity)
     }
   }
 
@@ -734,10 +755,15 @@ struct WorkspaceView: View {
       selected: inPalette ? highlighted : selection == entry.id)
   }
 
+  private func rosterSectionTitle(_ title: String) -> some View {
+    Text(title).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textTertiary)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 6).padding(.vertical, 4)
+  }
+
   private func searchStatus(_ label: String) -> some View {
     Text(label).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
       .padding(.horizontal, 6).padding(.vertical, 7)
-      .listRowSeparator(.hidden)
   }
 
   private func groupEditor(_ edit: RosterGroupEdit) -> some View {
@@ -1043,7 +1069,7 @@ private struct SearchCommandPalette: View {
           .padding(.horizontal, 16).padding(.vertical, 8)
       }
       .frame(width: 520)
-      .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      .glassEffect(.regular.tint(Theme.Palette.glassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
       .padding(.top, 72)
       .frame(maxHeight: .infinity, alignment: .top)
     }
@@ -1233,15 +1259,16 @@ private struct RosterRow: View {
 
 private struct RosterChromeGlyph: View {
   let symbol: String
+  var highlightsOnHover = true
   @State private var hovering = false
 
   var body: some View {
     Image(systemName: symbol).font(.system(size: 13, weight: .medium))
       .foregroundStyle(hovering ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-      .frame(width: 30, height: 30)
+      .frame(width: 28, height: 28)
       .background(hovering ? Theme.Palette.rowHover : .clear, in: Circle())
       .contentShape(Circle())
-      .onHover { hovering = $0 }
+      .onHover { hovering = highlightsOnHover && $0 }
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
   }
 }

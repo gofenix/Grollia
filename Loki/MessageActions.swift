@@ -39,7 +39,7 @@ struct MessageActions: View {
       more
     }
     .padding(3)
-    .glassEffect(.regular, in: .capsule)
+    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: .capsule)
     .accessibilityElement(children: .contain)
     .task(id: copyRevision) {
       guard copied else { return }

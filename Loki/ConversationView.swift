@@ -210,7 +210,7 @@ struct ConversationView: View {
       ZStack(alignment: .bottom) {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
-          bottomClearance: max(124, composerDockHeight + 12),
+          bottomClearance: max(60, composerDockHeight + 12),
           onSelectionChange: { quote = $0 }
         ) { index, message in
           let retry = retryAction(for: message, at: index, in: visible, newest: newest, busy: busy)
@@ -223,7 +223,7 @@ struct ConversationView: View {
                 unreadRule
                 Text("新消息").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.unread)
                   .padding(.horizontal, 9).padding(.vertical, 3)
-                  .background(Theme.Palette.unreadSoft, in: Capsule())
+                  .glassEffect(.regular.tint(Theme.Palette.glassTint), in: .capsule)
                   .gHairlineBorder(999, color: Theme.Palette.unread.opacity(0.28))
                 unreadRule
               }
@@ -339,7 +339,7 @@ struct ConversationView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, 10).frame(height: 32)
                     .contentShape(Capsule())
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
                     .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
                 }
                 .buttonStyle(PressableButtonStyle())
@@ -356,13 +356,13 @@ struct ConversationView: View {
                     }
                       .padding(.horizontal, 10).frame(height: 32)
                       .foregroundStyle(Theme.Palette.textPrimary).contentShape(Capsule())
-                      .glassEffect(.regular.interactive(), in: .capsule)
+                      .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
                       .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
                   } else {
                     Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold))
                       .foregroundStyle(Theme.Palette.textPrimary).frame(width: 32, height: 32)
                       .contentShape(Circle())
-                      .glassEffect(.regular.interactive(), in: .circle)
+                      .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle)
                       .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
                   }
                 }
@@ -423,15 +423,12 @@ struct ConversationView: View {
         }
         Text(thread.title).font(Theme.Typography.headerTitle)
           .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-        Image(systemName: showDetails ? "chevron.right" : "sidebar.right")
-          .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.Palette.textTertiary)
-          .contentTransition(.symbolEffect(.replace))
-          .accessibilityHidden(true)
       }
       .padding(.leading, 6).padding(.trailing, 11).padding(.vertical, 5)
     }
     .buttonStyle(QuietHoverStyle(radius: 999))
-    .glassEffect(.regular.interactive(), in: .capsule)
+    .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
+    .shadow(color: Color.black.opacity(0.06), radius: 10, y: 3)
     .accessibilityLabel(showDetails ? "收起会话详情" : "查看会话详情")
     .accessibilityValue(thread.title).help(showDetails ? "收起会话详情" : "查看会话详情")
     .padding(.horizontal, 62).padding(.top, 7)
@@ -1066,7 +1063,7 @@ private struct ComposerView<Accessory: View>: View {
             .contentShape(Circle())
         }
         .buttonStyle(QuietHoverStyle(radius: 999)).frame(width: 28, height: 28)
-        .background(Theme.Palette.surface, in: Circle()).padding(.bottom, 1).help("输入框操作")
+        .padding(.bottom, 1).help("输入框操作")
         .accessibilityLabel("输入框操作").disabled(thread.archived)
         .popover(isPresented: $showComposerActions, arrowEdge: .top) {
           ComposerActionsMenu(
@@ -1101,7 +1098,7 @@ private struct ComposerView<Accessory: View>: View {
           text: $draft.text, selection: $selection, axis: .vertical
         )
         .textFieldStyle(.plain).lineLimit(1...10).font(Theme.Typography.body).padding(.vertical, 5)
-        .frame(minHeight: 30, alignment: .bottomLeading).foregroundStyle(Theme.Palette.textPrimary)
+        .frame(minHeight: 28, alignment: .bottomLeading).foregroundStyle(Theme.Palette.textPrimary)
         .focused($composing)
         .onKeyPress(.upArrow) { moveMention(by: -1, count: offered.count) }
         .onKeyPress(.downArrow) { moveMention(by: 1, count: offered.count) }
@@ -1114,6 +1111,25 @@ private struct ComposerView<Accessory: View>: View {
           }
         }
         .accessibilityLabel("消息")
+        if thread.kind == .direct, let agent = thread.agent {
+          let block = harnessSwitchBlock(thread, store: store)
+          Button { showHarnessPicker = true } label: {
+            HStack(spacing: 5) {
+              Text("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
+                .lineLimit(1)
+              Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
+            .padding(.horizontal, 8).frame(height: 28)
+            .contentShape(Capsule())
+          }
+          .buttonStyle(QuietHoverStyle(radius: 999)).disabled(block != nil).help(block ?? "切换这个 Bot 的运行时和模型")
+          .accessibilityLabel("模型与运行时")
+          .accessibilityValue("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
+          .popover(isPresented: $showHarnessPicker, arrowEdge: .top) {
+            HarnessModelChooser(agent: agent, thread: thread, store: store)
+          }
+        }
         if isBusy {
           Button { store.cancelReply(in: thread) } label: {
             Image(systemName: "stop.fill").font(.system(size: 11, weight: .semibold))
@@ -1134,30 +1150,6 @@ private struct ComposerView<Accessory: View>: View {
         .keyboardShortcut(.return, modifiers: .command).accessibilityLabel("发送")
         .help("发送（Return，⇧Return 换行）")
       }
-      if thread.kind == .direct, let agent = thread.agent {
-        let block = harnessSwitchBlock(thread, store: store)
-        Button { showHarnessPicker = true } label: {
-          HStack(spacing: 5) {
-            RuntimeAvailabilityDot(runtime: agent.runtime, override: thread.binaryPath)
-            Text("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
-              .lineLimit(1)
-            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-          }
-          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-          .padding(.horizontal, 8).padding(.vertical, 4)
-          .background(Theme.Palette.surface, in: Capsule()).contentShape(Capsule())
-        }
-        .buttonStyle(QuietHoverStyle(radius: 999)).disabled(block != nil).help(block ?? "切换这个 Bot 的运行时和模型")
-        .accessibilityLabel("模型与运行时")
-        .accessibilityValue("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
-        .popover(isPresented: $showHarnessPicker, arrowEdge: .top) {
-          HarnessModelChooser(agent: agent, thread: thread, store: store)
-        }
-        if let block {
-          Text(block).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textTertiary)
-            .padding(.leading, 38)
-        }
-      }
       if queued > 0 {
         Text(queued == 1 ? "1 条消息在排队" : "\(queued) 条消息在排队")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding(.leading, 38)
@@ -1171,12 +1163,11 @@ private struct ComposerView<Accessory: View>: View {
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger).padding(.leading, 38)
       }
     }
-    .padding(.leading, 8).padding(.trailing, 8).padding(.vertical, 8)
-    .gHairlineBorder(Theme.Metrics.radiusComposer,
-      color: composing ? Theme.Palette.hairlineStrong : Theme.Palette.hairline)
-    .glassEffect(.regular,
-      in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous))
-    .shadow(color: Theme.Palette.composerShadow, radius: composing ? 16 : 10, y: composing ? 6 : 4)
+    .padding(.horizontal, 10).padding(.vertical, 7)
+    .glassEffect(.regular.tint(Theme.Palette.glassTint),
+      in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    .gHairlineBorder(24, color: composing ? Theme.Palette.hairlineStrong : Theme.Palette.hairline)
+    .shadow(color: Color.black.opacity(0.07), radius: composing ? 16 : 12, y: composing ? 6 : 4)
     .overlay {
       if dropping {
         let shape = RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
@@ -1749,7 +1740,7 @@ private struct MessageView: View {
   var body: some View {
     VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
       if isUser {
-        VStack(alignment: .trailing, spacing: 6) {
+        VStack(alignment: .trailing, spacing: 4) {
           if let quoted = message.quotedMessage { quoteJump(quoted) }
           if !message.attachments.isEmpty {
             AttachmentStrip(attachments: message.orderedAttachments, trailing: true)
@@ -1776,7 +1767,7 @@ private struct MessageView: View {
                   .textSelection(.enabled)
               }
             }
-            .padding(.horizontal, 15).padding(.vertical, 10)
+            .padding(.horizontal, 14).padding(.vertical, 9)
             .background { userBubbleBackground }
             .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
           }
@@ -1784,7 +1775,7 @@ private struct MessageView: View {
             actions
             timestamp
           }
-          .frame(minHeight: 28)
+          .frame(minHeight: 18)
           if let recallQueued {
             HStack(spacing: 8) {
               Label("已排队", systemImage: "clock").foregroundStyle(Theme.Palette.textSecondary)
@@ -1801,7 +1792,7 @@ private struct MessageView: View {
         let lastSpokenID = turns.last(where: { $0.text.contains { !$0.isWhitespace } })?.id
         let hasSpoken = lastSpokenID != nil || (separateWorkerBody &&
           (message.run?.status == .completed || message.text.contains { !$0.isWhitespace }))
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 4) {
           if message.isProactive {
             Text("自己说的").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
               .padding(.horizontal, 7).padding(.vertical, 2).gSurface(999)
@@ -1869,9 +1860,9 @@ private struct MessageView: View {
                 .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
             }
           }
-          // Keep the footer mounted so hover can reveal the caption without shifting the clock.
           if hasSpoken || running || message.isWorkerTask || message.run != nil {
             HStack(spacing: 8) {
+              if hasSpoken && !showSpeakerIdentity { announcedTimestamp }
               if !running || !hasSpoken || !showSpeakerIdentity {
                 if running, !hasSpoken, !separateWorkerBody, let activity,
                   activity.stage == .starting || activity.stage == .thinking {
@@ -1880,13 +1871,12 @@ private struct MessageView: View {
                   statusCaption
                 }
               }
-              if hasSpoken && !showSpeakerIdentity { announcedTimestamp }
               if message.isWorkerTask, message.run?.status == .failed, let retry {
                 Button("重试", action: retry).buttonStyle(.borderless).font(Theme.Typography.meta)
               }
               if !hasSpoken || !showSpeakerIdentity { actions }
             }
-            .frame(minHeight: hasSpoken && showSpeakerIdentity ? 0 : 28)
+            .frame(minHeight: hasSpoken && showSpeakerIdentity ? 0 : 18)
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1937,10 +1927,11 @@ private struct MessageView: View {
   }
 
   private var userBubbleBackground: some View {
+    let radius = Theme.Metrics.radiusBubble
     let shape = UnevenRoundedRectangle(
-      topLeadingRadius: 20, bottomLeadingRadius: 20,
-      bottomTrailingRadius: joinsNextUser ? 6 : 20,
-      topTrailingRadius: joinsPreviousUser ? 6 : 20, style: .continuous)
+      topLeadingRadius: radius, bottomLeadingRadius: radius,
+      bottomTrailingRadius: joinsNextUser ? 6 : radius,
+      topTrailingRadius: joinsPreviousUser ? 6 : radius, style: .continuous)
     return shape.fill(Theme.Palette.readerBubble(userBubbleHue))
       .overlay {
         shape.fill(LinearGradient(colors: [.white.opacity(0.04), .black.opacity(0.03)],
@@ -1950,7 +1941,7 @@ private struct MessageView: View {
         shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.16), .clear],
           startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
       }
-      .shadow(color: .black.opacity(0.07), radius: 4, y: 2)
+      .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
   }
 
   private func speakerFooter(running: Bool) -> some View {
@@ -1973,7 +1964,7 @@ private struct MessageView: View {
         actions
       }
     }
-    .frame(minHeight: 28)
+    .frame(minHeight: 18)
   }
 
   private var actions: some View {
@@ -2019,11 +2010,10 @@ private struct MessageView: View {
         }
       case .completed:
         let isBackgroundCompletion = message.isWorkerTask
-        Text(caption(prefix: isBackgroundCompletion ? "忙完了" : "说完了"))
-          .font(Theme.Typography.meta).monospacedDigit().foregroundStyle(Theme.Palette.textSecondary)
-          .opacity(isBackgroundCompletion || hovering ? 1 : 0)
-          .contentTransition(.opacity)
-          .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
+        if isBackgroundCompletion || hovering {
+          Text(caption(prefix: isBackgroundCompletion ? "忙完了" : "说完了"))
+            .font(Theme.Typography.meta).monospacedDigit().foregroundStyle(Theme.Palette.textSecondary)
+        }
       case .failed:
         Text(message.dispatchedTask == nil ? "失败" : "后台任务失败")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger)
@@ -2048,15 +2038,7 @@ private struct MessageView: View {
 
 private extension View {
   func assistantBubble() -> some View {
-    let radius = Theme.Metrics.radiusReply
-    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-    return padding(.horizontal, 15).padding(.vertical, 11)
-      .background(Theme.Palette.bubbleAssistant, in: shape)
-      .clipShape(shape)
-      .overlay {
-        shape.strokeBorder(Theme.Palette.bubbleAssistantRim, lineWidth: 0.5)
-          .allowsHitTesting(false)
-      }
+    replyBubble()
   }
 }
 
@@ -2177,7 +2159,7 @@ private struct LiveWorkersCapsule: View {
           progressHeader(runningWorkers)
         }
         .gHairlineBorder(16)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(.regular.tint(Theme.Palette.glassTint), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 1)
       }
     }
