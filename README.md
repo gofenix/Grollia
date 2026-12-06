@@ -1,4 +1,4 @@
-# Iori
+# Loki
 
 原生 local-first macOS 助手聊天客户端。当前包含单聊 UI、SwiftData 会话存储，以及调用本机已登录 CLI 的 Runtime Broker。
 
@@ -6,14 +6,14 @@
 
 Apple Silicon、macOS 27 Golden Gate、Xcode 27.2、macOS 27.2 SDK、Swift 6。
 
-在 Xcode 打开 `Iori.xcodeproj`，选择 Iori / My Mac，按 ⌘R。
+在 Xcode 打开 `Loki.xcodeproj`，选择 Loki / My Mac，按 ⌘R。
 
 ```sh
-xcodebuild -project Iori.xcodeproj -scheme Iori \
+xcodebuild -project Loki.xcodeproj -scheme Loki \
   -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath .build/xcode build
-open .build/xcode/Build/Products/Debug/Iori.app
-swift test --package-path Packages/IoriCore
+open .build/xcode/Build/Products/Debug/Loki.app
+swift test --package-path Packages/LokiCore
 ```
 
 本地开发使用 ad hoc 签名。SPM package 提供 app 使用的 core module、Swift Testing 和显式集成探针。
@@ -29,9 +29,7 @@ swift test --package-path Packages/IoriCore
 
 单聊和群聊在生成中仍可发消息。还没开始的消息会排队，可以收回成草稿。切会话或另开窗口会保留草稿的正文、引用和附件。支持补充当前回复的 Harness 会在输入框 `+` 菜单里提供单独的草稿操作。输入框和前台权限卡只停止当前回复，后台任务继续运行。
 
-右栏「资料库」可筛选和收藏链接、媒体、本地文件和交付物，并跳回原消息。输入框 `+` →「添加常用任务」创建可复用任务，在右栏「活动」编辑、暂停、立即运行或移除。停用 Bot 会暂停自动运行，但仍可主动聊天和手动跑常用任务。定时执行要求 Mac 保持唤醒且 Iori 仍在运行，窗口可以关闭。
-
-首字诊断可用 `open --env IORI_TRACE_REPLY_TIMING=1 .build/xcode/Build/Products/Debug/Iori.app` 启动未运行的 Iori，再查看 `log show --last 10m --predicate 'subsystem == "com.gofenix.Grollia" AND category == "ReplyTiming"'`。日志区分队列等待、进程启动或复用、第一段运行时文本和正文视图出现，只记录本地关联 ID 和时间，不记录对话内容。视图出现时间不是屏幕逐帧采样。
+右栏「资料库」可筛选和收藏链接、媒体、本地文件和交付物，并跳回原消息。输入框 `+` →「添加常用任务」创建可复用任务，在右栏「活动」编辑、暂停、立即运行或移除。停用 Bot 会暂停自动运行，但仍可主动聊天和手动跑常用任务。定时执行要求 Mac 保持唤醒且 Loki 仍在运行，窗口可以关闭。
 
 首次启动只创建 agent 目录。升级保留已有历史，原静态示例继续标注 STATIC SAMPLE，其示例 follow-up 被隐藏。当前 CLI 没有本地 follow-up 生成源，因此 live 回复不生成建议 chips。
 
@@ -46,7 +44,7 @@ swift test --package-path Packages/IoriCore
 | Pi / omp | JSON print mode、session-dir 创建及 session 文件继续、text/thinking/tool 事件 | 本机 PATH 与常见目录未发现可执行文件，未通过真实聊天验证 |
 | agy | stream-json、conversation 继续、step_update 和 result，未知权限请求停止 | 已实现，真实探针以非成功结果退出 |
 
-Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 当时得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。真实 app 内也已用 Claude Code 复现同一面板（`Runtime requests permission` / `can_use_tool` / Decline / Approve once / Stop run），并完成一次批准执行与一次拒绝，时间线收为 `4 steps, 1 failed, Finished`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Iori 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
+Codex 和 Claude 的 text/chat 与 session resume 已实测，Pi/agy 保留未验证标签。工具、thinking、权限等待和取消通过协议 fixture / 本地进程测试；Bot 名册里程碑在真实 app 内用真实 Codex 发起一次 shell 请求，权限面板出现后选择 Decline，时间线由 Working 收为 Finished 且该工具记为 cancelled。Claude 的批准路径随后用真实 CLI 经 `SessionStore` 验收：Decline 当时得到 `User declined in Grollia` 失败行，Approve once 得到列出目录内容的成功行，两次都出现 `Waiting for approval` 阶段；此前的「工具直接被拒、面板不出现」是缺少 `--permission-prompt-tool stdio`。真实 app 内也已用 Claude Code 复现同一面板（`Runtime requests permission` / `can_use_tool` / Decline / Approve once / Stop run），并完成一次批准执行与一次拒绝，时间线收为 `4 steps, 1 failed, Finished`。视觉检查通过 Accessibility 树完成，截屏仍不可用。Pi/agy 的原生工具权限行为依赖各自 CLI；Loki 未增加自动批准参数。未知权限交互需要停止后使用 CLI 自身的交互客户端。该实现尚不能作为这些 CLI 的完整权限 UI。
 
 Codex 新会话与恢复会话使用 `danger-full-access` sandbox 和 `never` approval policy。后续 turn 通过已保存的 CLI session id 恢复，仅发送新 prompt。恢复失败直接报错，避免悄悄创建新会话。
 
@@ -57,18 +55,18 @@ Codex 新会话与恢复会话使用 `danger-full-access` sandbox 和 `never` ap
 以下命令会实际调用已登录的 CLI，可能消耗其正常额度。探针使用 app 的 SessionStore 和相同适配器，在 `.build/` 保存独立测试 SwiftData store，第一轮要求记住一个问候词，重开 store 后第二轮恢复 session。遇到权限请求会停止并报告，等待交互式 UI 处理。
 
 ```sh
-swift run --package-path Packages/IoriCore IoriSmoke "$PWD"
+swift run --package-path Packages/LokiCore LokiSmoke "$PWD"
 # 可选第三个参数为 claude、pi 或 agy
 ```
 
 ## 布局
 
-- `Iori/` 为 SwiftUI app、侧栏、Markdown 回复、权限请求和 composer；`Theme.swift` 是颜色/字阶/间距/动效的唯一来源。
-- `Packages/IoriCore/Sources/IoriCore/` 包含 SwiftData models、SessionStore、CodexAdapter、StreamAdapter、OwnedProcess 与 discovery。
-- `Packages/IoriCore/Sources/IoriSmoke/` 为两轮真实会话探针。
-- `Packages/IoriCore/Tests/IoriCoreTests/` 覆盖协议事件、resume、权限等待、磁盘重开、进程组取消、leader 退出清理和大输入背压。
+- `Loki/` 为 SwiftUI app、侧栏、Markdown 回复、权限请求和 composer；`Theme.swift` 是颜色/字阶/间距/动效的唯一来源。
+- `Packages/LokiCore/Sources/LokiCore/` 包含 SwiftData models、SessionStore、CodexAdapter、StreamAdapter、OwnedProcess 与 discovery。
+- `Packages/LokiCore/Sources/LokiSmoke/` 为两轮真实会话探针。
+- `Packages/LokiCore/Tests/LokiCoreTests/` 覆盖协议事件、resume、权限等待、磁盘重开、进程组取消、leader 退出清理和大输入背压。
 
-Iori 原名 Grollia。现有安装继续使用原 bundle ID `com.gofenix.Grollia` 和本地存储 `~/Library/Application Support/Grollia/Grollia.store`（含 SQLite sidecar），无需搬迁数据。Pi 会话在同一 App Support 目录的 PiSessions 下。附件和 Library 继续读取原目录。Debug 构建可用 `IORI_STORE_PATH` 指定测试库，旧的 `GROLLIA_STORE_PATH` 仍可用。CloudKit 关闭。SwiftData schema 增加的属性提供默认值或为 optional。已在原 milestone 1 存储的独立 SQLite snapshot 上验证升级，旧会话保留且新字段默认值有效。
+Loki 曾用名 Grollia 和 Iori。现有安装继续使用原 bundle ID `com.gofenix.Grollia` 和本地存储 `~/Library/Application Support/Grollia/Grollia.store`（含 SQLite sidecar），无需搬迁数据。Pi 会话在同一 App Support 目录的 PiSessions 下。附件和 Library 继续读取原目录。Debug 构建可用 `LOKI_STORE_PATH` 指定测试库，用 `LOKI_APPEARANCE` 强制浅色（`light`）或深色（`dark`）外观。两项设置均按 `LOKI_*`、`IORI_*`、`GROLLIA_*` 的顺序读取。现有偏好和 MCP 连接沿用原键名及连接 ID。CloudKit 关闭。SwiftData schema 增加的属性提供默认值或为 optional。已在原 milestone 1 存储的独立 SQLite snapshot 上验证升级，旧会话保留且新字段默认值有效。
 
 Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立实现。
 
@@ -76,7 +74,7 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 
 本轮正常 `xcodebuild` 和 `swift test` 经开发执行器的精确操作批准后运行成功。产品 runtime 始终使用 `approvalsReviewer: user`，开发执行器的自动 reviewer 不参与产品授权。
 
-两轮 `IoriSmoke` 使用官方 `codex app-server --listen stdio://` 与 CLI 自有登录。第一轮回复 `HELLO-GROLLIA`，重开本地 store 后第二轮仅发送新问题，并回复同一问候词。两轮 CLI thread id 为 `01a1df8e-b5d9-7b21-a7c9-dd56320ceb15`。测试覆盖 resume 请求不携带完整历史、显式允许与拒绝权限、同组进程清理、无关进程存活、大输入可取消，以及重启保留 partial reply。
+两轮 `LokiSmoke` 使用官方 `codex app-server --listen stdio://` 与 CLI 自有登录。第一轮回复 `HELLO-GROLLIA`，重开本地 store 后第二轮仅发送新问题，并回复同一问候词。两轮 CLI thread id 为 `01a1df8e-b5d9-7b21-a7c9-dd56320ceb15`。测试覆盖 resume 请求不携带完整历史、显式允许与拒绝权限、同组进程清理、无关进程存活、大输入可取消，以及重启保留 partial reply。
 
 ## Group/session milestone
 
@@ -97,13 +95,13 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 ### 本轮验收
 
 ```sh
-xcodebuild -project Iori.xcodeproj -scheme Iori -configuration Debug \
+xcodebuild -project Loki.xcodeproj -scheme Loki -configuration Debug \
   -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build
-swift test --package-path Packages/IoriCore
+swift test --package-path Packages/LokiCore
 # 实际执行的 live probe，总计四个模型 turn，使用同一 SessionStore / room scheduler / adapter
-Packages/IoriCore/.build/debug/IoriSmoke "$PWD" group
+Packages/LokiCore/.build/debug/LokiSmoke "$PWD" group
 # 对已经写入的 probe store 离线复核，不再次调用模型
-Packages/IoriCore/.build/debug/IoriSmoke "$PWD" group-receipt \
+Packages/LokiCore/.build/debug/LokiSmoke "$PWD" group-receipt \
   "$PWD/.build/group-probe-9ACC2B08-C8AF-494C-9A7C-89B6530CD9A4.store"
 ```
 
@@ -213,7 +211,7 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 
 侧栏不再分 **Bots / Rooms / Older conversations** 三段。一个 Bot 的长期会话、一个群聊房间、一条遗留会话都是同一份名册里的一行，按最后更新时间统一排序：Bot 行以头像开头，房间行以同样的 26 pt 圆形标记（绿色气泡图标）开头，因此列表读起来是一列身份而不是几个分区。搜索覆盖 Bot 的名字/domain/instructions 与房间标题、消息正文；`Show archived` 仍在 `+` 菜单里，切换后同一份名册显示归档行。排序与筛选逻辑从 app 移到 Core 的 `SessionStore.roster(_:bots:query:archived:)`，返回 `RosterEntry`（`.bot(Agent, ChatThread)` / `.thread(ChatThread)`），由 3 项新测试覆盖混合排序、搜索和归档隔离。
 
-窗口改为 `.hiddenTitleBar`：标题栏里原本画着窗口名 "Iori"，与名册式界面无关，现在不再显示。会话头部整体删除，改为右上角一个 `…` 菜单，内含 `Thread settings…` / `Edit bot…` / `Manage members…` / 归档或恢复；Bot 身份交给每条回复的署名行，运行状态交给 `Verified` 徽标与 `Replied in 12s` 文案，同一屏不再重复写两遍。
+窗口改为 `.hiddenTitleBar`：标题栏里原本画着窗口名 "Loki"，与名册式界面无关，现在不再显示。会话头部整体删除，改为右上角一个 `…` 菜单，内含 `Thread settings…` / `Edit bot…` / `Manage members…` / 归档或恢复；Bot 身份交给每条回复的署名行，运行状态交给 `Verified` 徽标与 `Replied in 12s` 文案，同一屏不再重复写两遍。
 
 隐藏标题栏后 SwiftUI 仍会在侧栏上方浮一个无标签的方形侧栏开关。`.toolbar(removing: .sidebarToggle)` 对它无效，`.toolbarVisibility(.hidden, for: .windowToolbar)` 会把红绿灯一起删掉，直接 `removeItem` 会在下次校验时被加回；最终用 `SidebarToggleRemover`（`NSViewRepresentable` + 包装 `NSToolbarDelegate`，过滤 `com.apple.SwiftUI.navigationSplitView.toggleSidebar`）在 AppKit 层移除该项，红绿灯保持原位。
 
@@ -242,22 +240,22 @@ Codex 的 `turn/start` 现在固定请求 `summary: "auto"`。此前不请求摘
 - `Run this prompt again`：只在回答没站住时出现 —— 失败、被停止，或这是对话里最新的一条回复；重发的是那一轮的用户提示，作为新一轮消息追加，不重写历史（CLI 会话已经往前走）。
 - `Message identifiers` 菜单：`Copy message ID` / `Copy run ID` / `Copy CLI session ID`（没有 session id 时不显示该项）。
 
-实现：`Iori/MessageActions.swift`（新文件，pbxproj 四处登记）+ `MessageView` 的 `@State hovering` 与 `.onHover`。动作条即使在隐藏时也占着固定宽度（`opacity` 切换，不用 `if`），所以鼠标移上去文字不会跳动；`allowsHitTesting(hovering)` 保证看不见时点不到。牛仔测试：强制可见的构建里 AX 量到助手动作条右缘 3100（=阅读列右缘）、用户动作条 2533–2572（气泡左侧），菜单项三项齐全；正常构建里 AX 不再暴露这些元素，说明隐藏态生效。
+实现：`Loki/MessageActions.swift`（新文件，pbxproj 四处登记）+ `MessageView` 的 `@State hovering` 与 `.onHover`。动作条即使在隐藏时也占着固定宽度（`opacity` 切换，不用 `if`），所以鼠标移上去文字不会跳动；`allowsHitTesting(hovering)` 保证看不见时点不到。牛仔测试：强制可见的构建里 AX 量到助手动作条右缘 3100（=阅读列右缘）、用户动作条 2533–2572（气泡左侧），菜单项三项齐全；正常构建里 AX 不再暴露这些元素，说明隐藏态生效。
 
 ## 实时状态回到回复里 (2026-11-17)
 
 输入框上方那条 `Running command · 4s` 改成回复自己的收尾行：运行中它显示阶段和已用时间，结束时在**同一个位置**变成 `Replied in 8s`，窗口里不会再有一条浮动日志行出现又消失。
 
-- `Iori/ActivityView.swift`：`LiveStatusBar` → `LiveCaption`（11 pt，`✳ 阶段 · 已用秒`，`ElapsedLabel` 按尺寸参数化，侧栏用 10 pt）。侧栏的 `LiveStatusLine` 保留。
-- `Iori/ConversationView.swift`：`MessageView` 取 `activity: LiveActivity?`（只有正在流式的那条回复有值），`statusCaption` 在 `.running` 分支渲染 `LiveCaption`，其余分支的 `Replied in Xs`/`Failed`/`Stopped` 统一 11 pt，与 trace 行同一字阶。
-- `Iori/TimelineView.swift`：折叠标题只留 `N steps`（失败数红色）和运行中的 mini spinner，不再写 `Working`／`Finished` —— 整轮状态由那条 caption 说一次就够；折叠块也不再有整宽灰底，展开的行才落在一块浅色内嵌块里。
+- `Loki/ActivityView.swift`：`LiveStatusBar` → `LiveCaption`（11 pt，`✳ 阶段 · 已用秒`，`ElapsedLabel` 按尺寸参数化，侧栏用 10 pt）。侧栏的 `LiveStatusLine` 保留。
+- `Loki/ConversationView.swift`：`MessageView` 取 `activity: LiveActivity?`（只有正在流式的那条回复有值），`statusCaption` 在 `.running` 分支渲染 `LiveCaption`，其余分支的 `Replied in Xs`/`Failed`/`Stopped` 统一 11 pt，与 trace 行同一字阶。
+- `Loki/TimelineView.swift`：折叠标题只留 `N steps`（失败数红色）和运行中的 mini spinner，不再写 `Working`／`Finished` —— 整轮状态由那条 caption 说一次就够；折叠块也不再有整宽灰底，展开的行才落在一块浅色内嵌块里。
 - AX 实测（Claude Code 真实轮次，`/tmp/g_live`）：caption 在 x=2380（阅读列左缘），`Starting 0s → Running command 3s → Thinking 5s → Writing 8s`，每秒跳秒，结束后同槽位变 `Replied in 8s`；侧栏同步 `Claude Code, 14:55, Running command, 3s`。测试 97 项仍全绿。
 
 ## 统一 YOLO 与 Enter 发送 (2026-11-17)
 
 用户反馈两点：一是实际用起来 Multica 从不问权限，弹出来的 `Runtime requests permission` 面板还摊着一整块原始 JSON；二是 Return 键发不出消息。
 
-现在两个已验收的 runtime 都在 CLI 自己的免批准模式下启动，Iori 不再参与工具授权：
+现在两个已验收的 runtime 都在 CLI 自己的免批准模式下启动，Loki 不再参与工具授权：
 
 - Claude：argv 改为 `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-mode bypassPermissions`，同时去掉 `--permission-prompts host --permission-prompt-tool stdio`。保留它们会让 argv 看起来仍可能询问，而实际永远不会问。真实 CLI 探针确认 `bypassPermissions` 下工具直接执行、零 `control_request`。
 - Codex：`thread/start` 从 `approvalPolicy: untrusted` + `read-only` 改为 `approvalPolicy: never` + `sandbox: danger-full-access`，`approvalsReviewer` 一并去掉。真实 `codex app-server` 握手探针确认命令直接执行、零 `requestApproval`、turn 正常 completed。
@@ -281,7 +279,7 @@ Enter 发送：多行 `TextField` 里 Return 会被 AppKit 的 field editor 变�
 
 ## 像同事一样对话：steer、多气泡与主动性 (2026-11-17)
 
-目标是把 Iori 做成一个能当 IM 用的 personal agent：bot 像同事一样回消息，可以每条都响应，也可以在回答过程中接收你补的话，一次说好几段，必要时自己开口。
+目标是把 Loki 做成一个能当 IM 用的 personal agent：bot 像同事一样回消息，可以每条都响应，也可以在回答过程中接收你补的话，一次说好几段，必要时自己开口。
 
 **先实测了 CLI 能力**（真实 Claude Code 2.1.326，`/tmp/claude-steer-probe/`）：
 
@@ -362,7 +360,7 @@ swift test 128 项 / 16 suites 全绿
 
 ## 界面质感重塑与双外观 (2026-11-18)
 
-界面改成一套跟随系统的双外观设计，浅色和深色同权：颜色、字阶、间距、圆角、动效集中到 `Iori/Theme.swift`，视图只引用角色（`Theme.Palette.canvas`），不再写死色值，也不做 `colorScheme` 分支。
+界面改成一套跟随系统的双外观设计，浅色和深色同权：颜色、字阶、间距、圆角、动效集中到 `Loki/Theme.swift`，视图只引用角色（`Theme.Palette.canvas`），不再写死色值，也不做 `colorScheme` 分支。
 
 **调色板**：近白/近黑的分层表面（canvas / sidebar / surface / surfaceRaised）、1 pt hairline、三级文字色，彩色只留给 Bot 头像和链接。主操作是「前景色压成一块板」而不是彩色按钮：浅色下近黑底白箭头，深色下白底黑箭头。对比度按预算核算过（正文 17.8:1 / 18.5:1，secondary 7.5:1 / 6.8:1，tertiary 4.9:1 / 4.5:1）。动态颜色用 `NSColor(name:dynamicProvider:)`，切换外观不需要重建视图。
 
@@ -406,7 +404,7 @@ swift test 128 项 / 16 suites 全绿
 
 根因不在样式：`MarkdownText` 把整张表渲染成**文本里的一个附件**（`MarkdownTextConverter.visitTable` → `renderAttachment`），而附件在选中模型里是**一个字符**。实测确认：父 `AXTextArea` 的 `AXValue` 里根本不含表格文字，AX 树里也没有单元格。
 
-**修法**：新增 `ReplySegments.split`（IoriCore），在渲染前把**顶层表格**从 Markdown 源码里拆出来，交给 `ReplyTableView` 用 SwiftUI `Grid` 画成真正的 `Text` 单元格；普通段落仍走原来的单文本视图，跨段选择不受影响。表格解析覆盖：无外框竖线、对齐标记（`:--` / `:-:` / `--:`）、ragged 行补齐/截断、`\|` 转义、围栏代码里的伪表格不误判、带竖线的普通句子不误判。嵌套在引用/列表里的表格仍留在 Markdown 里走附件路径（少见的形态，不值得为它重写缩进）。
+**修法**：新增 `ReplySegments.split`（LokiCore），在渲染前把**顶层表格**从 Markdown 源码里拆出来，交给 `ReplyTableView` 用 SwiftUI `Grid` 画成真正的 `Text` 单元格；普通段落仍走原来的单文本视图，跨段选择不受影响。表格解析覆盖：无外框竖线、对齐标记（`:--` / `:-:` / `--:`）、ragged 行补齐/截断、`\|` 转义、围栏代码里的伪表格不误判、带竖线的普通句子不误判。嵌套在引用/列表里的表格仍留在 Markdown 里走附件路径（少见的形态，不值得为它重写缩进）。
 
 **验证**：`ReplySegmentsTests` 9 项；AX 实测每个单元格是独立可选中元素 —— 对 `"10:30–11:00"` 设 `selectedTextRange` 0..5 得到 `"10:30"`，对 `"Loop 开发日会"` 得到 `"Loop "`，并触发了 `Add to chat` 浮标。全量 172 tests / 22 suites 通过。**拖拽选中本身未实测**（合成鼠标事件进不了非前台进程，而把窗口拉到前台会打断你）。
 
@@ -420,7 +418,7 @@ swift test 128 项 / 16 suites 全绿
 
 **界面**：`+` 菜单的 New Bot…（⌘N）打开 880×600 的模板 gallery：左侧自动聚焦的搜索、类目 chips、按类目分组的 30 pt 名册行；右侧详情固定头（avatar 44 + 名字 + 一句话 + 「用这个模板创建」）与四段正文（它会先做什么 / 需要你配置 / 自带 / 示例输出）。↑↓ 选择、Enter 使用、Esc 先清搜索再关闭；窄宽度下详情原地替换列表。gallery 只预填新建 sheet，点 Create 才落库；新建 sheet 顶部只读显示「模板 · 名字」并可「更换」。Bot 设置的「智能体」段在 `originTemplateID` 非空时显示只读「来自」。
 
-**验证**：`swift test --package-path Packages/IoriCore` 全量 **277 tests / 36 suites** 通过（新增 `BotTemplateTests` 7 项 + `SessionTests.creatingABotFromATemplateSupersedesNothing`，覆盖 id 稳定、示例/节奏/计划合法、soul+domain+avatar+origin 播种、空白无溯源、同名加后缀、以及创建模板 Bot 不覆盖已有 Bot 与会话）；`xcodebuild -scheme Iori -destination 'platform=macOS,arch=arm64'` build 通过；`plutil -lint` 通过。gallery 的键盘路径与自动聚焦未做窗口级实测（无法在不抢焦点的情况下驱动 sheet）。
+**验证**：`swift test --package-path Packages/LokiCore` 全量 **277 tests / 36 suites** 通过（新增 `BotTemplateTests` 7 项 + `SessionTests.creatingABotFromATemplateSupersedesNothing`，覆盖 id 稳定、示例/节奏/计划合法、soul+domain+avatar+origin 播种、空白无溯源、同名加后缀、以及创建模板 Bot 不覆盖已有 Bot 与会话）；`xcodebuild -scheme Loki -destination 'platform=macOS,arch=arm64'` build 通过；`plutil -lint` 通过。gallery 的键盘路径与自动聚焦未做窗口级实测（无法在不抢焦点的情况下驱动 sheet）。
 
 ## Bot 是拟人的，不是工具 (2026-12-04)
 
@@ -456,7 +454,7 @@ swift test 128 项 / 16 suites 全绿
 - **详情栏只留两个页签**：「活动」「资料库」，和 grok bot 一致。原来的「设置」页签去掉了，Bot 自己的设置（模型与运行时、权限、一句话描述、默认工作目录、主动开口）放在「活动」页底部。
 - **Bot 设置去掉「通知」和「启用 Bot」**：这两项是 app 级的，不再按 Bot 存。新增「一句话描述」，由用户自己写，不进入提示词。
 - **通知改成 app 级开关**：`SessionStore.noticePreferences` 存在 `UserDefaults`（`iori.notices.*`）。原来每个 Bot 上的四个通知字段保留在数据里，不再被读取。
-- **新建全局设置窗口**（菜单「Iori → 设置…」）：外观（跟随系统 / 浅色 / 深色）、已停用的 Bot（可在这里重新启用）、通知开关。没有加任何快捷键。
+- **新建全局设置窗口**（菜单「Loki → 设置…」）：外观（跟随系统 / 浅色 / 深色）、已停用的 Bot（可在这里重新启用）、通知开关。没有加任何快捷键。
 - **新建 Bot 只需要名字和头像**：去掉了运行时选择和「从模板开始」。运行时自动选本机已安装的一个（Claude → Codex → Pi），工作目录用主目录。`BotTemplateGallery` 和 `BotTemplateDetail` 两个视图因此没有入口了，文件暂时保留。
 
 **验证**：`xcodebuild … build` 通过；`swift test` 309 个测试，失败的 4 个用例与改动前相同（`speakUpDoesNotDuplicateWorkerResults`、`stageFollowsTheRunEventByEvent`、`pendingPermissionOverridesTheStoredStage`、`diskPersistsCLISessionAndNewSeedHasNoSamples`）。界面：新构建启动后截图确认输入框下方出现「Pi · CLI 默认」胶囊、会话标题旁没有变化。其余界面（点开选择器、详情栏两个页签、全局设置窗口、新建 Bot）在验收时屏幕处于锁定状态，还没有实际操作过。

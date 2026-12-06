@@ -1,4 +1,6 @@
-# Iori UI direction
+# Loki UI direction
+
+The `Loki` scheme in `Loki.xcodeproj` builds `Loki.app` with the local `Packages/LokiCore` package. The app keeps its original store at `~/Library/Application Support/Grollia/Grollia.store`.
 
 ## Theme
 A quiet native reading workspace modelled on a bot roster. Each bot owns one long-running conversation, and a group room is just another entry in that same roster — the sidebar is one list, not a bot section plus a room section. Both sides of the transcript are bubbles: the reader's own message is a compact near-black one on the right, a reply is a pale grey one on the left under its sender's mark. The static sample is clearly labelled.

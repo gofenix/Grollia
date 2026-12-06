@@ -1,0 +1,1394 @@
+import AppKit
+import LokiCore
+import SwiftData
+import SwiftUI
+
+struct SearchMessageJump: Equatable {
+  let messageID: UUID
+  let requestID = UUID()
+}
+
+private struct MessageSearchRequest: Equatable {
+  let query: String
+  let archived: Bool
+}
+
+private struct MessageSearchMatch: Identifiable {
+  let id: UUID
+  let threadID: UUID
+  let title: String
+  let excerpt: String
+}
+
+private enum MessageSearchResult {
+  case matches([MessageSearchMatch])
+  case unavailable
+}
+
+private struct RosterOrganization: Codable, Equatable {
+  struct Group: Codable, Equatable, Identifiable {
+    let id: UUID
+    var name: String
+  }
+
+  var pinned: Set<UUID> = []
+  var groups: [Group] = []
+  var groupByThread: [UUID: UUID] = [:]
+  // Manual unread survives at the tail until explicitly cleared.
+  var manualUnread: Set<UUID> = []
+}
+
+private struct RosterGroupEdit: Identifiable {
+  let id = UUID()
+  var groupID: UUID?
+  var threadID: UUID?
+}
+
+struct WorkspaceView: View {
+  @Environment(\.modelContext) private var modelContext
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.scenePhase) private var scenePhase
+  @Query(sort: \ChatThread.updatedAt, order: .reverse) private var threads: [ChatThread]
+  @Query(sort: \Agent.name) private var agents: [Agent]
+  @State private var store: SessionStore
+  let navigation: LokiNavigation
+  @State private var selection: UUID?
+  @State private var search = ""
+  @State private var searchedMessages: (request: MessageSearchRequest, result: MessageSearchResult)?
+  @State private var messageJump: (threadID: UUID, jump: SearchMessageJump)?
+  @AppStorage("mainBotID") private var mainBotID = ""
+  @AppStorage("rosterOrganization") private var rosterOrganizationData = Data()
+  @State private var groupEdit: RosterGroupEdit?
+  @State private var groupName = ""
+  @FocusState private var namingGroup: Bool
+  @State private var showArchived = false
+  @State private var showRoom = false
+  @State private var showConnections = false
+  @State private var showNewBot = false
+  @State private var newBotName = ""
+  @State private var newBotShape: AvatarShape = .blob
+  @State private var newBotColor: AvatarColor = .orange
+  @FocusState private var namingBot: Bool
+  @State private var chosen: Set<UUID> = []
+  // Track split visibility so our custom toggle can always reopen the sidebar.
+  @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  @AppStorage("rosterCompact") private var rosterCompact = false
+  @State private var searchOpen = false
+  @State private var showKeyboardShortcuts = false
+  @FocusState private var searching: Bool
+  @State private var trafficLightClearance: CGFloat = 80
+
+  init(store: SessionStore, navigation: LokiNavigation) {
+    _store = State(initialValue: store)
+    self.navigation = navigation
+  }
+
+  private var selectedThread: ChatThread? { threads.first { $0.id == selection } }
+
+  private func home(_ bot: Agent) -> ChatThread? {
+    bot.botThreadID.flatMap { id in threads.first { $0.id == id } }
+  }
+
+  private func createBot() {
+    guard let bot = store.createBot(
+      name: newBotName, runtime: Self.preferredRuntime(),
+      workdir: FileManager.default.homeDirectoryForCurrentUser.path,
+      shape: newBotShape, color: newBotColor) else { return }
+    showNewBot = false
+    if let thread = store.homeThread(for: bot) { selection = thread.id }
+  }
+
+  private static func preferredRuntime() -> RuntimeKind {
+    for kind in [RuntimeKind.claude, .codex, .pi] where RuntimeDiscovery.find(kind) != nil {
+      return kind
+    }
+    return .claude
+  }
+
+  private func repairBotHomes() {
+    for bot in agents where home(bot) == nil { _ = store.homeThread(for: bot) }
+  }
+
+  private func startNewBot() {
+    newBotName = ""
+    newBotShape = AvatarShape.characterChoices.randomElement() ?? .blob
+    newBotColor = AvatarColor.characterChoices.randomElement() ?? .orange
+    showNewBot = true
+  }
+
+  private var roster: [RosterEntry] {
+    store.roster(threads, bots: agents, query: "", archived: showArchived)
+  }
+
+  private var rosterOrganization: RosterOrganization {
+    (try? JSONDecoder().decode(RosterOrganization.self, from: rosterOrganizationData)) ?? .init()
+  }
+
+  private func updateRoster(_ change: (inout RosterOrganization) -> Void) {
+    let current = rosterOrganization
+    var updated = current
+    change(&updated)
+    guard current != updated, let data = try? JSONEncoder().encode(updated) else { return }
+    rosterOrganizationData = data
+  }
+
+  private func openGroupEditor(group: RosterOrganization.Group? = nil, threadID: UUID? = nil) {
+    groupName = group?.name ?? ""
+    groupEdit = RosterGroupEdit(groupID: group?.id, threadID: threadID)
+  }
+
+  private func clearManualUnread(for threadID: UUID) {
+    updateRoster { $0.manualUnread.remove(threadID) }
+  }
+
+  private func openNextUnread() {
+    guard let entry = nextUnreadEntry else { return }
+    openConversation(entry.thread.id)
+  }
+
+  private var nextUnreadEntry: RosterEntry? {
+    nextUnreadEntry(in: roster, organization: rosterOrganization)
+  }
+
+  private func nextUnreadEntry(
+    in entries: [RosterEntry], organization: RosterOrganization
+  ) -> RosterEntry? {
+    entries.first { entry in
+      let thread = entry.thread
+      return organization.manualUnread.contains(thread.id)
+        || store.hasUnreadReply(in: thread)
+        || thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true
+    }
+  }
+
+  private var searchRequest: MessageSearchRequest {
+    MessageSearchRequest(
+      query: search.trimmingCharacters(in: .whitespacesAndNewlines), archived: showArchived)
+  }
+
+  private func searchMessages(_ request: MessageSearchRequest) -> MessageSearchResult {
+    let query = request.query
+    let archived = request.archived
+    var descriptor = FetchDescriptor<Message>(
+      predicate: #Predicate<Message> {
+        !$0.hidden && $0.thread?.archived == archived && $0.text.localizedStandardContains(query)
+      },
+      sortBy: [SortDescriptor(\Message.createdAt, order: .reverse)]
+    )
+    // Search candidates without loading every conversation’s history.
+    descriptor.fetchLimit = 80
+    guard let messages = try? modelContext.fetch(descriptor) else { return .unavailable }
+    return .matches(Array(messages.lazy.compactMap { message -> MessageSearchMatch? in
+      guard let thread = message.thread, !message.isInFlightWorker else { return nil }
+      return MessageSearchMatch(
+        id: message.id, threadID: thread.id, title: thread.title,
+        excerpt: searchExcerpt(message.text, query: query))
+    }.prefix(40)))
+  }
+
+  private func searchExcerpt(_ text: String, query: String) -> String {
+    guard let match = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive],
+      locale: .current) else {
+      return String(text.prefix(120))
+    }
+    let start = text.index(match.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
+    let end = text.index(match.upperBound, offsetBy: 64, limitedBy: text.endIndex) ?? text.endIndex
+    let excerpt = String(text[start..<end].prefix(180))
+      .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    return (start > text.startIndex ? "…" : "") + excerpt + (end < text.endIndex ? "…" : "")
+  }
+
+  private func openConversation(_ threadID: UUID, at messageID: UUID? = nil) {
+    clearManualUnread(for: threadID)
+    messageJump = messageID.map { (threadID, SearchMessageJump(messageID: $0)) }
+    selection = threadID
+    closeSearch()
+  }
+
+  private func submitSearch() {
+    let request = searchRequest
+    guard !request.query.isEmpty else { return }
+    if let conversation = roster.first(where: {
+      $0.thread.title.localizedStandardContains(request.query)
+        || $0.bot?.name.localizedStandardContains(request.query) == true
+    }) {
+      openConversation(conversation.id)
+    } else {
+      let result = searchedMessages.flatMap { $0.request == request ? $0.result : nil }
+        ?? searchMessages(request)
+      if case .matches(let matches) = result, let message = matches.first {
+        openConversation(message.threadID, at: message.id)
+      } else {
+        searchedMessages = (request, result)
+      }
+    }
+  }
+
+  @ViewBuilder private func rosterHeader(hasUnread: Bool) -> some View {
+    if rosterCompact {
+      EmptyView()
+    } else {
+      HStack(spacing: 10) {
+        Spacer(minLength: trafficLightClearance)
+        sidebarToggle
+        searchButton
+        newMenu(hasUnread: hasUnread)
+      }
+      .padding(.trailing, 16).padding(.top, 10).padding(.bottom, 8)
+      .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+    }
+  }
+
+  private var sidebarToggle: some View {
+    let collapsed = columnVisibility == .detailOnly
+    return chromeButton("sidebar.left", label: collapsed ? "显示侧栏" : "折叠侧栏") {
+      columnVisibility = collapsed ? .all : .detailOnly
+    }
+  }
+
+  private var searchButton: some View {
+    chromeButton("magnifyingglass", label: "搜索", help: "搜索 (⌘F)") {
+      searchOpen = true
+      searching = true
+    }.keyboardShortcut("f", modifiers: .command)
+  }
+
+  private func chromeButton(_ symbol: String, label: String, help: String? = nil,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) { RosterChromeGlyph(symbol: symbol) }
+      .buttonStyle(.plain).accessibilityLabel(label).help(help ?? label)
+  }
+
+  @ViewBuilder private func railControl(_ index: Int, hasUnread: Bool) -> some View {
+    switch index {
+    case 0: sidebarToggle
+    case 1: newMenu(hasUnread: hasUnread)
+    case 2: searchButton
+    default: archiveButton
+    }
+  }
+
+  private var archiveLabel: String { showArchived ? "隐藏已归档" : "显示已归档" }
+
+  private var archiveButton: some View {
+    chromeButton(showArchived ? "archivebox.fill" : "archivebox", label: archiveLabel) {
+      showArchived.toggle()
+    }
+  }
+
+  private func newMenu(hasUnread: Bool) -> some View {
+    Menu {
+      Button("创建 Bot", systemImage: "sparkles") { startNewBot() }
+      Button("创建群聊", systemImage: "person.2.badge.plus") { showRoom = true }
+      if !showArchived { Button("新建分组…", systemImage: "folder.badge.plus") { openGroupEditor() } }
+      Divider()
+      Button(archiveLabel, systemImage: "archivebox") { showArchived.toggle() }
+      Button("查看未读", systemImage: "circle.fill") { openNextUnread() }
+        .disabled(!hasUnread)
+      Divider()
+      Button(rosterCompact ? "展开侧栏" : "紧凑侧栏", systemImage: "sidebar.left") { rosterCompact.toggle() }
+      Divider()
+      Button("应用连接…", systemImage: "link") { showConnections = true }
+    } label: {
+      Image(systemName: "plus").font(.system(size: 15, weight: .medium))
+        .foregroundStyle(Theme.Palette.textSecondary).frame(width: 36, height: 36)
+        .contentShape(Rectangle())
+    }
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 36, height: 36)
+    .background(Theme.Palette.surfaceRaised, in: Circle())
+    .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 1)).accessibilityLabel("新建与更多")
+    .help("新建 Bot、群聊或分组（⌘N 新建 Bot）")
+  }
+
+  private var newBotSheet: some View {
+    let canCreate = !newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return VStack(alignment: .leading, spacing: 18) {
+      ZStack {
+        Text("创建 Bot").font(Theme.Typography.h2).frame(maxWidth: .infinity)
+        CloseCircleButton { showNewBot = false }.frame(maxWidth: .infinity, alignment: .trailing)
+      }
+      AvatarView(style: AvatarStyle(shape: newBotShape, color: newBotColor), size: 96)
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+      TextField("给你的 Bot 起个名字", text: $newBotName).textFieldStyle(.plain).font(.system(size: 15))
+        .multilineTextAlignment(.center)
+        .focused($namingBot)
+        .defaultFocus($namingBot, true).padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
+        .gHairlineBorder(Theme.Metrics.radiusRow).accessibilityLabel("Bot 名称")
+        .onSubmit { createBot() }
+      AvatarPicker(shape: $newBotShape, color: $newBotColor, previewSize: 0).frame(maxWidth: .infinity)
+      HStack(spacing: 12) {
+        Spacer(minLength: 0)
+        Button("取消") { showNewBot = false }
+          .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
+        Button("创建") { createBot() }
+          .keyboardShortcut(.defaultAction).buttonStyle(PrimaryButtonStyle(compact: true))
+          .disabled(!canCreate).opacity(canCreate ? 1 : 0.45)
+      }
+    }
+    .padding(24).frame(width: 440)
+    .background(Theme.Palette.canvas)
+    .onAppear { namingBot = true }
+  }
+
+  private func closeSearch() {
+    search = ""
+    searchedMessages = nil
+    searching = false
+    searchOpen = false
+  }
+
+  private var keyboardShortcutsSheet: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text("键盘快捷键").font(Theme.Typography.h2)
+        Spacer()
+        Button("完成") { showKeyboardShortcuts = false }
+          .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
+      }
+      VStack(alignment: .leading, spacing: 8) {
+        shortcutRow("搜索", keys: "⌘F")
+        shortcutRow("新建 Bot", keys: "⌘N")
+        shortcutRow("发送", keys: "Return")
+        shortcutRow("换行", keys: "⇧Return")
+        shortcutRow("关闭面板", keys: "Esc")
+      }
+    }
+    .padding(24).frame(width: 360)
+    .background(Theme.Palette.canvas)
+    .onExitCommand { showKeyboardShortcuts = false }
+  }
+
+  private func shortcutRow(_ title: String, keys: String) -> some View {
+    HStack {
+      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textPrimary)
+      Spacer()
+      Text(keys).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 6))
+    }
+  }
+
+  var body: some View {
+    let entries = roster
+    let organization = rosterOrganization
+    let request = searchRequest
+    let hasUnread = nextUnreadEntry(in: entries, organization: organization) != nil
+    NavigationSplitView(columnVisibility: $columnVisibility) {
+      VStack(spacing: 0) {
+        List(selection: Binding(
+          get: { selection },
+          set: {
+            guard $0 != selection else { return }
+            // Keep the conversation selected across section changes.
+            if $0 == nil, selectedThread?.archived == showArchived { return }
+            selection = $0
+            if let threadID = $0 { clearManualUnread(for: threadID) }
+          }
+        )) {
+          organizedRows(entries, organization: organization)
+        }
+        .listStyle(.sidebar)
+        .gAnimation(Theme.Motion.rosterFade, value: entries.map(\.id))
+        .scrollContentBackground(.hidden)
+        .background(Theme.Palette.sidebar)
+        .environment(\.defaultMinListRowHeight, 0)
+        .listRowSeparator(.hidden)
+        .listRowInsets(
+          EdgeInsets(
+            top: 2, leading: Theme.Metrics.rosterInset, bottom: 2,
+            trailing: Theme.Metrics.rosterInset))
+        .safeAreaBar(edge: .top) { rosterHeader(hasUnread: hasUnread).background(Theme.Palette.sidebar) }
+        if request.query.isEmpty, entries.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Text(showArchived ? "没有已归档的会话" : "还没有 Bot").font(Theme.Typography.metaMedium)
+              .foregroundStyle(Theme.Palette.textPrimary)
+            if !showArchived {
+              Text("点右上角 + 创建第一个。").font(Theme.Typography.micro)
+                .foregroundStyle(Theme.Palette.textSecondary)
+            }
+          }
+          .padding(.horizontal, 18).padding(.vertical, 12)
+        }
+        Spacer(minLength: 0)
+        Group {
+          if rosterCompact {
+            VStack(spacing: 0) {
+              ForEach(0..<4, id: \.self) { index in
+                railControl(index, hasUnread: hasUnread)
+                  .frame(height: Theme.Metrics.rosterCompactControlPitch)
+              }
+            }
+            .padding(.top, 6).padding(.bottom, 4)
+          } else {
+            HStack(spacing: 10) {
+              HStack(spacing: 8) {
+                Image(systemName: "circle.hexagongrid.fill").font(.system(size: 15, weight: .medium))
+                  .foregroundStyle(Theme.Palette.textSecondary).frame(width: 26, height: 26)
+                Text("Loki").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
+              }
+              Spacer(minLength: 0)
+              chromeButton("command.square", label: "键盘快捷键") { showKeyboardShortcuts = true }
+              archiveButton
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+          }
+        }
+        .frame(maxWidth: .infinity)
+        .background(Theme.Palette.sidebar)
+      }
+      .background(Theme.Palette.sidebar)
+      .ignoresSafeArea(edges: .top)
+      .navigationSplitViewColumnWidth(
+        min: rosterCompact ? Theme.Metrics.rosterCompactWidth : 245,
+        ideal: rosterCompact ? Theme.Metrics.rosterCompactWidth : 270,
+        max: rosterCompact ? Theme.Metrics.rosterCompactWidth : 340)
+    } detail: {
+      HStack(spacing: 0) {
+        if columnVisibility == .detailOnly {
+          Button {
+            columnVisibility = .all
+          } label: {
+            Image(systemName: "sidebar.left").font(.system(size: 13, weight: .medium))
+              .foregroundStyle(Theme.Palette.textSecondary).frame(width: 34, height: 30)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain).help("显示侧栏").accessibilityLabel("显示侧栏").padding(.leading, 8)
+        }
+        if let thread = selectedThread {
+          ConversationView(
+            thread: thread, store: store,
+            searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil)
+            .id(thread.id)
+        } else {
+          VStack(spacing: 10) {
+            Spacer(minLength: 0)
+            Text("选择一个会话").font(Theme.Typography.h3).foregroundStyle(Theme.Palette.textPrimary)
+            Text("或点侧栏「+」创建 Bot / 群聊").font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textSecondary)
+            Spacer(minLength: 0)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .accessibilityElement(children: .combine)
+        }
+      }
+      .background(Theme.Palette.canvas)
+      .ignoresSafeArea(edges: .top)
+    }
+    .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+    // Remove the default sidebar item while preserving traffic lights.
+    .toolbar(removing: .sidebarToggle)
+    .background(SidebarToggleRemover(trafficLightClearance: $trafficLightClearance))
+    .onChange(of: scenePhase) { _, phase in
+      guard phase != .active else { return }
+      for thread in threads { store.syncComposerDraft(in: thread) }
+      _ = store.save()
+    }
+    .sheet(isPresented: $showRoom) {
+      VStack(alignment: .leading, spacing: 14) {
+        Text("创建群聊").font(Theme.Typography.h2)
+        Text("至少选两个 Bot。创建后可在详情「成员」中调整回答顺序；对话中 @ 某个 Bot 可单独提问。")
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        let verified = agents.filter { RuntimeCapabilities.isVerified($0.runtime) }
+        if verified.isEmpty {
+          Text("还没有可用于群聊的 Bot（需先创建 Pi、Claude Code 或 Codex Bot）。")
+            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        ForEach(verified) { agent in
+          Toggle(
+            agent.name + " · " + agent.domain,
+            isOn: Binding(
+              get: { chosen.contains(agent.id) },
+              set: { value in
+                if value { chosen.insert(agent.id) } else { chosen.remove(agent.id) }
+              }))
+        }
+        HStack {
+          Button("取消") { showRoom = false }
+            .buttonStyle(QuietChipStyle())
+          Spacer()
+          Button("创建") {
+            if let room = store.createRoom(
+              title: "群聊", agents: agents.filter { chosen.contains($0.id) })
+            {
+              selection = room.id
+              chosen = []
+              showRoom = false
+            }
+          }
+          .buttonStyle(PrimaryButtonStyle()).disabled(chosen.count < 2)
+        }
+      }
+      .padding(24).frame(width: 460)
+      .background(Theme.Palette.canvas)
+    }
+    .sheet(item: $groupEdit, content: groupEditor)
+    .sheet(isPresented: $showNewBot) { newBotSheet }
+    .overlay {
+      if searchOpen {
+        SearchCommandPalette(
+          query: $search,
+          searching: $searching,
+          entries: entries,
+          request: request,
+          searchedMessages: searchedMessages,
+          selectedThreadID: selection,
+          onSubmit: submitSearch,
+          onClose: closeSearch,
+          openConversation: { id in openConversation(id) },
+          openMessage: { threadID, messageID in openConversation(threadID, at: messageID) },
+          newBot: {
+            closeSearch()
+            startNewBot()
+          },
+          newGroup: {
+            closeSearch()
+            showRoom = true
+          },
+          markUnread: {
+            if let id = selection {
+              updateRoster { $0.manualUnread.insert(id) }
+            }
+            closeSearch()
+          },
+          showShortcuts: {
+            closeSearch()
+            showKeyboardShortcuts = true
+          },
+          openConnections: {
+            closeSearch()
+            showConnections = true
+          },
+          rosterContent: { entry in
+            AnyView(rosterContent(entry, organization: organization))
+          }
+        )
+        .transition(.opacity)
+      }
+    }
+    .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: searchOpen)
+    .sheet(isPresented: $showKeyboardShortcuts) { keyboardShortcutsSheet }
+    .sheet(isPresented: $showConnections) { AppConnectionsSheet() }
+    .tint(Theme.Palette.accent)
+    .background {
+      LocalKeyMonitor { event, window in
+        guard event.modifierFlags.intersection([.command, .control, .shift, .option]) == .command,
+          event.charactersIgnoringModifiers?.lowercased() == "n" else { return false }
+        if !showNewBot, !showRoom, groupEdit == nil, !searchOpen,
+          window.attachedSheet == nil, !event.isARepeat { startNewBot() }
+        return true
+      }.frame(width: 0, height: 0).accessibilityHidden(true)
+    }
+    .frame(minWidth: 820, minHeight: 620)
+    .onAppear {
+      let showWorkspace = openWindow
+      navigation.openWorkspace = { showWorkspace(id: "workspace") }
+      repairBotHomes()
+      if selection == nil {
+        selection = entries.first(where: { $0.bot?.id.uuidString == mainBotID })?.id
+          ?? entries.first?.id
+      }
+    }
+    .onChange(of: selection) { _, active in
+      if messageJump?.threadID != active { messageJump = nil }
+    }
+    .onChange(of: navigation.pending, initial: true) { _, request in
+      guard let request else { return }
+      navigation.pending = nil
+      let target = request.destination
+      guard let thread = threads.first(where: { $0.id == target.threadID }) else { return }
+      showArchived = thread.archived
+      let messageID = target.messageID.flatMap { id in
+        thread.messages.first { $0.id == id && !$0.hidden }?.id
+      }
+      openConversation(thread.id, at: messageID)
+    }
+    .task(id: request) {
+      guard !request.query.isEmpty else {
+        searchedMessages = nil
+        return
+      }
+      do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+      guard !Task.isCancelled else { return }
+      searchedMessages = (request, searchMessages(request))
+    }
+    .alert(
+      "未能完成操作",
+      isPresented: Binding(
+        get: { store.errorMessage != nil },
+        set: { if !$0 { store.errorMessage = nil } })
+    ) {
+      Button("好") { store.errorMessage = nil }
+    } message: {
+      Text(store.errorMessage ?? "")
+    }
+  }
+
+  @ViewBuilder private func organizedRows(
+    _ entries: [RosterEntry], organization: RosterOrganization
+  ) -> some View {
+    if showArchived {
+      rosterRows(entries, organization: organization)
+    } else {
+      let pinned = entries.filter { organization.pinned.contains($0.id) }
+      let otherRows = Dictionary(grouping: entries.lazy.filter { !organization.pinned.contains($0.id) }) {
+        organization.groupByThread[$0.id]
+      }
+      if !pinned.isEmpty {
+        Section {
+          rosterRows(pinned, organization: organization)
+        } header: {
+          if rosterCompact { EmptyView() } else { Text("置顶") }
+        }
+      }
+      ForEach(organization.groups) { group in
+        Section {
+          let grouped = otherRows[group.id] ?? []
+          if grouped.isEmpty {
+            searchStatus("暂无会话")
+          } else {
+            rosterRows(grouped, organization: organization)
+          }
+        } header: {
+          if rosterCompact { EmptyView() } else {
+            Text(group.name).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+              .contextMenu {
+                Button("重命名分组…", systemImage: "pencil") { openGroupEditor(group: group) }
+                Button("移除分组（保留会话）", systemImage: "folder.badge.minus") {
+                  updateRoster {
+                    $0.groups.removeAll { $0.id == group.id }
+                    $0.groupByThread = $0.groupByThread.filter { $0.value != group.id }
+                  }
+                }
+              }
+          }
+        }
+      }
+      if let ungrouped = otherRows[nil], !ungrouped.isEmpty {
+        if organization.groups.isEmpty {
+          rosterRows(ungrouped, organization: organization)
+        } else {
+          Section {
+            rosterRows(ungrouped, organization: organization)
+          } header: {
+            if rosterCompact { EmptyView() } else { Text("未分组") }
+          }
+        }
+      }
+    }
+  }
+
+  private func rosterRows(
+    _ entries: [RosterEntry], organization: RosterOrganization
+  ) -> some View {
+    ForEach(entries) { entry in
+      rosterContent(entry, organization: organization)
+        .tag(entry.id)
+        .listRowSeparator(.hidden)
+        .rosterRow(selected: selection == entry.id)
+        .simultaneousGesture(TapGesture().onEnded { clearManualUnread(for: entry.id) })
+        .contextMenu { conversationActions(for: entry, organization: organization) }
+        .transition(.opacity)
+    }
+  }
+
+  private func rosterContent(_ entry: RosterEntry, organization: RosterOrganization) -> some View {
+    RosterRow(entry: entry, store: store, isMainBot: entry.bot?.id.uuidString == mainBotID,
+      isPinned: !showArchived && organization.pinned.contains(entry.id),
+      isManuallyUnread: organization.manualUnread.contains(entry.id), compact: rosterCompact)
+  }
+
+  private func searchStatus(_ label: String) -> some View {
+    Text(label).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      .padding(.horizontal, 6).padding(.vertical, 7)
+      .listRowSeparator(.hidden)
+  }
+
+  private func groupEditor(_ edit: RosterGroupEdit) -> some View {
+    let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let duplicateName = rosterOrganization.groups.contains {
+      $0.id != edit.groupID && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+    }
+    return VStack(alignment: .leading, spacing: 14) {
+      Text(edit.groupID == nil ? "新建分组" : "重命名分组").font(Theme.Typography.h2)
+      TextField("分组名称", text: $groupName).textFieldStyle(.roundedBorder)
+        .focused($namingGroup)
+      if duplicateName {
+        Text("已有同名分组").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      }
+      HStack {
+        Spacer()
+        Button("取消") { groupEdit = nil }.keyboardShortcut(.cancelAction)
+        Button("保存") {
+          updateRoster {
+            if let groupID = edit.groupID {
+              guard let index = $0.groups.firstIndex(where: { $0.id == groupID }) else { return }
+              $0.groups[index].name = name
+            } else {
+              let group = RosterOrganization.Group(id: UUID(), name: name)
+              $0.groups.append(group)
+              if let id = edit.threadID { $0.groupByThread[id] = group.id }
+            }
+          }
+          groupEdit = nil
+        }
+        .keyboardShortcut(.defaultAction).disabled(name.isEmpty || duplicateName)
+      }
+    }
+    .padding(22).frame(width: 340)
+    .defaultFocus($namingGroup, true)
+  }
+
+  @ViewBuilder private func conversationActions(
+    for entry: RosterEntry, organization: RosterOrganization
+  ) -> some View {
+    let thread = entry.thread
+    let isPinned = organization.pinned.contains(thread.id)
+    let isUnread = organization.manualUnread.contains(thread.id)
+      || store.hasUnreadReply(in: thread)
+      || thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true
+    if !thread.archived {
+      Button(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin") {
+        updateRoster {
+          if isPinned { $0.pinned.remove(thread.id) } else { $0.pinned.insert(thread.id) }
+        }
+      }
+      Menu("移到分组", systemImage: "folder") {
+        ForEach(organization.groups) { group in
+          Button {
+            updateRoster { $0.groupByThread[thread.id] = group.id }
+          } label: {
+            if organization.groupByThread[thread.id] == group.id {
+              Label(group.name, systemImage: "checkmark")
+            } else {
+              Text(group.name)
+            }
+          }
+        }
+        if organization.groupByThread[thread.id] != nil {
+          Button("移出分组") {
+            updateRoster { $0.groupByThread[thread.id] = nil }
+          }
+        }
+        if !organization.groups.isEmpty { Divider() }
+        Button("新建分组…", systemImage: "folder.badge.plus") { openGroupEditor(threadID: thread.id) }
+      }
+    }
+    Button(isUnread ? "标记为已读" : "标记为未读", systemImage: isUnread ? "envelope.open" : "envelope") {
+      if isUnread {
+        clearManualUnread(for: thread.id)
+        store.markRepliesRead(in: thread, through: .max)
+        store.markTaskUpdatesRead(in: thread)
+      } else {
+        updateRoster { $0.manualUnread.insert(thread.id) }
+      }
+    }
+    Button("在新窗口打开", systemImage: "macwindow") {
+      clearManualUnread(for: thread.id)
+      openWindow(id: DetachedConversationWindow.sceneID, value: thread.id)
+    }
+    Divider()
+    if let bot = entry.bot, !thread.archived {
+      let isMainBot = bot.id.uuidString == mainBotID
+      Button(isMainBot ? "取消主 Bot" : "设为主 Bot", systemImage: "star") {
+        mainBotID = isMainBot ? "" : bot.id.uuidString
+      }
+      Divider()
+    }
+    Button(thread.archived ? "恢复会话" : "归档会话") {
+      store.archive(thread, archived: !thread.archived)
+      if thread.archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
+    }
+  }
+}
+
+struct DetachedConversationWindow: View {
+  static let sceneID = "conversation"
+  @Query private var threads: [ChatThread]
+  let store: SessionStore
+
+  init(threadID: UUID, store: SessionStore) {
+    self.store = store
+    _threads = Query(filter: #Predicate<ChatThread> { $0.id == threadID })
+  }
+
+  var body: some View {
+    Group {
+      if let thread = threads.first {
+        ConversationView(thread: thread, store: store)
+          .navigationTitle("会话 · \(thread.title)")
+          .id(thread.id)
+      } else {
+        ContentUnavailableView("会话已不存在", systemImage: "bubble.left")
+      }
+    }
+    .frame(minWidth: 520, minHeight: 460)
+    .background(Theme.Palette.canvas)
+    .tint(Theme.Palette.accent)
+  }
+}
+
+private struct SearchCommandPalette: View {
+  @Binding var query: String
+  var searching: FocusState<Bool>.Binding
+  let entries: [RosterEntry]
+  let request: MessageSearchRequest
+  let searchedMessages: (request: MessageSearchRequest, result: MessageSearchResult)?
+  let selectedThreadID: UUID?
+  let onSubmit: () -> Void
+  let onClose: () -> Void
+  let openConversation: (UUID) -> Void
+  let openMessage: (UUID, UUID) -> Void
+  let newBot: () -> Void
+  let newGroup: () -> Void
+  let markUnread: () -> Void
+  let showShortcuts: () -> Void
+  let openConnections: () -> Void
+  let rosterContent: (RosterEntry) -> AnyView
+  // A cursor of -1 leaves Return with the search field.
+  @State private var cursor = -1
+
+  private enum Row: Identifiable {
+    case conversation(RosterEntry)
+    case message(threadID: UUID, messageID: UUID)
+    case action(id: String, run: () -> Void)
+
+    var id: String {
+      switch self {
+      case .conversation(let entry): return "c:\(entry.id)"
+      case .message(_, let messageID): return "m:\(messageID)"
+      case .action(let id, _): return "a:\(id)"
+      }
+    }
+  }
+
+  private var messageMatches: [MessageSearchMatch] {
+    guard let searchedMessages, searchedMessages.request == request,
+      case .matches(let matches) = searchedMessages.result
+    else { return [] }
+    return Array(matches.prefix(12))
+  }
+
+  private struct SearchAction: Identifiable {
+    let id: String
+    let title: String
+    let symbol: String
+    var detail: String? = nil
+    let run: () -> Void
+  }
+
+  private var actions: [SearchAction] {
+    guard request.query.isEmpty else { return [] }
+    return [
+      .init(id: "newBot", title: "新建 Bot", symbol: "plus", run: newBot),
+      .init(id: "newGroup", title: "新建群聊", symbol: "person.badge.plus", run: newGroup),
+      .init(id: "markUnread", title: "标为未读", symbol: "bell", detail: "当前会话", run: markUnread),
+      .init(id: "shortcuts", title: "键盘快捷键", symbol: "keyboard", detail: "帮助", run: showShortcuts),
+      .init(id: "connections", title: "应用连接", symbol: "link", detail: "MCP 连接器", run: openConnections),
+    ]
+  }
+
+  private func move(_ step: Int, count: Int) -> KeyPress.Result {
+    guard count > 0 else { return .ignored }
+    cursor = cursor < 0
+      ? (step > 0 ? 0 : count - 1)
+      : (cursor + step + count) % count
+    return .handled
+  }
+
+  private func open(_ row: Row) {
+    switch row {
+    case .conversation(let entry): openConversation(entry.id)
+    case .message(let threadID, let messageID): openMessage(threadID, messageID)
+    case .action(_, let run): run()
+    }
+  }
+
+  private var filteredEntries: [RosterEntry] {
+    let q = request.query
+    guard !q.isEmpty else { return Array(entries.prefix(8)) }
+    return entries.filter { entry in
+      entry.thread.title.localizedCaseInsensitiveContains(q)
+        || entry.bot?.name.localizedCaseInsensitiveContains(q) == true
+        || entry.thread.preview.localizedCaseInsensitiveContains(q)
+    }
+  }
+
+  var body: some View {
+    let entries = filteredEntries
+    let matches = messageMatches
+    let actions = actions
+    let rows = entries.map(Row.conversation)
+      + matches.map { Row.message(threadID: $0.threadID, messageID: $0.id) }
+      + actions.map { Row.action(id: $0.id, run: $0.run) }
+    let selected = rows.indices.contains(cursor) ? rows[cursor].id : nil
+    ZStack {
+      Theme.Palette.textPrimary.opacity(0.18)
+        .ignoresSafeArea().contentShape(Rectangle())
+        .onTapGesture(perform: onClose)
+
+      VStack(spacing: 0) {
+        SearchField(spacing: 10, iconFont: .system(size: 14, weight: .medium)) {
+          TextField("搜索 Bot、会话、设置…", text: $query).textFieldStyle(.plain).font(.system(size: 15))
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .focused(searching)
+            .onSubmit {
+              if rows.indices.contains(cursor) { open(rows[cursor]) } else { onSubmit() }
+            }
+            .onExitCommand(perform: onClose)
+            .onKeyPress(.downArrow) { move(1, count: rows.count) }
+            .onKeyPress(.upArrow) { move(-1, count: rows.count) }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+
+        Hairline()
+
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            sectionLabel("Bot")
+            if entries.isEmpty {
+              Text(request.query.isEmpty ? "暂无会话" : "没有匹配的会话").font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textSecondary).padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            } else {
+              ForEach(entries) { entry in
+                searchRow(Row.conversation(entry).id, selected: selected,
+                  action: { openConversation(entry.id) }
+                ) { rosterContent(entry).padding(.horizontal, 8).padding(.vertical, 2) }
+              }
+            }
+
+            if !matches.isEmpty {
+              sectionLabel("消息")
+              ForEach(matches) { match in
+                let id = Row.message(threadID: match.threadID, messageID: match.id).id
+                searchRow(id, selected: selected, action: { openMessage(match.threadID, match.id) }) {
+                  VStack(alignment: .leading, spacing: 3) {
+                    Text(match.title).font(Theme.Typography.byline)
+                      .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                    Text(match.excerpt).font(Theme.Typography.meta)
+                      .foregroundStyle(Theme.Palette.textSecondary).lineLimit(2)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
+                  .padding(.vertical, 8)
+                }
+              }
+            } else if let searchedMessages, searchedMessages.request == request,
+              case .unavailable = searchedMessages.result {
+              Text("本地搜不到消息").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+            }
+
+            if !actions.isEmpty {
+              sectionLabel("操作")
+              ForEach(actions) { action in
+                actionRow(action.title, symbol: action.symbol, detail: action.detail,
+                  id: action.id, selected: selected, action: action.run)
+              }
+            }
+          }
+          .padding(.bottom, 8)
+        }
+        .frame(maxHeight: 420)
+      }
+      .frame(width: 520)
+      .popoverPlate(radius: 16, shadow: 28, lift: 16).padding(.top, 72)
+      .frame(maxHeight: .infinity, alignment: .top)
+    }
+    .accessibilityElement(children: .contain).accessibilityLabel("搜索")
+    .onChange(of: request.query) { _, _ in cursor = -1 }
+  }
+
+  private func sectionLabel(_ title: String) -> some View {
+    Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.Palette.textTertiary)
+      .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
+  }
+
+  private func searchRow<Content: View>(_ id: String, selected: String?, action: @escaping () -> Void,
+    @ViewBuilder label: () -> Content
+  ) -> some View {
+    Button(action: action) {
+      label()
+        .background(id == selected ? Theme.Palette.menuSelection.opacity(0.92) : .clear,
+          in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(Rectangle())
+    }.buttonStyle(.plain).onHover { if $0 { cursor = -1 } }
+  }
+
+  private func actionRow(
+    _ title: String, symbol: String, detail: String?, id: String, selected: String?,
+    action: @escaping () -> Void
+  ) -> some View {
+    searchRow("a:" + id, selected: selected, action: action) {
+      HStack(spacing: 12) {
+        Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+          .foregroundStyle(Theme.Palette.textSecondary).frame(width: 22)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(title).font(Theme.Typography.body).foregroundStyle(Theme.Palette.textPrimary)
+          if let detail {
+            Text(detail).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textTertiary)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 14).padding(.vertical, 9)
+    }
+  }
+}
+
+// Read the persisted draft so typing does not invalidate roster rows.
+@MainActor
+private func rosterDraftPreview(thread: ChatThread) -> String? {
+  let draft = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !draft.isEmpty else { return nil }
+  let clipped = draft.count > 36 ? String(draft.prefix(36)) + "…" : draft
+  return "Draft: \(clipped)"
+}
+
+private struct RosterRow: View {
+  let entry: RosterEntry
+  let store: SessionStore
+  let isMainBot: Bool
+  let isPinned: Bool
+  let isManuallyUnread: Bool
+  let compact: Bool
+
+  private var thread: ChatThread { entry.thread }
+  private var title: String { entry.bot?.name ?? thread.title }
+  private var unreadLabel: String? {
+    if thread.hasUnreadTaskFailure == true { return "后台任务失败" }
+    if isManuallyUnread || store.hasUnreadReply(in: thread) { return "有未读回复" }
+    return thread.hasUnreadTaskUpdate == true ? "有新的任务结果" : nil
+  }
+
+  @ViewBuilder private var mark: some View {
+    let size = compact ? Theme.Metrics.rosterCompactAvatar : Theme.Metrics.rosterAvatar
+    if let bot = entry.bot {
+      AvatarView(style: bot.avatarStyle, size: size)
+    } else if thread.kind == .group {
+      RoomMark(members: thread.members, size: size)
+    } else if let agent = thread.agent {
+      AvatarView(style: agent.avatarStyle, size: size)
+    } else {
+      Image(systemName: "bubble.left.fill").font(.system(size: 11.5))
+        .foregroundStyle(Theme.Palette.textSecondary).frame(width: size, height: size)
+        .background(Theme.Palette.surfaceRaised, in: Circle())
+        .overlay(Circle().strokeBorder(Theme.Palette.hairline))
+    }
+  }
+
+  private var badgedMark: some View {
+    mark.overlay(alignment: .bottomTrailing) {
+      if isMainBot {
+        Image(systemName: "star.fill").font(.system(size: 6, weight: .bold))
+          .foregroundStyle(.white).frame(width: 12, height: 12)
+          .background(Theme.Palette.readerBubble(.amber), in: Circle())
+          .overlay(Circle().strokeBorder(Theme.Palette.sidebar))
+          .offset(x: 2, y: 1).accessibilityLabel("主 Bot")
+      }
+    }
+  }
+
+  private func unreadDot(_ size: CGFloat) -> some View {
+    Circle().fill(thread.hasUnreadTaskFailure == true ? Theme.Palette.danger : Theme.Palette.unread)
+      .frame(width: size, height: size)
+  }
+
+  var body: some View {
+    if compact {
+      badgedMark.overlay(alignment: .topTrailing) {
+        if let unreadLabel {
+          unreadDot(8).overlay(Circle().strokeBorder(Theme.Palette.sidebar, lineWidth: 1.5))
+            .offset(x: 2, y: -2).accessibilityLabel(unreadLabel)
+        }
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel([title, isPinned ? "已置顶" : nil, isMainBot ? "主 Bot" : nil, unreadLabel]
+        .compactMap { $0 }.joined(separator: "，"))
+      .frame(maxWidth: .infinity).padding(.vertical, Theme.Metrics.rosterCompactRowPadding)
+    } else {
+      fullBody
+    }
+  }
+
+  private var fullBody: some View {
+    HStack(spacing: 10) {
+      badgedMark
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 5) {
+          Text(title).font(Theme.Typography.byline).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+          Spacer(minLength: 4)
+          if isPinned {
+            Image(systemName: "pin.fill").font(.system(size: 8, weight: .semibold))
+              .foregroundStyle(Theme.Palette.textTertiary).accessibilityLabel("已置顶")
+          }
+        }
+        if let unreadLabel {
+          HStack(spacing: 5) {
+            unreadDot(6)
+            Text(unreadLabel).font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.unread).lineLimit(1)
+          }.accessibilityElement(children: .combine)
+        } else if let draft = rosterDraftPreview(thread: thread) {
+          preview(draft, color: Theme.Palette.warning)
+        } else if let activity = store.activity(for: thread) {
+          LiveStatusLine(activity: activity, compact: true)
+        } else {
+          let text = thread.preview
+          if !text.isEmpty { preview(text, color: Theme.Palette.textTertiary) }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6).padding(.vertical, 8)
+    .accessibilityElement(children: .combine)
+  }
+
+  private func preview(_ title: String, color: Color) -> some View {
+    Text(title).font(Theme.Typography.micro).foregroundStyle(color).lineLimit(1)
+  }
+}
+
+private struct RosterChromeGlyph: View {
+  let symbol: String
+  @State private var hovering = false
+
+  var body: some View {
+    Image(systemName: symbol).font(.system(size: 15, weight: .medium))
+      .foregroundStyle(Theme.Palette.textSecondary).frame(width: 36, height: 36)
+      .background(Theme.Palette.surfaceRaised, in: Circle())
+      .overlay(
+        Circle().strokeBorder(hovering ? Theme.Palette.hairlineStrong : Theme.Palette.hairline, lineWidth: 1)
+      )
+      .contentShape(Circle())
+      .onHover { hovering = $0 }
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
+  }
+}
+
+private struct SidebarToggleRemover: NSViewRepresentable {
+  @Binding var trafficLightClearance: CGFloat
+
+  func makeNSView(context: Context) -> NSView {
+    SidebarToggleHostingView(frame: .zero, clearance: $trafficLightClearance)
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {
+    guard let view = view as? SidebarToggleHostingView else { return }
+    view.clearance = $trafficLightClearance
+    DispatchQueue.main.async { view.updateTitlebar() }
+  }
+}
+
+private final class SidebarToggleHostingView: NSView {
+  var clearance: Binding<CGFloat>
+
+  init(frame: NSRect, clearance: Binding<CGFloat>) {
+    self.clearance = clearance
+    super.init(frame: frame)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { return nil }
+
+  override func layout() {
+    super.layout()
+    updateTitlebar()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    updateTitlebar()
+  }
+
+  func updateTitlebar() {
+    guard let window else { return }
+    window.styleMask.insert(.fullSizeContentView)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.titlebarSeparatorStyle = .none
+    if window.toolbar != nil { window.toolbar = nil }
+    let next = trafficLightClearance(of: window)
+    let binding = clearance
+    DispatchQueue.main.async {
+      guard abs(binding.wrappedValue - next) > 0.5 else { return }
+      binding.wrappedValue = next
+    }
+  }
+
+  private func trafficLightClearance(of window: NSWindow) -> CGFloat {
+    if window.styleMask.contains(.fullScreen) { return 12 }
+    let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+    let edge = buttons.compactMap { kind -> CGFloat? in
+      guard let button = window.standardWindowButton(kind) else { return nil }
+      return button.convert(button.bounds, to: nil).maxX
+    }.max()
+    guard let edge, edge > 0 else { return 80 }
+    return edge + 12
+  }
+}
+
+struct ConversationAdvancedSettings: View {
+  @Bindable var thread: ChatThread
+  let store: SessionStore
+  @Environment(\.dismiss) private var dismiss
+  @State private var roomTitle: String
+  @State private var workdir: String
+  @State private var binaryPath: String
+  @FocusState private var focusedField: Field?
+  private enum Field: Hashable { case title, workdir, binary }
+
+  init(thread: ChatThread, store: SessionStore) {
+    self.thread = thread
+    self.store = store
+    _roomTitle = State(initialValue: thread.title)
+    _workdir = State(initialValue: thread.workingDirectory)
+    _binaryPath = State(initialValue: thread.binaryPath)
+  }
+
+  private var busy: Bool { store.isBusy(thread) || !store.activeWorkers(in: thread).isEmpty }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("电脑").font(Theme.Typography.h2)
+      Text("只改本会话的工作目录与 CLI。").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          if thread.kind == .group {
+            settingsCard("群聊") { sheetField("群聊名称", text: $roomTitle, placeholder: "名称", field: .title) }
+          }
+          settingsCard("本会话") {
+            sheetField("工作目录", text: $workdir, placeholder: "绝对路径", field: .workdir)
+            Text("只影响本会话。新会话默认用 Bot 设置里的默认目录。").font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textSecondary).fixedSize(horizontal: false, vertical: true)
+            sheetField("CLI 路径", text: $binaryPath, placeholder: "留空则自动查找", field: .binary)
+            if let agent = thread.agent, thread.kind == .direct {
+              Hairline().padding(.vertical, 2)
+              RuntimeSettingsView(
+                agent: agent, override: thread.binaryPath, directory: thread.workingDirectory)
+            }
+          }
+        }
+        .disabled(busy)
+      }
+      if busy {
+        Text("这轮结束之后才能改。").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      }
+      HStack {
+        Spacer()
+        Button("完成") {
+          if commit(includingTitle: true) { dismiss() }
+        }
+        .buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(22).frame(width: 520, height: 420)
+    .background(Theme.Palette.canvas)
+    .onChange(of: focusedField) { old, _ in
+      if old == .workdir || old == .binary { commit() }
+    }
+    .onDisappear { commit() }
+  }
+
+  @discardableResult
+  private func commit(includingTitle: Bool = false) -> Bool {
+    guard !busy else { return true }
+    if thread.workingDirectory != workdir { thread.workingDirectory = workdir }
+    if thread.binaryPath != binaryPath { thread.binaryPath = binaryPath }
+    if includingTitle, thread.kind == .group, roomTitle != thread.title {
+      store.rename(thread, to: roomTitle)
+    }
+    return store.save()
+  }
+
+  private func settingsCard<Content: View>(
+    _ title: String, @ViewBuilder content: () -> Content
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(title).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+      VStack(alignment: .leading, spacing: 10) { content() }
+        .insetCard()
+    }
+  }
+
+  private func sheetField(_ title: String, text: Binding<String>, placeholder: String, field: Field) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      TextField(placeholder, text: text)
+        .focused($focusedField, equals: field)
+        .onSubmit { commit() }
+        .textFieldStyle(.plain).font(Theme.Typography.meta).padding(.horizontal, 8).padding(.vertical, 6)
+        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+    }
+  }
+}
+
+private struct RuntimeSettingsView: View {
+  let agent: Agent
+  var override = ""
+  let directory: String
+  @State private var inspector = RuntimeInspector()
+  @State private var expanded = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        note(summaryLine)
+        Spacer(minLength: 8)
+        if inspector.checking {
+          Button("取消") { inspector.cancel() }
+            .buttonStyle(QuietChipStyle())
+        } else {
+          Button(expanded ? "收起" : "诊断") { expanded.toggle() }
+            .buttonStyle(QuietChipStyle())
+        }
+      }
+      if expanded {
+        note(RuntimeCapabilities.verification(agent.runtime), color: Theme.Palette.textPrimary)
+        HStack {
+          note(inspector.status)
+          Spacer(minLength: 8)
+          Button("刷新") { inspector.refresh(runtime: agent.runtime, override: override, directory: directory) }
+          .buttonStyle(QuietChipStyle()).disabled(inspector.checking)
+        }
+        if let binary = inspector.binary {
+          Text(binary).font(Theme.Typography.monoSmall)
+            .textSelection(.enabled).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        note(RuntimeCapabilities.controlReason(agent.runtime, available: inspector.binary != nil))
+        if agent.runtime == .claude { note(claudeNote) }
+      }
+    }
+    .onAppear {
+      guard inspector.binary == nil, !inspector.checking else { return }
+      inspector.refresh(runtime: agent.runtime, override: override, directory: directory, force: false)
+    }
+    .onChange(of: agent.runtime) { _, _ in inspector.reset(); expanded = false }
+    .onChange(of: override) { _, _ in inspector.reset() }
+    .onChange(of: directory) { _, _ in inspector.reset() }
+    .onDisappear { inspector.cancel() }
+  }
+
+  private func note(_ text: String, color: Color = Theme.Palette.textSecondary) -> some View {
+    Text(text).font(Theme.Typography.meta).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+  }
+
+  private var summaryLine: String {
+    let label = agent.runtime.chooserLabel
+    if inspector.checking { return "\(label) · 正在检查…" }
+    if let binary = inspector.binary {
+      return "\(label) · 已找到 \(URL(filePath: binary).lastPathComponent)"
+    }
+    if inspector.status.contains("尚未") { return "\(label) · 未检查 CLI" }
+    return "\(label) · 未找到 CLI"
+  }
+
+  private var claudeNote: String {
+    if inspector.claude?.supportsAppendSystemPrompt == true {
+      return "已保存的说明会在每轮（含续聊）追加到 Claude 默认系统提示。修改说明会用本地对话上下文新建 CLI 会话。"
+    }
+    return "尚未确认说明支持。请刷新以检查 --append-system-prompt。若所选 CLI 未声明支持，非空说明会阻止发送。"
+  }
+}

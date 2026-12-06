@@ -1,0 +1,288 @@
+import Foundation
+import Observation
+import SwiftData
+import Synchronization
+import Testing
+
+@testable import LokiCore
+
+private let environment = ProcessInfo.processInfo.environment
+
+/// Run with `LOKI_RUN_PERF=1 swift test --package-path Packages/LokiCore --filter PerfBenchmarksTests`.
+/// The timings are informational. Assertions check the work, not the machine's speed.
+@Suite(.serialized, .enabled(if: (environment["LOKI_RUN_PERF"] ?? environment["IORI_RUN_PERF"]) == "1",
+  "Run separately so benchmark work on MainActor cannot delay runtime deadline tests."))
+@MainActor struct PerfBenchmarksTests {
+  private static let markdown = """
+    ## Deployment review
+
+    The **staging rollout** is healthy. See the [runbook](https://example.test/runbook)
+    for the rollback procedure. The canary is accepting traffic, but keep the
+    current connection pool limit until the next load test.
+
+    - Check the p95 latency for the **read** path.
+    - Re-run the migration with `--dry-run` before widening the rollout.
+
+    > The packet capture only contains synthetic traffic.
+
+    ```sh
+    curl --fail https://example.test/health
+    ```
+
+    | Check | Result |
+    | --- | --- |
+    | Canary | Passed |
+    | Queue | Nominal |
+    """
+
+  private static func report(_ name: String, _ elapsed: Duration, detail: Bool = false) {
+    let (seconds, attoseconds) = elapsed.components
+    let ms = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
+    let value = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), ms)
+    print("[\(detail ? "DETAIL" : "PERF")] \(name): \(value) ms")
+  }
+
+  private func addThread(_ index: Int, messages: Int, in context: ModelContext,
+    runtime: RuntimeKind = .claude) -> ChatThread {
+    let bot = Agent(name: "Benchmark Bot \(index)", runtime: runtime)
+    let thread = ChatThread(title: bot.name, agent: bot)
+    bot.botThreadID = thread.id
+    thread.messages = (0..<messages).map { sequence in
+      let assistant = sequence.isMultiple(of: 2) == false
+      return Message(
+        role: assistant ? .assistant : .user,
+        text: assistant ? Self.markdown : "Check the canary and summarize the rollout.",
+        sequence: sequence)
+    }
+    context.insert(bot)
+    context.insert(thread)
+    return thread
+  }
+
+  @Test func seedOnReopen() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "LokiPerf-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appending(path: "benchmark.store")
+    do {
+      let original = try Persistence.makeContainer(at: url)
+      for index in 0..<20 {
+        let thread = addThread(index, messages: 50, in: original.mainContext)
+        for message in thread.messages where message.role == .assistant {
+          let run = Run(status: .completed)
+          run.steps = (0..<4).map { sequence in
+            let step = ToolStep(callID: "check-\(sequence)", name: "Bash",
+              summary: "curl --fail https://example.test/health",
+              result: #"{"status":"ok","region":"staging","latency_ms":31}"#,
+              duration: 0.031, sequence: sequence)
+            step.outcome = .success
+            return step
+          }
+          message.run = run
+        }
+      }
+      try original.mainContext.save()
+    }
+
+    let start = ContinuousClock.now
+    let reopened = try Persistence.makeContainer(at: url)
+    let store = SessionStore(context: reopened.mainContext)
+    try store.seedIfNeeded()
+    Self.report("seed_reopen_ms", ContinuousClock.now - start)
+
+    #expect(try reopened.mainContext.fetchCount(FetchDescriptor<ChatThread>()) == 20)
+    #expect(try reopened.mainContext.fetchCount(FetchDescriptor<Message>()) == 1_000)
+    #expect(try reopened.mainContext.fetchCount(FetchDescriptor<ToolStep>()) == 2_000)
+
+    // The original timed case above has never been seeded. Measure the
+    // version-stamped launch separately without changing the benchmark baseline.
+    let cleanStart = ContinuousClock.now
+    let clean = try Persistence.makeContainer(at: url)
+    try SessionStore(context: clean.mainContext).seedIfNeeded()
+    Self.report("seed_migrated_reopen_ms", ContinuousClock.now - cleanStart, detail: true)
+  }
+
+  @Test func streamRouter() throws {
+    try stream(router: true)
+    // Observe a separate pass, so installing observers does not inflate apply timing.
+    try stream(router: true, countInvalidations: true)
+  }
+
+  @Test func streamNonRouter() throws {
+    try stream(router: false)
+  }
+
+  private final class InvalidationCounter: Sendable {
+    let count = Mutex(0)
+  }
+
+  private func stream(router: Bool, countInvalidations: Bool = false) throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    store.coalescesStreamUI = true
+    let runtime: RuntimeKind = router ? .claude : .codex
+    let thread = addThread(0, messages: 499, in: container.mainContext, runtime: runtime)
+    let source = try #require(thread.orderedMessages.last)
+    let reply = Message(role: .assistant, text: "", sequence: 499)
+    reply.run = Run(status: .running)
+    reply.senderRuntime = runtime.rawValue
+    reply.sourceMessageIDs = [source.id]
+    thread.messages.append(reply)
+    try container.mainContext.save()
+
+    let invalidations = InvalidationCounter()
+    var lastArmedAt = -1
+    let start = ContinuousClock.now
+    for _ in 0..<2_000 {
+      if countInvalidations {
+        let count = invalidations.count.withLock { $0 }
+        if count != lastArmedAt {
+          lastArmedAt = count
+          withObservationTracking {
+            _ = reply.text
+          } onChange: {
+            invalidations.count.withLock { $0 += 1 }
+          }
+        }
+      }
+      store.apply(.text("word "), reply: reply, thread: thread)
+    }
+    let elapsed = ContinuousClock.now - start
+    store.flushStreamUI()
+    #expect(reply.text == String(repeating: "word ", count: 2_000))
+    if countInvalidations {
+      print("[PERF] stream_router_2000tok_invalidations: \(invalidations.count.withLock { $0 })")
+    } else {
+      Self.report(router ? "stream_router_2000tok_ms" : "stream_nonrouter_2000tok_ms", elapsed)
+    }
+  }
+
+  @Test func sidebarTicks() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let threads = (0..<20).map { addThread($0, messages: 500, in: container.mainContext) }
+    for (index, thread) in threads.enumerated() {
+      let last = try #require(thread.orderedMessages.last)
+      last.run = Run(status: index.isMultiple(of: 2) ? .running : .completed)
+    }
+    try container.mainContext.save()
+
+    var active = 0
+    var previews = 0
+    let start = ContinuousClock.now
+    var warmedAt = start
+    for index in 0..<20 {
+      if index == 1 { warmedAt = .now }
+      for thread in threads {
+        if store.activity(for: thread) != nil { active += 1 }
+        if !thread.preview.isEmpty { previews += 1 }
+      }
+    }
+    let end = ContinuousClock.now
+    Self.report("sidebar_20threads_20ticks_ms", end - start)
+    Self.report("sidebar_20threads_19_cached_ticks_ms", end - warmedAt, detail: true)
+    #expect(active == 200)
+    #expect(previews == 400)
+  }
+
+  @Test func markdownPreview() {
+    let markdown = Array(repeating: Self.markdown, count: 20_480 / Self.markdown.utf8.count)
+      .joined(separator: "\n\n")
+    var preview = ""
+    let start = ContinuousClock.now
+    for _ in 0..<200 { preview = ReplyMarkdown.preview(markdown) }
+    Self.report("markdown_preview_20kb_ms", ContinuousClock.now - start)
+    #expect(preview.hasPrefix("Deployment review"))
+  }
+
+  @Test func tracePrivacyRedact() {
+    let payloads = [
+      #"{"command":"curl --fail https://example.test/api","api_key":"synthetic-test-key","timeout":5}"#,
+      "HTTP/1.1 401 Unauthorized\nAuthorization: Bearer synthetic-test-token\nRetry-After: 30",
+      "Connection refused to staging after 3 attempts (password=synthetic-test-password)",
+    ]
+    var redacted = ""
+    let start = ContinuousClock.now
+    for index in 0..<2_000 { redacted = TracePrivacy.redact(payloads[index % payloads.count]) }
+    Self.report("trace_privacy_redact_ms", ContinuousClock.now - start)
+    #expect(redacted.contains("[REDACTED]"))
+    #expect(!redacted.contains("synthetic-test-"))
+  }
+
+  @Test func activeWorkersOnKeystroke() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let thread = addThread(0, messages: 1_000, in: container.mainContext)
+    for message in thread.orderedMessages.suffix(12) {
+      message.role = .assistant
+      message.kind = .workerTask
+      message.dispatchedTask = "Check canary \(message.sequence)"
+      switch message.sequence % 3 {
+      case 0: message.run = Run(status: .running)
+      case 1: message.run = Run(status: .completed)
+      default: break
+      }
+    }
+    try container.mainContext.save()
+
+    var workers = 0
+    let start = ContinuousClock.now
+    for _ in 0..<500 { workers += store.activeWorkers(in: thread).count }
+    Self.report("active_workers_keystroke_ms", ContinuousClock.now - start)
+    #expect(workers == 4_000)
+  }
+
+  @Test func mentionCandidatesOnKeystroke() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let threads = (0..<20).map { addThread($0, messages: 0, in: container.mainContext) }
+    let botID = try #require(threads[0].agent?.id)
+    try container.mainContext.save()
+
+    var candidates = 0
+    let start = ContinuousClock.now
+    for _ in 0..<200 { candidates += store.mentionCandidates(excluding: botID).agents.count }
+    Self.report("mention_candidates_keystroke_ms", ContinuousClock.now - start)
+    #expect(candidates == 3_800)
+  }
+
+  @Test func claudeHelpProbe() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "LokiPerf-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let script = root.appending(path: "claude-help")
+    try """
+      #!/bin/sh
+      [ "$1" = "--help" ] || exit 1
+      cat <<'HELP'
+        --model <model> Use 'sonnet' or 'opus'
+        --effort <level> Set effort (low, medium, high)
+        --append-system-prompt <prompt> Append to the system prompt
+      HELP
+      """.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+    var results: [ClaudeCapabilities] = []
+    let start = ContinuousClock.now
+    var warmedAt = start
+    for index in 0..<10 {
+      if index == 1 { warmedAt = .now }
+      let probe = ClaudeHelpProbe()
+      defer { withExtendedLifetime(probe) {} }
+      let result: ClaudeCapabilities = try await withCheckedThrowingContinuation { continuation in
+        do {
+          try probe.start(binary: script.path, directory: root.path) { continuation.resume(with: $0) }
+        } catch {
+          continuation.resume(throwing: error)
+        }
+      }
+      results.append(result)
+    }
+    let elapsed = ContinuousClock.now
+    Self.report("claude_help_probe_10x_ms", elapsed - start)
+    Self.report("claude_help_probe_9_cached_ms", elapsed - warmedAt, detail: true)
+    #expect(results.allSatisfy {
+      $0.models == ["sonnet", "opus"] && $0.efforts == ["low", "medium", "high"]
+        && $0.supportsAppendSystemPrompt
+    })
+  }
+}
