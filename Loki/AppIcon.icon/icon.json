@@ -1,13 +1,13 @@
 {
-  "fill" : { "solid" : "extended-srgb:0.10200,0.10200,0.12200,1.00000" },
+  "fill" : { "solid" : "extended-srgb:0.97600,0.97400,0.96200,1.00000" },
   "groups" : [
     {
       "layers" : [
         {
           "glass" : false,
           "image-name" : "Loki-Artwork.png",
-          "name" : "Origami wink",
-          "position" : { "scale" : 1.35, "translation-in-points" : [0, 0] }
+          "name" : "Playful Loki",
+          "position" : { "scale" : 1.0, "translation-in-points" : [0, 0] }
         }
       ],
       "shadow" : { "kind" : "none", "opacity" : 0 },
