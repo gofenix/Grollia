@@ -275,6 +275,17 @@ struct BotAvatarPicker: View {
   }
 }
 
+struct AvatarPickerPreview: View {
+  @Binding var shape: AvatarShape
+  @Binding var color: AvatarColor
+  let size: CGFloat
+
+  var body: some View {
+    AvatarView(style: AvatarStyle(shape: shape, color: color), size: size)
+      .frame(maxWidth: .infinity)
+  }
+}
+
 struct AvatarPicker: View {
   @Binding var shape: AvatarShape
   @Binding var color: AvatarColor
@@ -286,8 +297,7 @@ struct AvatarPicker: View {
   var body: some View {
     VStack(spacing: 18) {
       if previewSize > 0 {
-        AvatarView(style: AvatarStyle(shape: shape, color: color), size: previewSize)
-          .frame(maxWidth: .infinity)
+        AvatarPickerPreview(shape: $shape, color: $color, size: previewSize)
       }
 
       LazyVGrid(columns: columns, spacing: 6) {

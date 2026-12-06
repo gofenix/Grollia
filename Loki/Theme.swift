@@ -35,7 +35,7 @@ enum Theme {
 
     static let textPrimary = adaptive(light: 0x171717, dark: 0xF5F5F5)
     static let textSecondary = adaptive(light: 0x171717, dark: 0xF5F5F5, alpha: (0.62, 0.64))
-    static let textTertiary = adaptive(light: 0x171717, dark: 0xF5F5F5, alpha: (0.42, 0.44))
+    static let textTertiary = adaptive(light: 0x171717, dark: 0xF5F5F5, alpha: (0.48, 0.56))
 
     static let link = adaptive(light: 0x007AFF, dark: 0x4C9EFF)
     static let unread = link

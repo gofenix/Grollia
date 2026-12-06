@@ -469,8 +469,12 @@ struct ConversationView: View {
     }
     .padding(22).frame(maxWidth: 500)
     .background {
-      RadialGradient(colors: [wash, .clear], center: .center,
-        startRadius: 4, endRadius: 245)
+      RadialGradient(stops: [
+        .init(color: wash, location: 0),
+        .init(color: wash.opacity(0.45), location: 0.45),
+        .init(color: .clear, location: 1)
+      ], center: .center, startRadius: 4, endRadius: 155)
+        .frame(width: 480, height: 340)
         .allowsHitTesting(false).accessibilityHidden(true)
     }
   }

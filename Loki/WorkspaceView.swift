@@ -66,8 +66,7 @@ struct WorkspaceView: View {
   @State private var showConnections = false
   @State private var showNewBot = false
   @State private var newBotName = ""
-  @State private var newBotShape: AvatarShape = .blob
-  @State private var newBotColor: AvatarColor = .orange
+  @State private var newBotAvatar = AvatarStyle(shape: .blob, color: .orange)
   @FocusState private var namingBot: Bool
   @State private var chosen: Set<UUID> = []
   // Track split visibility so our custom toggle can always reopen the sidebar.
@@ -94,7 +93,7 @@ struct WorkspaceView: View {
     guard let bot = store.createBot(
       name: newBotName, runtime: Self.preferredRuntime(),
       workdir: FileManager.default.homeDirectoryForCurrentUser.path,
-      shape: newBotShape, color: newBotColor) else { return }
+      shape: newBotAvatar.shape, color: newBotAvatar.color) else { return }
     showNewBot = false
     if let thread = store.homeThread(for: bot) { selection = thread.id }
   }
@@ -112,8 +111,9 @@ struct WorkspaceView: View {
 
   private func startNewBot() {
     newBotName = ""
-    newBotShape = AvatarShape.characterChoices.randomElement() ?? .blob
-    newBotColor = AvatarColor.characterChoices.randomElement() ?? .orange
+    newBotAvatar = AvatarStyle(
+      shape: AvatarShape.characterChoices.randomElement() ?? .blob,
+      color: AvatarColor.characterChoices.randomElement() ?? .orange)
     showNewBot = true
   }
 
@@ -326,9 +326,7 @@ struct WorkspaceView: View {
         Text("创建 Bot").font(Theme.Typography.h2).frame(maxWidth: .infinity)
         CloseCircleButton { showNewBot = false }.frame(maxWidth: .infinity, alignment: .trailing)
       }
-      AvatarView(style: AvatarStyle(shape: newBotShape, color: newBotColor), size: 96)
-        .frame(maxWidth: .infinity)
-        .accessibilityHidden(true)
+      AvatarPickerPreview(shape: $newBotAvatar.shape, color: $newBotAvatar.color, size: 96)
       TextField("给你的 Bot 起个名字", text: $newBotName).textFieldStyle(.plain).font(.system(size: 15))
         .multilineTextAlignment(.center)
         .focused($namingBot)
@@ -336,7 +334,8 @@ struct WorkspaceView: View {
         .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
         .gHairlineBorder(Theme.Metrics.radiusRow).accessibilityLabel("Bot 名称")
         .onSubmit { createBot() }
-      AvatarPicker(shape: $newBotShape, color: $newBotColor, previewSize: 0).frame(maxWidth: .infinity)
+      AvatarPicker(shape: $newBotAvatar.shape, color: $newBotAvatar.color, previewSize: 0)
+        .frame(maxWidth: .infinity)
       HStack(spacing: 12) {
         Spacer(minLength: 0)
         Button("取消") { showNewBot = false }
@@ -404,6 +403,7 @@ struct WorkspaceView: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
           }
           .focusable()
+          .focusEffectDisabled()
           .onMoveCommand { direction in
             guard direction == .up || direction == .down else { return }
             let ids = rosterOrder(entries, organization: organization)
