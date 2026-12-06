@@ -33,6 +33,7 @@ struct LokiApp: App {
       }
     }
     .defaultSize(width: 760, height: 720)
+    .windowStyle(.hiddenTitleBar)
     .defaultLaunchBehavior(.suppressed)
     .commandsRemoved()
 

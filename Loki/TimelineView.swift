@@ -23,7 +23,7 @@ struct TimelineView: View {
           collapsedThinking
         }
       } else {
-        traceRows
+        traceRows.traceSurface()
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -39,12 +39,12 @@ struct TimelineView: View {
       HStack(alignment: .top, spacing: 5) {
         DisclosureChevron(expanded: false).padding(.top, 2)
         Text(preview).font(Theme.Typography.meta.italic()).foregroundStyle(Theme.Palette.textTertiary)
-          .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-        if isRunning { ProgressView().controlSize(.mini).accessibilityHidden(true) }
+          .lineLimit(1).modifier(ShimmerText(isRunning: isRunning))
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
-      .contentShape(Rectangle())
+      .padding(.horizontal, 4).padding(.vertical, 2)
     }
-    .buttonStyle(.plain).accessibilityLabel("展开思考")
+    .buttonStyle(QuietHoverStyle()).accessibilityLabel("展开思考")
     .accessibilityValue(preview)
   }
 
@@ -52,7 +52,7 @@ struct TimelineView: View {
     let body = thinkingBody
     return HStack(alignment: .top, spacing: 5) {
       Button(action: collapse) { DisclosureChevron(expanded: true).padding(.top, 2) }
-      .buttonStyle(.plain).accessibilityLabel("收起思考").help("收起思考")
+      .buttonStyle(QuietHoverStyle()).accessibilityLabel("收起思考").help("收起思考")
       Text(body.isEmpty ? (stage?.label ?? "在想") : body).font(Theme.Typography.meta)
         .foregroundStyle(Theme.Palette.textSecondary)
         .lineSpacing(3)
@@ -65,7 +65,7 @@ struct TimelineView: View {
   @ViewBuilder private func expandedDetails<Content: View>(
     @ViewBuilder content: () -> Content
   ) -> some View {
-    content()
+    content().traceSurface()
       .onGeometryChange(for: Bool.self, of: { $0.size.height >= 128 }) { needsBottomCollapse = $0 }
     if needsBottomCollapse { collapseTail }
   }
@@ -95,26 +95,23 @@ struct TimelineView: View {
       HStack(spacing: 5) {
         DisclosureChevron(expanded: open)
         Text(title).font(Theme.Typography.meta)
-        if loading { ProgressView().controlSize(.mini).accessibilityHidden(true) }
+          .modifier(ShimmerText(isRunning: loading && !open))
       }
-      .foregroundStyle(Theme.Palette.textTertiary).padding(.vertical, 2).contentShape(Rectangle())
+      .foregroundStyle(Theme.Palette.textTertiary).padding(.vertical, 2).padding(.horizontal, 4)
     }
-    .buttonStyle(.plain).accessibilityLabel(label).accessibilityValue(title)
+    .buttonStyle(QuietHoverStyle()).accessibilityLabel(label).accessibilityValue(title)
   }
 
   private var toolBody: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if !thinkingBody.isEmpty {
-        Text(thinkingBody).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      let thinking = thinkingBody
+      if !thinking.isEmpty {
+        Text(thinking).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
           .lineSpacing(3)
           .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
           .fixedSize(horizontal: false, vertical: true).padding(.leading, 15)
       }
-      ForEach(rows.enumerated(), id: \.element.id) { index, row in
-        if case .tool = row {
-          TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
-        }
-      }
+      railedRows(rows.filter { if case .tool = $0 { true } else { false } })
     }
   }
 
@@ -154,17 +151,21 @@ struct TimelineView: View {
     return stage?.label ?? "在想"
   }
 
-  private var traceRows: some View {
-    VStack(alignment: .leading, spacing: 1) {
-      ForEach(rows.enumerated(), id: \.element.id) { index, row in
-        TraceRowView(row: row, isActive: isRunning && isCurrent(row, at: index))
+  private var traceRows: some View { railedRows(rows) }
+
+  private func railedRows(_ visibleRows: [TraceRow]) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      ForEach(visibleRows) { row in
+        TraceRowView(row: row, isRunning: isRunning, isActive: isRunning && row.id == rows.last?.id)
       }
     }
-  }
-
-  private func isCurrent(_ row: TraceRow, at index: Int) -> Bool {
-    if case .thinking = row { return index == rows.count - 1 }
-    return false
+    .background(alignment: .leading) {
+      if visibleRows.count > 1 {
+        Capsule().fill(Theme.Palette.hairlineStrong).frame(width: 1.5)
+          .padding(.leading, 10).padding(.vertical, 9)
+          .accessibilityHidden(true)
+      }
+    }
   }
 }
 
@@ -181,16 +182,41 @@ private struct DisclosureChevron: View {
 
 private struct TraceRowView: View {
   let row: TraceRow
+  let isRunning: Bool
   let isActive: Bool
   @State private var expanded = false
 
-  private func icon(_ outcome: ToolOutcome) -> String {
+  private func toolSymbol(_ name: String) -> String {
+    let name = (name.components(separatedBy: "__").last ?? name).lowercased()
+    let parts = name.split { !$0.isLetter && !$0.isNumber }
+    func includes(_ words: String...) -> Bool { parts.contains { words.contains(String($0)) } }
+    if name == "commandexecution" || name == "execcommand"
+      || includes("bash", "shell", "command", "exec", "terminal") { return "terminal" }
+    if includes("web", "fetch", "browse", "browser", "websearch", "webfetch") { return "globe" }
+    if includes("grep", "glob", "search", "find", "list", "ls") { return "magnifyingglass" }
+    if includes("read", "readfile", "cat", "view") { return "doc.text" }
+    if name == "filechange" || name == "applypatch"
+      || includes("edit", "write", "patch", "update", "replace") { return "pencil.line" }
+    return "wrench.and.screwdriver"
+  }
+
+  @ViewBuilder private func outcomeMark(_ outcome: ToolOutcome) -> some View {
     switch outcome {
-    case .running: "clock"
-    case .success: "checkmark.circle"
-    case .failure: "exclamationmark.circle"
-    case .cancelled: "stop.circle"
-    case .unknown: "questionmark.circle"
+    case .running:
+      if isRunning {
+        BreathingDot(size: 4).accessibilityLabel("运行中")
+      } else {
+        Image(systemName: "circle.dotted").foregroundStyle(Theme.Palette.textTertiary)
+          .accessibilityLabel("未完成")
+      }
+    case .success: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.Palette.success)
+      .accessibilityLabel("成功")
+    case .failure: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.Palette.danger)
+      .accessibilityHidden(true)
+    case .cancelled: Image(systemName: "stop.circle").foregroundStyle(Theme.Palette.textTertiary)
+      .accessibilityLabel("已停止")
+    case .unknown: Image(systemName: "questionmark.circle").foregroundStyle(Theme.Palette.textTertiary)
+      .accessibilityLabel("状态未知")
     }
   }
 
@@ -200,25 +226,34 @@ private struct TraceRowView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Button {
-        guard isExpandable else { return }
-        expanded.toggle()
-      } label: {
-        HStack(spacing: 6) {
-          DisclosureChevron(expanded: expanded && isExpandable).opacity(isExpandable ? 1 : 0)
-          label
-          Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
+      if isExpandable {
+        Button { expanded.toggle() } label: { rowLabel }
+          .buttonStyle(QuietHoverStyle())
+          .accessibilityHint(expanded ? "收起详情" : "展开详情")
+      } else {
+        rowLabel
       }
-      .buttonStyle(.plain)
       if expanded && isExpandable {
         detail
           .padding(.leading, 16).padding(.top, 5).padding(.bottom, 3)
       }
     }
-    .padding(.vertical, 2)
     .gAnimation(Theme.Motion.trace(opening: expanded), value: expanded)
+  }
+
+  private var rowLabel: some View {
+    HStack(spacing: 6) {
+      label
+      Spacer(minLength: 0)
+      if isExpandable { DisclosureChevron(expanded: expanded) }
+    }
+    .padding(.horizontal, 4).padding(.vertical, 3)
+  }
+
+  private func marker(_ symbol: String) -> some View {
+    Image(systemName: symbol).font(.system(size: 9, weight: .medium))
+      .foregroundStyle(Theme.Palette.textSecondary).frame(width: 14, height: 14)
+      .background(Theme.Palette.surface, in: Circle()).accessibilityHidden(true)
   }
 
   private var isExpandable: Bool {
@@ -232,30 +267,28 @@ private struct TraceRowView: View {
     switch row {
     case .thinking(_, let text, let isLegacy):
       HStack(spacing: 6) {
-        Image(systemName: "brain").font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
+        marker("brain")
         Text(isLegacy ? "先前的思考" : "思考")
           .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+          .modifier(ShimmerText(isRunning: isActive))
         if !text.isEmpty {
           Text(flattened(text)).font(Theme.Typography.meta).italic()
             .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
         }
-        if isActive { ProgressView().controlSize(.mini) }
       }
     case .tool(_, _, let name, let summary, let outcome, let duration, _, _, let callID):
       HStack(spacing: 7) {
-        Image(systemName: icon(outcome)).font(.system(size: 10))
-          .foregroundStyle(outcome == .failure ? Theme.Palette.danger : Theme.Palette.textSecondary)
+        marker(toolSymbol(name))
         Text(ToolSummary.displayName(name))
           .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
         let line = ToolSummary.line(summary, limit: 90)
         if !line.isEmpty {
           Text(line).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
         }
+        outcomeMark(outcome).font(.system(size: 10))
         if outcome == .failure {
           Text("失败").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.danger)
-        } else if outcome == .running {
-          ProgressView().controlSize(.mini)
-        } else if duration > 0.05 {
+        } else if outcome != .running && duration > 0.05 {
           Text("\(duration, specifier: "%.1f")s").font(Theme.Typography.micro).monospacedDigit()
             .foregroundStyle(Theme.Palette.textTertiary)
         }
@@ -281,9 +314,9 @@ private struct TraceRowView: View {
           payload("原始输入", raw, height: 200).foregroundStyle(Theme.Palette.textSecondary)
         }
         if let result, !result.isEmpty {
-          Text(result).font(Theme.Typography.meta)
+          Text(result).font(Theme.Typography.monoSmall)
             .foregroundStyle(outcome == .failure ? Theme.Palette.danger : Theme.Palette.textSecondary)
-            .textSelection(.enabled).lineLimit(8)
+            .textSelection(.enabled).lineLimit(8).traceCodeSurface()
           if result.count > 400 { payload("完整结果", result, height: 220) }
         }
         Text("调用 ID：\(callID)").font(Theme.Typography.monoSmall).foregroundStyle(Theme.Palette.textTertiary)
@@ -294,7 +327,10 @@ private struct TraceRowView: View {
 
   private func payload(_ title: String, _ text: String, height: CGFloat) -> some View {
     DisclosureGroup(title) {
-      ScrollView { Text(text).textSelection(.enabled) }.frame(maxHeight: height)
+      ScrollView {
+        Text(text).font(Theme.Typography.monoSmall).textSelection(.enabled)
+          .traceCodeSurface()
+      }.frame(maxHeight: height)
     }.font(Theme.Typography.meta)
   }
 
@@ -308,5 +344,46 @@ private struct TraceRowView: View {
       let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
     else { return trimmed }
     return String(data: pretty, encoding: .utf8) ?? trimmed
+  }
+}
+
+private extension View {
+  func traceSurface() -> some View {
+    padding(8).frame(maxWidth: .infinity, alignment: .leading)
+      .background(Theme.Palette.surface.opacity(0.65),
+        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .gHairlineBorder(10)
+  }
+
+  func traceCodeSurface() -> some View {
+    frame(maxWidth: .infinity, alignment: .leading).padding(8)
+      .background(Theme.Palette.codeSurface,
+        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+      .gHairlineBorder(7)
+  }
+}
+
+struct QuietHoverStyle: ButtonStyle {
+  var radius: CGFloat = 6
+  var fill: Color = Theme.Palette.rowHover
+
+  func makeBody(configuration: Configuration) -> some View {
+    Label(label: configuration.label, radius: radius, fill: fill, pressed: configuration.isPressed)
+  }
+
+  private struct Label<Content: View>: View {
+    let label: Content
+    let radius: CGFloat
+    let fill: Color
+    let pressed: Bool
+    @State private var hovering = false
+
+    var body: some View {
+      label.background(hovering || pressed ? fill : .clear,
+        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .onHover { hovering = $0 }
+        .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
+    }
   }
 }

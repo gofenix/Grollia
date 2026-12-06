@@ -80,7 +80,7 @@ struct AppConnectionsSheet: View {
           error = nil
           if adding { adding = false } else { showingPlugins = false; query = "" }
         }
-        .labelStyle(.iconOnly).help("返回").disabled(operation != nil)
+        .labelStyle(.iconOnly).buttonStyle(QuietChipStyle()).help("返回").disabled(operation != nil)
       }
       Text(adding ? "添加自定义连接器" : showingPlugins ? "已连接的应用" : "应用连接").font(Theme.Typography.h1)
         .accessibilityAddTraits(.isHeader)
@@ -90,6 +90,7 @@ struct AppConnectionsSheet: View {
           showingPlugins = true
           query = ""
         }
+        .buttonStyle(QuietChipStyle())
       }
       CloseCircleButton { dismiss() }
     }
@@ -126,7 +127,7 @@ struct AppConnectionsSheet: View {
           ProgressView().controlSize(.small)
           Text("正在连接 \(connecting.name)… 如有提示，请在浏览器中完成登录。").font(Theme.Typography.meta)
           Spacer()
-          Button("取消连接") { operation?.cancel() }
+          Button("取消连接") { operation?.cancel() }.buttonStyle(QuietChipStyle())
         }
       }
       if let error { errorLine(error) }
@@ -158,7 +159,7 @@ struct AppConnectionsSheet: View {
       Hairline()
       HStack(spacing: 10) {
         Button("添加自定义连接器", systemImage: "plus") { name = ""; endpoint = ""; error = nil; adding = true }
-        .disabled(busy)
+        .buttonStyle(QuietChipStyle()).disabled(busy)
         Spacer()
         if showingPlugins && checking {
           ProgressView().controlSize(.small).accessibilityLabel("正在检查连接状态")
@@ -167,7 +168,7 @@ struct AppConnectionsSheet: View {
           Button("刷新", systemImage: "arrow.clockwise") {
             operation = Task { await refresh(); operation = nil }
           }
-          .disabled(busy || configuration?.apps.isEmpty != false)
+          .buttonStyle(QuietChipStyle()).disabled(busy || configuration?.apps.isEmpty != false)
         }
       }
       Text(usesClaude
@@ -182,19 +183,27 @@ struct AppConnectionsSheet: View {
   }
 
   private func filterPill(_ title: String, for option: PiConnector.Category?) -> some View {
-    Button { category = option } label: {
-      Text(title).font(Theme.Typography.metaMedium).padding(.horizontal, 12).padding(.vertical, 6)
-        .background(category == option ? Theme.Palette.surfaceRaised : Theme.Palette.surface, in: Capsule())
+    let selected = category == option
+    return Button { category = option } label: {
+      Text(title).font(Theme.Typography.metaMedium)
+        .foregroundStyle(selected ? Theme.Palette.actionGlyph : Theme.Palette.textSecondary)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(selected ? Theme.Palette.actionFill : Theme.Palette.surface, in: Capsule())
+        .overlay {
+          if !selected { Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 0.5) }
+        }
+        .contentShape(Capsule())
     }
-    .buttonStyle(PressableButtonStyle())
-    .accessibilityAddTraits(category == option ? .isSelected : [])
+    .buttonStyle(QuietHoverStyle(radius: 999))
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .gAnimation(Theme.Motion.snappy, value: selected)
   }
 
   private func connectorRow(_ app: PiConnector) -> some View {
     let saved = configuration?.apps.contains(app) == true
     let state = saved ? (states[app.id] ?? .configured) : nil
-    return HStack(spacing: 12) {
-      FeatureGlyph(symbol: app.symbol, size: 33)
+    return ConnectorHoverRow {
+      FeatureGlyph(symbol: app.symbol, color: connectorColor(app), size: 33)
       VStack(alignment: .leading, spacing: 3) {
         Text(app.name).font(Theme.Typography.metaMedium)
         Text(app.detail).font(Theme.Typography.meta).foregroundStyle(.secondary).lineLimit(1)
@@ -218,7 +227,30 @@ struct AppConnectionsSheet: View {
         .accessibilityLabel("管理 \(app.name)").disabled(busy)
       }
     }
-    .padding(.vertical, 8)
+  }
+
+  private func connectorColor(_ app: PiConnector) -> AvatarColor {
+    switch app.id {
+    case "iori-linear": .violet
+    case "iori-notion": .sky
+    case "iori-sentry": .coral
+    case "iori-cloudflare-docs": .orange
+    default: .teal
+    }
+  }
+
+  private struct ConnectorHoverRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var hovered = false
+
+    var body: some View {
+      HStack(spacing: 12, content: content)
+        .padding(.horizontal, 7).padding(.vertical, 8)
+        .background(hovered ? Theme.Palette.rowHover : .clear,
+          in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow, style: .continuous))
+        .onHover { hovered = $0 }
+        .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovered)
+    }
   }
 
   private var customForm: some View {
@@ -235,8 +267,10 @@ struct AppConnectionsSheet: View {
       HStack {
         Spacer()
         Button("取消") { adding = false; error = nil }
-        Button("连接", action: addCustomConnector).keyboardShortcut(.defaultAction)
-        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || endpoint.isEmpty)
+          .buttonStyle(QuietChipStyle()).keyboardShortcut(.cancelAction)
+        Button("连接", action: addCustomConnector)
+          .buttonStyle(PrimaryButtonStyle(compact: true)).keyboardShortcut(.defaultAction)
+          .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || endpoint.isEmpty)
       }
     }
   }

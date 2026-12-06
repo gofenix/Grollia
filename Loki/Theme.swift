@@ -4,36 +4,43 @@ import SwiftUI
 
 enum Theme {
   enum Palette {
-    static let canvas = adaptive(light: 0xFFFFFF, dark: 0x121212)
-    static let sidebar = adaptive(light: 0xF5F5F5, dark: 0x0E0E0E)
-    static let surface = adaptive(light: 0xF5F5F5, dark: 0x191919)
-    static let surfaceRaised = adaptive(light: 0xFCFCFC, dark: 0x1F1F1F)
+    static let canvas = adaptive(light: 0xFFFFFF, dark: 0x111111)
+    static let sidebar = adaptive(light: 0xF6F6F6, dark: 0x141414)
+    static let inspector = adaptive(light: 0xF9F9F9, dark: 0x151515)
+    static let surface = adaptive(light: 0xF4F4F4, dark: 0x1B1B1B)
+    static let surfaceRaised = adaptive(light: 0xFFFFFF, dark: 0x222222)
+    static let codeSurface = adaptive(light: 0xF6F6F7, dark: 0x151617)
     static var inlineCodeText: Color { textSecondary }
-    static let inlineCodeFill = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5, alpha: (0.04, 0.02))
-    static let selection = adaptive(light: 0xE2E2E2, dark: 0x222222)
-    static let accent = adaptive(light: 0x5A6067, dark: 0x9AA1A9)
-    static let rowHover = adaptive(light: 0x000000, dark: 0xFFFFFF).opacity(0.05)
-    static let menuSelection = adaptive(light: 0xECEBE8, dark: 0x2A2A2A)
+    static let inlineCodeFill = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.055, 0.085))
+    static let selection = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.075, 0.11))
+    static let accent = adaptive(light: 0x1C1C1E, dark: 0xF2F2F4)
+    static let success = adaptive(light: 0x248A3D, dark: 0x30D158)
+    static let rowHover = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.04, 0.055))
+    static let menuSelection = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.065, 0.10))
     static let menuShadowAmbient = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.10, 0.42))
     static let menuShadowContact = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.06, 0.28))
-    static let bubbleAssistant = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5, alpha: (0.06, 0.04))
+    static let bubbleAssistant = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.048, 0.065))
+    static let bubbleAssistantRim = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.04, 0.08))
     static let composer = surfaceRaised
     static let composerShadow = adaptive(light: 0x1C1C1C, dark: 0x000000, alpha: (0.12, 0.36))
     static let composerSpecular = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.56, 0.08))
     static let composerRestingBorder = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5, alpha: (0.06, 0.08))
     static let onBubble = Color(red: 0.97, green: 0.97, blue: 0.98)
 
-    static let hairline = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.08, 0.08))
-    static let hairlineStrong = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.14, 0.14))
+    static let hairline = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.075, 0.085))
+    static let hairlineStrong = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.15, 0.16))
+    static let innerSpecular = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.72, 0.12))
+    static let scrim = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.20, 0.48))
 
-    static let textPrimary = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5)
-    static let textSecondary = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5, alpha: (0.68, 0.66))
-    static let textTertiary = adaptive(light: 0x707070, dark: 0x858585)
+    static let textPrimary = adaptive(light: 0x171717, dark: 0xF5F5F5)
+    static let textSecondary = adaptive(light: 0x171717, dark: 0xF5F5F5, alpha: (0.62, 0.64))
+    static let textTertiary = adaptive(light: 0x171717, dark: 0xF5F5F5, alpha: (0.42, 0.44))
 
-    static let link = adaptive(light: 0x1D6FD0, dark: 0x4C9EFF)
+    static let link = adaptive(light: 0x007AFF, dark: 0x4C9EFF)
     static let unread = link
-    static let danger = adaptive(light: 0xC8352F, dark: 0xFF6B6B)
-    static let warning = adaptive(light: 0x965A00, dark: 0xE3B341)
+    static let unreadSoft = adaptive(light: 0x007AFF, dark: 0x4C9EFF, alpha: (0.10, 0.15))
+    static let danger = adaptive(light: 0xD93830, dark: 0xFF6961)
+    static let warning = adaptive(light: 0xB26B00, dark: 0xF0B94A)
 
     static let actionFill = textPrimary
     static let actionGlyph = canvas
@@ -86,7 +93,7 @@ enum Theme {
 
   enum Typography {
     static let bodySize: CGFloat = 15
-    static let bodyLineSpacing: CGFloat = 9
+    static let bodyLineSpacing: CGFloat = 6.5
 
     static let h1 = Font.system(size: 20, weight: .semibold)
     static let h2 = Font.system(size: 16, weight: .semibold)
@@ -103,6 +110,10 @@ enum Theme {
   }
 
   enum Metrics {
+    static func hairlineWidth(at displayScale: CGFloat) -> CGFloat {
+      displayScale.isFinite && displayScale > 0 ? 1 / displayScale : 0.5
+    }
+
     static let gutter: CGFloat = 16
     static let readingWidth: CGFloat = 1000
     static let composerWidth: CGFloat = 1000
@@ -126,7 +137,7 @@ enum Theme {
     static let radiusReply: CGFloat = 14
     static let radiusInlineCode: CGFloat = 4
     static let radiusCode: CGFloat = 8
-    static let radiusComposer: CGFloat = 20
+    static let radiusComposer: CGFloat = 24
 
     static let turnSpacing: CGFloat = 24
     static let sameSenderSpacing: CGFloat = 6
@@ -135,6 +146,10 @@ enum Theme {
   }
 
   enum Motion {
+    static let snappy = Animation.spring(response: 0.24, dampingFraction: 0.84)
+    static let smooth = Animation.spring(response: 0.32, dampingFraction: 0.88)
+    static let pop = Animation.spring(response: 0.28, dampingFraction: 0.74)
+
     static let quick: Double = 0.12
     static let standard: Double = 0.18
     static let press: Double = 0.08
@@ -164,6 +179,15 @@ enum Theme {
     static let rosterFadeDuration: Double = 0.12
     static let rosterFade = Animation.easeOut(duration: rosterFadeDuration)
   }
+
+  @MainActor enum Haptics {
+    static func tap() { performAlignment() }
+    static func success() { performAlignment() }
+
+    private static func performAlignment() {
+      NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+    }
+  }
 }
 
 private func adaptive(light: UInt32, dark: UInt32, alpha: (CGFloat, CGFloat) = (1, 1)) -> Color {
@@ -177,7 +201,7 @@ private func adaptive(light: NSColor, dark: NSColor) -> Color {
 }
 
 extension NSColor {
-  fileprivate convenience init(srgb hex: UInt32, alpha: CGFloat = 1) {
+  convenience init(srgb hex: UInt32, alpha: CGFloat = 1) {
     self.init(
       srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
       green: CGFloat((hex >> 8) & 0xFF) / 255,
@@ -200,12 +224,8 @@ private struct RosterRowStyle: ViewModifier {
   func body(content: Content) -> some View {
     content
       .background {
-        ZStack {
-          RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow)
-            .fill(Theme.Palette.sidebar).padding(-Theme.Metrics.rosterInset)
-          RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow)
-            .fill(fill).padding(.horizontal, -6).padding(.vertical, -1)
-        }
+        RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow, style: .continuous)
+          .fill(fill).padding(.horizontal, -6).padding(.vertical, -1)
       }
       .onHover { hovering = $0 }
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: fill)
@@ -217,11 +237,13 @@ private struct RosterRowStyle: ViewModifier {
 }
 
 struct Hairline: View {
+  @Environment(\.displayScale) private var displayScale
   var vertical = false
 
   var body: some View {
+    let width = Theme.Metrics.hairlineWidth(at: displayScale)
     Rectangle()
-      .fill(Theme.Palette.hairline).frame(width: vertical ? 1 : nil, height: vertical ? nil : 1)
+      .fill(Theme.Palette.hairline).frame(width: vertical ? width : nil, height: vertical ? nil : width)
   }
 }
 
@@ -231,7 +253,7 @@ extension View {
   }
 
   func gSurface(_ radius: CGFloat) -> some View {
-    background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: min(radius, 999)))
+    background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: min(radius, 999), style: .continuous))
   }
 
   func insetCard(padding: CGFloat = 10) -> some View {
@@ -240,16 +262,51 @@ extension View {
   }
 
   func gHairlineBorder(_ radius: CGFloat, color: Color? = nil) -> some View {
-    overlay(
-      RoundedRectangle(cornerRadius: radius).strokeBorder(color ?? Theme.Palette.hairline, lineWidth: 1))
+    modifier(HairlineBorder(radius: radius, color: color ?? Theme.Palette.hairline))
+  }
+
+  func gEntrance(isNew: Bool) -> some View {
+    modifier(Entrance(isNew: isNew))
   }
 
   func replyBubble() -> some View {
-    padding(.horizontal, 12).padding(.vertical, 10)
-      .background(
-        Theme.Palette.bubbleAssistant,
-        in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusReply, style: .continuous))
-      .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusReply, style: .continuous))
+    let radius = Theme.Metrics.radiusReply
+    return padding(.horizontal, 12).padding(.vertical, 10)
+      .background(Theme.Palette.bubbleAssistant, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+      .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+      .gHairlineBorder(radius, color: Theme.Palette.bubbleAssistantRim)
+  }
+}
+
+private struct HairlineBorder: ViewModifier {
+  @Environment(\.displayScale) private var displayScale
+  let radius: CGFloat
+  let color: Color
+
+  func body(content: Content) -> some View {
+    content.overlay {
+      RoundedRectangle(cornerRadius: radius, style: .continuous)
+        .strokeBorder(color, lineWidth: Theme.Metrics.hairlineWidth(at: displayScale))
+        .allowsHitTesting(false)
+    }
+  }
+}
+
+private struct Entrance: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var entered = false
+  let isNew: Bool
+
+  func body(content: Content) -> some View {
+    let entering = isNew && !reduceMotion && !entered
+    content
+      .offset(y: entering ? 6 : 0)
+      .scaleEffect(entering ? 0.985 : 1)
+      .opacity(entering ? 0 : 1)
+      .onAppear {
+        guard !entered else { return }
+        withAnimation(entering ? Theme.Motion.smooth : nil) { entered = true }
+      }
   }
 }
 
@@ -272,7 +329,7 @@ struct PrimaryButtonStyle: ButtonStyle {
     configuration.label
       .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.actionGlyph)
       .padding(.horizontal, compact ? 10 : 14).padding(.vertical, compact ? 5 : 7)
-      .background(Theme.Palette.actionFill, in: RoundedRectangle(cornerRadius: 8))
+      .background(Theme.Palette.actionFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
       .opacity(configuration.isPressed ? 0.82 : (isEnabled ? 1 : 0.35))
       .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.98 : 1))
       .animation(Theme.Motion.ease(Theme.Motion.press), value: configuration.isPressed)
@@ -283,12 +340,12 @@ struct QuietChipStyle: ButtonStyle {
   var radius: CGFloat? = nil
 
   func makeBody(configuration: Configuration) -> some View {
-    let shape = RoundedRectangle(cornerRadius: radius ?? 999)
+    let shape = RoundedRectangle(cornerRadius: radius ?? 999, style: .continuous)
     HoverButtonLabel { hovering in
       configuration.label.font(Theme.Typography.meta)
         .foregroundStyle(Theme.Palette.textSecondary).padding(.horizontal, 10).padding(.vertical, 5)
         .background(hovering ? Theme.Palette.surfaceRaised : Theme.Palette.surface, in: shape)
-        .overlay(shape.strokeBorder(Theme.Palette.hairline, lineWidth: 1))
+        .gHairlineBorder(radius ?? 999)
         .opacity(configuration.isPressed ? 0.8 : 1).contentShape(shape)
     }
   }
@@ -351,11 +408,22 @@ extension Attachment {
 }
 
 struct CircleGlyphStyle: ButtonStyle {
+  @Environment(\.displayScale) private var displayScale
+  var plated = false
+
   func makeBody(configuration: Configuration) -> some View {
     HoverButtonLabel { hovering in
+      let fill = if hovering {
+        plated ? Theme.Palette.surfaceRaised : Theme.Palette.surface
+      } else {
+        plated ? Theme.Palette.surface : Color.clear
+      }
       configuration.label
-        .background(hovering ? Theme.Palette.surface : .clear, in: Circle())
-        .overlay(Circle().strokeBorder(hovering ? Theme.Palette.hairline : .clear))
+        .background(fill, in: Circle())
+        .overlay {
+          Circle().strokeBorder(hovering || plated ? Theme.Palette.hairline : .clear,
+            lineWidth: Theme.Metrics.hairlineWidth(at: displayScale)).allowsHitTesting(false)
+        }
         .opacity(configuration.isPressed ? 0.75 : 1)
     }
   }
@@ -402,9 +470,9 @@ struct CloseCircleButton: View {
   let action: () -> Void
 
   var body: some View {
-    CircleGlyphButton(symbol: "xmark", label: label, action: action).keyboardShortcut(.cancelAction)
-      .background(Theme.Palette.surface, in: Circle())
-      .overlay { Circle().strokeBorder(Theme.Palette.hairline).allowsHitTesting(false) }
+    Button(action: action) { CircleGlyphLabel(symbol: "xmark") }
+      .buttonStyle(CircleGlyphStyle(plated: true)).keyboardShortcut(.cancelAction)
+      .accessibilityLabel(label).help(label)
   }
 }
 
@@ -414,8 +482,8 @@ extension View {
   ) -> some View {
     let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
     return background(fill, in: shape)
-      .overlay(shape.strokeBorder(rim, lineWidth: 1))
       .clipShape(shape)
+      .gHairlineBorder(radius, color: rim)
       .shadow(color: Theme.Palette.menuShadowAmbient, radius: shadow, y: lift)
       .shadow(color: Theme.Palette.menuShadowContact, radius: 2, y: 1)
   }

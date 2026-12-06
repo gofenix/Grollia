@@ -12,7 +12,8 @@ struct ConversationDetails: View {
   let openArtifact: (ConversationArtifact) -> Void
   @State private var editingAvatar = false
   @State private var configuringComputer = false
-  @State private var computerCheck: String?
+  @State private var computerCheck = ComputerStatus.checking
+  @Namespace private var tabSelection
   @State private var searchingLibrary = false
   @State private var libraryQuery = ""
   @State private var newestFirst = true
@@ -112,7 +113,7 @@ struct ConversationDetails: View {
           Button {
             editingAvatar.toggle()
           } label: {
-            AvatarView(style: agent.avatarStyle, size: 64)
+            EditableBotAvatar(style: agent.avatarStyle)
           }
           .buttonStyle(PressableButtonStyle()).accessibilityLabel("编辑 Bot 头像").help("编辑 Bot 头像")
           .popover(isPresented: $editingAvatar, arrowEdge: .leading) {
@@ -146,12 +147,22 @@ struct ConversationDetails: View {
             Text(tab.rawValue).font(Theme.Typography.metaMedium)
               .foregroundStyle(on ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
               .padding(.horizontal, 12).padding(.vertical, 6)
-              .background(on ? Theme.Palette.menuSelection : .clear, in: Capsule()).contentShape(Capsule())
+              .background {
+                if on {
+                  Capsule().fill(Theme.Palette.surfaceRaised)
+                    .shadow(color: Theme.Palette.composerShadow, radius: 3, y: 1)
+                    .matchedGeometryEffect(id: "selectedTab", in: tabSelection)
+                }
+              }
+              .contentShape(Capsule())
           }
           .buttonStyle(PressableButtonStyle())
           .accessibilityAddTraits(on ? .isSelected : [])
         }
       }
+      .padding(3)
+      .background(Theme.Palette.surface, in: Capsule()).gHairlineBorder(999)
+      .gAnimation(Theme.Motion.snappy, value: tab)
       .frame(maxWidth: .infinity)
       if tab == .library { libraryFilters }
       if tab == .library && searchingLibrary {
@@ -180,7 +191,7 @@ struct ConversationDetails: View {
       }
       .frame(maxHeight: .infinity)
     }
-    .background(Theme.Palette.canvas)
+    .background(Theme.Palette.inspector)
     .accessibilityElement(children: .contain).accessibilityLabel("会话详情")
     .task(id: computerKey) { checkComputer() }
     .sheet(isPresented: $configuringComputer, onDismiss: checkComputer) {
@@ -219,6 +230,27 @@ struct ConversationDetails: View {
     return ComputerKey(directory: thread.workingDirectory, binary: thread.binaryPath, runtimes: runtimes)
   }
 
+  private enum ComputerStatus: String {
+    case checking = "检查中"
+    case ready = "就绪"
+    case working = "工作中"
+    case archived = "已归档"
+    case missingDirectory = "工作目录不可用"
+    case missingMembers = "没有可用成员"
+    case missingMemberCLI = "成员缺少 CLI"
+    case missingCLI = "找不到 CLI"
+    case unverified = "运行时尚未验证"
+
+    var color: Color {
+      switch self {
+      case .ready: Theme.Palette.success
+      case .working, .checking, .unverified: Theme.Palette.warning
+      case .missingDirectory, .missingMembers, .missingMemberCLI, .missingCLI: Theme.Palette.danger
+      case .archived: Theme.Palette.textTertiary
+      }
+    }
+  }
+
   private func checkComputer() {
     let key = computerKey
     var isDirectory: ObjCBool = false
@@ -226,20 +258,16 @@ struct ConversationDetails: View {
       || !FileManager.default.fileExists(atPath: key.directory, isDirectory: &isDirectory)
       || !isDirectory.boolValue
     {
-      computerCheck = "工作目录不可用"
+      computerCheck = .missingDirectory
     } else if key.runtimes.isEmpty {
-      computerCheck = "没有可用成员"
+      computerCheck = .missingMembers
     } else if Set(key.runtimes).contains(where: { RuntimeDiscovery.find($0, override: key.binary) == nil }) {
-      computerCheck = thread.kind == .group ? "成员缺少 CLI" : "找不到 CLI"
+      computerCheck = thread.kind == .group ? .missingMemberCLI : .missingCLI
     } else if key.runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
-      computerCheck = "运行时尚未验证"
+      computerCheck = .unverified
     } else {
-      computerCheck = "就绪"
+      computerCheck = .ready
     }
-  }
-
-  private func computerStatus(working: Bool) -> String {
-    thread.archived ? "已归档" : working ? "工作中" : computerCheck ?? "检查中"
   }
 
   private var roomMembers: some View {
@@ -292,12 +320,16 @@ struct ConversationDetails: View {
   }
 
   private func computerCard(working: Bool) -> some View {
-    Button { configuringComputer = true } label: {
+    let status = thread.archived ? ComputerStatus.archived : working ? .working : computerCheck
+    return Button { configuringComputer = true } label: {
       HStack(spacing: 8) {
         VStack(alignment: .leading, spacing: 3) {
           Text("这台 Mac").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
-          Text(computerStatus(working: working)).font(Theme.Typography.micro)
-            .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+          HStack(spacing: 5) {
+            Circle().fill(status.color).frame(width: 5, height: 5).accessibilityHidden(true)
+            Text(status.rawValue).font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+          }
         }
         Spacer(minLength: 8)
         Image(systemName: working ? "bolt.fill" : "desktopcomputer")
@@ -306,11 +338,11 @@ struct ConversationDetails: View {
           .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
           .gHairlineBorder(8)
       }
-      .padding(10).contentShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard))
+      .insetCard()
     }
-    .buttonStyle(PressableButtonStyle()).help("配置工作目录与 CLI")
+    .buttonStyle(QuietHoverStyle(radius: Theme.Metrics.radiusCard)).help("配置工作目录与 CLI")
     .accessibilityElement(children: .combine).accessibilityLabel("这台 Mac")
-    .accessibilityValue(computerStatus(working: working))
+    .accessibilityValue(status.rawValue)
     .accessibilityHint("打开配置")
   }
 
@@ -577,27 +609,38 @@ struct ConversationDetails: View {
 
     var body: some View {
       HStack(spacing: 8) { content(hovered) }
-        .padding(.horizontal, 10).padding(.vertical, 8).contentShape(Rectangle())
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(hovered ? Theme.Palette.rowHover : .clear,
+          in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow, style: .continuous))
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
+        .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovered)
     }
   }
 
-  private func libraryGlyph(_ entry: LibraryEntry) -> some View {
-    let symbol: String
+  @ViewBuilder private func libraryGlyph(_ entry: LibraryEntry) -> some View {
     switch entry.content {
-    case .artifact(let artifact): symbol = artifact.kind.symbol
-    case .result: symbol = "checkmark.seal"
+    case .artifact(let artifact):
+      FeatureGlyph(symbol: artifact.kind.symbol, color: artifact.kind.iconColor)
+    case .result:
+      FeatureGlyph(symbol: "checkmark.seal.fill", color: .moss)
+    case .link:
+      FeatureGlyph(symbol: "globe", color: .teal)
     case .file(let file):
-      if file.isImage { symbol = "photo" }
-      else if file.mimeType.hasPrefix("audio/") { symbol = "waveform" }
-      else if file.mimeType.hasPrefix("video/") { symbol = "film" }
-      else if file.mimeType == "application/pdf" { symbol = "doc.richtext" }
-      else { symbol = "doc" }
-    case .link: symbol = "globe"
+      if let source = thumbnailSource(file) {
+        AttachmentThumbnail(id: file.id, source: source, size: 28, radius: 7) { file.fileGlyph() }
+          .accessibilityHidden(true)
+      } else {
+        file.fileGlyph()
+      }
     }
-    return Image(systemName: symbol)
-      .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.Palette.textTertiary).frame(width: 18)
-      .accessibilityHidden(true)
+  }
+
+  private func thumbnailSource(_ file: Attachment) -> AttachmentThumbnailCache.Source? {
+    if file.isImage { return .file(file.url) }
+    if file.mimeType.hasPrefix("video/") { return .video(file.url) }
+    if file.mimeType.hasPrefix("audio/") { return .audio(file.url) }
+    return nil
   }
 
   @ViewBuilder private func librarySourceAction(_ entry: LibraryEntry) -> some View {
@@ -651,6 +694,68 @@ struct ConversationDetails: View {
   }
 }
 
+private struct EditableBotAvatar: View {
+  let style: AvatarStyle
+  @State private var hovered = false
+
+  var body: some View {
+    AvatarView(style: style, size: 64)
+      .overlay(alignment: .bottomTrailing) {
+        if hovered {
+          Image(systemName: "pencil").font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .frame(width: 21, height: 21).glassEffect(.regular, in: .circle)
+            .offset(x: 2, y: 2).transition(.opacity)
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+      }
+      .onHover { hovered = $0 }
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovered)
+  }
+}
+
+struct RuntimeAvailabilityDot: View {
+  let runtime: RuntimeKind
+  let override: String
+  @State private var availability: Availability?
+  private enum Availability {
+    case ready, unverified, missing
+  }
+  private struct Key: Hashable {
+    let runtime: RuntimeKind
+    let override: String
+  }
+
+  var body: some View {
+    let key = Key(runtime: runtime, override: override)
+    Circle().fill(color).frame(width: 5, height: 5)
+      .accessibilityLabel(label)
+      .help(label)
+      .task(id: key) {
+        availability = RuntimeDiscovery.find(key.runtime, override: key.override) == nil
+          ? .missing : RuntimeCapabilities.isVerified(key.runtime) ? .ready : .unverified
+      }
+  }
+
+  private var color: Color {
+    switch availability {
+    case .ready: Theme.Palette.success
+    case .unverified: Theme.Palette.warning
+    case .missing: Theme.Palette.danger
+    case nil: Theme.Palette.textTertiary
+    }
+  }
+
+  private var label: String {
+    switch availability {
+    case .ready: "已找到本地 CLI"
+    case .unverified: "运行时尚未验证"
+    case .missing: "找不到 CLI"
+    case nil: "正在检查 CLI"
+    }
+  }
+}
+
 extension RuntimeKind {
   static let chooserOrder: [Self] = [.pi, .claude, .codex, .agy]
 
@@ -694,7 +799,8 @@ struct HarnessModelChooser: View {
         Text("运行时").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
           .padding(.horizontal, 8).padding(.bottom, 3)
         ForEach(RuntimeKind.chooserOrder, id: \.self) { option in
-          chooserRow(option.chooserLabel, highlighted: option == harness, checked: agent.runtime == option) {
+          chooserRow(option.chooserLabel, highlighted: option == harness, checked: agent.runtime == option,
+            runtime: option) {
             guard option != harness else { return }
             search = ""
             harness = option
@@ -736,8 +842,6 @@ struct HarnessModelChooser: View {
       .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
     .font(Theme.Typography.meta).frame(width: 490, height: 334)
-    .popoverPlate(radius: Theme.Metrics.radiusCard, shadow: 0, lift: 0,
-      fill: Theme.Palette.canvas, rim: Theme.Palette.hairline)
     .onAppear { refresh(); searchFocused = true }
     .onDisappear { inspector.cancel() }
   }
@@ -796,10 +900,13 @@ struct HarnessModelChooser: View {
   }
 
   private func chooserRow(_ name: String, highlighted: Bool, checked: Bool,
-    truncation: Text.TruncationMode = .tail, action: @escaping () -> Void
+    truncation: Text.TruncationMode = .tail, runtime: RuntimeKind? = nil, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      HStack(spacing: 4) {
+      HStack(spacing: 5) {
+        if let runtime {
+          RuntimeAvailabilityDot(runtime: runtime, override: thread.binaryPath(for: runtime))
+        }
         Text(name).lineLimit(1).truncationMode(truncation)
         Spacer(minLength: 0)
         if checked { Image(systemName: "checkmark").font(Theme.Typography.micro) }
@@ -807,7 +914,7 @@ struct HarnessModelChooser: View {
       .padding(.horizontal, 8).padding(.vertical, 6)
       .background(highlighted ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
       .contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityAddTraits(highlighted ? .isSelected : [])
+    }.buttonStyle(QuietHoverStyle()).accessibilityAddTraits(highlighted ? .isSelected : [])
   }
 
   private func refresh(force: Bool = false) {
@@ -825,6 +932,7 @@ struct BotNameField: View {
   let bot: Agent
   let store: SessionStore
   @State private var draft: String
+  @State private var hovered = false
   @FocusState private var focused: Bool
 
   init(bot: Agent, store: SessionStore) {
@@ -836,6 +944,11 @@ struct BotNameField: View {
   var body: some View {
     TextField("Bot 名称", text: $draft).accessibilityLabel("Bot 名称")
       .focused($focused)
+      .padding(.horizontal, 8).padding(.vertical, 4)
+      .background(hovered || focused ? Theme.Palette.rowHover : .clear,
+        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+      .onHover { hovered = $0 }
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovered || focused)
       .onSubmit { commit(); focused = false }
       .onChange(of: focused) { wasFocused, isFocused in
         if wasFocused && !isFocused { commit() }

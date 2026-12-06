@@ -242,33 +242,205 @@ private struct ReplyFontGroup: MarkdownFontGroup {
 
 // MARK: - Blocks
 
-// Stable identity prevents the renderer from remounting unchanged code blocks.
 private struct ReplyCodeBlockStyle: MarkdownCodeBlockStyle {
   func makeBody(configuration: Configuration) -> some View {
-    Text(code(configuration.code))
-      .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
-      .padding(.vertical, 8).background(Theme.Palette.inlineCodeFill,
-        in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusCode, style: .continuous))
-      .id(configuration.code.hashValue)
+    ReplyCodeBlockView(code: configuration.code, language: configuration.language)
+  }
+}
+
+private struct ReplyCodeBlockView: View {
+  let code: String
+  let language: String?
+  @Environment(\.colorScheme) private var appearance
+  @State private var canScrollRight = false
+  @State private var copied = false
+  @State private var copyRevision = 0
+
+  var body: some View {
+    let descriptor = CodeSyntaxHighlighter.language(language)
+    VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        Text(descriptor.label).font(Theme.Typography.monoSmall)
+          .foregroundStyle(Theme.Palette.textTertiary)
+        Spacer()
+        Button {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(code, forType: .string)
+          Theme.Haptics.tap()
+          copied = true
+          copyRevision &+= 1
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: copied ? "checkmark" : "square.on.square")
+              .contentTransition(.symbolEffect(.replace))
+            if copied { SwiftUI.Text("已复制") }
+          }
+          .font(Theme.Typography.meta)
+          .foregroundStyle(copied ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+          .padding(.horizontal, 6).frame(height: 22)
+          .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: copied)
+        }
+        .buttonStyle(QuietHoverStyle())
+        .help("复制代码").accessibilityLabel(copied ? "已复制" : "复制代码")
+      }
+      .padding(.horizontal, 10).frame(height: 28)
+      .background(Theme.Palette.surface.opacity(0.65))
+      Hairline()
+      ScrollView(.horizontal, showsIndicators: false) {
+        Text(CodeSyntaxHighlighter.highlight(code, language: descriptor.id, isDark: appearance == .dark))
+          .font(.system(size: Theme.Typography.codeSize, design: .monospaced))
+          .lineSpacing(3).fixedSize(horizontal: true, vertical: false)
+          .textSelection(.enabled)
+          .padding(.horizontal, 12).padding(.vertical, 10)
+      }
+      .onScrollGeometryChange(for: Bool.self, of: {
+        $0.contentSize.width - $0.visibleRect.maxX > 1
+      }) { _, overflow in canScrollRight = overflow }
+      .overlay(alignment: .trailing) {
+        if canScrollRight { ReplyOverflowFade(surface: Theme.Palette.codeSurface) }
+      }
+    }
+    .background(Theme.Palette.codeSurface)
+    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusBlock, style: .continuous))
+    .gHairlineBorder(Theme.Metrics.radiusBlock)
+    .task(id: copyRevision) {
+      guard copied else { return }
+      do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
+      copied = false
+    }
+  }
+}
+
+@MainActor private enum CodeSyntaxHighlighter {
+  private final class Key: NSObject {
+    let code: String
+    let language: String
+    let isDark: Bool
+
+    init(code: String, language: String, isDark: Bool) {
+      self.code = code
+      self.language = language
+      self.isDark = isDark
+    }
+
+    override var hash: Int {
+      var hasher = Hasher()
+      hasher.combine(code)
+      hasher.combine(language)
+      hasher.combine(isDark)
+      return hasher.finalize()
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+      guard let other = object as? Key else { return false }
+      return isDark == other.isDark && language == other.language && code == other.code
+    }
   }
 
-  private func code(_ source: String) -> AttributedString {
-    let style = NSMutableParagraphStyle()
-    style.lineBreakMode = .byCharWrapping
-    style.minimumLineHeight = 20
-    var text = AttributedString(NSAttributedString(string: source, attributes: [.paragraphStyle: style]))
-    text.font = Font.system(size: Theme.Typography.codeSize, design: .monospaced)
-    text.foregroundColor = Theme.Palette.inlineCodeText
-    return text
+  private final class Entry {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+  }
+
+  private static let cache: NSCache<Key, Entry> = {
+    let cache = NSCache<Key, Entry>()
+    cache.countLimit = 256
+    cache.totalCostLimit = 8 * 1024 * 1024
+    return cache
+  }()
+
+  private static let aliases = [
+    "sh": "bash", "shell": "bash", "zsh": "bash", "shellscript": "bash",
+    "js": "javascript", "ts": "typescript", "py": "python", "rb": "ruby", "yml": "yaml",
+    "c++": "cpp", "c#": "csharp", "rs": "rust", "objc": "objective-c", "md": "markdown",
+  ]
+  private static let names = [
+    "swift": "Swift", "bash": "Bash", "json": "JSON", "python": "Python", "yaml": "YAML",
+    "javascript": "JavaScript", "typescript": "TypeScript", "html": "HTML", "css": "CSS",
+    "sql": "SQL", "cpp": "C++", "csharp": "C#", "objective-c": "Objective-C", "xml": "XML",
+  ]
+
+  static func language(_ value: String?) -> (id: String, label: String) {
+    let raw = value?.split(whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
+    let id = aliases[raw] ?? raw
+    return (id, id.isEmpty ? "代码" : (names[id] ?? id.capitalized))
+  }
+
+  // Match one token at a time so strings and comments take precedence over their contents.
+  private static func tokens(comments: String, flags: String = #"(?!)"#) -> NSRegularExpression {
+    try! NSRegularExpression(pattern: comments
+      + #"|("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`)"#
+      + #"|(\b(?i:actor|any|as|async|await|break|case|catch|class|const|continue|def|defer|do|elif|else|enum|export|extension|false|fi|finally|fn|for|from|func|function|guard|if|impl|import|in|init|interface|let|match|new|nil|none|null|override|pass|private|protocol|public|return|self|static|struct|super|switch|then|throw|throws|trait|true|try|type|var|where|while|with|yield)\b)"#
+      + #"|(\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b)"#
+      + #"|(@[\p{L}_][\w]*|\b[A-Z][\w]*\b)|("# + flags + ")")
+  }
+
+  private static let cTokens = tokens(comments: #"(//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))"#)
+  private static let hashTokens = tokens(comments: #"((?<!\S)#[^\r\n]*)"#)
+  private static let shellTokens = tokens(comments: #"((?<!\S)#[^\r\n]*)"#,
+    flags: #"(?<!\S)--?[A-Za-z][\w-]*"#)
+  private static let sqlTokens = tokens(comments: #"(--[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))"#)
+  private static let markupTokens = tokens(comments: #"(<!--[\s\S]*?(?:-->|\z))"#)
+  private static let plainTokens = tokens(comments: #"((?!))"#)
+
+  private static let light = palette([0x6C7986, 0xB83227, 0x8B2D89, 0x2A48B8, 0x3F519A, 0x5D6C79])
+  private static let dark = palette([0x7F8C98, 0xF48771, 0xE078B8, 0xD9C574, 0x8CD7E8, 0xA0B0BE])
+
+  private static func palette(_ values: [UInt32]) -> [Color] {
+    values.map { Color(nsColor: NSColor(srgb: $0)) }
+  }
+
+  static func highlight(_ code: String, language: String, isDark: Bool) -> AttributedString {
+    let key = Key(code: code, language: language, isDark: isDark)
+    if let entry = cache.object(forKey: key) { return entry.value }
+    let pattern = switch language {
+    case "bash", "fish": shellTokens
+    case "python", "ruby", "yaml", "toml", "makefile": hashTokens
+    case "sql": sqlTokens
+    case "html", "xml", "markdown": markupTokens
+    case "json", "text", "plaintext": plainTokens
+    default: cTokens
+    }
+    let palette = isDark ? dark : light
+    var cursor = code.startIndex
+    var result = AttributedString()
+    pattern.enumerateMatches(in: code, range: NSRange(code.startIndex..., in: code)) { match, _, _ in
+      guard let match, let range = Range(match.range, in: code),
+        let token = (1..<match.numberOfRanges).first(where: { match.range(at: $0).location != NSNotFound })
+      else { return }
+      result.append(AttributedString(code[cursor..<range.lowerBound]))
+      var styled = AttributedString(code[range])
+      styled.foregroundColor = palette[token - 1]
+      result.append(styled)
+      cursor = range.upperBound
+    }
+    result.append(AttributedString(code[cursor...]))
+    cache.setObject(Entry(result), forKey: key, cost: code.utf8.count * 8)
+    return result
   }
 }
 
 private struct ReplyBlockQuoteStyle: MarkdownBlockQuoteStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.content
-      .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary).padding(.leading, 14)
+      .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+      .padding(.horizontal, 12).padding(.vertical, 8)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .overlay(alignment: .leading) { Rectangle().fill(Theme.Palette.hairlineStrong).frame(width: 2) }
+      .overlay(alignment: .leading) {
+        Capsule().fill(Theme.Palette.hairlineStrong).frame(width: 3).padding(.vertical, 2)
+      }
+      .background(Theme.Palette.surface.opacity(0.5),
+        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+  }
+}
+
+private struct ReplyOverflowFade: View {
+  let surface: Color
+
+  var body: some View {
+    LinearGradient(colors: [surface.opacity(0), surface],
+      startPoint: .leading, endPoint: .trailing)
+      .frame(width: 24).allowsHitTesting(false).accessibilityHidden(true)
   }
 }
 
@@ -282,13 +454,18 @@ struct ReplyTableView: View {
 
   var body: some View {
     let measured = preparedTable()
-    let budget = max(0, available - 24)
-    let widths = columnWidths(natural: measured.natural, fitting: budget)
-    let fits = available <= 0 || widths.reduce(0, +) <= budget
+    let widths = columnWidths(natural: measured.natural, fitting: available)
+    let fits = available <= 0 || widths.reduce(0, +) - available < 0.5
     // Keep vertical scrolling responsive when the pointer is over the table.
     TableHorizontalScroll(panning: !fits, revision: tableMemo.revision, width: available) {
       grid(measured, widths: widths)
     }
+    .background(Theme.Palette.canvas)
+    .overlay(alignment: .trailing) {
+      if !fits { ReplyOverflowFade(surface: Theme.Palette.surface) }
+    }
+    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusBlock, style: .continuous))
+    .gHairlineBorder(Theme.Metrics.radiusBlock)
     .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
       if abs(width - available) > 0.5 { available = width }
     }
@@ -298,22 +475,24 @@ struct ReplyTableView: View {
 
   private func grid(_ content: ReplyTableMemo.Content, widths: [CGFloat]) -> some View {
     Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-      columns(content.headers, widths: widths).font(Theme.Typography.body.weight(.semibold))
-        .foregroundStyle(Theme.Palette.textSecondary)
-      ForEach(content.rows.enumerated(), id: \.offset) { _, row in
+      columns(content.headers, widths: widths, fill: Theme.Palette.surface)
+        .font(Theme.Typography.body.weight(.semibold)).foregroundStyle(Theme.Palette.textSecondary)
+      ForEach(content.rows.enumerated(), id: \.offset) { index, row in
         Hairline().gridCellUnsizedAxes(.horizontal)
-        columns(row, widths: widths).font(Theme.Typography.body).foregroundStyle(Theme.Palette.textPrimary)
+        let wash = index.isMultiple(of: 2) ? Color.clear : Theme.Palette.textPrimary.opacity(0.018)
+        columns(row, widths: widths, fill: wash)
+          .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textPrimary)
       }
     }
-    .padding(12).gHairlineBorder(Theme.Metrics.radiusBlock)
   }
 
-  private func columns(_ values: [AttributedString], widths: [CGFloat]) -> some View {
+  private func columns(_ values: [AttributedString], widths: [CGFloat], fill: Color) -> some View {
     GridRow {
       ForEach(values.enumerated(), id: \.offset) { index, value in
         Text(value).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
           .frame(width: max(0, widths[index] - 20), alignment: alignment(for: index))
-          .padding(.horizontal, 10).padding(.vertical, 8).textSelection(.enabled)
+          .padding(.horizontal, 10).padding(.vertical, 8)
+          .frame(maxHeight: .infinity, alignment: .center).background(fill).textSelection(.enabled)
       }
     }
   }
@@ -481,21 +660,28 @@ private struct ReplyLinkRenderer: MarkdownLinkRenderer {
   @ViewBuilder func makeBody(configuration: MarkdownLinkRendererConfiguration) -> some View {
     let url = configuration.url
     if ReplyMarkdown.isAllowedLink(url) {
-      Button { NSWorkspace.shared.open(url) } label: {
-        HStack(spacing: 3) {
-          Image(systemName: sourceIcon(url)).font(.system(size: 9)).accessibilityHidden(true)
-          configuration.label
-        }
-        .foregroundStyle(Theme.Palette.textPrimary)
-        .overlay(alignment: .bottom) {
-          Rectangle().fill(Theme.Palette.textTertiary.opacity(0.45)).frame(height: 1)
-            .allowsHitTesting(false)
-        }
-      }
-      .buttonStyle(.plain).help(url.host ?? url.scheme ?? "")
-      .onHover { if $0 { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+      ReplyLinkView(url: url, symbol: sourceIcon(url)) { configuration.label }
     } else {
       configuration.label
     }
+  }
+}
+
+private struct ReplyLinkView<Label: View>: View {
+  let url: URL
+  let symbol: String
+  @ViewBuilder let label: () -> Label
+
+  var body: some View {
+    Button { NSWorkspace.shared.open(url) } label: {
+      HStack(spacing: 3) {
+        Image(systemName: symbol).font(.system(size: 9)).accessibilityHidden(true)
+        label()
+      }
+      .foregroundStyle(Theme.Palette.link).padding(.horizontal, 3)
+    }
+    .buttonStyle(QuietHoverStyle(radius: 4, fill: Theme.Palette.link.opacity(0.08)))
+    .pointerStyle(.link)
+    .help(url.host ?? url.scheme ?? "")
   }
 }

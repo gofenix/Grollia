@@ -9,6 +9,7 @@ struct ArtifactPreview: View {
   let directory: URL
   @Environment(\.dismiss) private var dismiss
   @State private var issue: String?
+  @State private var loading = true
 
   var body: some View {
     VStack(spacing: 0) {
@@ -21,7 +22,9 @@ struct ArtifactPreview: View {
         }
         Spacer()
         Button("导出…", systemImage: "square.and.arrow.up", action: export)
-        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+          .buttonStyle(QuietChipStyle())
+        Button("完成") { dismiss() }.buttonStyle(PrimaryButtonStyle(compact: true))
+          .keyboardShortcut(.cancelAction)
       }
       .padding(14)
       Divider()
@@ -29,7 +32,22 @@ struct ArtifactPreview: View {
         ContentUnavailableView("无法预览", systemImage: "doc.badge.ellipsis",
           description: Text(issue))
       } else {
-        ArtifactWebView(directory: directory, allowsScripts: item.kind == .app) { issue = $0 }
+        ArtifactWebView(directory: directory, allowsScripts: item.kind == .app,
+          finished: { loading = false }, failed: { issue = $0 })
+          .overlay {
+            if loading {
+              VStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("正在准备预览…").font(Theme.Typography.meta)
+                  .foregroundStyle(Theme.Palette.textSecondary)
+              }
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .background(Theme.Palette.canvas)
+              .transition(.opacity)
+              .accessibilityElement(children: .combine)
+            }
+          }
+          .gAnimation(Theme.Motion.ease(0.18), value: loading)
       }
     }
     .frame(minWidth: 530, idealWidth: 760, minHeight: 410, idealHeight: 560)
@@ -52,10 +70,11 @@ struct ArtifactPreview: View {
 private struct ArtifactWebView: NSViewRepresentable {
   let directory: URL
   let allowsScripts: Bool
+  let finished: () -> Void
   let failed: (String) -> Void
 
   func makeCoordinator() -> ArtifactBrowser {
-    ArtifactBrowser(directory: directory, allowsScripts: allowsScripts, failed: failed)
+    ArtifactBrowser(directory: directory, allowsScripts: allowsScripts, finished: finished, failed: failed)
   }
 
   func makeNSView(context: Context) -> WKWebView {
@@ -77,10 +96,13 @@ private struct ArtifactWebView: NSViewRepresentable {
   static let scheme = "grollia-artifact"
   private let directory: URL
   private let policy: String
+  private let finished: () -> Void
   private let failed: (String) -> Void
 
-  init(directory: URL, allowsScripts: Bool, failed: @escaping (String) -> Void) {
+  init(directory: URL, allowsScripts: Bool, finished: @escaping () -> Void,
+    failed: @escaping (String) -> Void) {
     self.directory = directory.resolvingSymlinksInPath()
+    self.finished = finished
     self.failed = failed
     let scripts = allowsScripts ? "\(Self.scheme): 'unsafe-inline'" : "'none'"
     policy = "default-src 'none'; script-src \(scripts); style-src \(Self.scheme): 'unsafe-inline'; "
@@ -116,6 +138,18 @@ private struct ArtifactWebView: NSViewRepresentable {
       url.scheme == Self.scheme, url.host == "preview", !action.shouldPerformDownload
     else { return .cancel }
     return .allow
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    finished()
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+    if (error as NSError).code != NSURLErrorCancelled { failed(error.localizedDescription) }
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    failed("预览进程已停止。")
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,

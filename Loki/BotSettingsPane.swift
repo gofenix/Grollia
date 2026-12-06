@@ -14,12 +14,12 @@ struct BotSettingsPane: View {
   private enum Field: Hashable { case about, workdir }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
+    VStack(alignment: .leading, spacing: 8) {
       section {
         Button { showHarness = true } label: {
           row("模型与运行时", detail: "这个 Bot 用哪个 CLI 和模型", value: harnessValue)
         }
-        .buttonStyle(.plain).disabled(harnessBlock != nil)
+        .buttonStyle(QuietHoverStyle()).disabled(harnessBlock != nil)
         .popover(isPresented: $showHarness, arrowEdge: .leading) {
           HarnessModelChooser(agent: agent, thread: thread, store: store)
         }
@@ -32,10 +32,10 @@ struct BotSettingsPane: View {
           row("权限", detail: BotPermissionMode.resolve(agent.permissionMode).detail,
             value: BotPermissionMode.resolve(agent.permissionMode).label)
         }
-        .buttonStyle(.plain).disabled(thread.archived)
+        .buttonStyle(QuietHoverStyle()).disabled(thread.archived)
         .popover(isPresented: $showPermissions, arrowEdge: .leading) { permissionChooser }
       }
-      section("这个 Bot") {
+      section {
         fieldRow("一句话描述", detail: "它负责什么，一句话", placeholder: "例如：帮我盯发布", field: .about)
         Hairline()
         fieldRow("默认工作目录", detail: "新会话从这里开始", placeholder: "绝对路径", field: .workdir)
@@ -106,7 +106,8 @@ struct BotSettingsPane: View {
           .background(current == mode ? Theme.Palette.menuSelection.opacity(0.92) : .clear, in: rowShape)
           .contentShape(rowShape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QuietHoverStyle(radius: 8))
+        .accessibilityAddTraits(current == mode ? .isSelected : [])
       }
       if agent.runtime != .claude {
         Text(agent.runtime == .codex
@@ -118,23 +119,15 @@ struct BotSettingsPane: View {
       }
     }
     .padding(.horizontal, 4).padding(.bottom, 4).frame(width: 288, alignment: .leading)
-    .popoverPlate(shadow: 0, lift: 0)
   }
 
   private var harnessValue: String {
     "\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)"
   }
 
-  private func section<Content: View>(_ title: String? = nil, @ViewBuilder content: () -> Content) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if let title {
-        Text(title).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
-          .padding(.top, 4)
-      }
-      VStack(alignment: .leading, spacing: 0) { content() }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .padding(.vertical, 10)
+  private func section<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    VStack(alignment: .leading, spacing: 0) { content() }
+      .insetCard(padding: 8)
   }
 
   private func settingRow<Control: View>(_ title: String, detail: String, detailLimit: Int? = nil,
@@ -161,12 +154,18 @@ struct BotSettingsPane: View {
 
   private func fieldRow(_ title: String, detail: String, placeholder: String, field: Field) -> some View {
     settingRow(title, detail: detail) {
-      TextField(placeholder, text: draft(field))
-        .focused($focusedField, equals: field).onSubmit { commit(field) }
-        .textFieldStyle(.plain).multilineTextAlignment(.trailing)
-        .frame(maxWidth: 190).padding(.horizontal, 8).padding(.vertical, 6)
-        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
-        .gHairlineBorder(7).disabled(thread.archived)
+      HStack(spacing: 5) {
+        TextField(placeholder, text: draft(field))
+          .focused($focusedField, equals: field).onSubmit { commit(field) }
+          .textFieldStyle(.plain).multilineTextAlignment(.trailing)
+          .frame(minWidth: 52, maxWidth: 190).padding(.horizontal, 8).padding(.vertical, 6)
+          .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
+          .gHairlineBorder(7)
+        if field == .workdir {
+          PathBrowseButton(path: draft(field), directories: true, label: title) { commit(field) }
+        }
+      }
+      .disabled(thread.archived)
     }
   }
 

@@ -238,8 +238,9 @@ struct AddToChatPill: View {
               .strokeBorder(Theme.Palette.hairline, lineWidth: 1))
       }
       .padding(.horizontal, 10).padding(.vertical, 6)
-      .background(Theme.Palette.surfaceRaised, in: Capsule())
-      .overlay(Capsule().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 1)).contentShape(Capsule())
+      .contentShape(Capsule())
+      .glassEffect(.regular.interactive(), in: .capsule)
+      .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
     }
     .buttonStyle(PressableButtonStyle(scale: 0.96)).accessibilityLabel("引用选中内容到输入框").help("将选中内容引用到输入框（⌘L）")
   }

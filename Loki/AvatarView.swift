@@ -1,27 +1,49 @@
-import SwiftUI
+import AppKit
 import LokiCore
+import SwiftUI
 
 struct AvatarView: View {
   let style: AvatarStyle
   var size: CGFloat = 28
   @Environment(\.colorScheme) private var appearance
+  @Environment(\.displayScale) private var displayScale
 
   var body: some View {
     let mark = style.shape.characterChoice
+    let plate = RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+    let rim = style.color == .black && appearance == .dark ? AvatarPlate.graphiteRim : AvatarPlate.specularRim
     ZStack {
-      RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-        .fill(characterFill(style.color, appearance: appearance))
+      plate.fill(AvatarPlate.fill(style.color, appearance: appearance))
       CharacterSilhouette(shape: mark)
         .fill(Color.white).frame(width: size * 0.56, height: size * 0.56)
+        .shadow(color: .black.opacity(0.14), radius: size * 0.06, y: size * 0.03)
     }
     .frame(width: size, height: size)
+    .overlay(plate.strokeBorder(rim, lineWidth: Theme.Metrics.hairlineWidth(at: displayScale)))
     .accessibilityHidden(true)
   }
 }
 
-private func characterFill(_ color: AvatarColor, appearance: ColorScheme) -> Color {
-  if color == .black && appearance == .dark { return Color(white: 0.91) }
-  return Color(color)
+private enum AvatarPlate {
+  static let specularRim = vertical([.white.opacity(0.22), .black.opacity(0.10)])
+  static let graphiteRim = vertical([.white.opacity(0.18), .white.opacity(0.18)])
+  private static let graphite = vertical([Color(nsColor: NSColor(srgb: 0x2B2C2F)),
+    Color(nsColor: NSColor(srgb: 0x1E1F22))])
+  private static let colors = Dictionary(uniqueKeysWithValues: AvatarColor.allCases.map { color in
+    let base = NSColor(color)
+    let top = base.blended(withFraction: 0.08, of: .white) ?? base
+    let bottom = base.blended(withFraction: 0.06, of: .black) ?? base
+    return (color, vertical([Color(nsColor: top), Color(nsColor: base), Color(nsColor: bottom)]))
+  })
+
+  static func fill(_ color: AvatarColor, appearance: ColorScheme) -> LinearGradient {
+    if color == .black && appearance == .dark { return graphite }
+    return colors[color] ?? graphite
+  }
+
+  private static func vertical(_ colors: [Color]) -> LinearGradient {
+    LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
+  }
 }
 
 private func characterTransform(in rect: CGRect) -> CGAffineTransform {
@@ -115,29 +137,105 @@ struct RoomMark: View {
   var body: some View {
     let styles = Array(members.sorted { $0.position < $1.position }
       .compactMap { $0.agent?.avatarStyle }.prefix(4))
-    ZStack {
+    Group {
       if styles.isEmpty {
         Image(systemName: "person.2.fill").font(.system(size: size * 0.43))
           .foregroundStyle(Theme.Palette.textSecondary)
       } else if styles.count == 1, let style = styles.first {
         AvatarView(style: style, size: size)
-      } else if styles.count == 2 {
-        AvatarView(style: styles[0], size: size * 0.64).offset(x: -size * 0.19, y: -size * 0.18)
-        AvatarView(style: styles[1], size: size * 0.64).offset(x: size * 0.19, y: size * 0.18)
       } else {
-        let slots: [CGPoint] = styles.count == 3
-          ? [CGPoint(x: 0, y: -0.25), CGPoint(x: -0.24, y: 0.20), CGPoint(x: 0.24, y: 0.20)]
-          : [CGPoint(x: -0.24, y: -0.24), CGPoint(x: 0.24, y: -0.24),
-            CGPoint(x: -0.24, y: 0.24), CGPoint(x: 0.24, y: 0.24)]
-        ForEach(styles.indices, id: \.self) { index in
-          let slot = slots[index]
-          AvatarView(style: styles[index], size: size * 0.52)
-            .offset(x: size * slot.x, y: size * slot.y)
-        }
+        stack(styles)
       }
     }
     .frame(width: size, height: size)
     .accessibilityHidden(true)
+  }
+
+  private func stack(_ styles: [AvatarStyle]) -> some View {
+    let slots: [CGPoint] = switch styles.count {
+    case 2: [CGPoint(x: -0.19, y: -0.18), CGPoint(x: 0.19, y: 0.18)]
+    case 3: [CGPoint(x: 0, y: -0.25), CGPoint(x: -0.24, y: 0.20), CGPoint(x: 0.24, y: 0.20)]
+    default: [CGPoint(x: -0.24, y: -0.24), CGPoint(x: 0.24, y: -0.24),
+      CGPoint(x: -0.24, y: 0.24), CGPoint(x: 0.24, y: 0.24)]
+    }
+    let diameter = size * (styles.count == 2 ? 0.64 : 0.52)
+    let gap: CGFloat = 1.5
+    return ZStack {
+      ForEach(styles.indices, id: \.self) { index in
+        let slot = slots[index]
+        if index > 0 {
+          // Erase only the earlier avatars so the actual backing surface shows through.
+          RoundedRectangle(cornerRadius: diameter * 0.32 + gap, style: .continuous)
+            .fill(.black).frame(width: diameter + 2 * gap, height: diameter + 2 * gap)
+            .offset(x: size * slot.x, y: size * slot.y)
+            .blendMode(.destinationOut)
+        }
+        AvatarView(style: styles[index], size: diameter)
+          .offset(x: size * slot.x, y: size * slot.y)
+      }
+    }
+    .compositingGroup()
+  }
+}
+
+struct LokiMark: View {
+  let size: CGFloat
+
+  var body: some View {
+    LokiMarkSilhouette()
+      .fill(Theme.Palette.textPrimary.opacity(0.82))
+      .overlay { LokiMarkSilhouette(eyesOnly: true).fill(Theme.Palette.canvas) }
+      .frame(width: size, height: size)
+      .accessibilityHidden(true)
+  }
+}
+
+private struct LokiMarkSilhouette: Shape {
+  var eyesOnly = false
+
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    func move(_ x: CGFloat, _ y: CGFloat) { path.move(to: CGPoint(x: x, y: y)) }
+    func curve(_ x: CGFloat, _ y: CGFloat, _ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat) {
+      path.addCurve(to: CGPoint(x: x, y: y), control1: CGPoint(x: a, y: b), control2: CGPoint(x: c, y: d))
+    }
+
+    if !eyesOnly {
+      move(16, 36)
+      curve(15, 16, 19, 29, 13, 26)
+      curve(24, 9, 16, 9, 19, 6)
+      curve(38, 24, 29, 11, 34, 17)
+      curve(47, 24, 40, 27, 43, 25)
+      curve(61, 24, 53, 22, 57, 26)
+      curve(75, 11, 65, 19, 70, 12)
+      curve(81, 17, 79, 10, 81, 13)
+      curve(77, 37, 83, 25, 76, 32)
+      curve(81, 59, 82, 45, 82, 52)
+      curve(78, 69, 80, 63, 76, 66)
+      curve(93, 65, 81, 73, 87, 69)
+      curve(96, 68, 96, 63, 98, 65)
+      curve(72, 87, 92, 78, 83, 84)
+      curve(31, 89, 58, 93, 45, 93)
+      curve(5, 72, 18, 87, 8, 80)
+      curve(16, 36, 0, 60, 6, 49)
+      path.closeSubpath()
+
+      return path.applying(characterTransform(in: rect))
+    }
+    move(29, 45)
+    curve(39, 48, 31, 40, 41, 41)
+    path.addLine(to: CGPoint(x: 37, y: 57))
+    curve(27, 54, 35, 63, 25, 60)
+    path.closeSubpath()
+
+    move(47, 50)
+    curve(66, 48, 52, 42, 61, 42)
+    curve(62, 52, 69, 51, 65, 55)
+    curve(52, 53, 59, 49, 55, 49)
+    curve(47, 50, 49, 56, 45, 54)
+    path.closeSubpath()
+
+    return path.applying(characterTransform(in: rect))
   }
 }
 
@@ -196,18 +294,15 @@ struct AvatarPicker: View {
         ForEach(AvatarShape.characterChoices, id: \.self) { option in
           let selected = option == shape.characterChoice
           Button {
+            guard !selected else { return }
+            Theme.Haptics.tap()
             shape = option
           } label: {
             AvatarView(style: AvatarStyle(shape: option, color: color), size: 28)
               .frame(width: 36, height: 36)
-              .background(selected ? Theme.Palette.surfaceRaised : .clear, in: RoundedRectangle(cornerRadius: 9))
-              .overlay(
-                RoundedRectangle(cornerRadius: 9).strokeBorder(
-                  selected ? Theme.Palette.hairlineStrong : .clear, lineWidth: 1.5)
-              )
-              .contentShape(RoundedRectangle(cornerRadius: 9))
           }
-          .buttonStyle(PressableButtonStyle(scale: 0.98)).help(option.label)
+          .buttonStyle(AvatarSwatchStyle(selected: selected,
+            outline: RoundedRectangle(cornerRadius: 9, style: .continuous))).help(option.label)
           .accessibilityLabel("形状：\(option.label)")
           .accessibilityAddTraits(selected ? .isSelected : [])
         }
@@ -218,21 +313,41 @@ struct AvatarPicker: View {
         ForEach(AvatarColor.characterChoices, id: \.self) { option in
           let selected = option == color.characterChoice
           Button {
+            guard !selected else { return }
+            Theme.Haptics.tap()
             color = option
           } label: {
             Circle()
-              .fill(characterFill(option, appearance: appearance)).frame(width: 19, height: 19).padding(2)
-              .overlay(
-                Circle().strokeBorder(selected ? Theme.Palette.textPrimary : .clear, lineWidth: 1.5)
-              )
-              .contentShape(Circle())
+              .fill(AvatarPlate.fill(option, appearance: appearance)).frame(width: 19, height: 19).padding(2)
           }
-          .buttonStyle(PressableButtonStyle(scale: 0.98)).help(option.label)
+          .buttonStyle(AvatarSwatchStyle(selected: selected, outline: Circle())).help(option.label)
           .accessibilityLabel("颜色：\(option.label)")
           .accessibilityAddTraits(selected ? .isSelected : [])
         }
       }
       .accessibilityElement(children: .contain).accessibilityLabel("头像颜色")
     }
+  }
+}
+
+private struct AvatarSwatchStyle<Outline: InsettableShape>: ButtonStyle {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hovering = false
+  let selected: Bool
+  let outline: Outline
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background(selected ? Theme.Palette.selection : (hovering ? Theme.Palette.rowHover : .clear), in: outline)
+      .overlay {
+        outline.strokeBorder(selected ? Theme.Palette.textPrimary : (hovering ? Theme.Palette.hairlineStrong : .clear),
+          lineWidth: selected ? 1.5 : 1).allowsHitTesting(false)
+      }
+      .contentShape(outline)
+      .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.94 : (selected || hovering ? 1.04 : 1)))
+      .onHover { hovering = $0 }
+      .gAnimation(Theme.Motion.pop, value: selected)
+      .gAnimation(Theme.Motion.snappy, value: hovering)
+      .gAnimation(Theme.Motion.pop, value: configuration.isPressed)
   }
 }

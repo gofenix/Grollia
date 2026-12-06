@@ -3,35 +3,77 @@ import SwiftUI
 
 struct BreathingDot: View {
   var size: CGFloat = 6
-
-  var body: some View {
-    Circle().fill(Theme.Palette.textSecondary).frame(width: size, height: size)
-      .modifier(Pulse(opacity: 0.35, reducedOpacity: 0.65, duration: Theme.Motion.dot / 2))
-  }
-}
-
-struct StreamingCaret: View {
-  var body: some View {
-    RoundedRectangle(cornerRadius: 1).fill(Theme.Palette.textPrimary.opacity(0.72))
-      .frame(width: 2, height: 14)
-      .modifier(Pulse(opacity: 0.15, reducedOpacity: 0.7, duration: 0.55, startsBright: true))
-  }
-}
-
-private struct Pulse: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var animating = false
-  let opacity: Double
-  let reducedOpacity: Double
-  let duration: Double
-  var startsBright = false
+
+  var body: some View {
+    ZStack {
+      if !reduceMotion { BreathingHalo(size: size) }
+      Circle().fill(Theme.Palette.textPrimary.opacity(0.68)).frame(width: size, height: size)
+    }
+    .frame(width: size + 6, height: size + 6)
+    .accessibilityHidden(true)
+  }
+}
+
+private struct BreathingHalo: View {
+  let size: CGFloat
+  @State private var expanded = false
+
+  var body: some View {
+    Circle().strokeBorder(Theme.Palette.textPrimary.opacity(0.26), lineWidth: 1)
+      .frame(width: size + 6, height: size + 6)
+      .scaleEffect(expanded ? 1 : 0.58)
+      .opacity(expanded ? 0.18 : 0.56)
+      .onAppear {
+        withAnimation(.easeInOut(duration: Theme.Motion.dot / 2).repeatForever()) {
+          expanded = true
+        }
+      }
+  }
+}
+
+struct ShimmerText: ViewModifier {
+  let isRunning: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   func body(content: Content) -> some View {
-    content.opacity(reduceMotion ? reducedOpacity : (animating != startsBright ? 1 : opacity))
-      .onAppear {
-        guard !reduceMotion else { return }
-        withAnimation(.easeInOut(duration: duration).repeatForever()) { animating = true }
-      }.accessibilityHidden(true)
+    content.overlay {
+      // No animated view, schedule, or clock is mounted for settled rows.
+      if isRunning && !reduceMotion {
+        ShimmerSweep().mask { content }
+          .allowsHitTesting(false).accessibilityHidden(true)
+      }
+    }
+  }
+}
+
+private struct ShimmerSweep: View {
+  @State private var sweeping = false
+
+  var body: some View {
+    GeometryReader { geometry in
+      let width = geometry.size.width
+      LinearGradient(colors: [.clear, Theme.Palette.textPrimary.opacity(0.55), .clear],
+        startPoint: .bottomLeading, endPoint: .topTrailing)
+        .frame(width: width * 0.65)
+        .offset(x: sweeping ? width * 1.25 : -width)
+    }
+    .onAppear {
+      withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) {
+        sweeping = true
+      }
+    }
+  }
+}
+
+struct PendingReplyStatus: View {
+  var body: some View {
+    HStack(spacing: 6) {
+      BreathingDot()
+      Text("思考中").font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .modifier(ShimmerText(isRunning: true))
+    }
   }
 }
 
@@ -48,6 +90,7 @@ struct LiveStatusLine: View {
       }
       Text(activity.stage.label).foregroundStyle(Theme.Palette.textSecondary)
         .lineLimit(compact ? 1 : nil).contentTransition(.opacity)
+        .modifier(ShimmerText(isRunning: activity.stage != .waitingForApproval))
       ElapsedLabel(startedAt: activity.startedAt, size: compact ? 10.5 : 11.5,
         prefix: compact ? "" : "· ", minimumSeconds: 4)
     }
@@ -69,6 +112,8 @@ struct ElapsedLabel: View {
       if elapsed >= minimumSeconds {
         Text(prefix + formatElapsed(elapsed)).font(.system(size: size)).monospacedDigit()
           .foregroundStyle(Theme.Palette.textTertiary)
+          .contentTransition(.numericText())
+          .gAnimation(Theme.Motion.settle(0.22), value: Int(elapsed))
       }
     }
   }
