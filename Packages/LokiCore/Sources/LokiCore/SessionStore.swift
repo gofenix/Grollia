@@ -262,7 +262,7 @@ import SwiftData
         guard let thread = run.message?.thread, checkedThreads.insert(thread.id).inserted else { continue }
         let messages = thread.orderedMessages
         if thread.kind == .direct {
-          if let last = messages.last(where: { $0.dispatchedTask == nil && $0.run != nil }),
+          if let last = messages.last(where: { $0.dispatchedTask == nil && !$0.isGuestReply && $0.run != nil }),
             [.failed, .cancelled].contains(last.run?.status) {
             invalidate(thread, reply: last)
           }
@@ -443,14 +443,6 @@ import SwiftData
         preservingDraft: preservingDraft)
     }
     guard let agent = thread.agent else { return false }
-    if alignSession(thread, to: agent) {
-      guard save() else { return false }
-    }
-    guard directBinary(agent.runtime, in: thread) != nil else { return false }
-    if pending.contains(where: \.isImage), !RuntimeCapabilities.acceptsImages(agent.runtime) {
-      errorMessage = "\(agent.runtime.rawValue) 暂不支持接收图片，请切换支持图片的运行时。"
-      return false
-    }
     let roster = (try? context.fetch(FetchDescriptor<Agent>())) ?? []
     let groups = ((try? context.fetch(FetchDescriptor<ChatThread>())) ?? []).filter {
       $0.kind == .group && !$0.archived
@@ -461,12 +453,28 @@ import SwiftData
     let mentionedAgents = CrossMention.parseAgents(
       in: canonical, agents: roster, excluding: agent.id)
     let mentionedGroups = CrossMention.parseGroups(in: canonical, rooms: groups)
+    let task = CrossMention.taskBody(from: visible)
+    // For an attachment-only mention, the room name must not become a member selector.
+    let roomText = task.isEmpty && pending.isEmpty ? visible : task
+    if mentionedAgents.isEmpty {
+      if alignSession(thread, to: agent), !save() { return false }
+      guard directBinary(agent.runtime, in: thread) != nil else { return false }
+    }
+    if pending.contains(where: \.isImage) {
+      let recipients = mentionedAgents.isEmpty ? [agent] : mentionedAgents
+      let members = mentionedGroups.flatMap { roomRecipients(roomText, in: $0).compactMap(\.agent) }
+      if let unsupported = (recipients + members).first(where: { !RuntimeCapabilities.acceptsImages($0.runtime) }) {
+        errorMessage = "\(unsupported.name) 暂不支持接收图片，请切换支持图片的运行时。"
+        return false
+      }
+    }
     guard let stored = storeAttachments(pending) else { return false }
     let sequence = nextSequence(in: thread)
     let user = Message(role: .user, text: visible, sequence: sequence)
     user.attachments = stored
     user.replyToID = replyingTo
-    user.delivery = .pending
+    // Guest-only inputs must never enter the host queue, even during synchronous callbacks.
+    user.delivery = mentionedAgents.isEmpty ? .pending : .handled
     thread.messages.append(user)
     if sequence == 0, agent.botThreadID != thread.id { thread.title = String(visible.prefix(60)) }
     thread.updatedAt = .now
@@ -479,26 +487,29 @@ import SwiftData
       return false
     }
     // An addressed guest answers directly instead of routing through the host.
-    deliverCrossMentions(
-      from: user, in: thread, host: agent, agents: mentionedAgents, groups: mentionedGroups,
-      task: CrossMention.taskBody(from: visible))
-    if mentionedAgents.isEmpty { drain(thread) } else {
-      user.delivery = .handled
-      _ = save()
+    deliverGuests(from: user, in: thread, host: agent, agents: mentionedAgents, task: task)
+    for room in mentionedGroups {
+      _ = sendGroup(roomText, in: room, attachments: pending, replyingTo: nil, preservingDraft: true)
     }
+    if mentionedAgents.isEmpty { drain(thread) }
     return true
   }
 
-  func deliverCrossMentions(from origin: Message, in thread: ChatThread, host: Agent, agents: [Agent],
-    groups: [ChatThread], task: String) {
-    guard !agents.isEmpty || !groups.isEmpty else { return }
+  private func deliverGuests(from origin: Message, in thread: ChatThread, host: Agent,
+    agents: [Agent], task: String) {
+    guard !agents.isEmpty else { return }
     // Send a short excerpt so guests do not restart work from another chat.
     let excerpt = SessionContext.transcript(
-      thread.orderedMessages.filter { !$0.hidden }.suffix(4))
+      thread.orderedMessages.filter { !$0.hidden && $0.sequence <= origin.sequence }.suffix(4))
     var failures: [String] = []
     for target in agents {
       guard target.enabled else {
         failures.append("没叫上 \(target.name)：已停用。")
+        continue
+      }
+      let stored = origin.orderedAttachments
+      if stored.contains(where: \.isImage), !RuntimeCapabilities.acceptsImages(target.runtime) {
+        failures.append("\(target.name) 暂不支持接收图片。")
         continue
       }
       let home = homeThread(for: target)
@@ -517,9 +528,16 @@ import SwiftData
         failures.append("没叫上 \(target.name)：工作目录不可用。")
         continue
       }
-      let prompt = CrossMention.handoffPrompt(
-        task: task, fromBot: host.name, originTitle: thread.title, excerpt: excerpt)
       let reply = newAssistantMessage(in: thread, agent: target)
+      let images = AttachmentStore.images(of: stored, includeBytes: target.runtime != .codex)
+      let files = AttachmentStore.handoff(stored, to: directory, turn: reply.id)
+      guard images.count + files.count == stored.count else {
+        failures.append("没叫上 \(target.name)：有附件无法读取。")
+        continue
+      }
+      let body = SessionContext.composed(task, quoting: origin.quotedMessage, files: files)
+      let prompt = CrossMention.handoffPrompt(
+        task: body, fromBot: host.name, originTitle: thread.title, excerpt: excerpt)
       reply.sourceMessageIDs = [origin.id]
       reply.crossOriginThreadID = thread.id
       reply.crossOriginMessageID = origin.id
@@ -528,16 +546,9 @@ import SwiftData
       thread.messages.append(reply)
       setStage(.thinking, for: reply.id)
       guard save() else { continue }
-      let workdir = thread.workingDirectory
-      thread.workingDirectory = directory
       startTurn(
-        prompt, reply: reply, run: run, in: thread, agent: target,
-        binary: binary, runtime: target.runtime, asRouter: false, guest: true)
-      thread.workingDirectory = workdir
-    }
-    for room in groups {
-      _ = sendGroup(
-        task.isEmpty ? origin.text : task, in: room, attachments: [], replyingTo: nil, preservingDraft: true)
+        prompt, reply: reply, run: run, in: thread, agent: target, images: images,
+        binary: binary, runtime: target.runtime, asRouter: false, guestDirectory: directory)
     }
     if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
     _ = save()
@@ -680,7 +691,7 @@ import SwiftData
   }
   func setDelivery(for reply: Message, in thread: ChatThread, to delivery: MessageDelivery,
     onlyPending: Bool = false) {
-    guard let ids = reply.sourceMessageIDs, reply.dispatchedTask == nil else { return }
+    guard let ids = reply.sourceMessageIDs, reply.dispatchedTask == nil, !reply.isGuestReply else { return }
     let sources = Set(ids)
     for message in thread.messages
     where sources.contains(message.id) && (!onlyPending || message.delivery == .pending) {
@@ -845,7 +856,7 @@ import SwiftData
 
   func startTurn(_ input: String, reply: Message, run: Run, in thread: ChatThread, agent: Agent,
     emit: ((RuntimeEvent) -> Void)? = nil, images: [AttachmentStore.Image] = [], binary: String? = nil,
-    runtime: RuntimeKind? = nil, asRouter: Bool = false, isolated: Bool = false, guest: Bool = false) {
+    runtime: RuntimeKind? = nil, asRouter: Bool = false, isolated: Bool = false, guestDirectory: String? = nil) {
     _ = prepareStreamTurn(for: reply, run: run, in: thread)
     let runtime = runtime ?? agent.runtime
     guard let binary = binary ?? RuntimeDiscovery.find(runtime, override: thread.binaryPath) else {
@@ -856,7 +867,7 @@ import SwiftData
     // Workers, side turns, and guests own separate processes and never replace the resident conversation.
     let isWorker = reply.dispatchedTask != nil
     let side = isolated || !reply.scheduleRaw.isEmpty
-    let isGuest = guest && !isWorker && !side
+    let isGuest = guestDirectory != nil
     let ephemeral = isWorker || side || isGuest
     let adapter = makeTurnAdapter(runtime, agent: agent,
       instructions: BotPrompt.instructions(soul: agent.instructions, memory: agent.memory), side: side)
@@ -880,7 +891,7 @@ import SwiftData
     }
     // Isolated turns own their process and cannot resume the host's session.
     launch(adapter, binary: binary, sessionID: ephemeral ? nil : thread.cliSessionID,
-      prompt: input, images: images, reply: reply, in: thread, session: { [weak self] id in
+      prompt: input, images: images, reply: reply, in: thread, directory: guestDirectory, session: { [weak self] id in
         guard run.status == .running else { return }
         run.cliSessionID = id
         if !ephemeral {
@@ -921,10 +932,10 @@ import SwiftData
   }
 
   private func launch(_ adapter: any RuntimeConnection, binary: String, sessionID: String?,
-    prompt: String, images: [AttachmentStore.Image], reply: Message, in thread: ChatThread,
+    prompt: String, images: [AttachmentStore.Image], reply: Message, in thread: ChatThread, directory: String? = nil,
     session: @escaping (String) -> Void, emit: ((RuntimeEvent) -> Void)? = nil) {
     do {
-      try adapter.start(binary: binary, directory: thread.workingDirectory, sessionID: sessionID,
+      try adapter.start(binary: binary, directory: directory ?? thread.workingDirectory, sessionID: sessionID,
         prompt: prompt, images: images, session: session, emit: emit ?? eventHandler(for: reply, in: thread))
     } catch {
       if resident[thread.id] === adapter { resident.removeValue(forKey: thread.id) }
@@ -946,7 +957,7 @@ import SwiftData
     let sourceIDs = Set(reply.sourceMessageIDs ?? [])
     var proactiveSource: Message?
     var mayStaySilent = thread.kind == .group
-    if !isWrapUp && thread.kind == .direct {
+    if !isWrapUp && !reply.isGuestReply && thread.kind == .direct {
       for message in thread.messages where message.isProactive {
         if !isRouter { mayStaySilent = true }
         guard isRouter ? sourceIDs.contains(message.id) : message.role == .user else { continue }
@@ -1023,7 +1034,7 @@ import SwiftData
     flushStreamUI()
     turn.lastCheckpoint = now
     if !save() {
-      if turn.isWorker { stopWorkerProcess(turn.id) }
+      if turn.isWorker || reply.isGuestReply { stopWorkerProcess(turn.id) }
       else { cancelReply(in: thread) }
     }
   }
@@ -1139,6 +1150,8 @@ import SwiftData
       presentedResults.removeValue(forKey: replyID)
       if isWorker {
         announceWorkerResult(reply, in: thread, failed: true)
+      } else if reply.isGuestReply {
+        markReplyUnread(reply, in: thread)
       } else {
         if thread.kind == .direct { markReplyUnread(reply, in: thread) }
         invalidate(thread, reply: reply)
@@ -1187,7 +1200,7 @@ import SwiftData
         let dispatch = DispatchMarker.parse(reply.text)
         if !dispatch.tasks.isEmpty {
           reconcileText(reply.text, with: dispatch.text, reply: reply, run: run)
-          if !isWorker, thread.kind == .direct, let agent = thread.agent {
+          if !isWorker, !reply.isGuestReply, thread.kind == .direct, let agent = thread.agent {
             for task in dispatch.tasks {
               _ = makeWorker(task.task, sources: reply.sourceMessageIDs ?? [], in: thread, agent: agent)
             }
@@ -1209,6 +1222,8 @@ import SwiftData
           if output.rejected { reply.hasRejectedArtifacts = true }
         }
         announceWorkerResult(reply, in: thread, failed: false)
+      } else if reply.isGuestReply {
+        markReplyUnread(reply, in: thread)
       } else {
         // Only the conversation's own turns advance its runtime cursor.
         if thread.kind == .group {
@@ -1237,15 +1252,15 @@ import SwiftData
     flushStreamUI()
     guard save() else {
       artifactStore?.discard(publishedArtifacts)
-      if isWorker { stopWorkerProcess(replyID) }
+      if isWorker || reply.isGuestReply { stopWorkerProcess(replyID) }
       else { cancelReply(in: thread) }
       return
     }
     for id in stoppedWorkers { stopWorkerProcess(id) }
     for item in steeredWorkers { steerWorker(item.worker, note: item.note) }
-    if turnEnded, isWorker {
+    if turnEnded, isWorker || reply.isGuestReply {
       finishWorkerProcess(replyID, failed: run.status == .failed)
-      flushWorkerWrapUp(in: thread)
+      if isWorker { flushWorkerWrapUp(in: thread) }
     }
     if turnEnded, !isWorker, thread.kind == .direct {
       drainWorkers()
@@ -1405,6 +1420,20 @@ import SwiftData
       retryGroupReply(reply, in: thread)
       return
     }
+    if let originID = reply.crossOriginMessageID {
+      guard let host = thread.agent,
+        let origin = thread.messages.first(where: { $0.id == originID && $0.role == .user }),
+        let targetID = reply.senderAgentID,
+        let target = try? context.fetch(FetchDescriptor<Agent>(predicate: #Predicate { $0.id == targetID })).first
+      else {
+        errorMessage = "原消息或被提及的 Bot 已不存在，无法重试。"
+        return
+      }
+      origin.delivery = .handled
+      deliverGuests(from: origin, in: thread, host: host, agents: [target],
+        task: CrossMention.taskBody(from: origin.text))
+      return
+    }
     guard let ids = reply.sourceMessageIDs else { return }
     for message in thread.messages where ids.contains(message.id) && message.delivery == .failed {
       message.delivery = .pending
@@ -1473,15 +1502,19 @@ import SwiftData
     if active[thread.id] === stream { active.removeValue(forKey: thread.id) }
   }
   public func cancelReply(in thread: ChatThread) {
-    stopConversation(in: thread)
+    let foreground = liveState(for: thread).foreground
+    let guestsOnly = thread.kind == .direct && !foreground.isEmpty && foreground.allSatisfy(\.isGuestReply)
+    stopConversation(in: thread, preserveHost: guestsOnly)
     if save() { drain(thread) }
   }
-  private func stopConversation(in thread: ChatThread) {
+  private func stopConversation(in thread: ChatThread, preserveHost: Bool = false) {
     flushStreamUI()
-    groupTasks[thread.id]?.cancel()
-    discardResident(thread)
-    active.removeValue(forKey: thread.id)?.cancel()
-    roomWaiters.removeValue(forKey: thread.id)?.resume()
+    if !preserveHost {
+      groupTasks[thread.id]?.cancel()
+      discardResident(thread)
+      active.removeValue(forKey: thread.id)?.cancel()
+      roomWaiters.removeValue(forKey: thread.id)?.resume()
+    }
     for reply in thread.messages where reply.dispatchedTask == nil && reply.scheduleRaw.isEmpty
       && reply.run?.status == .running {
       guard let run = reply.run else { continue }
@@ -1494,7 +1527,7 @@ import SwiftData
       // Guest `@` turns live in workerAdapters — cancel their process too.
       stopWorkerProcess(reply.id)
     }
-    started.removeValue(forKey: thread.id)
+    if !preserveHost { started.removeValue(forKey: thread.id) }
   }
 
   public func cancel(_ thread: ChatThread) {
@@ -1518,7 +1551,7 @@ import SwiftData
   }
 
   func clock(for reply: Message, in thread: ChatThread) -> Date {
-    if reply.dispatchedTask != nil || !reply.scheduleRaw.isEmpty {
+    if reply.dispatchedTask != nil || reply.isGuestReply || !reply.scheduleRaw.isEmpty {
       return workerStarted[reply.id] ?? reply.createdAt
     }
     return started[thread.id] ?? .now
@@ -1578,7 +1611,7 @@ import SwiftData
     guard !text.isEmpty, thread.kind == .direct, !thread.archived,
       let adapter = active[thread.id], adapter.acceptsSteering,
       let reply = thread.orderedMessages.last(where: {
-        $0.run?.status == .running && $0.dispatchedTask == nil && $0.scheduleRaw.isEmpty
+        $0.run?.status == .running && $0.dispatchedTask == nil && !$0.isGuestReply && $0.scheduleRaw.isEmpty
       }),
       let run = reply.run else { return false }
     // Keep steered input as a separate user message without replaying it later.
@@ -1684,13 +1717,13 @@ import SwiftData
     let state = liveState(for: thread)
     guard let latest = state.latest,
       let base = state.activity.read({ state.latest.flatMap { baseActivity(for: $0.reply) } }) else { return nil }
-    let adapter = latest.isWorker ? workerAdapters[latest.reply.id] : active[thread.id]
+    let adapter = latest.isWorker || latest.reply.isGuestReply ? workerAdapters[latest.reply.id] : active[thread.id]
     return withPermissionStatus(base, adapter: adapter)
   }
   /// Observe activity per reply so unrelated streams do not repaint the selected conversation.
   public func activity(for reply: Message) -> LiveActivity? {
     guard let base = baseActivity(for: reply) else { return nil }
-    let adapter = reply.dispatchedTask != nil || !reply.scheduleRaw.isEmpty
+    let adapter = reply.dispatchedTask != nil || reply.isGuestReply || !reply.scheduleRaw.isEmpty
       ? workerAdapters[reply.id] : reply.thread.flatMap { active[$0.id] }
     return withPermissionStatus(base, adapter: adapter)
   }
@@ -1791,11 +1824,13 @@ import SwiftData
     /// Keep this legacy optional field for queued SwiftData records.
     let allowsHandoff: Bool?
   }
+  private func roomRecipients(_ text: String, in room: ChatThread) -> [RoomMember] {
+    RoomPolicy.select(RoomPolicy.canonicalized(text, members: room.members), members: room.members)
+  }
   private func sendGroup(_ text: String, in room: ChatThread, attachments pending: [AttachmentStore.Pending],
     replyingTo: UUID?, preservingDraft: Bool, retryTarget: RoomMember? = nil) -> Bool {
     // Canonicalize before selection so duplicate display names stay ambiguous.
-    let candidates = retryTarget.map { [$0] } ?? RoomPolicy.select(
-      RoomPolicy.canonicalized(text, members: room.members), members: room.members)
+    let candidates = retryTarget.map { [$0] } ?? roomRecipients(text, in: room)
     if pending.contains(where: \.isImage),
       let agent = candidates.compactMap(\.agent).first(where: { !RuntimeCapabilities.acceptsImages($0.runtime) }) {
       errorMessage = "\(agent.name) 暂不支持接收图片，请 @ 支持图片的成员。"
@@ -1823,6 +1858,7 @@ import SwiftData
       stored.forEach(AttachmentStore.remove)
       return false
     }
+    if !preservingDraft { composerDrafts[room.id]?.text = "" }
     drainGroup(room)
     return true
   }
@@ -2121,7 +2157,7 @@ import SwiftData
     }
   }
   func invalidate(_ thread: ChatThread, reply: Message) {
-    guard reply.dispatchedTask == nil else { return }
+    guard reply.dispatchedTask == nil, !reply.isGuestReply else { return }
     if thread.kind == .group {
       if let member = thread.members.first(where: { $0.agent?.id == reply.senderAgentID }) {
         member.sessionID = nil

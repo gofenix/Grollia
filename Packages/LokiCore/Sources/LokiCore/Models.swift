@@ -331,6 +331,7 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
   public var kindRaw: String?
   public var crossOriginThreadID: UUID?
   public var crossOriginMessageID: UUID?
+  var isGuestReply: Bool { crossOriginMessageID != nil }
   @Relationship(deleteRule: .cascade, inverse: \Attachment.message)
   public var attachments: [Attachment] = []
   public var thread: ChatThread?

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import Testing
 @testable import LokiCore
 
@@ -157,13 +158,19 @@ import Testing
   var acceptsSteering = false
   var recorded: [String] = []
   var output = "Noted."
+  var deferred = false
+  var cancelled = false
+  var finish: ((RuntimeEvent) -> Void)?
+  var receivedImages: [AttachmentStore.Image] = []
   func start(
     binary: String, directory: String, sessionID: String?, prompt: String,
     images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void
   ) throws {
     recorded.append(prompt)
+    receivedImages = images
     session(UUID().uuidString)
+    if deferred { finish = emit; return }
     emit(.text(output))
     emit(.done)
   }
@@ -171,5 +178,167 @@ import Testing
     throw RuntimeFailure("MentionProbe does not steer")
   }
   func answer(_ request: PermissionRequest, approve: Bool) {}
-  func cancel() {}
+  func cancel() { cancelled = true }
+}
+
+@MainActor struct MentionDeliveryTests {
+  private let container: ModelContainer
+  private let host = Agent(name: "Host", runtime: .codex)
+  private let guest = Agent(name: "Guest", runtime: .codex)
+  private let store: SessionStore
+  private let chat: ChatThread
+  private let workdir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+  private let probes: Probes
+
+  @MainActor private final class Probes {
+    var launches: [MentionProbe] = []
+    var deferred = false
+    func make() -> MentionProbe {
+      let probe = MentionProbe()
+      probe.deferred = deferred
+      launches.append(probe)
+      return probe
+    }
+  }
+
+  init() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    self.container = container
+    let probes = Probes()
+    self.probes = probes
+    let store = SessionStore(context: container.mainContext, makeCodex: { _ in probes.make() })
+    self.store = store
+    for agent in [host, guest] {
+      agent.defaultWorkdir = "/tmp"
+      container.mainContext.insert(agent)
+      let thread = try #require(store.homeThread(for: agent))
+      thread.binaryPath = "/bin/echo"
+    }
+    chat = try #require(store.homeThread(for: host))
+  }
+
+  @Test(arguments: [true, false])
+  func guestEndingDoesNotAffectRunningHost(failure: Bool) throws {
+    probes.deferred = true
+    try #require(store.send("keep working", in: chat))
+    let main = try #require(probes.launches.first)
+    let session = try #require(chat.cliSessionID)
+    let cursor = chat.contextCursor
+    try #require(store.send("@Guest check", in: chat))
+    let other = try #require(probes.launches.last)
+    let reply = try #require(chat.orderedMessages.last)
+    if failure { other.finish?(.error("failed")) }
+    else {
+      other.finish?(.text("guest result"))
+      other.finish?(.done)
+    }
+    #expect(!main.cancelled)
+    #expect(store.active[chat.id] === main)
+    #expect(chat.cliSessionID == session)
+    #expect(chat.contextCursor == cursor)
+    #expect(store.workerAdapters[reply.id] == nil)
+    main.finish?(.text("host result"))
+    main.finish?(.done)
+    #expect(!store.isBusy(chat))
+    if !failure {
+      probes.deferred = false
+      try #require(store.send("apply that review", in: chat))
+      #expect(probes.launches.last?.recorded.first?.contains("guest result") == true)
+    }
+  }
+
+  @Test func cancellingAndRetryingGuestKeepsPreviousHostSession() throws {
+    try #require(store.send("start", in: chat))
+    let session = try #require(chat.cliSessionID)
+    let cursor = chat.contextCursor
+    probes.deferred = true
+    try #require(store.send("@Guest review", in: chat))
+    let reply = try #require(chat.orderedMessages.last)
+    store.cancelReply(in: chat)
+    #expect(reply.run?.status == .cancelled)
+    #expect(chat.cliSessionID == session)
+    #expect(chat.contextCursor == cursor)
+    probes.deferred = false
+    store.retryReply(reply, in: chat)
+    #expect(chat.orderedMessages.last?.senderAgentID == guest.id)
+    #expect(chat.orderedMessages.last?.run?.status == .completed)
+    #expect(chat.cliSessionID == session)
+  }
+
+  @Test func retryTargetsOnlyFailedGuestEvenIfAnotherSucceededLast() throws {
+    let second = Agent(name: "Second", runtime: .codex)
+    second.defaultWorkdir = "/tmp"
+    container.mainContext.insert(second)
+    let home = try #require(store.homeThread(for: second))
+    home.binaryPath = "/bin/echo"
+    probes.deferred = true
+    try #require(store.send("@Guest @Second review", in: chat))
+    try #require(probes.launches.count == 2)
+    let reply = try #require(chat.orderedMessages.first { $0.senderAgentID == guest.id })
+    probes.launches[0].finish?(.error("failed"))
+    probes.launches[1].finish?(.text("ok"))
+    probes.launches[1].finish?(.done)
+    probes.deferred = false
+    store.retryReply(reply, in: chat)
+    #expect(probes.launches.count == 3)
+    #expect(chat.orderedMessages.last?.senderAgentID == guest.id)
+    #expect(chat.orderedMessages.last?.crossOriginMessageID == reply.crossOriginMessageID)
+    #expect(chat.orderedMessages.last?.run?.status == .completed)
+  }
+
+  @Test func groupSendClearsVisibleDraft() async throws {
+    let room = try #require(store.createRoom(title: "Review", agents: [host, guest]))
+    room.binaryPath = "/bin/echo"
+    let draft = store.composerDraft(in: room)
+    draft.text = "review this"
+    store.syncComposerDraft(in: room)
+    try #require(store.send(draft.text, in: room))
+    await store.groupTasks[room.id]?.value
+    #expect(draft.text.isEmpty)
+    store.syncComposerDraft(in: room)
+    #expect(room.draft.isEmpty)
+  }
+
+  @Test(arguments: ["@Guest @Review inspect", "@Review"])
+  func forwardedAttachmentsReachRoomMembersWithoutReplacingDraft(message: String) async throws {
+    chat.workingDirectory = workdir.path
+    try FileManager.default.createDirectory(at: workdir, withIntermediateDirectories: true)
+    let home = try #require(store.homeThread(for: guest))
+    home.workingDirectory = workdir.path
+    let room = try #require(store.createRoom(title: "Review", agents: [host, guest]))
+    room.workingDirectory = workdir.path
+    room.binaryPath = "/bin/echo"
+    let draft = store.composerDraft(in: room)
+    draft.text = "unsent"
+    store.syncComposerDraft(in: room)
+    defer {
+      for message in chat.messages + room.messages {
+        for item in message.attachments { AttachmentStore.remove(item) }
+      }
+      try? FileManager.default.removeItem(at: workdir)
+    }
+    let image = AttachmentStore.Pending(filename: "picture.png", mimeType: "image/png", data: Data([1, 2]))
+    let file = AttachmentStore.Pending(filename: "notes.txt", mimeType: "text/plain", data: Data([3, 4]))
+    try #require(store.send(message, in: chat, attachments: [image, file]))
+    await store.groupTasks[room.id]?.value
+    #expect(room.draft == "unsent")
+    #expect(draft.text == "unsent")
+    let input = try #require(room.orderedMessages.first { $0.role == .user })
+    #expect(input.attachments.count == 2)
+    let roomLaunches = probes.launches.filter { $0.recorded.first?.contains("Current room members") == true }
+    #expect(roomLaunches.count == 2)
+    if message.contains("@Guest") {
+      #expect(probes.launches.first?.recorded.first?.contains("会出现在这场对话里") == true)
+    }
+    for probe in probes.launches {
+      let url = try #require(probe.receivedImages.first?.localFileURL)
+      #expect(try Data(contentsOf: url) == image.data)
+      let prompt = try #require(probe.recorded.first)
+      let filePath = try #require(prompt.split(separator: "\n").first {
+        $0.hasPrefix("Attached files") && $0.hasSuffix(file.filename)
+      }?.components(separatedBy: ": ").last)
+      #expect(filePath.hasPrefix(workdir.path))
+      #expect(try Data(contentsOf: URL(filePath: filePath)) == file.data)
+    }
+  }
 }
