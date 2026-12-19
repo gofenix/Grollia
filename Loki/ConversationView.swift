@@ -206,7 +206,6 @@ struct ConversationView: View {
       let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
       let busy = store.isBusy(thread)
       let queuedIDs = store.queuedMessageIDs(in: thread)
-      let userBubbleHue = bot?.avatarStyle.color
       ZStack(alignment: .bottom) {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
@@ -227,6 +226,7 @@ struct ConversationView: View {
                   .gHairlineBorder(999, color: Theme.Palette.unread.opacity(0.28))
                 unreadRule
               }
+              .padding(.horizontal, Theme.Metrics.gutter)
               .accessibilityElement(children: .combine)
             }
             MessageView(
@@ -237,11 +237,6 @@ struct ConversationView: View {
                 || (message.senderAgentID != nil
                   && message.senderAgentID != thread.agent?.id),
               avatar: message.role == .user ? nil : avatar(for: message),
-              userBubbleHue: userBubbleHue,
-              joinsPreviousUser: message.role == .user && index > 0
-                && visible[index - 1].role == .user && !showsDaySeparator(before: index, in: visible),
-              joinsNextUser: message.role == .user && index + 1 < visible.count
-                && visible[index + 1].role == .user && !showsDaySeparator(before: index + 1, in: visible),
               activity: store.activity(for: message),
               retry: retry,
               isHighlighted: highlightedMessageID == message.id,
@@ -275,6 +270,9 @@ struct ConversationView: View {
             store.markTaskUpdatesRead(in: thread)
             store.markRepliesRead(in: thread, through: latestReply)
           }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LokiScrollToLatest"))) { note in
+          if note.object as? UUID == thread.id { follow = true }
         }
         .onDisappear { highlightTask?.cancel() }
         .onChange(of: latestReply, initial: true) { _, latest in
@@ -428,7 +426,7 @@ struct ConversationView: View {
     }
     .buttonStyle(QuietHoverStyle(radius: 999))
     .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
-    .shadow(color: Color.black.opacity(0.06), radius: 10, y: 3)
+    .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
     .accessibilityLabel(showDetails ? "收起会话详情" : "查看会话详情")
     .accessibilityValue(thread.title).help(showDetails ? "收起会话详情" : "查看会话详情")
     .padding(.horizontal, 62).padding(.top, 7)
@@ -695,8 +693,8 @@ private struct TranscriptScroll<Row: View>: View {
         }
         Color.clear.frame(height: bottomClearance).accessibilityHidden(true).id(Target.bottom)
       }
-      .scrollTargetLayout().frame(maxWidth: Theme.Metrics.readingWidth)
-      .padding(.horizontal, Theme.Metrics.gutter)
+      // Message rows include both action gutters in their hit area.
+      .scrollTargetLayout().frame(maxWidth: Theme.Metrics.readingWidth + 2 * Theme.Metrics.gutter)
       .frame(maxWidth: .infinity, alignment: .top)
       .background(TranscriptSelectionProbe(onChange: onSelectionChange))
     }
@@ -1001,7 +999,7 @@ private struct ComposerView<Accessory: View>: View {
     VStack(spacing: 0) {
       accessory()
       composerCard(offered: offered)
-        .padding(.top, 4).padding(.bottom, 12)
+        .padding(.top, 4).padding(.bottom, 16)
     }
     .overlay(alignment: .topLeading) {
       if let mention, !offered.isEmpty {
@@ -1025,6 +1023,7 @@ private struct ComposerView<Accessory: View>: View {
 
   private func composerCard(offered: [MentionCandidate]) -> some View {
     let isBusy = store.isBusy(thread)
+    let shape = RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
     return VStack(alignment: .leading, spacing: 8) {
       if let replyingTo, let quoted = thread.messages.first(where: { $0.id == replyingTo }) {
         HStack(spacing: 6) {
@@ -1062,11 +1061,11 @@ private struct ComposerView<Accessory: View>: View {
           showComposerActions.toggle()
         } label: {
           Image(systemName: "plus").font(.system(size: 13, weight: .medium))
-            .foregroundStyle(Theme.Palette.textSecondary).frame(width: 28, height: 28)
+            .foregroundStyle(Theme.Palette.textPrimary).frame(width: 30, height: 30)
             .contentShape(Circle())
         }
-        .buttonStyle(QuietHoverStyle(radius: 999)).frame(width: 28, height: 28)
-        .padding(.bottom, 1).help("输入框操作")
+        .buttonStyle(QuietHoverStyle(radius: 999))
+        .background(Theme.Palette.composerControl, in: Circle()).help("输入框操作")
         .accessibilityLabel("输入框操作").disabled(thread.archived)
         .popover(isPresented: $showComposerActions, arrowEdge: .top) {
           ComposerActionsMenu(
@@ -1101,7 +1100,7 @@ private struct ComposerView<Accessory: View>: View {
           text: $draft.text, selection: $selection, axis: .vertical
         )
         .textFieldStyle(.plain).lineLimit(1...10).font(Theme.Typography.body).padding(.vertical, 5)
-        .frame(minHeight: 28, alignment: .bottomLeading).foregroundStyle(Theme.Palette.textPrimary)
+        .frame(minHeight: 30, alignment: .bottomLeading).foregroundStyle(Theme.Palette.textPrimary)
         .focused($composing)
         .onKeyPress(.upArrow) { moveMention(by: -1, count: offered.count) }
         .onKeyPress(.downArrow) { moveMention(by: 1, count: offered.count) }
@@ -1115,23 +1114,21 @@ private struct ComposerView<Accessory: View>: View {
         }
         .accessibilityLabel("消息")
         if thread.kind == .direct, let agent = thread.agent {
-          HarnessPickerButton(agent: agent, thread: thread, store: store)
+          HarnessPickerButton(agent: agent, thread: thread, store: store, compact: !draft.text.isEmpty)
         }
         if isBusy {
           Button { store.cancelReply(in: thread) } label: {
             Image(systemName: "stop.fill").font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(Theme.Palette.danger).frame(width: 30, height: 30)
+              .foregroundStyle(Theme.Palette.actionGlyph).frame(width: 30, height: 30)
           }
-          .buttonStyle(QuietHoverStyle(radius: 999, fill: Theme.Palette.danger.opacity(0.10)))
-          .background(Theme.Palette.danger.opacity(0.14), in: Circle())
+          .buttonStyle(PressableButtonStyle())
+          .background(Theme.Palette.actionFill, in: Circle())
           .help("停止这次回复").accessibilityLabel("停止这次回复")
         }
         Button {
           sendDraft()
         } label: {
-          SendGlyph(
-            canSend: canSend,
-            fill: Theme.Palette.readerBubble(thread.agent?.avatarStyle.color))
+          SendGlyph(canSend: canSend)
         }
         .buttonStyle(PressableButtonStyle()).disabled(!canSend)
         .keyboardShortcut(.return, modifiers: .command).accessibilityLabel("发送")
@@ -1150,14 +1147,13 @@ private struct ComposerView<Accessory: View>: View {
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger).padding(.leading, 38)
       }
     }
-    .padding(.horizontal, 10).padding(.vertical, 7)
-    .glassEffect(.regular.tint(Theme.Palette.glassTint),
-      in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-    .gHairlineBorder(24, color: composing ? Theme.Palette.hairlineStrong : Theme.Palette.hairline)
-    .shadow(color: Color.black.opacity(0.07), radius: composing ? 16 : 12, y: composing ? 6 : 4)
+    .padding(6)
+    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
+    .background(Theme.Palette.composer, in: shape)
+    .overlay { shape.strokeBorder(Theme.Palette.composerRestingBorder, lineWidth: 0.5).allowsHitTesting(false) }
+    .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
     .overlay {
       if dropping {
-        let shape = RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
         shape.fill(Theme.Palette.unreadSoft)
           .overlay {
             shape.strokeBorder(Theme.Palette.unread.opacity(0.55),
@@ -1691,9 +1687,7 @@ private struct MessageView: View {
   let agentName: String
   let showSpeakerIdentity: Bool
   let avatar: AvatarStyle?
-  let userBubbleHue: AvatarColor?
-  let joinsPreviousUser: Bool
-  let joinsNextUser: Bool
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   let activity: LiveActivity?
   let retry: (() -> Void)?
   let isHighlighted: Bool
@@ -1704,6 +1698,8 @@ private struct MessageView: View {
   let react: (String) -> Void
 
   @State private var hovering = false
+  @State private var showingActions = false
+  @State private var bubbleWidth: CGFloat = 0
 
   private var isUser: Bool { message.role == .user }
   private var stage: RunStage? { activity?.stage }
@@ -1754,15 +1750,12 @@ private struct MessageView: View {
                   .textSelection(.enabled)
               }
             }
-            .padding(.horizontal, 14).padding(.vertical, 9)
-            .background { userBubbleBackground }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(Theme.Palette.bubbleUser, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble))
+            .measureBubble()
             .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
           }
-          HStack(spacing: 8) {
-            actions
-            timestamp
-          }
-          .frame(minHeight: 18)
+          if showSpeakerIdentity { announcedTimestamp }
           if let recallQueued {
             HStack(spacing: 8) {
               Label("已排队", systemImage: "clock").foregroundStyle(Theme.Palette.textSecondary)
@@ -1847,21 +1840,18 @@ private struct MessageView: View {
                 .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
             }
           }
-          if hasSpoken || running || message.isWorkerTask || message.run != nil {
+          if (message.isWorkerTask || (message.run != nil && message.run?.status != .completed))
+            && (!running || !hasSpoken || !showSpeakerIdentity) {
             HStack(spacing: 8) {
-              if hasSpoken && !showSpeakerIdentity { announcedTimestamp }
-              if !running || !hasSpoken || !showSpeakerIdentity {
-                if running, !hasSpoken, !separateWorkerBody, let activity,
-                  activity.stage == .starting || activity.stage == .thinking {
-                  ElapsedLabel(startedAt: activity.startedAt, size: 10.5, minimumSeconds: 4)
-                } else {
-                  statusCaption
-                }
+              if running, !hasSpoken, !separateWorkerBody, let activity,
+                activity.stage == .starting || activity.stage == .thinking {
+                ElapsedLabel(startedAt: activity.startedAt, size: 10.5, minimumSeconds: 4)
+              } else {
+                statusCaption
               }
               if message.isWorkerTask, message.run?.status == .failed, let retry {
                 Button("重试", action: retry).buttonStyle(.borderless).font(Theme.Typography.meta)
               }
-              if !hasSpoken || !showSpeakerIdentity { actions }
             }
             .frame(minHeight: hasSpoken && showSpeakerIdentity ? 0 : 18)
           }
@@ -1872,6 +1862,7 @@ private struct MessageView: View {
         Button(reaction) { react(reaction) }
           .buttonStyle(QuietChipStyle()).help("移除回应").accessibilityLabel("移除 \(reaction) 回应")
       }
+      if voiceOver { actions }
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .overlay {
@@ -1885,6 +1876,12 @@ private struct MessageView: View {
           .allowsHitTesting(false).accessibilityHidden(true)
           .transition(.opacity)
       }
+    }
+    .onPreferenceChange(BubbleWidth.self) { bubbleWidth = $0 }
+    // Include the transcript gutter in the hover and hit-test region.
+    .padding(.horizontal, Theme.Metrics.gutter)
+    .overlay {
+      if !voiceOver && (hovering || showingActions) { hoverActions }
     }
     .gAnimation(Theme.Motion.ease(isHighlighted ? 0.20 : 0.45), value: isHighlighted)
     .contentShape(Rectangle())
@@ -1913,24 +1910,6 @@ private struct MessageView: View {
     timestamp.accessibilityLabel("发送于 \(message.createdAt.formatted(date: .abbreviated, time: .shortened))")
   }
 
-  private var userBubbleBackground: some View {
-    let radius = Theme.Metrics.radiusBubble
-    let shape = UnevenRoundedRectangle(
-      topLeadingRadius: radius, bottomLeadingRadius: radius,
-      bottomTrailingRadius: joinsNextUser ? 6 : radius,
-      topTrailingRadius: joinsPreviousUser ? 6 : radius, style: .continuous)
-    return shape.fill(Theme.Palette.readerBubble(userBubbleHue))
-      .overlay {
-        shape.fill(LinearGradient(colors: [.white.opacity(0.04), .black.opacity(0.03)],
-          startPoint: .top, endPoint: .bottom))
-      }
-      .overlay {
-        shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.16), .clear],
-          startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
-      }
-      .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
-  }
-
   private func speakerFooter(running: Bool) -> some View {
     HStack(alignment: .center, spacing: 8) {
       if showSpeakerIdentity, let avatar {
@@ -1948,26 +1927,46 @@ private struct MessageView: View {
         } else {
           announcedTimestamp
         }
-        actions
       }
     }
     .frame(minHeight: 18)
   }
 
   private var actions: some View {
-    Group {
-      if hovering {
-        MessageActions(
-          message: message,
-          retry: message.isWorkerTask && message.run?.status == .failed ? nil : retry,
-          reply: reply,
-          copyText: copyText,
-          react: message.run?.status == .running ? nil : react
-        )
-        .transition(.opacity)
+    MessageActions(
+      message: message,
+      showTime: !showSpeakerIdentity,
+      retry: message.isWorkerTask && message.run?.status == .failed ? nil : retry,
+      reply: reply,
+      copyText: copyText,
+      react: message.run?.status == .running ? nil : react
+    )
+  }
+
+  private var hoverActions: some View {
+    GeometryReader { proxy in
+      let alignment: Alignment = isUser ? .bottomLeading : .bottomTrailing
+      let gutter = Theme.Metrics.gutter
+      let remaining = proxy.size.width - 2 * gutter - bubbleWidth - 4
+      let hasFooter = message.isWorkerTask || message.reaction != nil || !message.attachments.isEmpty
+        || message.run?.status == .failed || message.run?.status == .unavailable
+      let space = showingActions || hasFooter || bubbleWidth == 0 ? 0 : max(0, remaining)
+      ViewThatFits(in: .horizontal) {
+        actions.fixedSize().padding(isUser ? .leading : .trailing, gutter)
+        Button {
+          showingActions = true
+        } label: {
+          Image(systemName: "ellipsis").font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: gutter, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(QuietHoverStyle(radius: 6))
+        .accessibilityLabel("消息操作").help("消息操作")
+        .popover(isPresented: $showingActions) { actions.padding(4) }
       }
+      .frame(width: gutter + space, alignment: alignment)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
     }
-    .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
   }
 
   private func caption(prefix: String) -> String {
@@ -1996,9 +1995,8 @@ private struct MessageView: View {
           EmptyView()
         }
       case .completed:
-        let isBackgroundCompletion = message.isWorkerTask
-        if isBackgroundCompletion || hovering {
-          Text(caption(prefix: isBackgroundCompletion ? "忙完了" : "说完了"))
+        if message.isWorkerTask {
+          Text(caption(prefix: "忙完了"))
             .font(Theme.Typography.meta).monospacedDigit().foregroundStyle(Theme.Palette.textSecondary)
         }
       case .failed:
@@ -2023,9 +2021,24 @@ private struct MessageView: View {
   }
 }
 
+private struct BubbleWidth: PreferenceKey {
+  static let defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+    value = max(value, nextValue())
+  }
+}
+
 private extension View {
+  func measureBubble() -> some View {
+    background {
+      GeometryReader { proxy in
+        Color.clear.preference(key: BubbleWidth.self, value: proxy.size.width)
+      }
+    }
+  }
+
   func assistantBubble() -> some View {
-    replyBubble()
+    replyBubble().measureBubble()
   }
 }
 
@@ -2073,7 +2086,6 @@ private struct ComposerActionsMenu: View {
 
 private struct SendGlyph: View {
   let canSend: Bool
-  var fill: Color = Theme.Palette.actionFill
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
@@ -2082,7 +2094,7 @@ private struct SendGlyph: View {
       .symbolEffectsRemoved(reduceMotion || !canSend)
       .foregroundStyle(canSend ? Theme.Palette.actionGlyph : Theme.Palette.textTertiary)
       .frame(width: 30, height: 30)
-      .background(canSend ? fill : Theme.Palette.surface, in: Circle()).contentShape(Circle())
+      .background(canSend ? Theme.Palette.actionFill : Theme.Palette.composerControl, in: Circle()).contentShape(Circle())
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
   }
 }

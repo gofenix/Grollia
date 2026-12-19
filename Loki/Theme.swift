@@ -4,8 +4,8 @@ import SwiftUI
 
 enum Theme {
   enum Palette {
-    static let canvas = adaptive(light: 0xFFFFFF, dark: 0x111111)
-    static let sidebar = adaptive(light: 0xF6F6F6, dark: 0x141414)
+    static let canvas = adaptive(light: 0xFCFCFC, dark: 0x111111)
+    static let sidebar = adaptive(light: 0xF5F5F5, dark: 0x171717)
     static let inspector = adaptive(light: 0xF9F9F9, dark: 0x151515)
     static let surface = adaptive(light: 0xF4F4F4, dark: 0x1B1B1B)
     static let surfaceRaised = adaptive(light: 0xFFFFFF, dark: 0x222222)
@@ -20,12 +20,12 @@ enum Theme {
     static let menuShadowAmbient = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.10, 0.42))
     static let menuShadowContact = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.06, 0.28))
     static let glassTint = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.72, 0.04))
-    static let bubbleAssistant = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.048, 0.068))
-    static let bubbleAssistantRim = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0, 0.07))
-    static let composer = surfaceRaised
-    static let composerShadow = adaptive(light: 0x1C1C1C, dark: 0x000000, alpha: (0.12, 0.36))
-    static let composerSpecular = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.56, 0.08))
-    static let composerRestingBorder = adaptive(light: 0x1C1C1C, dark: 0xF5F5F5, alpha: (0.06, 0.08))
+    static let bubbleAssistant = adaptive(light: 0xEFEFEF, dark: 0x232323)
+    static let bubbleUser = adaptive(light: 0x1C1C1C, dark: 0x383838)
+    static let composer = adaptive(light: 0xFFFFFF, dark: 0x222222)
+    static let composerControl = adaptive(light: 0xEFEFEF, dark: 0x353535)
+    static let composerShadow = Color.black.opacity(0.08)
+    static let composerRestingBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.08, 0.10))
     static let onBubble = Color.white
 
     static let hairline = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.075, 0.085))
@@ -45,32 +45,6 @@ enum Theme {
 
     static let actionFill = textPrimary
     static let actionGlyph = canvas
-
-    private static let readerBubbles: [AvatarColor?: Color] = Dictionary(uniqueKeysWithValues:
-      ([nil] + AvatarColor.allCases.map(Optional.some)).map { ($0, makeReaderBubble($0)) })
-
-    static func readerBubble(_ color: AvatarColor?) -> Color { readerBubbles[color] ?? .black }
-
-    private static func makeReaderBubble(_ color: AvatarColor?) -> Color {
-      let base = color.map { color in
-        let rgb = color.bubbleRGB
-        return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
-      } ?? NSColor(srgb: 0xD2550A)
-      // Cache the first shade that meets 4.5:1 contrast against pure white text.
-      let maxLuminance = (1.0 + 0.05) / 4.5 - 0.05
-      for step in 0...100 {
-        guard let fill = base.blended(withFraction: CGFloat(step) / 100, of: .black),
-          let rgb = fill.usingColorSpace(.sRGB) else { continue }
-        let luminance = 0.2126 * linearSRGB(rgb.redComponent)
-          + 0.7152 * linearSRGB(rgb.greenComponent) + 0.0722 * linearSRGB(rgb.blueComponent)
-        if luminance <= maxLuminance { return Color(nsColor: step == 0 ? base : fill) }
-      }
-      return .black
-    }
-
-    private static func linearSRGB(_ value: Double) -> Double {
-      value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-    }
 
     static func byline(_ color: AvatarColor) -> Color {
       shadedAvatar(color, lightInk: .black, lightBlend: 0.35, darkBlend: 0.35)
@@ -93,8 +67,8 @@ enum Theme {
   }
 
   enum Typography {
-    static let bodySize: CGFloat = 15
-    static let bodyLineSpacing: CGFloat = 6.5
+    static let bodySize: CGFloat = 14
+    static let bodyLineSpacing: CGFloat = 5
 
     static let h1 = Font.system(size: 20, weight: .semibold)
     static let h2 = Font.system(size: 16, weight: .semibold)
@@ -117,10 +91,10 @@ enum Theme {
 
     static let gutter: CGFloat = 16
     static let readingWidth: CGFloat = 760
-    static let composerWidth: CGFloat = 780
-    static let bubbleMax: CGFloat = 620
-    static let replyMax: CGFloat = 640
-    static let structuredReplyMax: CGFloat = 780
+    static let composerWidth = readingWidth
+    static let bubbleMax: CGFloat = 520
+    static let replyMax: CGFloat = 560
+    static let structuredReplyMax = readingWidth
     static let avatar: CGFloat = 26
     static let rosterAvatar: CGFloat = 34
     static let rosterCompactWidth: CGFloat = 84
@@ -134,16 +108,16 @@ enum Theme {
     static let radiusRow: CGFloat = 9
     static let radiusBlock: CGFloat = 10
     static let radiusCard: CGFloat = 12
-    static let radiusBubble: CGFloat = 18
+    static let radiusBubble: CGFloat = 16
     static let radiusReply: CGFloat = 16
     static let radiusInlineCode: CGFloat = 4
     static let radiusCode: CGFloat = 8
-    static let radiusComposer: CGFloat = 24
+    static let radiusComposer: CGFloat = 21
 
     static let turnSpacing: CGFloat = 14
-    static let sameSenderSpacing: CGFloat = 14
-    static let consecutiveReplySpacing: CGFloat = 14
-    static let bubbleSpacing: CGFloat = 8
+    static let sameSenderSpacing: CGFloat = 4
+    static let consecutiveReplySpacing: CGFloat = 4
+    static let bubbleSpacing: CGFloat = 4
   }
 
   enum Motion {
@@ -213,30 +187,6 @@ extension NSColor {
 
 // MARK: - Small shared pieces
 
-extension View {
-  // Cover the system sidebar selection at its own inset.
-  func rosterRow(selected: Bool) -> some View { modifier(RosterRowStyle(selected: selected)) }
-}
-
-private struct RosterRowStyle: ViewModifier {
-  let selected: Bool
-  @State private var hovering = false
-
-  func body(content: Content) -> some View {
-    content
-      .background {
-        RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow, style: .continuous)
-          .fill(fill).padding(.horizontal, -6).padding(.vertical, -1)
-      }
-      .onHover { hovering = $0 }
-      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: fill)
-  }
-
-  private var fill: Color {
-    selected ? Theme.Palette.selection : (hovering ? Theme.Palette.rowHover : .clear)
-  }
-}
-
 struct Hairline: View {
   @Environment(\.displayScale) private var displayScale
   var vertical = false
@@ -273,13 +223,9 @@ extension View {
   func replyBubble() -> some View {
     let radius = Theme.Metrics.radiusReply
     let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-    return padding(.horizontal, 14).padding(.vertical, 9)
+    return padding(.horizontal, 12).padding(.vertical, 7)
       .background(Theme.Palette.bubbleAssistant, in: shape)
       .clipShape(shape)
-      .overlay {
-        shape.strokeBorder(Theme.Palette.bubbleAssistantRim, lineWidth: 0.5)
-          .allowsHitTesting(false)
-      }
   }
 }
 

@@ -73,6 +73,7 @@ struct WorkspaceView: View {
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @AppStorage("rosterCompact") private var rosterCompact = false
   @State private var searchOpen = false
+  @State private var restoreSearchFocus: (() -> Void)?
   @State private var showKeyboardShortcuts = false
   @FocusState private var searching: Bool
   @State private var trafficLightClearance: CGFloat = 80
@@ -231,46 +232,37 @@ struct WorkspaceView: View {
         // The rail is narrower than the titlebar controls, so clear them vertically.
         .padding(.top, chromeTopInset + 36)
       } else {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
           Spacer(minLength: trafficLightClearance)
-          sidebarToggle
           searchButton
           newMenu(hasUnread: hasUnread)
         }
-        .padding(.trailing, 16).padding(.top, chromeTopInset)
+        .padding(.trailing, 16).frame(height: 54)
       }
     }
-    .padding(.bottom, 8)
+    .padding(.bottom, rosterCompact ? 8 : 0)
   }
 
   private var sidebarToggle: some View {
     let collapsed = columnVisibility == .detailOnly
     return chromeButton("sidebar.left", label: collapsed ? "显示侧栏" : "折叠侧栏") {
       columnVisibility = collapsed ? .all : .detailOnly
-    }
+    }.keyboardShortcut("s", modifiers: [.control, .command])
   }
 
   private var searchButton: some View {
-    chromeButton("magnifyingglass", label: "搜索", help: "搜索 (⌘F)", glass: true) {
-      searchOpen = true
-      searching = true
-    }.keyboardShortcut("f", modifiers: .command)
+    chromeButton("magnifyingglass", label: "搜索", help: "搜索 (⌘F / ⌘K)") {
+      if let window = NSApp.keyWindow { openSearch(in: window) }
+    }
   }
 
   private func chromeButton(_ symbol: String, label: String, help: String? = nil,
-    glass: Bool = false, action: @escaping () -> Void
+    action: @escaping () -> Void
   ) -> some View {
-    Group {
-      if glass {
-        Button(action: action) { RosterChromeGlyph(symbol: symbol) }
-          .buttonStyle(.plain)
-          .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle)
-      } else {
-        Button(action: action) { RosterChromeGlyph(symbol: symbol, highlightsOnHover: false) }
-          .buttonStyle(CircleGlyphStyle(showsHoverBorder: false))
-      }
-    }
-    .accessibilityLabel(label).help(help ?? label)
+    Button(action: action) { RosterChromeGlyph(symbol: symbol) }
+      .buttonStyle(.plain)
+      .glassEffect(.regular.interactive(), in: .circle)
+      .accessibilityLabel(label).help(help ?? label)
   }
 
   @ViewBuilder private func railControl(_ index: Int, hasUnread: Bool) -> some View {
@@ -300,6 +292,10 @@ struct WorkspaceView: View {
       Button("查看未读", systemImage: "circle.fill") { openNextUnread() }
         .disabled(!hasUnread)
       Divider()
+      if !rosterCompact {
+        Button("隐藏侧栏", systemImage: "sidebar.left") { columnVisibility = .detailOnly }
+          .keyboardShortcut("s", modifiers: [.control, .command])
+      }
       Button(rosterCompact ? "展开侧栏" : "紧凑侧栏", systemImage: "sidebar.left") {
         rosterCompact.toggle()
       }
@@ -308,8 +304,8 @@ struct WorkspaceView: View {
     } label: {
       RosterChromeGlyph(symbol: "plus")
     }
-    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28, height: 28)
-    .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle).accessibilityLabel("新建与更多")
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 32, height: 32)
+    .glassEffect(.regular.interactive(), in: .circle).accessibilityLabel("新建与更多")
     .help("新建 Bot、群聊或分组（⌘N 新建 Bot）")
   }
 
@@ -344,7 +340,25 @@ struct WorkspaceView: View {
     .onAppear { namingBot = true }
   }
 
+  private func openSearch(in window: NSWindow) {
+    guard !searchOpen else { return }
+    if let editor = window.firstResponder as? NSTextView {
+      let target = editor.isFieldEditor ? editor.delegate as? NSView : editor
+      let range = editor.selectedRange()
+      restoreSearchFocus = { [weak window, weak target] in
+        guard let window, let target, target.window === window, window.isKeyWindow,
+          window.attachedSheet == nil, window.makeFirstResponder(target) else { return }
+        if let text = window.firstResponder as? NSTextView, NSMaxRange(range) <= text.string.utf16.count {
+          text.setSelectedRange(range)
+        }
+      }
+    }
+    searchOpen = true
+    searching = true
+  }
+
   private func closeSearch() {
+    restoreSearchFocus = nil
     search = ""
     searchedMessages = nil
     searching = false
@@ -360,7 +374,8 @@ struct WorkspaceView: View {
           .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
       }
       VStack(alignment: .leading, spacing: 8) {
-        shortcutRow("搜索", keys: "⌘F")
+        shortcutRow("搜索与命令面板", keys: "⌘F / ⌘K")
+        shortcutRow("显示或隐藏侧栏", keys: "⌃⌘S")
         shortcutRow("新建 Bot", keys: "⌘N")
         shortcutRow("发送", keys: "Return")
         shortcutRow("换行", keys: "⇧Return")
@@ -391,10 +406,10 @@ struct WorkspaceView: View {
       VStack(spacing: 0) {
         ScrollViewReader { proxy in
           ScrollView {
-            LazyVStack(spacing: 2) {
+            LazyVStack(spacing: 4) {
               organizedRows(entries, organization: organization)
             }
-            .padding(.horizontal, 8).padding(.vertical, 4)
+            .padding(.horizontal, 10).padding(.vertical, 4)
           }
           .focusable()
           .focusEffectDisabled()
@@ -445,7 +460,7 @@ struct WorkspaceView: View {
                 chromeButton("command.square", label: "键盘快捷键") { showKeyboardShortcuts = true }
                 archiveButton
               }
-              .padding(.horizontal, 16).padding(.vertical, 10)
+              .padding(.horizontal, 16).frame(height: 54)
             }
           }
         }
@@ -454,7 +469,7 @@ struct WorkspaceView: View {
       .ignoresSafeArea(edges: .top)
       .navigationSplitViewColumnWidth(
         min: rosterCompact ? Theme.Metrics.rosterCompactWidth : 245,
-        ideal: rosterCompact ? Theme.Metrics.rosterCompactWidth : 270,
+        ideal: rosterCompact ? Theme.Metrics.rosterCompactWidth : 292,
         max: rosterCompact ? Theme.Metrics.rosterCompactWidth : 340)
     } detail: {
       Group {
@@ -565,7 +580,11 @@ struct WorkspaceView: View {
           searchedMessages: searchedMessages,
           selectedThreadID: selection,
           onSubmit: submitSearch,
-          onClose: closeSearch,
+          onClose: {
+            let restore = restoreSearchFocus
+            closeSearch()
+            DispatchQueue.main.async { if !searchOpen { restore?() } }
+          },
           openConversation: { id in openConversation(id) },
           openMessage: { threadID, messageID in openConversation(threadID, at: messageID) },
           newBot: {
@@ -604,10 +623,20 @@ struct WorkspaceView: View {
     .tint(Theme.Palette.accent)
     .background {
       LocalKeyMonitor { event, window in
-        guard event.modifierFlags.intersection([.command, .control, .shift, .option]) == .command,
-          event.charactersIgnoringModifiers?.lowercased() == "n" else { return false }
-        if !showNewBot, !showRoom, groupEdit == nil, !searchOpen,
-          window.attachedSheet == nil, !event.isARepeat { startNewBot() }
+        guard !showNewBot, !showRoom, groupEdit == nil, !searchOpen, !showConnections, !showKeyboardShortcuts,
+          window.attachedSheet == nil, NSApp.modalWindow == nil, !event.isARepeat else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if modifiers == [.control, .command], key == "s" {
+          columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+          return true
+        }
+        guard modifiers == .command else { return false }
+        switch key {
+        case "n": startNewBot()
+        case "k", "f": openSearch(in: window)
+        default: return false
+        }
         return true
       }.frame(width: 0, height: 0).accessibilityHidden(true)
     }
@@ -728,14 +757,18 @@ struct WorkspaceView: View {
     _ entries: [RosterEntry], organization: RosterOrganization
   ) -> some View {
     ForEach(entries) { entry in
-      Button { selectRosterThread(entry.id) } label: {
+      RosterEntryButton(selected: selection == entry.id, compact: rosterCompact) {
+        if selection == entry.id, let event = NSApp.currentEvent,
+          event.type == .leftMouseUp, event.clickCount == 2 {
+          NotificationCenter.default.post(name: .init("LokiScrollToLatest"), object: entry.thread.id)
+        } else {
+          selectRosterThread(entry.id)
+        }
+      } label: {
         rosterContent(entry, organization: organization)
-          .rosterRow(selected: selection == entry.id)
-          .contentShape(Rectangle())
+      } actions: {
+        conversationActions(for: entry, organization: organization)
       }
-      .buttonStyle(.plain)
-      .accessibilityAddTraits(selection == entry.id ? .isSelected : [])
-      .contextMenu { conversationActions(for: entry, organization: organization) }
       .transition(.opacity)
     }
   }
@@ -746,7 +779,7 @@ struct WorkspaceView: View {
     RosterRow(entry: entry, store: store, isMainBot: entry.bot?.id.uuidString == mainBotID,
       isPinned: !showArchived && organization.pinned.contains(entry.id),
       isManuallyUnread: organization.manualUnread.contains(entry.id), compact: rosterCompact && !inPalette,
-      selected: inPalette ? highlighted : selection == entry.id)
+      highlighted: inPalette && highlighted)
   }
 
   private func rosterSectionTitle(_ title: String) -> some View {
@@ -1128,7 +1161,7 @@ private struct RosterRow: View {
   let isPinned: Bool
   let isManuallyUnread: Bool
   let compact: Bool
-  let selected: Bool
+  let highlighted: Bool
 
   private var thread: ChatThread { entry.thread }
   private var title: String { entry.bot?.name ?? thread.title }
@@ -1139,7 +1172,7 @@ private struct RosterRow: View {
   }
 
   @ViewBuilder private var mark: some View {
-    let size = compact ? Theme.Metrics.rosterCompactAvatar : Theme.Metrics.rosterAvatar
+    let size: CGFloat = compact ? Theme.Metrics.rosterCompactAvatar : 32
     if let bot = entry.bot {
       AvatarView(style: bot.avatarStyle, size: size)
     } else if thread.kind == .group {
@@ -1182,8 +1215,8 @@ private struct RosterRow: View {
       .overlay(alignment: .bottomTrailing) {
         if isMainBot {
           Image(systemName: "star.fill").font(.system(size: 6, weight: .bold))
-            .foregroundStyle(.white).frame(width: 12, height: 12)
-            .background(Theme.Palette.readerBubble(.amber), in: Circle())
+            .foregroundStyle(Theme.Palette.actionGlyph).frame(width: 12, height: 12)
+            .background(Theme.Palette.actionFill, in: Circle())
             .overlay(Circle().strokeBorder(Theme.Palette.canvas.opacity(0.85), lineWidth: 1))
             .offset(x: 2, y: 1).accessibilityLabel("主 Bot")
         }
@@ -1216,9 +1249,9 @@ private struct RosterRow: View {
   private var fullBody: some View {
     HStack(spacing: 10) {
       badgedMark()
-      VStack(alignment: .leading, spacing: 3) {
+      VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 5) {
-          Text(title).font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+          Text(title).font(.system(size: 14, weight: highlighted ? .semibold : .medium))
             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
           Spacer(minLength: 4)
           if isPinned {
@@ -1238,31 +1271,84 @@ private struct RosterRow: View {
           LiveStatusLine(activity: activity, compact: true)
         } else {
           let text = thread.preview
-          if !text.isEmpty { preview(text, color: Theme.Palette.textTertiary) }
+          if !text.isEmpty { preview(text, color: Theme.Palette.textSecondary) }
         }
       }
     }
-    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6).padding(.vertical, 8)
+    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).frame(height: 50)
     .accessibilityElement(children: .combine)
   }
 
   private func preview(_ title: String, color: Color) -> some View {
-    Text(title).font(Theme.Typography.micro).foregroundStyle(color).lineLimit(1)
+    Text(title).font(.system(size: 13)).foregroundStyle(color).lineLimit(1)
+  }
+}
+
+private struct RosterEntryButton<Label: View, Actions: View>: View {
+  let selected: Bool
+  let compact: Bool
+  let activate: () -> Void
+  @ViewBuilder var label: () -> Label
+  @ViewBuilder var actions: () -> Actions
+  @State private var hovering = false
+  @Environment(\.colorScheme) private var scheme
+
+  private var fill: Color {
+    let dark = scheme == .dark
+    return (dark ? Color.white : .black)
+      .opacity(selected ? (dark ? 0.10 : 0.07) : hovering ? (dark ? 0.06 : 0.04) : 0)
+  }
+
+  var body: some View {
+    Button(action: activate) {
+      label()
+        .mask {
+          if hovering && !compact {
+            HStack(spacing: 0) {
+              Rectangle()
+              LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 10)
+              Color.clear.frame(width: 31)
+            }
+          } else { Rectangle() }
+        }
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .contextMenu(menuItems: actions)
+    .overlay(alignment: .trailing) {
+      if hovering && !compact {
+        Menu(content: actions) {
+          RosterChromeGlyph(symbol: "ellipsis", size: 24)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .frame(width: 24, height: 24)
+        .accessibilityLabel("会话操作").help("会话操作")
+        .padding(.trailing, 6)
+      }
+    }
+    .background(fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .onHover { hovering = $0 }
+    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
   }
 }
 
 private struct RosterChromeGlyph: View {
   let symbol: String
-  var highlightsOnHover = true
+  var size: CGFloat = 32
+  @Environment(\.colorScheme) private var scheme
   @State private var hovering = false
 
   var body: some View {
-    Image(systemName: symbol).font(.system(size: 13, weight: .medium))
-      .foregroundStyle(hovering ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-      .frame(width: 28, height: 28)
-      .background(hovering ? Theme.Palette.rowHover : .clear, in: Circle())
+    let dark = scheme == .dark
+    Image(systemName: symbol).font(.system(size: size == 32 ? 15 : 12, weight: .medium))
+      .foregroundStyle(Theme.Palette.textPrimary.opacity(0.86))
+      .frame(width: size, height: size)
+      .background((dark ? Color.white : .black).opacity(hovering ? 0.05 : 0), in: Circle())
+      .background(dark ? Color(white: 41.0 / 255) : .white, in: Circle())
+      .overlay(Circle().strokeBorder(.black.opacity(0.05), lineWidth: 0.5))
       .contentShape(Circle())
-      .onHover { hovering = highlightsOnHover && $0 }
+      .onHover { hovering = $0 }
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
   }
 }

@@ -12,33 +12,33 @@ Every colour comes from `Theme.Palette` in `Theme.swift`, resolved through a dyn
 
 | Role | Light | Dark | Use |
 |---|---|---|---|
-| canvas | `#FFFFFF` | `#121212` | conversation, window floor (`Theme.Palette.canvas`) |
-| sidebar | near-canvas grey | near-canvas grey | roster plane |
+| canvas | `#FCFCFC` | `#111111` | conversation, window floor (`Theme.Palette.canvas`) |
+| sidebar | `#F5F5F5` | `#171717` | roster plane |
 | surface / surfaceRaised | quiet greys | quiet greys | code, quotes, cards, search |
 | selection | muted plate | muted plate | roster selection |
 | accent | `#5A6067` | `#9AA1A9` | window accent: focus rings, pickers, menus |
-| bubbleUser | avatar ink via `readerBubble` | same | the reader's own message (coloured, Grok-aligned) |
-| bubbleAssistant | ink 6% wash | ink 4% wash | a reply |
-| composer | `#FCFCFC` + soft shadow | `#1F1F1F` | the composer bar |
+| bubbleUser | `#1C1C1C` | `#383838` | the reader’s message in white text |
+| bubbleAssistant | `#EFEFEF` | `#232323` | a reply |
+| composer | `#FFFFFF` beneath glass | `#222222` beneath glass | the composer bar |
 | hairline / hairlineStrong | `black 8%` / `14%` | `white 8%` / `14%` | separators; frames and focus |
 | textPrimary / Secondary / Tertiary | `#1C1C1C` / 68% / `#707070` | `#F5F5F5` / 66% / `#858585` | body; metadata; timestamps |
 | link / unread / danger / warning | `#1D6FD0` / `#1D6FD0` / `#C8352F` / `#965A00` | `#4C9EFF` / `#4C9EFF` / `#FF6B6B` / `#E3B341` | links; the unread mark; failures; unverified |
 
-**Source of truth is `Theme.swift`.** This table is a summary; when they disagree, update the doc, not the code. The primary action is still an inversion plate (`PrimaryButtonStyle`). Colour appears in bot marks, bylines, coloured user bubbles, links, and intentional glyphs (`FeatureGlyph` may use a soft gradient wash). Composer may use a short soft shadow / specular rim; avoid decorative glow elsewhere.
+**Source of truth is `Theme.swift`.** This table is a summary; when they disagree, update the doc, not the code. The primary action is still an inversion plate (`PrimaryButtonStyle`). Colour appears in bot marks, bylines, links, and intentional glyphs (`FeatureGlyph` may use a soft gradient wash). The composer and floating controls use a subtle black shadow.
 
-Contrast is budgeted, not guessed: body 17.8:1 / 18.5:1, secondary 7.5:1 / 6.8:1, tertiary 4.9:1 / 4.5:1, link 7.2:1 / 4.8:1 (dark / light). Byline colour is the worst case at 6.8:1 dark / 5.3:1 light.
+Keep body text legible against both bubble fills in light and dark appearances. Avatar colors belong to identity marks and never tint the message or send control.
 
 ## Typography
-Apple system fonts for native legibility and CJK fallback, on one scale (`Theme.Typography`): h1 20 semibold (−0.2 tracking), h2 16 semibold, h3 14.5 semibold, body 15 with 7 pt line spacing, byline 12.5 medium, meta 11.5, micro 10.5 medium, mono 12.5 SF Mono. Timings and every clock use tabular figures. Code uses the system monospaced face. No view picks a size that is not on this scale.
+Apple system fonts for native legibility and CJK fallback, on one scale (`Theme.Typography`): h1 20 semibold (−0.2 tracking), h2 16 semibold, h3 14.5 semibold, body 14 with 5 pt line spacing, byline 12.5 medium, meta 11.5, micro 10.5 medium, mono 12.5 SF Mono. Timings and every clock use tabular figures. Code uses the system monospaced face. No view picks a size that is not on this scale.
 
 ## Components
-Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 6 pt chips, 8 pt rows, 10 pt blocks, 12 pt cards, 16 pt bubbles, 22 pt composer. Every roster row is one 30 pt mark, a name and the last thing said — no clock: the list is already ordered by recency, and a column of times down the sidebar competes with the names. A row with something unread says so in its preview line — a blue dot and the words `有未读回复` — in place of the last thing said; a failed background task turns the dot red and the words to `后台任务失败`. Opening the conversation clears it, and `+` → View Unread opens the next unread row.
+Native menus, list selection, buttons, disclosure, and text fields preserve keyboard focus and press feedback. Radius scale: 6 pt chips, 8 pt rows, 10 pt blocks, 12 pt cards, 16 pt bubbles, 21 pt composer. Each 50 pt roster row has 12 pt corners, a 32 pt avatar, a name and the latest message preview. Hovering reveals an ellipsis on the right for row actions. Double-clicking the selected conversation returns to its latest message. A row with something unread says so in its preview line — a blue dot and the words `有未读回复` — in place of the last thing said; a failed background task turns the dot red and the words to `后台任务失败`. Opening the conversation clears it, and `+` → View Unread opens the next unread row.
 
 The roster has a compact form, switched from the `+` menu and not from a shortcut: an 84 pt rail of 40 pt marks set 58 pt apart, with the unread dot on the mark's corner. It has no header: the marks start under the traffic lights, and the sidebar toggle, `+`, search and archive sit at the foot of the rail, stacked and centred 34 pt apart. It is for a small window, where names and previews are the first thing to give up.
 
-The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. Search expands into a capsule when pressed and collapses back. Connect apps sits at the end of the `+` menu and in the search palette's Actions, opening a sheet. Bot editing stays with the individual bot, in its row or conversation menu.
+The roster's top row is two round glyph buttons, search and new, not a permanent field: a control that is idle almost all the time should not own a strip of the window. ⌘K and ⌘F both open the search and command palette. Connect apps sits at the end of the `+` menu and in the search palette's Actions, opening a sheet. Bot editing stays with the individual bot, in its row or conversation menu.
 
-A reply bubble is fill only: no border, no shadow, 16 pt radius, 16 × 12 pt padding. It hugs its words — a two-word answer is a small bubble, a long reply grows to `replyBubbleMax` (620 pt) rather than to the reading column — because a plate the full width of the column behind one sentence reads as a form field, not an answer, and a wall-to-wall slab behind a whole answer reads as a panel. Tables and code keep the full column. The renderer fills whatever width it is offered, so the cap is measured from the text itself.
+Both voices use flat fills, 16 pt corners, 12 pt horizontal and 7 pt vertical padding. User bubbles reach 520 pt and prose replies reach 560 pt. Short replies hug their text. Code and tables can extend across the full 760 pt reading column.
 
 A table is drawn cell by cell outside the renderer, so each cell runs its own inline parse: emphasis, code and links appear as they do in prose, and a link is dropped unless it passes the same allow-list the reply uses. Columns are sized from their content, not split evenly — an even split crushed a prose column into three or four characters a line in a narrow window — and the leftover width is shared in proportion, with a floor that keeps a label column readable. The trace fold sits on the page above the bubble rather than inside it, because the trace is the run's record and the words are what the reader came for. A bubble appears with its first word: while a turn is starting there is nothing to put in it, and an empty plate is only a grey box on the page — the caption below already says the turn is running.
 
@@ -46,7 +46,7 @@ A direct chat does not repeat the sender on every turn: the bot's mark and name 
 
 The window hides its title bar; the conversation header centres the conversation's mark and title without an overflow menu. The title toggles a docked details column beside the transcript. The column has an editable bot name, an avatar chooser, Activity and a searchable Library. Selecting content in the Library does not close the column. Activity shows the bot’s runtime selector under Computer. The This Mac row opens advanced settings. Archive stays in the conversation row's context menu. The composer stops an active reply, and rooms keep member editing next to mentions. Each bot has a shape + colour mark (`AvatarShape` × `AvatarColor`) drawn the Grok way: a solid colour plate with a white shape on it and no face, shown in the sidebar, the conversation header, the reply byline and the details column; an unset mark is derived from the name with FNV-1a so it never changes between launches. Follow-ups are quiet chips: surface fill, hairline frame, one step brighter under the pointer. The send button disables for blank input, Return sends the message, and Shift+Return inserts a line break inside the draft.
 
-Every message carries the same hover actions: copy it, run its prompt again where the answer did not stand (failed, stopped, or the newest reply), and a menu holding the message id, the run id and the CLI session id. The bar keeps its width while invisible so hovering never moves the text, and it has no background of its own — three muted glyphs that brighten individually under the pointer, not a chip competing with the reply.
+Hovering a message reveals a glass action bar anchored at the opposite edge of the row. It includes the direct message time, reply, copy, eligible retries, reactions and a menu for sharing or copying IDs. If the action bar would cover the content, an ellipsis in the opposite gutter opens the actions in a popover. VoiceOver presents them in a separate row. Revealing the overlay preserves row height. Room messages retain sender identity and time. Date separators, queue controls and failures stay visible.
 
 Selecting text inside a reply floats one small `Add to chat` pill above the selection, and ⌘L does the same from the keyboard. The selection lands at the top of the draft as a Markdown blockquote, so the reader's own sentence reads underneath the quoted words; the composer takes focus back with the caret after the quote. The pill is a solid plate with a hairline, never a blur: it floats above text and must not smear it.
 
@@ -69,7 +69,7 @@ Motion explains a change of state; it never decorates one. Every duration and cu
 | a reply streaming | the bubble fades in over 0.18 s; no per-token animation |
 | hover (roster row, action glyph, chip) | fill or colour over 0.12 s, no movement |
 | press | `scaleEffect(0.97)` (0.94 for the send key), 0.08 s down, 0.12 s back |
-| composer focus | a hairline fades in over 0.15 s; the bar never changes height or weight |
+| composer draft | the model label collapses with the first character and returns when the draft clears |
 | roster search | the field expands and collapses over 0.18 s, moving in from the trailing edge |
 | send | quote strip and attachment chips fold away as the composer shrinks, one 0.18 s motion |
 | run finishing | the live stage cross-fades into the finished caption in place, 0.2 s, no movement |
@@ -79,7 +79,7 @@ Motion explains a change of state; it never decorates one. Every duration and cu
 Never: parallax, glow, pulsing, gradient sweeps, looping animation beyond the spinner, any transition longer than 0.3 s, or any hover effect that moves text or changes row height. `scaleEffect` is only for round or capsule controls, never for a text block, where it would blur the glyphs.
 
 ## Layout
-Sidebar ideal 270 pt. Conversation reading column max 720 pt with 32 pt outer gutters; the composer is wider at 860 pt, because a reply is read in a narrow measure and a message is written on a broader shelf. Minimum window 820 × 620 pt. Persistent composer below a scrolling transcript. Turn spacing 28 pt; bubbles within one turn 14 pt apart. A reply's mark takes 26 pt plus a 10 pt gap, and its bubble starts at that edge.
+The transcript and composer share a centered 760 pt column and 16 pt side gutters. They shrink together in narrower windows. Turn spacing is 14 pt, with 4 pt between consecutive bubbles from one sender. The composer sits 16 pt above the bottom edge and starts at 42 pt high, with 6 pt padding and 30 pt circular controls. Its native glass has a 0.5 pt stroke of black at 8% in light mode or white at 10% in dark mode, with an 8 pt black shadow at 8% opacity offset down 2 pt. While a draft contains text, the model button keeps its icon, chevron, tooltip and accessibility value. Opening the picker or moving focus leaves the button width and draft wrapping unchanged. The stop control appears during a run and sending another message remains available.
 
 ## Depth
 Background steps and 1 pt hairlines distinguish surfaces. Bubbles are fill only — no border, no shadow — so the step between the fill and the canvas is the whole separation, and that step has to be wide enough to see on a near-black floor. The four planes keep the same order in both appearances: canvas, then the composer, then a reply bubble, then the reader's own message. Light climbs away from a near-white canvas; dark climbs away from a near-black one, which is why the dark user bubble is lighter than the canvas rather than darker. Once the transcript is scrolled, its top edge fades into the header rather than ending on a hard line; the fade spans a whole line of body text (34 pt) so a clipped line reads as faded rather than cut. While the reader is away from the tail, the transcript's bottom edge fades the same way, so the floating jump-to-latest button sits over faded words instead of covering a sentence. No floating message cards, decorative shadows, gradients or blur materials.
@@ -94,4 +94,4 @@ Use plain text for user input. Use Markdown only for assistant content. Run the 
 NavigationSplitView handles sidebar visibility. Long content wraps; fenced code scrolls horizontally. Follow-up actions switch to a vertical stack when space is tight. Respect native appearance and accessibility settings, including Reduce Motion.
 
 ## Future component guide
-Use `Theme.Palette` and `Theme.Typography` roles rather than literals; add a token instead of a one-off value. Keep new reply content within the 720 pt column. Give each bot its own avatar colour and keep everything else achromatic. Expose runtime status as text; never repeat the same status in two places on the same screen. Keep one roster: do not reintroduce per-kind sections for bots, rooms or history. Any new animation goes through `Theme.Motion` and `.gAnimation`. A template gallery reuses the roster's 30 pt row geometry and its grouped list, so choosing a starting point reads as the same list the window already shows, not as a second navigation system.
+Use `Theme.Palette` and `Theme.Typography` roles rather than literals; add a token instead of a one-off value. Keep new reply content within the 760 pt column. Give each bot its own avatar colour and keep everything else achromatic. Expose runtime status as text; never repeat the same status in two places on the same screen. Keep one roster: do not reintroduce per-kind sections for bots, rooms or history. Any new animation goes through `Theme.Motion` and `.gAnimation`. A template gallery reuses the roster’s 50 pt row geometry and its grouped list, so choosing a starting point reads as the same list the window already shows, not as a second navigation system.

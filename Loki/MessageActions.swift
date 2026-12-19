@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MessageActions: View {
   let message: Message
+  let showTime: Bool
   var retry: (() -> Void)?
   var reply: (() -> Void)?
   var copyText: String? = nil
@@ -14,6 +15,12 @@ struct MessageActions: View {
 
   var body: some View {
     HStack(spacing: 1) {
+      if showTime {
+        Text(message.createdAt.formatted(date: .omitted, time: .shortened))
+          .font(Theme.Typography.micro).monospacedDigit().foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize().padding(.horizontal, 5)
+          .accessibilityLabel("发送于 \(message.createdAt.formatted(date: .abbreviated, time: .shortened))")
+      }
       if let reply {
         icon("arrowshape.turn.up.left", "回复这条消息") { reply() }
       }

@@ -780,6 +780,7 @@ struct HarnessPickerButton: View {
   let thread: ChatThread
   let store: SessionStore
   var settings = false
+  var compact = false
   @State private var open = false
   @State private var inspector = RuntimeInspector()
 
@@ -802,17 +803,17 @@ struct HarnessPickerButton: View {
           Spacer(minLength: 4)
         }
         HarnessIcon(runtime: agent.runtime).font(.system(size: 15))
-        Text(label).lineLimit(1).truncationMode(.tail)
+        if !compact { Text(label).lineLimit(1).truncationMode(.tail) }
         Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium))
       }
       .font(Theme.Typography.meta).foregroundStyle(.secondary)
       .padding(.horizontal, 8)
-      .frame(maxWidth: settings ? .infinity : 190, minHeight: settings ? 36 : 28,
+      .frame(maxWidth: settings ? .infinity : compact ? nil : 190, minHeight: settings ? 36 : 30,
         alignment: settings ? .leading : .trailing)
       .contentShape(Rectangle())
     }
     .buttonStyle(QuietHoverStyle(radius: 8)).disabled(block != nil)
-    .help(block ?? details).accessibilityLabel("模型与运行时").accessibilityValue(details)
+    .help(block.map { details + "\n" + $0 } ?? details).accessibilityLabel("模型与运行时").accessibilityValue(details)
     .popover(isPresented: $open, arrowEdge: settings ? .leading : .top) {
       HarnessModelChooser(agent: agent, thread: thread, store: store, inspector: inspector)
     }
