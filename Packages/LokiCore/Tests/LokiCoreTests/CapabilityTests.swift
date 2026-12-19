@@ -46,6 +46,33 @@ import Testing
     #expect(inspector.status.contains("设置已更改"))
   }
 
+  @Test func switchingRuntimesDiscardsLateClaudeResults() async throws {
+    let inspector = RuntimeInspector()
+    inspector.refresh(runtime: .claude, override: "/bin/cat", directory: "/")
+    inspector.refresh(runtime: .pi, override: "/nonexistent/grollia-fixture", directory: "/")
+    try await Task.sleep(for: .milliseconds(60))
+    #expect(inspector.binary == nil && inspector.claude == nil)
+    #expect(inspector.configuredDefault == nil && inspector.modelChoices.isEmpty)
+    #expect(inspector.status.contains("未找到 CLI"))
+  }
+
+  @Test func piSettingsMatchProviderAndModelTogether() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try #"{"defaultProvider":"second","defaultModel":"shared/id"}"#.write(
+      to: directory.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+    let environment = ["PI_CODING_AGENT_DIR": directory.path]
+    let configured = try #require(PiSelection.read(binary: "/bin/pi", environment: environment))
+    let catalog = PiCatalogProbe.parse("""
+      provider   model        context  max-out  thinking  images
+      first      shared/id    1M       128K     yes       yes
+      second     shared/id    1M       128K     no        yes
+      """)
+    #expect(catalog.first { $0.piSelection == configured }?.id == "second/shared/id")
+    #expect(PiSelection.read(binary: "/bin/omp", environment: environment) == nil)
+  }
+
   @Test func catalogChoicesAndSelectionsPersistWithoutInventedOptions() throws {
     let result: [String: Any] = ["data": [
       ["model": "fixture-model", "displayName": "Fixture", "supportedReasoningEfforts": [["reasoningEffort": "fixture-effort"]]],
@@ -75,7 +102,8 @@ import Testing
   }
 
   @Test func metadataProbePagesAndNeverStartsChatOrApprovesPermissions() async throws {
-    for permission in [false, true] {
+    for scenario in ["default", "override", "missing", "legacy", "permission"] {
+      let permission = scenario == "permission"
       let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       defer { try? FileManager.default.removeItem(at: directory) }
@@ -93,12 +121,19 @@ import Testing
           if method=='initialized': continue
           if method=='initialize': result={}
           elif method=='account/read': result={'requiresOpenaiAuth':False}
+          elif method=='config/read':
+            assert obj['params']['cwd']==\(String(reflecting: directory.path))
+            scenario=\(String(reflecting: scenario))
+            if scenario=='legacy':
+              print(json.dumps({'id':obj['id'],'error':{'code':-32601}}),flush=True)
+              continue
+            result={'config':{'model':{'override':'fixture-1','missing':'absent'}.get(scenario)}}
           elif method=='model/list':
             if \(permission ? "True" : "False"):
               print(json.dumps({'id':'permission','method':'item/commandExecution/requestApproval','params':{}}),flush=True)
               continue
             page+=1
-            result={'data':[{'model':'fixture-'+str(page),'displayName':'Fixture','supportedReasoningEfforts':[{'reasoningEffort':'high'}]}],'nextCursor':'next' if page==1 else None}
+            result={'data':[{'model':'fixture-'+str(page),'displayName':'Fixture','isDefault':page==2,'supportedReasoningEfforts':[{'reasoningEffort':'high'}]}],'nextCursor':'next' if page==1 else None}
           else: raise Exception('unexpected method')
           print(json.dumps({'id':obj['id'],'result':result}),flush=True)
         """
@@ -115,9 +150,16 @@ import Testing
         #expect(inspector.status.contains("未发送任何批准"))
       } else {
         #expect(inspector.models.map(\.id) == ["fixture-1", "fixture-2"])
+        let expected = scenario == "missing" ? nil : (scenario == "override" ? "fixture-1" : "fixture-2")
+        #expect(inspector.configuredDefault?.id == expected)
+        inspector.refresh(runtime: .codex, override: executable.path, directory: directory.path, force: false)
+        #expect(!inspector.checking)
+        #expect(inspector.configuredDefault?.id == expected)
+        #expect(methods.components(separatedBy: "config/read").count == 2)
         #expect(methods.components(separatedBy: "model/list").count == 3)
       }
       inspector.reset()
+      #expect(inspector.configuredDefault == nil)
       #expect(inspector.models.isEmpty && inspector.binary == nil)
     }
   }

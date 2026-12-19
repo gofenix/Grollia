@@ -3,6 +3,9 @@ import Foundation
 public struct ClaudeCapabilities: Equatable, Sendable {
   public var models: [String]
   public var efforts: [String]
+  private(set) var names: [String: String] = [:]
+  private(set) var modelEfforts: [String: [String]] = [:]
+  private(set) var defaultID: String?
   public var supportsAppendSystemPrompt: Bool = false
   public static let fallbackModels = ["sonnet", "opus", "haiku"]
   public static let fallbackEfforts = ["low", "medium", "high", "max"]
@@ -25,12 +28,79 @@ public struct ClaudeCapabilities: Equatable, Sendable {
     if copy.efforts.isEmpty { copy.efforts = Self.fallbackEfforts }
     return copy
   }
+  var choices: [RuntimeModel] {
+    models.map { RuntimeModel(id: $0, name: names[$0] ?? $0.capitalized, efforts: modelEfforts[$0] ?? efforts) }
+  }
+
+  func configured(settings: Data?, environment: [String: String]) -> Self {
+    let json = settings.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let env = json?["env"] as? [String: Any]
+    func clean(_ value: Any?) -> String? {
+      guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !text.isEmpty, !text.contains("\0") else { return nil }
+      return text
+    }
+    func setting(_ key: String) -> String? { clean(environment[key]) ?? clean(env?[key]) }
+    let declarations = setting("CLAUDE_CODE_MODEL_CAPABILITIES") ?? ""
+    var flags: [String: Set<String>] = [:]
+    for entry in declarations.split(separator: ";") {
+      let pair = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+      guard pair.count == 2 else { continue }
+      flags[pair[0].trimmingCharacters(in: .whitespaces)] = Set(pair[1].split(separator: ",").map {
+        $0.trimmingCharacters(in: .whitespaces)
+      })
+    }
+    var copy = withSettingsFallbacks()
+    let aliases = copy.models
+    copy.models = []
+    copy.defaultID = setting("ANTHROPIC_MODEL") ?? clean(json?["model"])
+    func add(_ id: String, label: String? = nil) {
+      guard !copy.models.contains(id) else { return }
+      copy.models.append(id)
+      let alias = aliases.contains(id) || Self.fallbackModels.contains(id)
+      copy.names[id] = label ?? (alias ? id.capitalized : id)
+      // Context suffixes are part of --model, but capabilities can refer to the base ID.
+      let base = id.hasSuffix("[1m]") ? String(id.dropLast(4)) : id
+      let target = Self.fallbackModels.contains(base) ? setting("ANTHROPIC_DEFAULT_\(base.uppercased())_MODEL") : nil
+      let targetFlags = target.flatMap { name in
+        flags[name] ?? (name.hasSuffix("[1m]") ? flags[String(name.dropLast(4))] : nil)
+      }
+      if let capabilities = flags[id] ?? flags[base] ?? targetFlags {
+        copy.modelEfforts[id] = copy.efforts.filter { level in
+          switch level {
+          case "low", "medium", "high": return capabilities.contains("effort")
+          case "xhigh", "max": return capabilities.contains(level + "_effort")
+          default: return false
+          }
+        }
+      } else if !alias || target.map({ $0 != base && !$0.hasPrefix("claude-") }) == true {
+        copy.modelEfforts[id] = []
+      }
+    }
+    let picker = json?["modelPicker"] as? [String: Any]
+    for case let option as [String: Any] in picker?["options"] as? [Any] ?? [] {
+      if let id = clean(option["model"]) { add(id, label: clean(option["label"])) }
+    }
+    if let id = copy.defaultID { add(id) }
+    for id in aliases { add(id) }
+    return copy
+  }
+
+  func configured(environment: [String: String] = ProcessInfo.processInfo.environment) -> Self {
+    let directory = environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.claude"
+    let file = URL(filePath: (directory as NSString).expandingTildeInPath).appending(path: "settings.json")
+    return configured(settings: try? Data(contentsOf: file), environment: environment)
+  }
+
   public func permits(model: String, effort: String) -> Bool {
     let knownModels = models.isEmpty ? Self.fallbackModels : models
     let knownEfforts = efforts.isEmpty ? Self.fallbackEfforts : efforts
     let modelOK = model.isEmpty || knownModels.contains(model) || Self.fallbackModels.contains(model)
     let effortOK = effort.isEmpty || knownEfforts.contains(effort) || Self.fallbackEfforts.contains(effort)
-    return modelOK && effortOK
+    guard modelOK && effortOK else { return false }
+    let id = model.isEmpty ? defaultID : model
+    guard !effort.isEmpty, let id, let allowed = modelEfforts[id] else { return true }
+    return allowed.contains(effort)
   }
 }
 

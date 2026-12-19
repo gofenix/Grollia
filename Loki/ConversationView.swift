@@ -945,7 +945,6 @@ private struct ComposerView<Accessory: View>: View {
   @State private var appeared = false
   @State private var teachingRoutine = false
   @State private var showComposerActions = false
-  @State private var showHarnessPicker = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var canSend: Bool {
@@ -1116,23 +1115,7 @@ private struct ComposerView<Accessory: View>: View {
         }
         .accessibilityLabel("消息")
         if thread.kind == .direct, let agent = thread.agent {
-          let block = harnessSwitchBlock(thread, store: store)
-          Button { showHarnessPicker = true } label: {
-            HStack(spacing: 5) {
-              Text("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
-                .lineLimit(1)
-              Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-            }
-            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
-            .padding(.horizontal, 8).frame(height: 28)
-            .contentShape(Capsule())
-          }
-          .buttonStyle(QuietHoverStyle(radius: 999)).disabled(block != nil).help(block ?? "切换这个 Bot 的运行时和模型")
-          .accessibilityLabel("模型与运行时")
-          .accessibilityValue("\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)")
-          .popover(isPresented: $showHarnessPicker, arrowEdge: .top) {
-            HarnessModelChooser(agent: agent, thread: thread, store: store)
-          }
+          HarnessPickerButton(agent: agent, thread: thread, store: store)
         }
         if isBusy {
           Button { store.cancelReply(in: thread) } label: {

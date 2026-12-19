@@ -149,10 +149,10 @@ import Testing
       #!/usr/bin/python3
       import sys,json,uuid
       if '--help' in sys.argv:
-          print("--model <model> Example 'sonnet'\\n--effort <level> Effort (low)")
+          print("--model <model> Example 'fixture-alias'\\n--effort <level> Effort (low)")
           sys.exit(0)
       sys.stdin.readline()
-      assert sys.argv[sys.argv.index('--model')+1] == 'sonnet'
+      assert sys.argv[sys.argv.index('--model')+1] == 'fixture-alias'
       assert sys.argv[sys.argv.index('--effort')+1] == 'low'
       print(json.dumps({'type':'result','session_id':str(uuid.uuid4()),'is_error':False,'result':'FROM_CLAUDE'}),flush=True)
       """
@@ -172,7 +172,7 @@ import Testing
     thread.binaryPath = "/bin/echo"
     thread.workingDirectory = root.path
 
-    let claude = HarnessModelSelection(model: "sonnet", effort: "low")
+    let claude = HarnessModelSelection(model: "fixture-alias", effort: "low")
     let codex = HarnessModelSelection(model: "fixture-codex", effort: "high")
     #expect(store.send("ORIGINAL_QUESTION", in: thread))
     #expect(!store.selectHarness(.claude, model: claude, in: thread))

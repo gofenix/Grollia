@@ -714,48 +714,6 @@ private struct EditableBotAvatar: View {
   }
 }
 
-struct RuntimeAvailabilityDot: View {
-  let runtime: RuntimeKind
-  let override: String
-  @State private var availability: Availability?
-  private enum Availability {
-    case ready, unverified, missing
-  }
-  private struct Key: Hashable {
-    let runtime: RuntimeKind
-    let override: String
-  }
-
-  var body: some View {
-    let key = Key(runtime: runtime, override: override)
-    Circle().fill(color).frame(width: 5, height: 5)
-      .accessibilityLabel(label)
-      .help(label)
-      .task(id: key) {
-        availability = RuntimeDiscovery.find(key.runtime, override: key.override) == nil
-          ? .missing : RuntimeCapabilities.isVerified(key.runtime) ? .ready : .unverified
-      }
-  }
-
-  private var color: Color {
-    switch availability {
-    case .ready: Theme.Palette.success
-    case .unverified: Theme.Palette.warning
-    case .missing: Theme.Palette.danger
-    case nil: Theme.Palette.textTertiary
-    }
-  }
-
-  private var label: String {
-    switch availability {
-    case .ready: "已找到本地 CLI"
-    case .unverified: "运行时尚未验证"
-    case .missing: "找不到 CLI"
-    case nil: "正在检查 CLI"
-    }
-  }
-}
-
 extension RuntimeKind {
   static let chooserOrder: [Self] = [.pi, .claude, .codex, .agy]
 
@@ -769,162 +727,370 @@ extension RuntimeKind {
   }
 }
 
-struct HarnessModelChooser: View {
+private struct HarnessIcon: View {
+  let runtime: RuntimeKind
+  var body: some View {
+    Group {
+      switch runtime {
+      case .pi: Text("π").fontWeight(.semibold)
+      case .claude: Image(systemName: "sun.max")
+      case .codex: Image(systemName: "terminal")
+      case .agy: Image(systemName: "sparkles")
+      }
+    }.accessibilityHidden(true)
+  }
+}
+
+private func effortLabel(_ effort: String) -> String {
+  switch effort {
+  case "": "CLI 默认"
+  case "off": "关闭"
+  case "minimal": "最低"
+  case "low": "低"
+  case "medium": "中"
+  case "high": "高"
+  case "xhigh": "超高"
+  case "max": "最高"
+  case "ultra": "极限"
+  default: effort
+  }
+}
+
+private struct PickerModelName {
+  let title: String
+  let alias: String?
+
+  init(_ name: String, id: String, runtime: RuntimeKind) {
+    guard runtime == .claude, ClaudeCapabilities.fallbackModels.contains(id),
+      name.caseInsensitiveCompare(id) != .orderedSame else {
+      title = name
+      alias = nil
+      return
+    }
+    let suffix = " (\(id.capitalized))"
+    title = name.lowercased().hasSuffix(suffix.lowercased()) ? String(name.dropLast(suffix.count)) : name
+    alias = id.capitalized
+  }
+
+  var compact: String { alias.map { $0 + " · " + title } ?? title }
+}
+
+struct HarnessPickerButton: View {
   let agent: Agent
   let thread: ChatThread
   let store: SessionStore
-  @State private var harness: RuntimeKind
-  @State private var search = ""
+  var settings = false
+  @State private var open = false
   @State private var inspector = RuntimeInspector()
+
+  private var label: String {
+    let model = agent.model.isEmpty ? inspector.configuredDefault
+      : inspector.modelChoices.first { $0.id == agent.model }
+    let name = model.map { PickerModelName($0.name, id: $0.id, runtime: agent.runtime).compact }
+      ?? (agent.model.isEmpty ? "CLI 默认" : agent.model)
+    return agent.effort.isEmpty ? name : name + " · " + effortLabel(agent.effort)
+  }
+
+  var body: some View {
+    let block = harnessSwitchBlock(thread, store: store)
+    let source = agent.model.isEmpty ? "跟随 CLI 默认" : agent.model
+    let details = "\(agent.runtime.chooserLabel) · \(label)（\(source)）"
+    Button { open = true } label: {
+      HStack(spacing: 6) {
+        if settings {
+          Text("模型与运行时").foregroundStyle(.primary).fixedSize()
+          Spacer(minLength: 4)
+        }
+        HarnessIcon(runtime: agent.runtime).font(.system(size: 15))
+        Text(label).lineLimit(1).truncationMode(.tail)
+        Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium))
+      }
+      .font(Theme.Typography.meta).foregroundStyle(.secondary)
+      .padding(.horizontal, 8)
+      .frame(maxWidth: settings ? .infinity : 190, minHeight: settings ? 36 : 28,
+        alignment: settings ? .leading : .trailing)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(QuietHoverStyle(radius: 8)).disabled(block != nil)
+    .help(block ?? details).accessibilityLabel("模型与运行时").accessibilityValue(details)
+    .popover(isPresented: $open, arrowEdge: settings ? .leading : .top) {
+      HarnessModelChooser(agent: agent, thread: thread, store: store, inspector: inspector)
+    }
+    .task(id: [agent.runtime.rawValue, thread.binaryPath, thread.workingDirectory]) {
+      inspector.reset()
+      // Browsing past conversations shouldn't launch a process for each one.
+      try? await Task.sleep(for: .milliseconds(300))
+      guard !Task.isCancelled, !open else { return }
+      inspector.refresh(runtime: agent.runtime, override: thread.binaryPath, directory: thread.workingDirectory, force: false)
+    }
+    .onDisappear { inspector.cancel() }
+  }
+}
+
+private struct ModelKey: Hashable, Codable {
+  let runtime: RuntimeKind
+  let id: String
+}
+
+private struct HarnessModelChooser: View {
+  let agent: Agent
+  let thread: ChatThread
+  let store: SessionStore
+  @Environment(\.dismiss) private var dismiss
+  @AppStorage("loki.modelFavorites") private var saved = Data()
+  @State private var provider: RuntimeKind?
+  @State private var search = ""
+  @State private var inspectors: [RuntimeKind: RuntimeInspector]
+  @State private var focus: ModelKey?
+  @State private var failure: String?
   @FocusState private var searchFocused: Bool
 
-  init(agent: Agent, thread: ChatThread, store: SessionStore) {
+  init(agent: Agent, thread: ChatThread, store: SessionStore, inspector: RuntimeInspector) {
     self.agent = agent
     self.thread = thread
     self.store = store
-    _harness = State(initialValue: agent.runtime)
+    _provider = State(initialValue: agent.runtime)
+    _inspectors = State(initialValue: [agent.runtime: inspector])
   }
 
-  private var selection: HarnessModelSelection { agent.modelSelection(for: harness) }
-  private var choices: [RuntimeModel] { inspector.modelChoices }
-  private var efforts: [String] {
-    if selection.model.isEmpty { return inspector.claude?.efforts ?? [] }
-    return choices.first { $0.id == selection.model }?.efforts ?? []
+  private var favorites: [ModelKey] { (try? JSONDecoder().decode([ModelKey].self, from: saved)) ?? [] }
+  private var active: ModelKey { ModelKey(runtime: agent.runtime, id: agent.model) }
+  private var filter: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var providers: [RuntimeKind] {
+    if let provider { return [provider] }
+    return RuntimeKind.chooserOrder.filter { runtime in favorites.contains { $0.runtime == runtime } }
   }
-  private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var checking: Bool { providers.contains { inspectors[$0]?.checking == true } }
+
+  private struct Row: Identifiable {
+    let id: ModelKey
+    let name: PickerModelName
+    let efforts: [String]
+    let available: Bool
+    var help: String { id.runtime.chooserLabel + " · " + (id.id.isEmpty ? name.title : id.id) }
+  }
+
+  private var rows: [Row] {
+    var catalog: [ModelKey: RuntimeModel] = [:]
+    var keys = provider == nil ? favorites : []
+    for runtime in providers {
+      let inspector = inspectors[runtime]
+      let cli = ModelKey(runtime: runtime, id: "")
+      catalog[cli] = inspector?.configuredDefault
+      if provider != nil { keys.append(cli) }
+      for model in inspector?.modelChoices ?? [] where !model.id.isEmpty {
+        let key = ModelKey(runtime: runtime, id: model.id)
+        if provider != nil && catalog[key] == nil { keys.append(key) }
+        catalog[key] = model
+      }
+      let savedModel = agent.modelSelection(for: runtime).model
+      let key = ModelKey(runtime: runtime, id: savedModel)
+      if provider != nil && !savedModel.isEmpty && catalog[key] == nil { keys.insert(key, at: 1) }
+    }
+    let query = filter
+    return keys.compactMap { key in
+      let inspector = inspectors[key.runtime]
+      let model = catalog[key]
+      let name = key.id.isEmpty ? "CLI 默认" + (model.map { " · " + $0.name } ?? "") : model?.name ?? key.id
+      let item = Row(id: key, name: PickerModelName(name, id: key.id, runtime: key.runtime),
+        efforts: model?.efforts ?? (key.id.isEmpty ? inspector?.claude?.efforts ?? [] : []),
+        available: inspector?.binary != nil && inspector?.checking == false && (key.id.isEmpty || model != nil))
+      return query.isEmpty || name.localizedCaseInsensitiveContains(query)
+        || item.help.localizedCaseInsensitiveContains(query) ? item : nil
+    }
+  }
+
+  private func highlightedRow(in list: [Row]) -> Row? {
+    list.first { $0.id == focus } ?? list.first { $0.id == active } ?? list.first
+  }
 
   var body: some View {
-    HStack(alignment: .top, spacing: 0) {
-      VStack(alignment: .leading, spacing: 5) {
-        Text("运行时").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
-          .padding(.horizontal, 8).padding(.bottom, 3)
-        ForEach(RuntimeKind.chooserOrder, id: \.self) { option in
-          chooserRow(option.chooserLabel, highlighted: option == harness, checked: agent.runtime == option,
-            runtime: option) {
-            guard option != harness else { return }
-            search = ""
-            harness = option
-            refresh()
-          }
-        }
-      }
-      .frame(width: 130).padding(9)
-      Hairline(vertical: true)
-      VStack(alignment: .leading, spacing: 8) {
+    let list = rows
+    let current = highlightedRow(in: list)
+    HStack(spacing: 0) {
+      VStack(spacing: 4) {
+        railButton(nil)
+        ForEach(RuntimeKind.chooserOrder, id: \.self) { railButton($0) }
+        Spacer()
+      }.padding(.vertical, 6).frame(width: 48).background(Color.primary.opacity(0.025))
+      divider
+      VStack(spacing: 0) {
         SearchField(spacing: 7) {
-          TextField("搜索模型", text: $search).font(Theme.Typography.meta).focused($searchFocused)
-          if inspector.checking {
+          TextField("搜索模型", text: $search).focused($searchFocused)
+            // The field editor may keep the submit handler from before keyboard navigation.
+            .onSubmit { if let target = highlightedRow(in: rows) { commit(target) } }
+            .onKeyPress(.downArrow) { move(1) }
+            .onKeyPress(.upArrow) { move(-1) }
+            .onKeyPress(.leftArrow) { changeProvider(-1) }
+            .onKeyPress(.rightArrow) { changeProvider(1) }
+          if checking {
             ProgressView().controlSize(.small).accessibilityLabel("正在读取模型")
           } else {
-            Button("刷新模型列表", systemImage: "arrow.clockwise", action: { refresh(force: true) })
-              .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(Theme.Palette.textSecondary)
-              .help("刷新模型列表")
+            Button("刷新模型列表", systemImage: "arrow.clockwise") { refresh(force: true) }
+              .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary).help("刷新模型列表")
+          }
+        }.padding(.horizontal, 12).frame(height: 38)
+        Hairline()
+        heading(provider?.chooserLabel ?? "收藏")
+        ScrollViewReader { proxy in
+          ScrollView {
+            LazyVStack(spacing: 0) {
+              ForEach(list) { item in modelRow(item, highlighted: current?.id == item.id) }
+              if let notice = notice(list) {
+                Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
+                  .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+              }
+            }.padding(.horizontal, 6)
+          }
+          .onChange(of: current?.id, initial: true) { _, id in
+            if let id { proxy.scrollTo(id) }
           }
         }
-        .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.Palette.hairline, lineWidth: 1))
-        catalog
-        if !efforts.isEmpty && harness == agent.runtime {
-          Hairline()
-          Picker("推理强度", selection: Binding(
-            get: { efforts.contains(selection.effort) ? selection.effort : "" },
-            set: { save(model: selection.model, effort: $0) }
-          )) {
-            Text("CLI 默认").tag("")
-            ForEach(efforts, id: \.self) { effort in
-              Text(effortLabel(effort)).tag(effort)
-            }
+        if let reason = harnessSwitchBlock(thread, store: store) ?? failure {
+          Text(reason).font(.system(size: 12)).foregroundStyle(.secondary).padding(8)
+        }
+      }.frame(width: 310)
+      if let current, list.contains(where: { !$0.efforts.isEmpty }) {
+        divider
+        effortColumn(current)
+      }
+    }
+    .font(.system(size: 13)).frame(height: 346)
+    .onAppear { refresh() }
+    .onChange(of: search) { _, _ in focus = nil }
+    .onExitCommand { dismiss() }
+    .onDisappear {
+      for (runtime, inspector) in inspectors where runtime != agent.runtime { inspector.cancel() }
+    }
+  }
+
+  private var divider: some View { Rectangle().fill(Theme.Palette.hairline).frame(width: 1) }
+  private func heading(_ title: String) -> some View {
+    Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+      .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 13).frame(height: 30)
+  }
+  private func notice(_ list: [Row]) -> String? {
+    if provider == nil && favorites.isEmpty { return "点击模型旁的星标即可收藏。" }
+    if checking { return nil }
+    if let provider, let inspector = inspectors[provider] {
+      if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
+      if provider == .agy { return "此运行时不提供模型选择。" }
+      if inspector.modelChoices.isEmpty { return "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" }
+    }
+    return list.isEmpty ? "没有匹配的模型。" : nil
+  }
+
+  private func railButton(_ option: RuntimeKind?) -> some View {
+    let title = option?.chooserLabel ?? "收藏"
+    return Button {
+      provider = option
+      search = ""
+      refresh()
+    } label: {
+      Group {
+        if let option { HarnessIcon(runtime: option) } else { Image(systemName: "star") }
+      }.font(.system(size: 15)).frame(width: 36, height: 32)
+        .overlay(alignment: .trailing) {
+          if option == agent.runtime { Circle().frame(width: 4, height: 4).padding(.trailing, 3) }
+        }
+        .background(Color.primary.opacity(option == provider ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 8))
+    }.buttonStyle(QuietHoverStyle(radius: 8, fill: .primary.opacity(0.05)))
+      .help(title).accessibilityLabel(title).accessibilityAddTraits(option == provider ? .isSelected : [])
+  }
+
+  private func modelRow(_ item: Row, highlighted: Bool) -> some View {
+    let starred = favorites.contains(item.id)
+    let selected = active == item.id
+    return HStack(spacing: 0) {
+      Button { commit(item) } label: {
+        HStack(spacing: 6) {
+          if provider == nil { HarnessIcon(runtime: item.id.runtime) }
+          Text(item.name.title).lineLimit(1).truncationMode(.tail)
+          Spacer(minLength: 2)
+          if let alias = item.name.alias {
+            Text(alias).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
           }
-          .pickerStyle(.menu).padding(.horizontal, 6)
-        }
-      }
-      .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-    .font(Theme.Typography.meta).frame(width: 490, height: 334)
-    .onAppear { refresh(); searchFocused = true }
-    .onDisappear { inspector.cancel() }
+          if !item.available && inspectors[item.id.runtime]?.checking != true { Text("不可用").font(.system(size: 11)).foregroundStyle(.secondary) }
+          if selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .medium)) }
+        }.padding(.leading, 8).frame(height: 32).contentShape(Rectangle())
+      }.buttonStyle(.plain).disabled(!item.available)
+        .help(item.help).accessibilityLabel(item.help).accessibilityAddTraits(selected ? .isSelected : [])
+      Button {
+        var keys = favorites.filter { $0 != item.id }
+        if !starred { keys.append(item.id) }
+        if let data = try? JSONEncoder().encode(keys) { saved = data }
+      } label: {
+        Image(systemName: starred ? "star.fill" : "star").font(.system(size: 11))
+          .foregroundStyle(starred ? .primary : .tertiary).frame(width: 28, height: 32).contentShape(Rectangle())
+      }.buttonStyle(.plain).help(starred ? "取消收藏" : "收藏")
+        .accessibilityLabel((starred ? "取消收藏 " : "收藏 ") + item.help)
+    }.background(Color.primary.opacity(highlighted ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 6))
+      .onHover { if $0 { focus = item.id } }
   }
 
-  private var catalog: some View {
-    let filtered = choices.filter {
-      query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
-    }
-    return ScrollView {
-      LazyVStack(alignment: .leading, spacing: 2) {
-        if query.isEmpty {
-          modelRow("CLI 默认", id: "", efforts: inspector.claude?.efforts ?? [])
-          if !selection.model.isEmpty && !choices.contains(where: { $0.id == selection.model }) {
-            Text("已保存：\(selection.model)").font(Theme.Typography.meta)
-              .foregroundStyle(Theme.Palette.textSecondary).padding(7)
+  private func effortColumn(_ item: Row) -> some View {
+    let selection = agent.modelSelection(for: item.id.runtime)
+    return VStack(spacing: 0) {
+      heading("推理强度")
+      if item.efforts.isEmpty {
+        Text("此模型不支持调整").font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      ScrollView {
+        VStack(spacing: 0) {
+          ForEach(item.efforts.isEmpty ? [] : [""] + item.efforts, id: \.self) { effort in
+            let chosen = selection.model == item.id.id && selection.effort == effort
+            Button { commit(item, effort: effort) } label: {
+              HStack {
+                Text(effortLabel(effort))
+                Spacer()
+                if chosen { Image(systemName: "checkmark").font(.system(size: 11)) }
+              }.padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+            }.buttonStyle(QuietHoverStyle()).accessibilityAddTraits(chosen ? .isSelected : [])
           }
-        }
-        ForEach(filtered) { model in
-          modelRow(model.name, id: model.id, efforts: model.efforts)
-        }
-        if filtered.isEmpty {
-          Text(catalogMessage).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-            .padding(7)
-        }
+        }.padding(.horizontal, 6)
       }
-    }
+    }.frame(width: 150).background(Color.primary.opacity(0.025))
   }
 
-  private var catalogMessage: String {
-    if inspector.checking { return "正在从本机读取模型…" }
-    if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
-    if harness == .agy { return "此运行时不提供模型选择。" }
-    if choices.isEmpty { return "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" }
-    return "没有匹配的模型。"
+  private func move(_ delta: Int) -> KeyPress.Result {
+    let list = rows
+    let current = highlightedRow(in: list)
+    let options = list.filter(\.available)
+    guard !options.isEmpty else { return .handled }
+    let index = options.firstIndex { $0.id == current?.id } ?? (delta > 0 ? -1 : 0)
+    focus = options[(index + delta + options.count) % options.count].id
+    return .handled
   }
 
-  private func effortLabel(_ effort: String) -> String {
-    switch effort {
-    case "off": "关闭"
-    case "minimal": "最低"
-    case "low": "低"
-    case "medium": "中"
-    case "high": "高"
-    case "xhigh": "超高"
-    case "max": "最高"
-    case "ultra": "极限"
-    default: effort
-    }
-  }
-
-  private func modelRow(_ name: String, id: String, efforts: [String]) -> some View {
-    let selected = harness == agent.runtime && selection.model == id
-    return chooserRow(name, highlighted: selected, checked: selected, truncation: .middle) {
-      save(model: id, effort: id == selection.model && efforts.contains(selection.effort) ? selection.effort : "")
-    }.disabled(inspector.binary == nil)
-  }
-
-  private func chooserRow(_ name: String, highlighted: Bool, checked: Bool,
-    truncation: Text.TruncationMode = .tail, runtime: RuntimeKind? = nil, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 5) {
-        if let runtime {
-          RuntimeAvailabilityDot(runtime: runtime, override: thread.binaryPath(for: runtime))
-        }
-        Text(name).lineLimit(1).truncationMode(truncation)
-        Spacer(minLength: 0)
-        if checked { Image(systemName: "checkmark").font(Theme.Typography.micro) }
-      }
-      .padding(.horizontal, 8).padding(.vertical, 6)
-      .background(highlighted ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
-      .contentShape(Rectangle())
-    }.buttonStyle(QuietHoverStyle()).accessibilityAddTraits(highlighted ? .isSelected : [])
+  private func changeProvider(_ delta: Int) -> KeyPress.Result {
+    guard search.isEmpty else { return .ignored }
+    let options: [RuntimeKind?] = [nil] + RuntimeKind.chooserOrder
+    let index = options.firstIndex(of: provider) ?? 0
+    provider = options[(index + delta + options.count) % options.count]
+    refresh()
+    return .handled
   }
 
   private func refresh(force: Bool = false) {
-    inspector.refresh(runtime: harness, override: thread.binaryPath(for: harness),
-      directory: thread.workingDirectory, force: force)
+    failure = nil
+    focus = nil
+    for runtime in providers {
+      let inspector = inspectors[runtime] ?? RuntimeInspector()
+      if !force && inspector.checking { continue }
+      inspectors[runtime] = inspector
+      inspector.refresh(runtime: runtime, override: thread.binaryPath(for: runtime),
+        directory: thread.workingDirectory, force: force)
+    }
+    searchFocused = true
   }
 
-  private func save(model: String, effort: String) {
-    guard inspector.binary != nil else { return }
-    store.selectHarness(harness, model: .init(model: model, effort: effort), in: thread)
+  private func commit(_ item: Row, effort: String? = nil) {
+    guard item.available, harnessSwitchBlock(thread, store: store) == nil else { return }
+    let previous = agent.modelSelection(for: item.id.runtime)
+    let retained = previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
+    if store.selectHarness(item.id.runtime, model: .init(model: item.id.id, effort: effort ?? retained), in: thread) {
+      dismiss()
+    } else { failure = store.errorMessage ?? "未能切换，请重试。" }
   }
 }
 

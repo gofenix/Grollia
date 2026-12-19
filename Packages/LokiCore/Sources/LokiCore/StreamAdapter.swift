@@ -213,7 +213,7 @@ public enum StreamProtocol {
             self.fail("This Claude CLI does not advertise --append-system-prompt. Agent instructions were not sent. Update the CLI or clear instructions to use its default persona.")
             return
           }
-          guard capabilities.permits(model: self.model, effort: self.effort) else {
+          guard capabilities.configured().permits(model: self.model, effort: self.effort) else {
             self.fail("Saved Claude model/effort is not advertised by this CLI. Refresh settings or use Runtime default.")
             return
           }

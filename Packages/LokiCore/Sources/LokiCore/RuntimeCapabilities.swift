@@ -5,6 +5,21 @@ public struct RuntimeModel: Equatable, Sendable, Identifiable {
   public let id: String
   public let name: String
   public let efforts: [String]
+  var isDefault = false
+  var piSelection: PiSelection?
+}
+
+struct PiSelection: Decodable, Equatable, Sendable {
+  let defaultProvider: String
+  let defaultModel: String
+
+  static func read(binary: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> Self? {
+    guard URL(filePath: binary).lastPathComponent == "pi" else { return nil }
+    let directory = environment["PI_CODING_AGENT_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.pi/agent"
+    let file = URL(filePath: (directory as NSString).expandingTildeInPath).appending(path: "settings.json")
+    guard let data = try? Data(contentsOf: file) else { return nil }
+    return try? JSONDecoder().decode(Self.self, from: data)
+  }
 }
 public enum RuntimeCapabilities {
   public static func supportsPersonalAgent(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
@@ -24,7 +39,7 @@ public enum RuntimeCapabilities {
     guard available else { return "未找到本地 CLI 前无法调整模型/思考强度。请刷新可用性。" }
     switch runtime {
     case .codex: return "刷新会读取此 CLI 的公开模型目录。目录选项仅为宣传项，未经实机模型/强度验证。"
-    case .claude: return "刷新会读取已安装的公开 --help。仅提供已宣传的别名/强度；模型与强度组合需实机验证。"
+    case .claude: return "刷新会读取 Claude Code 的 --help 和本地模型配置。"
     case .agy: return "CLI 帮助支持 --model/--effort；在权限互通验证完成前，适配器控件仍不可用。"
     case .pi: return "模型与思考级别会传给 CLI；`pi --list-models` 会报告哪些模型支持思考与图片。"
     }
@@ -37,7 +52,7 @@ public enum RuntimeCapabilities {
       let efforts = (row["supportedReasoningEfforts"] as? [[String: Any]] ?? [])
         .compactMap { $0["reasoningEffort"] as? String }
       return RuntimeModel(id: id, name: row["displayName"] as? String ?? id,
-        efforts: Array(NSOrderedSet(array: efforts)) as? [String] ?? [])
+        efforts: Array(NSOrderedSet(array: efforts)) as? [String] ?? [], isDefault: row["isDefault"] as? Bool == true)
     }
   }
   public static func loginSummary(_ result: [String: Any]) -> String {
@@ -54,6 +69,8 @@ public enum RuntimeCapabilities {
   private let buffer = NDJSONBuffer(limit: 4 * 1024 * 1024)
   private var completed = false
   private var deadline: Task<Void, Never>?
+  private var directory = ""
+  private var readingConfig = false
   private var pages = 0
   private var cursors = Set<String>()
   private var models: [RuntimeModel] = []
@@ -62,10 +79,15 @@ public enum RuntimeCapabilities {
   public init() {}
   public func start(binary: String, directory: String,
     completion: @escaping (Result<([RuntimeModel], String), Error>) -> Void) throws {
+    self.directory = directory
     self.completion = completion
     try process.start(binary: binary, arguments: ["app-server", "--listen", "stdio://"],
       directory: directory, receive: { [weak self] in self?.receive($0) },
-      exited: { [weak self] _ in self?.finish(.failure(RuntimeFailure("Catalog connection closed before completion."))) })
+      exited: { [weak self] _ in
+        guard let self else { return }
+        if readingConfig { finish(.success((models, login))) }
+        else { finish(.failure(RuntimeFailure("Catalog connection closed before completion."))) }
+      })
     try send(["id": 1, "method": "initialize", "params": [
       "clientInfo": ["name": "loki", "version": "0.2.0"], "capabilities": ["experimentalApi": false]]])
     deadline = Task { [weak self] in
@@ -85,6 +107,16 @@ public enum RuntimeCapabilities {
   private func handle(_ object: [String: Any]) throws {
     if object["method"] != nil {
       if object["id"] != nil { finish(.failure(RuntimeFailure("模型目录请求了交互式权限。未发送任何批准。"))) }
+      return
+    }
+    if readingConfig, object["id"] as? Int == 4 {
+      // Older CLIs may reject config/read. Preserve their advertised default.
+      let result = object["result"] as? [String: Any]
+      let config = result?["config"] as? [String: Any]
+      if let id = config?["model"] as? String, !id.isEmpty {
+        for index in models.indices { models[index].isDefault = models[index].id == id }
+      }
+      finish(.success((models, login)))
       return
     }
     if object["error"] != nil {
@@ -110,7 +142,18 @@ public enum RuntimeCapabilities {
           finish(.failure(RuntimeFailure("Catalog pagination exceeded its limit."))); return
         }
         try send(["id": 3, "method": "model/list", "params": ["includeHidden": false, "limit": 100, "cursor": cursor]])
-      } else { finish(.success((models, login))) }
+      } else {
+        readingConfig = true
+        deadline?.cancel()
+        deadline = Task { [weak self] in
+          try? await Task.sleep(for: .seconds(2))
+          guard !Task.isCancelled, let self else { return }
+          finish(.success((models, login)))
+        }
+        do {
+          try send(["id": 4, "method": "config/read", "params": ["includeLayers": false, "cwd": directory]])
+        } catch { finish(.success((models, login))) }
+      }
     default: break
     }
   }
@@ -167,7 +210,8 @@ public enum RuntimeCapabilities {
       let id = ambiguous ? row.provider + "/" + row.id : row.id
       guard seen.insert(id).inserted else { return nil }
       return RuntimeModel(id: id, name: ambiguous ? row.id + " · " + row.provider : row.id,
-        efforts: row.thinking ? ["low", "medium", "high", "xhigh", "max"] : [])
+        efforts: row.thinking ? ["low", "medium", "high", "xhigh", "max"] : [],
+        piSelection: PiSelection(defaultProvider: row.provider, defaultModel: row.id))
     }
   }
 }
@@ -181,11 +225,12 @@ public enum RuntimeCapabilities {
   @ObservationIgnored private var cancelProbe: (() -> Void)?
   @ObservationIgnored private var probeID: UUID?
   public init() {}
-  public var modelChoices: [RuntimeModel] {
-    if let claude {
-      return claude.models.map { RuntimeModel(id: $0, name: $0.capitalized, efforts: claude.efforts) }
-    }
-    return models
+  public var modelChoices: [RuntimeModel] { claude?.choices ?? models }
+  private var piSelection: PiSelection?
+  public var configuredDefault: RuntimeModel? {
+    if let claude { return claude.choices.first { $0.id == claude.defaultID } }
+    if let piSelection { return models.first { $0.piSelection == piSelection } }
+    return models.first(where: \.isDefault)
   }
   private struct CacheKey: Hashable {
     let runtime: RuntimeKind
@@ -195,7 +240,6 @@ public enum RuntimeCapabilities {
   private struct Catalog {
     let identity: ExecutableIdentity?
     let models: [RuntimeModel]
-    let claude: ClaudeCapabilities?
     let status: String
     let expires: ContinuousClock.Instant
   }
@@ -205,20 +249,21 @@ public enum RuntimeCapabilities {
     binary = RuntimeDiscovery.find(runtime, override: override, refresh: force)
     models = []
     claude = nil
+    piSelection = nil
     guard let binary else { status = "未找到 CLI。请在「电脑」设置中指定可执行文件绝对路径，或自行安装/登录 CLI。"; return }
+    if runtime == .pi { piSelection = PiSelection.read(binary: binary) }
     let key = CacheKey(runtime: runtime, binary: binary, directory: directory)
     let identity = ExecutableIdentity(binary)
     if !force, let result = Self.cache[key], result.expires > .now,
       let identity, result.identity == identity {
       models = result.models
-      claude = result.claude
       status = result.status
       return
     }
     if force { Self.cache.removeValue(forKey: key) }
     func remember(_ inspector: RuntimeInspector) {
       if Self.cache.count >= 64 { Self.cache.removeAll(keepingCapacity: true) }
-      Self.cache[key] = Catalog(identity: identity, models: inspector.models, claude: inspector.claude,
+      Self.cache[key] = Catalog(identity: identity, models: inspector.models,
         status: inspector.status, expires: .now.advanced(by: .seconds(60)))
     }
     switch runtime {
@@ -229,11 +274,11 @@ public enum RuntimeCapabilities {
       ) { inspector, result in
         switch result {
         case .success(let capabilities):
-          inspector.claude = capabilities.withSettingsFallbacks()
-          inspector.status = "已读取公开帮助。未检查登录；已宣传选项不保证模型权限。"
-          remember(inspector)
+          // Only cache --help in ClaudeHelpProbe. Settings can change independently.
+          inspector.claude = capabilities.configured()
+          inspector.status = "已读取公开帮助和本地模型配置。未检查登录。"
         case .failure:
-          inspector.claude = ClaudeCapabilities(models: [], efforts: []).withSettingsFallbacks()
+          inspector.claude = ClaudeCapabilities(models: [], efforts: []).configured()
           inspector.status = "无法获取 Claude 帮助。已提供常用别名；也可使用 CLI 默认。"
         }
       }
@@ -298,5 +343,5 @@ public enum RuntimeCapabilities {
     cancelProbe = nil
     cancel?()
   }
-  public func reset() { cancel(); binary = nil; models = []; claude = nil; status = "设置已更改。请刷新以发现能力。" }
+  public func reset() { cancel(); binary = nil; models = []; claude = nil; piSelection = nil; status = "设置已更改。请刷新以发现能力。" }
 }

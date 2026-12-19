@@ -6,7 +6,6 @@ struct BotSettingsPane: View {
   let thread: ChatThread
   let store: SessionStore
   let harnessBlock: String?
-  @State private var showHarness = false
   @State private var showPermissions = false
   @State private var aboutDraft: String?
   @State private var workdirDraft: String?
@@ -16,13 +15,7 @@ struct BotSettingsPane: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       section {
-        Button { showHarness = true } label: {
-          row("模型与运行时", detail: "这个 Bot 用哪个 CLI 和模型", value: harnessValue)
-        }
-        .buttonStyle(QuietHoverStyle()).disabled(harnessBlock != nil)
-        .popover(isPresented: $showHarness, arrowEdge: .leading) {
-          HarnessModelChooser(agent: agent, thread: thread, store: store)
-        }
+        HarnessPickerButton(agent: agent, thread: thread, store: store, settings: true)
         if let harnessBlock {
           Text(harnessBlock).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textTertiary)
             .padding(.horizontal, 8).padding(.bottom, 6)
@@ -119,10 +112,6 @@ struct BotSettingsPane: View {
       }
     }
     .padding(.horizontal, 4).padding(.bottom, 4).frame(width: 288, alignment: .leading)
-  }
-
-  private var harnessValue: String {
-    "\(agent.runtime.chooserLabel) · \(agent.model.isEmpty ? "CLI 默认" : agent.model)"
   }
 
   private func section<Content: View>(@ViewBuilder content: () -> Content) -> some View {

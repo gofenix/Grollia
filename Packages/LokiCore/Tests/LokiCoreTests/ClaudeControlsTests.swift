@@ -24,6 +24,93 @@ import Testing
     #expect(selected.contains("bypassPermissions") && !selected.contains("--permission-prompt-tool"))
     #expect(!StreamProtocol.arguments(runtime: .agy, sessionID: nil, prompt: "new", model: "sonnet", effort: "low").contains("--model"))
   }
+  @Test func configuredChoicesKeepExactIDsAndLimitEffortPerModel() {
+    let settings = Data(#"""
+      {
+        "model": "ignored",
+        "env": {
+          "ANTHROPIC_MODEL": "test/large[1m]",
+          "CLAUDE_CODE_MODEL_CAPABILITIES": "test/large=effort,xhigh_effort;other=effort,max_effort;unknown=effort"
+        },
+        "modelPicker": {"options": [
+          {"model": "test/large[1m]", "label": "Test Large"},
+          {"model": "other"}, {"model": "other", "label": "Duplicate"},
+          {"model": "MixedCase"}, {"model": "opus", "label": "Custom Opus"},
+          {"model": " "}, null
+        ]}
+      }
+      """#.utf8)
+    let help = ClaudeCapabilities.parse(help: Self.help)
+    let configured = help.configured(settings: settings, environment: [:])
+    #expect(configured.defaultID == "test/large[1m]")
+    #expect(configured.models == ["test/large[1m]", "other", "MixedCase", "opus", "fable", "sonnet"])
+    #expect(configured.choices.map(\.name) == ["Test Large", "other", "MixedCase", "Custom Opus", "Fable", "Sonnet"])
+    #expect(configured.choices.first?.efforts == ["low", "medium", "high", "xhigh"])
+    #expect(configured.permits(model: "", effort: "xhigh"))
+    #expect(!configured.permits(model: "", effort: "max"))
+    #expect(configured.permits(model: "other", effort: "max"))
+    #expect(!configured.permits(model: "other", effort: "xhigh"))
+    #expect(!configured.permits(model: "unknown", effort: ""))
+    #expect(configured.permits(model: "MixedCase", effort: ""))
+    #expect(!configured.permits(model: "MixedCase", effort: "low"))
+    #expect(configured.permits(model: "opus", effort: "low"))
+    let override = help.configured(settings: settings, environment: [
+      "ANTHROPIC_MODEL": "test/override", "CLAUDE_CODE_MODEL_CAPABILITIES": "test/override=effort",
+    ])
+    #expect(override.defaultID == "test/override")
+    #expect(override.permits(model: "test/override", effort: "medium"))
+    #expect(!override.permits(model: "test/large[1m]", effort: "xhigh"))
+  }
+
+  @Test func aliasesPreferExplicitCapabilitiesThenTheConfiguredTarget() {
+    let settings = Data(#"""
+      {
+        "model": "sonnet",
+        "env": {
+          "ANTHROPIC_DEFAULT_SONNET_MODEL": "custom/mimo",
+          "ANTHROPIC_DEFAULT_OPUS_MODEL": "custom/mimo",
+          "ANTHROPIC_DEFAULT_HAIKU_MODEL": "custom/mimo"
+        },
+        "modelPicker": {"options": [{"model":"haiku"}, {"model":"custom/mimo"}]}
+      }
+      """#.utf8)
+    let help = ClaudeCapabilities.parse(help: Self.help)
+    let noFlags = help.configured(settings: settings, environment: [:])
+    for id in ["sonnet", "haiku", "opus", "custom/mimo"] {
+      #expect(noFlags.choices.first { $0.id == id }?.efforts == [])
+      #expect(!noFlags.permits(model: id, effort: "low"))
+      #expect(noFlags.permits(model: id, effort: ""))
+    }
+    #expect(!noFlags.permits(model: "", effort: "max"))
+    let configured = help.configured(settings: settings, environment: [
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "custom/large[1m]",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+      "CLAUDE_CODE_MODEL_CAPABILITIES": "custom/large=effort,xhigh_effort;custom/mimo=effort;opus=effort,max_effort",
+    ])
+    #expect(configured.permits(model: "", effort: "xhigh"))
+    #expect(!configured.permits(model: "sonnet", effort: "max"))
+    #expect(configured.permits(model: "opus", effort: "max"))
+    #expect(!configured.permits(model: "custom/mimo", effort: "max"))
+    #expect(configured.permits(model: "haiku", effort: "low"))
+  }
+
+  @Test func configDirectoryRefreshDoesNotReusePreviousSettings() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appending(path: "settings.json")
+    let environment = ["CLAUDE_CONFIG_DIR": directory.path]
+    let help = ClaudeCapabilities.parse(help: Self.help)
+    try #"{"model":"custom/v1"}"#.write(to: file, atomically: true, encoding: .utf8)
+    #expect(help.configured(environment: environment).defaultID == "custom/v1")
+    try #"{"model":"custom/v2"}"#.write(to: file, atomically: true, encoding: .utf8)
+    let updated = help.configured(environment: environment)
+    #expect(updated.defaultID == "custom/v2")
+    #expect(!updated.permits(model: "custom/v1", effort: ""))
+    try "{".write(to: file, atomically: true, encoding: .utf8)
+    #expect(help.configured(environment: environment).models == help.models)
+  }
+
   @Test func cancellingDuringHelpCannotLaunchBackgroundTurn() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -86,7 +173,7 @@ import Testing
     let store = SessionStore(context: container.mainContext)
     let thread = try #require(container.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
     let agent = try #require(thread.agent)
-    #expect(agent.model == "sonnet" && agent.effort == "low")
+    #expect(agent.model == "fable" && agent.effort == "low")
     #expect(thread.cliSessionID == firstID)
     #expect(store.send("second only", in: thread))
     try await wait(store, thread)
@@ -100,7 +187,7 @@ import Testing
     }
     #expect(rows.count == 3)
     let resumed = try #require(rows[1]["args"] as? [String])
-    #expect(resumed.contains("--model") && resumed.contains("sonnet") && resumed.contains("--effort") && resumed.contains("low"))
+    #expect(resumed.contains("--model") && resumed.contains("fable") && resumed.contains("--effort") && resumed.contains("low"))
     #expect(resumed.contains(firstID))
     // The prompt is the reader's words followed by the app's hand-off protocol.
     #expect((rows[1]["prompt"] as? String)?.hasPrefix("second only") == true)
@@ -382,7 +469,7 @@ import Testing
     let container = try Persistence.makeContainer(at: url)
     let store = SessionStore(context: container.mainContext)
     let agent = Agent(name: "Claude", runtime: .claude)
-    agent.model = "sonnet"; agent.effort = "low"
+    agent.model = "fable"; agent.effort = "low"
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
     thread.binaryPath = binary; thread.workingDirectory = directory
