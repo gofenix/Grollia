@@ -181,7 +181,7 @@ import Testing
     agent.effort = "medium"
     #expect(store.send("third changed", in: thread))
     try await wait(store, thread)
-    #expect(thread.cliSessionID != firstID)
+    #expect(thread.cliSessionID == firstID)
     let rows = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").map {
       try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
     }
@@ -191,8 +191,9 @@ import Testing
     #expect(resumed.contains(firstID))
     // The prompt is the reader's words followed by the app's hand-off protocol.
     #expect((rows[1]["prompt"] as? String)?.hasPrefix("second only") == true)
-    #expect((rows[2]["args"] as? [String])?.contains("--resume") == false)
-    #expect((rows[2]["args"] as? [String])?.contains("medium") == true)
+    let changed = try #require(rows[2]["args"] as? [String])
+    #expect(changed.contains("--resume") && changed.contains(firstID))
+    #expect(changed.contains("medium"))
     agent.model = "invented"
     #expect(store.send("must not launch", in: thread))
     try await wait(store, thread, success: false)

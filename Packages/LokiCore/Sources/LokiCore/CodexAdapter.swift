@@ -132,7 +132,10 @@ public enum CodexProtocol {
   @ObservationIgnored private var awaitingInjection = false
   @ObservationIgnored private var inlinePending = false
   @ObservationIgnored private var turnSent = false
-  @ObservationIgnored private var nextRequestID = 6
+  @ObservationIgnored private var nextRequestID = 8
+  @ObservationIgnored private var resolvingDefaults: Int?
+  @ObservationIgnored private var defaultsTimeout: Task<Void, Never>?
+  @ObservationIgnored private var resolveResumeOverrides = false
   public var model = ""
   public var effort = ""
   public var permissionMode = BotPermissionMode.storedDefault
@@ -220,8 +223,46 @@ public enum CodexProtocol {
 
   private func sendTurn(_ thread: String, inline: Bool = false) throws {
     guard !turnSent else { return }
-    turnSent = true
     inlinePending = inline
+    // turn/start overrides are sticky. A resumed thread's model can be the previous
+    // turn's override, so resolve omitted values from the working directory instead.
+    if resolveResumeOverrides && (model.isEmpty || effort.isEmpty) {
+      resolvingDefaults = 6
+      try request(6, "config/read", ["cwd": directory, "includeLayers": false])
+      defaultsTimeout = Task { [weak self] in
+        try? await Task.sleep(for: .seconds(2))
+        guard !Task.isCancelled, let self, !terminal, resolvingDefaults != nil else { return }
+        do { try submitTurn(thread) } catch { fail(error.localizedDescription) }
+      }
+      return
+    }
+    try submitTurn(thread)
+  }
+
+  private func resolveDefaults(_ id: Int, result: [String: Any]?) throws {
+    guard resolvingDefaults == id, let sessionID else { return }
+    if id == 6, let config = result?["config"] as? [String: Any] {
+      if model.isEmpty { model = config["model"] as? String ?? "" }
+      if effort.isEmpty { effort = config["model_reasoning_effort"] as? String ?? "" }
+      if model.isEmpty || effort.isEmpty {
+        resolvingDefaults = 7
+        try request(7, "model/list", ["includeHidden": false, "limit": 100])
+        return
+      }
+    } else if id == 7, let rows = result?["data"] as? [[String: Any]],
+      let row = rows.first(where: { model.isEmpty ? $0["isDefault"] as? Bool == true : $0["model"] as? String == model }) {
+      if model.isEmpty { model = row["model"] as? String ?? "" }
+      if effort.isEmpty { effort = row["defaultReasoningEffort"] as? String ?? "" }
+    }
+    try submitTurn(sessionID)
+  }
+
+  private func submitTurn(_ thread: String) throws {
+    guard !turnSent else { return }
+    defaultsTimeout?.cancel()
+    resolvingDefaults = nil
+    turnSent = true
+    let inline = inlinePending
     let text = inline ? (handoff?.inline ?? "") + "\n\nUser message:\n" + prompt : prompt
     defer { images = [] }
     try request(4, "turn/start", CodexProtocol.turnRequest(
@@ -291,6 +332,10 @@ public enum CodexProtocol {
       }
       return
     }
+    if let id = object["id"] as? Int, id == 6 || id == 7 {
+      try resolveDefaults(id, result: object["result"] as? [String: Any])
+      return
+    }
     if let error = object["error"] as? [String: Any] {
       let code = error["code"] as? Int
       let responseID = object["id"] as? Int
@@ -328,13 +373,14 @@ public enum CodexProtocol {
       registeringTool = experimental && sessionID == nil && (historyRead != nil || handoff != nil)
       try openThread()
     case 3:
-      guard !turnSent, !awaitingInjection else { return }
+      guard !turnSent, !awaitingInjection, resolvingDefaults == nil else { return }
       guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String,
         !id.isEmpty, sessionID == nil || sessionID == id else {
         fail("Codex did not return the expected thread id")
         return
       }
       if sessionID == nil { canReadHistory = registeringTool }
+      else { resolveResumeOverrides = result["model"] is String }
       sessionID = id
       session(id)
       guard !terminal else { return }
@@ -428,6 +474,7 @@ public enum CodexProtocol {
   }
   public func cancel() {
     terminal = true
+    defaultsTimeout?.cancel()
     timeout?.cancel()
     permissions = []
     images = []
@@ -435,6 +482,7 @@ public enum CodexProtocol {
   }
   private func finish() {
     terminal = true
+    defaultsTimeout?.cancel()
     timeout?.cancel()
     permissions = []
     emit(.done)

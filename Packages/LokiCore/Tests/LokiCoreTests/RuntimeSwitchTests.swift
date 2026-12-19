@@ -189,8 +189,9 @@ import Testing
     for _ in 0..<200 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
     #expect(thread.orderedMessages.contains { $0.text == "FROM_CLAUDE" })
 
-    #expect(store.selectHarness(.codex, model: bot.modelSelection(for: .codex), in: thread))
-    #expect(bot.modelSelection(for: .codex) == codex)
+    let changed = HarnessModelSelection(model: "different-codex", effort: "medium")
+    #expect(store.selectHarness(.codex, model: changed, in: thread))
+    #expect(bot.modelSelection(for: .codex) == changed)
     #expect(bot.modelSelection(for: .claude) == claude)
     #expect(thread.binaryPath == "/bin/echo" && thread.binaryPath(for: .claude) == binary.path)
     #expect(store.send("BACK_AGAIN", in: thread))
@@ -203,18 +204,59 @@ import Testing
     #expect(!prompt.contains("ORIGINAL_QUESTION"))
   }
 
-  @Test func changingModelKeepsTheChatAndHandsOffBoundedContext() async throws {
+  @Test(arguments: [RuntimeKind.claude, .pi])
+  func legacyResidentSessionKeepsRouterIdentityWhenChangingModel(runtime: RuntimeKind) throws {
+    let (container, store, _, thread, bot) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    bot.runtime = runtime
+    bot.model = "old-model"
+    bot.effort = "low"
+    let old = bot.modelSelection(for: runtime)
+    let directory = thread.workingDirectory
+    let binary = thread.binaryPath
+    thread.cliSessionID = "native"
+    thread.contextCursor = 5
+    thread.sessionRuntime = runtime.rawValue
+    thread.contextKey = SessionContext.key(bot, directory: directory, binary: binary,
+      legacySelection: old) + ":router-v1"
+    thread.rememberRuntimeSession(id: "native", runtime: runtime.rawValue,
+      continuityKey: SessionContext.continuityKey(bot, directory: directory, binary: binary, legacySelection: old))
+    #expect(store.selectHarness(runtime, model: .init(model: "other"), in: thread))
+    _ = store.alignSession(thread, to: bot)
+    #expect(thread.cliSessionID == "native" && thread.contextCursor == 5)
+    #expect(thread.contextKey == SessionContext.key(bot, directory: directory, binary: binary) + ":router-v1")
+    #expect(thread.runtimeSession(for: runtime.rawValue)?.continuityKey ==
+      SessionContext.continuityKey(bot, directory: directory, binary: binary))
+    bot.instructions = "New identity"
+    _ = store.alignSession(thread, to: bot)
+    #expect(thread.cliSessionID == nil)
+  }
+
+  @Test(arguments: [
+    HarnessModelSelection(model: "new-model", effort: "low"),
+    HarnessModelSelection(model: "old-model", effort: "high"),
+    HarnessModelSelection(),
+  ])
+  func changingCodexOverridesResumesWithoutReplay(selection: HarnessModelSelection) async throws {
     let (container, store, recorder, thread, bot) = try setup()
     defer { withExtendedLifetime(container) {} }
+    bot.model = "old-model"
+    bot.effort = "low"
     #expect(store.send("FIRST", in: thread))
     recorder.finish("FIRST_ANSWER")
     for _ in 0..<200 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
-
-    #expect(store.selectHarness(.codex, model: .init(model: "new-model"), in: thread))
-    #expect(bot.model == "new-model" && bot.effort.isEmpty)
+    let old = bot.modelSelection(for: .codex)
+    thread.contextKey = SessionContext.key(bot, directory: thread.workingDirectory, binary: thread.binaryPath,
+      legacySelection: old)
+    var saved = try #require(thread.runtimeSession(for: "codex"))
+    saved.continuityKey = SessionContext.continuityKey(bot, directory: thread.workingDirectory,
+      binary: thread.binaryPath, legacySelection: old)
+    thread.upsertRuntimeSession(saved)
+    #expect(store.selectHarness(.codex, model: selection, in: thread))
+    #expect(bot.modelSelection(for: .codex) == selection)
     #expect(store.send("FOLLOW_UP", in: thread))
-    #expect(recorder.sessionIDs.last == .some(nil))
-    #expect(recorder.prompts.last?.contains("FIRST_ANSWER") == true)
+    #expect(recorder.sessionIDs.last == "sess-1")
+    #expect(recorder.prompts.last?.contains("FIRST_ANSWER") == false)
     #expect(thread.orderedMessages.contains { $0.text == "FIRST_ANSWER" })
   }
 }
@@ -309,11 +351,15 @@ extension RuntimeSwitchTests {
           params=req.get("params",{})
           def reply(data): send(dict(id=req["id"],result=data))
           if method in ("initialize","account/read"): reply({})
+          elif method=="config/read":
+              reply(dict(config=dict(model="configured-model")))
+          elif method=="model/list":
+              reply(dict(data=[dict(model="configured-model",defaultReasoningEffort="medium")]))
           elif method in ("thread/start","thread/resume"):
               resumed=method=="thread/resume"
               if resumed: assert params["threadId"]=="native"
               else: assert params["dynamicTools"][0]["name"]=="loki_thread_read"
-              reply(dict(thread=dict(id="native")))
+              reply(dict(thread=dict(id="native"),model="old-model",reasoningEffort="high"))
           elif method=="thread/inject_items":
               assert not resumed and not injected
               assert "earlier context" in str(params["items"])
@@ -321,6 +367,8 @@ extension RuntimeSwitchTests {
               reply({})
           elif method=="turn/start":
               assert injected != resumed
+              if resumed:
+                  assert params["model"]=="configured-model" and params["effort"]=="medium"
               assert params["input"][0]["text"]==("second" if resumed else "first")
               reply(dict(turn=dict(id="t")))
               if resumed:

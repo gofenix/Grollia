@@ -62,6 +62,7 @@ import SwiftData
   public var groupTasks: [UUID: Task<Void, Never>] = [:]
   public private(set) var nextRoomResponder: [UUID: String] = [:]
   private var groupInputIDs: [UUID: UUID] = [:]
+  @ObservationIgnored var streamEnvironment = ProcessInfo.processInfo.environment
   var resident: [UUID: StreamAdapter] = [:]
   let workerLimit = 4
   var workerAdapters: [UUID: any RuntimeConnection] = [:]
@@ -350,7 +351,8 @@ import SwiftData
   }
   @discardableResult
   public func createBot(name: String, runtime: RuntimeKind, workdir: String,
-    shape: AvatarShape? = nil, color: AvatarColor? = nil) -> Agent? {
+    shape: AvatarShape? = nil, color: AvatarColor? = nil,
+    selection: HarnessModelSelection = .init()) -> Agent? {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       errorMessage = "给这个 Bot 起个名字。"
@@ -360,6 +362,8 @@ import SwiftData
     let bot = Agent(name: String(trimmed.prefix(60)), runtime: runtime)
     bot.defaultWorkdir = directory.isEmpty
       ? FileManager.default.homeDirectoryForCurrentUser.path : directory
+    bot.model = selection.model
+    bot.effort = selection.effort
     bot.avatarShape = shape?.rawValue ?? ""
     bot.avatarColor = color?.rawValue ?? ""
     context.insert(bot)
@@ -589,6 +593,9 @@ import SwiftData
     let runtime = agent.runtime
     let personal = RuntimeCapabilities.supportsPersonalAgent(runtime)
     _ = alignSession(thread, to: agent)
+    if resident[thread.id]?.needsModelRefresh(binary: binary, selection: agent.modelSelection(for: runtime)) == true {
+      discardResident(thread) // Keep the native session and its context cursor.
+    }
     var history = HandoffHistory(messages: thread.messages, runtime: runtime, sessionID: thread.cliSessionID)
     if history.uncertain {
       // The previous process may have written to this session without acknowledging it.
@@ -972,6 +979,7 @@ import SwiftData
       return adapter
     }
     let adapter = StreamAdapter(runtime: runtime)
+    adapter.environment = streamEnvironment
     adapter.toolsDisabled = side
     adapter.permissionMode = agent.permissionMode
     if room || RuntimeCapabilities.keepsProcessAlive(runtime) {
@@ -1341,6 +1349,8 @@ import SwiftData
       !isBusy(thread), !thread.messages.contains(where: { $0.isInFlightWorker && !$0.hidden }) else { return false }
     let previous = agent.runtime
     guard previous != harness || selection != agent.modelSelection(for: previous) else { return true }
+    migrateSessionKeys(thread, agent: agent, runtime: previous)
+    if previous != harness { migrateSessionKeys(thread, agent: agent, runtime: harness) }
     if previous != harness {
       let nextBinary = thread.binaryPath(for: harness)
       // Park the session before changing the executable or model used by its key.
@@ -1895,7 +1905,7 @@ import SwiftData
     let dispatch = RoomDispatch(recipients: candidates.compactMap { member in
       member.agent.map { agent in
         RoomDispatch.Recipient(memberID: member.id,
-          configuration: SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath))
+          configuration: SessionContext.dispatchKey(agent, directory: room.workingDirectory, binary: room.binaryPath))
       }
     }, allowsHandoff: nil)
     guard let dispatchData = try? JSONEncoder().encode(dispatch),
@@ -1977,7 +1987,7 @@ import SwiftData
         for (index, recipient) in recipients.enumerated() {
           guard !Task.isCancelled else { break }
           guard let member = members[recipient.memberID], let agent = member.agent,
-            recipient.configuration == SessionContext.key(
+            recipient.configuration == SessionContext.dispatchKey(
               agent, directory: room.workingDirectory, binary: room.binaryPath) else {
             self.errorMessage = "排队中的成员配置已变更，请按新设置重新发送。"
             configurationChanged = true
@@ -2012,7 +2022,9 @@ import SwiftData
       return false
     }
     let key = SessionContext.key(agent, directory: room.workingDirectory, binary: room.binaryPath)
-    if let previous = member.contextKey, previous != key {
+    // Pre-upgrade room sessions used the full dispatch fingerprint.
+    if let previous = member.contextKey, previous != key,
+      previous != SessionContext.dispatchKey(agent, directory: room.workingDirectory, binary: room.binaryPath) {
       member.sessionID = nil
       member.cursor = -1
     }
@@ -2225,9 +2237,30 @@ import SwiftData
       thread.contextCursor = -1
     }
   }
+  // Validate the exact pre-upgrade fingerprint before dropping model/effort from it.
+  private func migrateSessionKeys(_ thread: ChatThread, agent: Agent, runtime: RuntimeKind) {
+    guard runtime != .agy else { return }
+    let selection = agent.modelSelection(for: runtime)
+    guard selection != .init() else { return }
+    let binary = thread.binaryPath(for: runtime)
+    let directory = thread.workingDirectory
+    if agent.runtime == runtime, thread.contextKey == sessionKey(agent, in: thread, runtime: runtime,
+      legacySelection: selection) {
+      thread.contextKey = sessionKey(agent, in: thread, runtime: runtime)
+    }
+    if var saved = thread.runtimeSession(for: runtime.rawValue),
+      saved.continuityKey == SessionContext.continuityKey(
+        agent, directory: directory, binary: binary, runtime: runtime, legacySelection: selection) {
+      saved.continuityKey = SessionContext.continuityKey(agent, directory: directory, binary: binary, runtime: runtime)
+      thread.upsertRuntimeSession(saved)
+    }
+  }
+
   /// Park each runtime session and resume it only when its continuity key matches.
   func alignSession(_ thread: ChatThread, to agent: Agent) -> Bool {
+    let before = (thread.cliSessionID, thread.contextCursor, thread.sessionRuntime, thread.contextKey)
     let runtime = agent.runtime
+    migrateSessionKeys(thread, agent: agent, runtime: runtime)
     let key = sessionKey(agent, in: thread, runtime: runtime)
     let continuity = SessionContext.continuityKey(
       agent, directory: thread.workingDirectory, binary: thread.binaryPath)
@@ -2239,7 +2272,6 @@ import SwiftData
       || thread.contextKey == previousKey
     let routerReset = RuntimeCapabilities.supportsPersonalAgent(runtime)
       && thread.contextKey == nil && thread.cliSessionID != nil
-    let before = (thread.cliSessionID, thread.contextCursor, thread.sessionRuntime, thread.contextKey)
     if switching && identitySame {
       thread.parkRuntimeSession(runtime: activeRuntime, fallbackContinuity: continuity)
       discardResident(thread)
@@ -2272,9 +2304,10 @@ import SwiftData
     return before != after
   }
 
-  private func sessionKey(_ agent: Agent, in thread: ChatThread, runtime: RuntimeKind) -> String {
+  private func sessionKey(_ agent: Agent, in thread: ChatThread, runtime: RuntimeKind,
+    legacySelection: HarnessModelSelection? = nil) -> String {
     let base = SessionContext.key(
-      agent, directory: thread.workingDirectory, binary: thread.binaryPath, runtime: runtime)
+      agent, directory: thread.workingDirectory, binary: thread.binaryPath, runtime: runtime, legacySelection: legacySelection)
     return base + (RuntimeCapabilities.supportsPersonalAgent(runtime) ? ":router-v1" : "")
   }
   @discardableResult public func save() -> Bool {

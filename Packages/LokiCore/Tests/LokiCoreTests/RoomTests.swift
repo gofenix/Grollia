@@ -570,7 +570,25 @@ import Testing
     #expect(direct.cliSessionID == nil)
   }
 
-  @Test func aRoomAsksEveryMemberAndQueuedEditsStop() async throws {
+  @Test func roomMigratesLegacyMemberKeyAndResumesAcrossModelChanges() async throws {
+    let (container, store, recorder, room, alpha, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    alpha.model = "old"
+    let member = try #require(room.members.first { $0.agent?.id == alpha.id })
+    member.sessionID = "parked"
+    member.contextKey = SessionContext.dispatchKey(alpha, directory: room.workingDirectory, binary: room.binaryPath)
+    #expect(store.send("@Alpha first", in: room))
+    try await wait(store, room)
+    #expect(recorder.resumes.first == "parked")
+    let session = try #require(member.sessionID)
+    alpha.model = "new"
+    #expect(store.send("@Alpha second", in: room))
+    try await wait(store, room)
+    #expect(recorder.resumes.last == session)
+  }
+
+  @Test(arguments: ["instructions", "model", "effort"])
+  func aRoomAsksEveryMemberAndQueuedEditsStop(change: String) async throws {
     let (container, store, recorder, room, _, beta) = try setup()
     defer { withExtendedLifetime(container) {} }
     // No mention: the whole room is asked, one member at a time.
@@ -583,7 +601,11 @@ import Testing
     for _ in 0..<100 where recorder.callbacks.count < 3 {
       try await Task.sleep(for: .milliseconds(2))
     }
-    beta.instructions = "Changed while queued"
+    switch change {
+    case "model": beta.model = "other-model"
+    case "effort": beta.effort = "high"
+    default: beta.instructions = "Changed while queued"
+    }
     recorder.callbacks[2](.done)
     #expect(
       room.members.first(where: { $0.position == 0 })?.cursor == room.orderedMessages.last?.sequence

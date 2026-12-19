@@ -1,5 +1,39 @@
 import Foundation
 
+struct ClaudeModelSettings {
+  let json: [String: Any]?
+  private let environment: [String: String]
+
+  init(settings: Data?, environment: [String: String]) {
+    self.environment = environment
+    json = settings.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+  }
+
+  static func read(_ environment: [String: String]) -> Data? {
+    let directory = environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.claude"
+    let file = URL(filePath: (directory as NSString).expandingTildeInPath).appending(path: "settings.json")
+    return try? Data(contentsOf: file)
+  }
+
+  func clean(_ value: Any?) -> String? {
+    guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !text.isEmpty, !text.contains("\0") else { return nil }
+    return text
+  }
+
+  func setting(_ key: String) -> String? {
+    clean(environment[key]) ?? clean((json?["env"] as? [String: Any])?[key])
+  }
+
+  var defaultID: String? { setting("ANTHROPIC_MODEL") ?? clean(json?["model"]) }
+
+  func aliasTarget(_ id: String) -> String? {
+    let base = id.hasSuffix("[1m]") ? String(id.dropLast(4)) : id
+    guard ClaudeCapabilities.fallbackModels.contains(base) else { return nil }
+    return setting("ANTHROPIC_DEFAULT_\(base.uppercased())_MODEL")
+  }
+}
+
 public struct ClaudeCapabilities: Equatable, Sendable {
   public var models: [String]
   public var efforts: [String]
@@ -33,15 +67,8 @@ public struct ClaudeCapabilities: Equatable, Sendable {
   }
 
   func configured(settings: Data?, environment: [String: String]) -> Self {
-    let json = settings.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-    let env = json?["env"] as? [String: Any]
-    func clean(_ value: Any?) -> String? {
-      guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !text.isEmpty, !text.contains("\0") else { return nil }
-      return text
-    }
-    func setting(_ key: String) -> String? { clean(environment[key]) ?? clean(env?[key]) }
-    let declarations = setting("CLAUDE_CODE_MODEL_CAPABILITIES") ?? ""
+    let config = ClaudeModelSettings(settings: settings, environment: environment)
+    let declarations = config.setting("CLAUDE_CODE_MODEL_CAPABILITIES") ?? ""
     var flags: [String: Set<String>] = [:]
     for entry in declarations.split(separator: ";") {
       let pair = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -53,7 +80,7 @@ public struct ClaudeCapabilities: Equatable, Sendable {
     var copy = withSettingsFallbacks()
     let aliases = copy.models
     copy.models = []
-    copy.defaultID = setting("ANTHROPIC_MODEL") ?? clean(json?["model"])
+    copy.defaultID = config.defaultID
     func add(_ id: String, label: String? = nil) {
       guard !copy.models.contains(id) else { return }
       copy.models.append(id)
@@ -61,7 +88,7 @@ public struct ClaudeCapabilities: Equatable, Sendable {
       copy.names[id] = label ?? (alias ? id.capitalized : id)
       // Context suffixes are part of --model, but capabilities can refer to the base ID.
       let base = id.hasSuffix("[1m]") ? String(id.dropLast(4)) : id
-      let target = Self.fallbackModels.contains(base) ? setting("ANTHROPIC_DEFAULT_\(base.uppercased())_MODEL") : nil
+      let target = config.aliasTarget(base)
       let targetFlags = target.flatMap { name in
         flags[name] ?? (name.hasSuffix("[1m]") ? flags[String(name.dropLast(4))] : nil)
       }
@@ -77,9 +104,9 @@ public struct ClaudeCapabilities: Equatable, Sendable {
         copy.modelEfforts[id] = []
       }
     }
-    let picker = json?["modelPicker"] as? [String: Any]
+    let picker = config.json?["modelPicker"] as? [String: Any]
     for case let option as [String: Any] in picker?["options"] as? [Any] ?? [] {
-      if let id = clean(option["model"]) { add(id, label: clean(option["label"])) }
+      if let id = config.clean(option["model"]) { add(id, label: config.clean(option["label"])) }
     }
     if let id = copy.defaultID { add(id) }
     for id in aliases { add(id) }
@@ -87,9 +114,7 @@ public struct ClaudeCapabilities: Equatable, Sendable {
   }
 
   func configured(environment: [String: String] = ProcessInfo.processInfo.environment) -> Self {
-    let directory = environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.claude"
-    let file = URL(filePath: (directory as NSString).expandingTildeInPath).appending(path: "settings.json")
-    return configured(settings: try? Data(contentsOf: file), environment: environment)
+    return configured(settings: ClaudeModelSettings.read(environment), environment: environment)
   }
 
   public func permits(model: String, effort: String) -> Bool {

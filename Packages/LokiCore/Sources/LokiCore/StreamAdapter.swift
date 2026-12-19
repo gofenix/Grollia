@@ -133,6 +133,34 @@ public enum StreamProtocol {
   public var effort = ""
   public var permissionMode = BotPermissionMode.storedDefault
   public var keepsProcessAlive = false
+  @ObservationIgnored var environment = ProcessInfo.processInfo.environment
+
+  // A resident CLI reads its model settings at launch. Only the active selection and
+  // its own alias target matter, not unrelated edits to the model picker or settings.
+  private struct LaunchModel: Equatable {
+    let id: String
+    var target: String?
+  }
+  @ObservationIgnored private var launchedModel: LaunchModel?
+
+  private func launchModel(binary: String) -> LaunchModel {
+    if runtime == .claude {
+      let config = ClaudeModelSettings(settings: ClaudeModelSettings.read(environment), environment: environment)
+      let id = model.isEmpty ? config.defaultID ?? "" : model
+      return LaunchModel(id: id, target: config.aliasTarget(id))
+    }
+    if runtime == .pi, model.isEmpty, let selection = PiSelection.read(binary: binary, environment: environment),
+      !selection.defaultProvider.isEmpty, !selection.defaultModel.isEmpty,
+      !selection.defaultProvider.contains("\0"), !selection.defaultModel.contains("\0") {
+      return LaunchModel(id: selection.defaultProvider + "/" + selection.defaultModel)
+    }
+    return LaunchModel(id: model)
+  }
+
+  func needsModelRefresh(binary: String, selection: HarnessModelSelection) -> Bool {
+    selection.model != model || selection.effort != effort || launchedModel != launchModel(binary: binary)
+  }
+
   var isRouter = false
   /// Side turns use the Router tool restrictions without its reply protocol.
   var toolsDisabled = false
@@ -213,7 +241,7 @@ public enum StreamProtocol {
             self.fail("This Claude CLI does not advertise --append-system-prompt. Agent instructions were not sent. Update the CLI or clear instructions to use its default persona.")
             return
           }
-          guard capabilities.configured().permits(model: self.model, effort: self.effort) else {
+          guard capabilities.configured(environment: self.environment).permits(model: self.model, effort: self.effort) else {
             self.fail("Saved Claude model/effort is not advertised by this CLI. Refresh settings or use Runtime default.")
             return
           }
@@ -241,8 +269,12 @@ public enum StreamProtocol {
     self.sessionID = resume
     if sessionID == nil, let resume { session(resume) }
     let restrictTools = isRouter || toolsDisabled
+    let selection = launchModel(binary: binary)
+    launchedModel = selection
+    // A resumed session may restore the previous model ahead of the current CLI default.
+    let requested = sessionID == nil ? model : selection.id
     var arguments = StreamProtocol.arguments(
-      runtime: runtime, sessionID: resume, prompt: prompt, model: model, effort: effort,
+      runtime: runtime, sessionID: resume, prompt: prompt, model: requested, effort: effort,
       instructions: instructions, permissionMode: restrictTools ? BotPermissionMode.dontAsk.rawValue : permissionMode)
     if restrictTools {
       switch runtime {
@@ -266,7 +298,8 @@ public enum StreamProtocol {
     awaitingProcessExit = true
     do {
       try process.start(
-      binary: binary, arguments: arguments, directory: directory, receive: { [weak self] in self?.receive($0) },
+      binary: binary, arguments: arguments, directory: directory, environment: environment,
+      receive: { [weak self] in self?.receive($0) },
       exited: { [weak self] status in
         guard let self else { return }
         self.processExited(status)

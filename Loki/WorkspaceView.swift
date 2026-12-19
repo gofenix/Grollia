@@ -90,19 +90,13 @@ struct WorkspaceView: View {
   }
 
   private func createBot() {
+    let defaults = NewBotDefaults.resolve(selected: selectedThread, recent: threads)
     guard let bot = store.createBot(
-      name: newBotName, runtime: Self.preferredRuntime(),
+      name: newBotName, runtime: defaults.runtime,
       workdir: FileManager.default.homeDirectoryForCurrentUser.path,
-      shape: newBotAvatar.shape, color: newBotAvatar.color) else { return }
+      shape: newBotAvatar.shape, color: newBotAvatar.color, selection: defaults.selection) else { return }
     showNewBot = false
     if let thread = store.homeThread(for: bot) { selection = thread.id }
-  }
-
-  private static func preferredRuntime() -> RuntimeKind {
-    for kind in [RuntimeKind.claude, .codex, .pi] where RuntimeDiscovery.find(kind) != nil {
-      return kind
-    }
-    return .claude
   }
 
   private func repairBotHomes() {

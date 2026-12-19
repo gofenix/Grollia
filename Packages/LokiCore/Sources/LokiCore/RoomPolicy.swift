@@ -109,11 +109,14 @@ public enum TracePrivacy {
 
 public enum SessionContext {
   public static func key(
-    _ agent: Agent, directory: String, binary: String, runtime: RuntimeKind? = nil) -> String {
+    _ agent: Agent, directory: String, binary: String, runtime: RuntimeKind? = nil,
+    legacySelection: HarnessModelSelection? = nil) -> String {
     let runtime = runtime ?? agent.runtime
+    // A model change can require a new process without changing the native conversation.
+    let selection = legacySelection ?? (runtime == .agy ? agent.modelSelection(for: runtime) : .init())
     var values = [
       agent.id.uuidString, agent.name, runtime.rawValue, agent.instructions,
-      agent.domain, agent.model, agent.effort, agent.permissionMode, directory, binary,
+      agent.domain, selection.model, selection.effort, agent.permissionMode, directory, binary,
     ]
     if runtime == .claude && !agent.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       values.append("claude-append-instructions-v1")
@@ -121,11 +124,19 @@ public enum SessionContext {
     // Memory edits change prompt context without invalidating the native session.
     return fingerprint(values)
   }
+  /// A queued message is addressed to the exact model and effort selected at enqueue time.
+  static func dispatchKey(_ agent: Agent, directory: String, binary: String) -> String {
+    key(agent, directory: directory, binary: binary, legacySelection: agent.modelSelection(for: agent.runtime))
+  }
+
   /// Continuity survives a runtime switch but depends on instructions and directory.
-  public static func continuityKey(_ agent: Agent, directory: String, binary: String) -> String {
+  public static func continuityKey(_ agent: Agent, directory: String, binary: String,
+    runtime: RuntimeKind? = nil, legacySelection: HarnessModelSelection? = nil) -> String {
+    let runtime = runtime ?? agent.runtime
+    let selection = legacySelection ?? (runtime == .agy ? agent.modelSelection(for: runtime) : .init())
     let values = [
-      agent.id.uuidString, agent.name, agent.instructions, agent.domain, agent.model,
-      agent.effort, agent.permissionMode, directory, binary,
+      agent.id.uuidString, agent.name, agent.instructions, agent.domain, selection.model,
+      selection.effort, agent.permissionMode, directory, binary,
     ]
     return fingerprint(values)
   }
