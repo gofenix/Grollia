@@ -218,3 +218,134 @@ import Testing
     #expect(thread.orderedMessages.contains { $0.text == "FIRST_ANSWER" })
   }
 }
+
+extension RuntimeSwitchTests {
+  @Test func handoffSurvivesReopenAndUncertainDeliveryRetiresSession() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appending(path: "handoff.store")
+    let sourceID: String
+    let cursor: Int
+    do {
+      let database = try Persistence.makeContainer(at: url)
+      let recorder = Recorder()
+      let store = SessionStore(context: database.mainContext, makeCodex: { _ in recorder })
+      let bot = Agent(name: "Switcher", runtime: .codex)
+      bot.defaultWorkdir = root.path
+      database.mainContext.insert(bot)
+      let chat = try #require(store.homeThread(for: bot))
+      chat.binaryPath = "/bin/echo"
+      let prior = Message(role: .assistant, text: "from another harness", sequence: 0)
+      sourceID = prior.id.uuidString
+      chat.messages.append(prior)
+      try #require(store.send("continue", in: chat))
+      let run = try #require(chat.orderedMessages.last?.run)
+      #expect(run.handoffDelivery?.status == .pending)
+      recorder.finish("finished")
+      cursor = chat.contextCursor
+      #expect(cursor == 2)
+    }
+
+    let database = try Persistence.makeContainer(at: url)
+    let recorder = Recorder()
+    let store = SessionStore(context: database.mainContext, makeCodex: { _ in recorder })
+    let chat = try #require(try database.mainContext.fetch(FetchDescriptor<ChatThread>()).first)
+    let run = try #require(chat.orderedMessages.last?.run)
+    let receipt = try #require(run.handoffDelivery)
+    #expect(receipt.status == .inline)
+    #expect(receipt.itemIDs == [sourceID])
+    #expect(receipt.strategy == "full_thread_summary")
+    #expect(receipt.sessionID == "sess-1")
+    #expect(chat.contextCursor == cursor)
+    #expect(chat.runtimeSession(for: "codex")?.cursor == cursor)
+    chat.contextCursor = -1 // A stale cursor must not duplicate an acknowledged item.
+    try #require(store.send("again", in: chat))
+    #expect(recorder.sessionIDs.first == "sess-1")
+    #expect(recorder.prompts.first?.contains("from another harness") == false)
+    recorder.finish("done")
+    run.handoffDelivery?.status = .pending
+    try #require(store.save())
+    try #require(store.send("after interruption", in: chat))
+    #expect(recorder.sessionIDs.last == .some(nil))
+    #expect(recorder.prompts.last?.contains("from another harness") == true)
+    recorder.finish("fresh")
+  }
+
+  @Test func workerDeliverySurvivesRoundTrip() {
+    let run = Run(status: .completed)
+    run.recordReport(to: "a", runtime: "codex")
+    run.recordReport(to: "b", runtime: "claude")
+    #expect(run.hasReported(to: "a", runtime: "codex"))
+    #expect(run.hasReported(to: "b", runtime: "claude"))
+    #expect(!run.hasReported(to: "a", runtime: "claude"))
+    #expect(!run.hasReported(to: "c", runtime: "codex"))
+  }
+}
+
+extension RuntimeSwitchTests {
+  @Test func nativeHandoffCanReadPriorOmissionOnResume() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let database = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: database.mainContext)
+    let bot = Agent(name: "Target", runtime: .codex)
+    bot.defaultWorkdir = root.path
+    database.mainContext.insert(bot)
+    let chat = try #require(store.homeThread(for: bot))
+    let long = Message(role: .assistant, text: String(repeating: "archived", count: 12000), sequence: 0)
+    chat.messages.append(long)
+    chat.messages.append(Message(role: .user, text: "earlier context", sequence: 1))
+    let binary = root.appending(path: "codex")
+    let script = #"""
+      #!/usr/bin/python3 -u
+      import sys,json
+      injected = False
+      def send(obj): print(json.dumps(obj),flush=True)
+      def done(): send(dict(method="turn/completed",params=dict(turn=dict(status="completed"))))
+      for line in sys.stdin:
+          req=json.loads(line)
+          method=req.get("method")
+          params=req.get("params",{})
+          def reply(data): send(dict(id=req["id"],result=data))
+          if method in ("initialize","account/read"): reply({})
+          elif method in ("thread/start","thread/resume"):
+              resumed=method=="thread/resume"
+              if resumed: assert params["threadId"]=="native"
+              else: assert params["dynamicTools"][0]["name"]=="loki_thread_read"
+              reply(dict(thread=dict(id="native")))
+          elif method=="thread/inject_items":
+              assert not resumed and not injected
+              assert "earlier context" in str(params["items"])
+              injected=True
+              reply({})
+          elif method=="turn/start":
+              assert injected != resumed
+              assert params["input"][0]["text"]==("second" if resumed else "first")
+              reply(dict(turn=dict(id="t")))
+              if resumed:
+                  send(dict(id=101,method="item/tool/call",params=dict(threadId="native",turnId="t",tool="loki_thread_read",arguments=dict(itemId="\#(long.id.uuidString)",textOffset=0))))
+              else: done()
+          elif req.get("id")==101:
+              assert req["result"]["success"] and "archived" in str(req["result"])
+              done()
+      """#
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    chat.binaryPath = binary.path
+    for prompt in ["first", "second"] {
+      try #require(store.send(prompt, in: chat))
+      for _ in 0..<250 where store.isBusy(chat) { try await Task.sleep(for: .milliseconds(20)) }
+      let run = try #require(chat.orderedMessages.last?.run)
+      try #require(run.status == .completed, "\(run.errorMessage ?? "turn timed out")")
+      if prompt == "first" {
+        let receipt = try #require(run.handoffDelivery)
+        #expect(receipt.status == .injected)
+        #expect(receipt.sessionID == "native")
+        #expect(receipt.omittedIDs == [long.id.uuidString])
+      } else {
+        #expect(run.handoffDelivery == nil)
+      }
+    }
+  }
+}

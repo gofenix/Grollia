@@ -522,6 +522,8 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
   public var duration: Double
   public var cliSessionID: String?
   public var reportedToSessionID: String?
+  var handoffDeliveryData: Data?
+  var workerReportTargets: Data?
   /// Static samples from early stores are still labeled in the transcript.
   public var isDemo: Bool
   public var message: Message?

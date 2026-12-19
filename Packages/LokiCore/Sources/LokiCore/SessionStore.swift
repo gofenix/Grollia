@@ -589,6 +589,15 @@ import SwiftData
     let runtime = agent.runtime
     let personal = RuntimeCapabilities.supportsPersonalAgent(runtime)
     _ = alignSession(thread, to: agent)
+    var history = HandoffHistory(messages: thread.messages, runtime: runtime, sessionID: thread.cliSessionID)
+    if history.uncertain {
+      // The previous process may have written to this session without acknowledging it.
+      discardResident(thread)
+      thread.removeRuntimeSession(runtime.rawValue)
+      thread.cliSessionID = nil
+      thread.contextCursor = -1
+      history = HandoffHistory(messages: [], runtime: runtime, sessionID: nil)
+    }
     let reply = newAssistantMessage(in: thread, agent: agent)
     reply.sourceMessageIDs = incoming.map(\.id)
     let run = Run(status: .running)
@@ -596,7 +605,6 @@ import SwiftData
     reply.run = run
     thread.messages.append(reply)
     setStage(.thinking, for: reply.id)
-    guard save() else { return }
     let attachments = incoming.flatMap(\.attachments)
     let messages = incoming.map { message in
       let quoted = message.quotedMessage
@@ -621,9 +629,7 @@ import SwiftData
       $0.sequence > thread.contextCursor && $0.dispatchedTask == nil
         && $0.scheduleRaw.isEmpty
     }
-    let handoff = ContextHandoff.prompt(history: unseen, request: current, resumed: thread.cliSessionID != nil,
-      images: attachments.count(where: \.isImage), files: attachments.count { !$0.isImage })
-    var parts = handoff.isEmpty ? [current] : [handoff, "User message:\n\(current)"]
+    var parts = [current]
     if let workers = workerContext(from: earlier, for: reply, in: thread) { parts.append(workers) }
     if personal {
       let recent = earlier.filter { $0.isWorkerTask && $0.run != nil }
@@ -631,7 +637,46 @@ import SwiftData
       if !recent.isEmpty { parts.append("Recent task IDs:\n" + recent.joined(separator: "\n")) }
       parts.append(RouterDecision.instructions)
     }
-    let input = parts.joined(separator: "\n\n")
+    let request = parts.joined(separator: "\n\n")
+    let adapter = resident[thread.id] == nil || thread.cliSessionID == nil
+      ? makeTurnAdapter(runtime, agent: agent,
+        instructions: BotPrompt.instructions(soul: agent.instructions, memory: agent.memory)) : nil
+    let codex = adapter as? CodexAdapter
+    let plan = ContextHandoff.plan(history: unseen, request: request, resumed: thread.cliSessionID != nil,
+      images: attachments.count(where: \.isImage), files: attachments.count { !$0.isImage },
+      excluding: history.delivered, canRead: codex != nil)
+    var input = request
+    if let plan {
+      run.handoffDelivery = HandoffDelivery(runtime: runtime, sessionID: thread.cliSessionID,
+        plan: plan, history: unseen)
+      if codex == nil { input = plan.inline + "\n\nUser message:\n" + request }
+    }
+    // Save the run and delivery together before handing data to any process.
+    guard save() else {
+      presentedResults.removeValue(forKey: reply.id)
+      clearStage(for: reply.id)
+      return
+    }
+    if let codex {
+      codex.canReadHistory = thread.runtimeSession(for: runtime.rawValue)?.supportsHistoryRead == true
+      var readable = plan ?? ContextHandoff.Plan(context: "", inline: "", selected: [], omitted: [])
+      if !history.omitted.isEmpty {
+        let old = earlier.filter { $0.sequence <= thread.contextCursor && $0.scheduleRaw.isEmpty }
+        readable.omitted += ContextHandoff.items(from: old).filter { history.omitted.contains($0.id) }
+      }
+      codex.historyRead = { [readable] id, offset in readable.read(itemId: id, textOffset: offset) }
+      codex.handoff = plan
+      codex.onHandoff = { [weak self, weak run] status, id in
+        guard let self, let run, run.status == .running, run.cliSessionID == id,
+          var receipt = run.handoffDelivery, let state = HandoffDelivery.Status(rawValue: status)
+          else { return false }
+        receipt.sessionID = id
+        receipt.status = state
+        receipt.updatedAt = .now
+        run.handoffDelivery = receipt
+        return self.save()
+      }
+    }
     let images = AttachmentStore.images(of: attachments, includeBytes: runtime != .codex)
     if let stream = resident[thread.id], thread.cliSessionID != nil {
       do {
@@ -644,7 +689,7 @@ import SwiftData
       }
     }
     startTurn(input, reply: reply, run: run, in: thread, agent: agent,
-      images: images, binary: binary, runtime: runtime, asRouter: personal)
+      images: images, binary: binary, runtime: runtime, asRouter: personal, prepared: adapter)
   }
 
   /// Include pending tasks and budgeted results the target CLI session has not seen.
@@ -652,7 +697,7 @@ import SwiftData
     let unreportedAll = earlier.filter { task in
       guard task.isWorkerTask, let run = task.run,
         [.completed, .failed, .cancelled, .unavailable].contains(run.status) else { return false }
-      return thread.cliSessionID == nil || run.reportedToSessionID != thread.cliSessionID
+      return !run.hasReported(to: thread.cliSessionID, runtime: thread.sessionRuntime)
     }
     let unreported = thread.cliSessionID == nil
       ? Array(unreportedAll.suffix(Self.maxUnreportedWorkersOnReset))
@@ -856,7 +901,8 @@ import SwiftData
 
   func startTurn(_ input: String, reply: Message, run: Run, in thread: ChatThread, agent: Agent,
     emit: ((RuntimeEvent) -> Void)? = nil, images: [AttachmentStore.Image] = [], binary: String? = nil,
-    runtime: RuntimeKind? = nil, asRouter: Bool = false, isolated: Bool = false, guestDirectory: String? = nil) {
+    runtime: RuntimeKind? = nil, asRouter: Bool = false, isolated: Bool = false, guestDirectory: String? = nil,
+    prepared: (any RuntimeConnection)? = nil) {
     _ = prepareStreamTurn(for: reply, run: run, in: thread)
     let runtime = runtime ?? agent.runtime
     guard let binary = binary ?? RuntimeDiscovery.find(runtime, override: thread.binaryPath) else {
@@ -869,7 +915,7 @@ import SwiftData
     let side = isolated || !reply.scheduleRaw.isEmpty
     let isGuest = guestDirectory != nil
     let ephemeral = isWorker || side || isGuest
-    let adapter = makeTurnAdapter(runtime, agent: agent,
+    let adapter = prepared ?? makeTurnAdapter(runtime, agent: agent,
       instructions: BotPrompt.instructions(soul: agent.instructions, memory: agent.memory), side: side)
     if let stream = adapter as? StreamAdapter {
       if RuntimeCapabilities.keepsProcessAlive(runtime) {
@@ -891,15 +937,20 @@ import SwiftData
     }
     // Isolated turns own their process and cannot resume the host's session.
     launch(adapter, binary: binary, sessionID: ephemeral ? nil : thread.cliSessionID,
-      prompt: input, images: images, reply: reply, in: thread, directory: guestDirectory, session: { [weak self] id in
+      prompt: input, images: images, reply: reply, in: thread, directory: guestDirectory, session: { [weak self, weak codex = adapter as? CodexAdapter] id in
         guard run.status == .running else { return }
         run.cliSessionID = id
+        if run.handoffDelivery != nil { run.handoffDelivery?.sessionID = id }
         if !ephemeral {
           thread.sessionRuntime = runtime.rawValue
           thread.cliSessionID = id
           thread.rememberRuntimeSession(
             id: id, runtime: runtime.rawValue, continuityKey: SessionContext.continuityKey(
               agent, directory: thread.workingDirectory, binary: thread.binaryPath))
+          if let codex, var record = thread.runtimeSession(for: runtime.rawValue) {
+            record.supportsHistoryRead = codex.canReadHistory
+            thread.upsertRuntimeSession(record)
+          }
         }
         if self?.save() == false {
           if ephemeral { self?.stopWorkerProcess(reply.id) }
@@ -1208,9 +1259,14 @@ import SwiftData
         }
       }
       if thread.kind == .direct { setDelivery(for: reply, in: thread, to: .handled) }
+      if var receipt = run.handoffDelivery, receipt.status == .pending {
+        receipt.status = .inline
+        receipt.updatedAt = .now
+        run.handoffDelivery = receipt
+      }
       let results = presentedResults.removeValue(forKey: replyID)
       if let sessionID = thread.cliSessionID, let results {
-        for result in results { result.reportedToSessionID = sessionID }
+        for result in results { result.recordReport(to: sessionID, runtime: thread.sessionRuntime) }
       }
       clearStage(for: replyID)
       finishRun(run, reply: reply, in: thread, status: .completed)

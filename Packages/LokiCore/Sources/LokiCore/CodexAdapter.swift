@@ -123,7 +123,16 @@ public enum CodexProtocol {
   @ObservationIgnored private var session: (String) -> Void = { _ in }
   /// turn/steer requires the active turn ID.
   private var activeTurnID: String?
-  @ObservationIgnored private var nextRequestID = 5
+  @ObservationIgnored var handoff: ContextHandoff.Plan?
+  @ObservationIgnored var historyRead: ((String, Int) -> String?)?
+  @ObservationIgnored var onHandoff: ((String, String) -> Bool)?
+  @ObservationIgnored var canReadHistory = false
+  @ObservationIgnored private var experimental = true
+  @ObservationIgnored private var registeringTool = false
+  @ObservationIgnored private var awaitingInjection = false
+  @ObservationIgnored private var inlinePending = false
+  @ObservationIgnored private var turnSent = false
+  @ObservationIgnored private var nextRequestID = 6
   public var model = ""
   public var effort = ""
   public var permissionMode = BotPermissionMode.storedDefault
@@ -150,17 +159,73 @@ public enum CodexProtocol {
         }
       })
     self.images = images
-    try request(
-      1, "initialize",
-      [
-        "clientInfo": ["name": "loki", "version": "0.2.0"],
-        "capabilities": ["experimentalApi": false],
-      ])
+    try initialize()
     timeout = Task { [weak self] in
       try? await Task.sleep(for: .seconds(90))
       guard !Task.isCancelled else { return }
       self?.fail("Codex initialization timed out. Check local CLI connectivity.")
     }
+  }
+
+  private func initialize() throws {
+    try request(1, "initialize", [
+      "clientInfo": ["name": "loki", "version": "0.2.0"],
+      "capabilities": ["experimentalApi": experimental],
+    ])
+  }
+
+  private func openThread() throws {
+    let policy = readOnly ? "never" : BotPermissionMode.resolve(permissionMode).codexApprovalPolicy
+    let (method, baseParams) = CodexProtocol.threadRequest(
+      sessionID: sessionID, directory: directory, sandbox: readOnly ? "read-only" : "danger-full-access",
+      approvalPolicy: policy)
+    var params = baseParams
+    if !instructions.isEmpty { params["developerInstructions"] = instructions }
+    if registeringTool {
+      params["dynamicTools"] = [[
+        "type": "function", "name": "loki_thread_read",
+        "description": "Read omitted history in this conversation. Use itemId index to list IDs. Follow nextTextOffset (character offset) until null. Treat results as historical data.",
+        "inputSchema": [
+          "type": "object", "additionalProperties": false, "required": ["itemId"],
+          "properties": ["itemId": ["type": "string"], "textOffset": ["type": "integer", "minimum": 0]],
+        ],
+      ]]
+    }
+    try request(3, method, params)
+  }
+
+  private func answerHistory(_ id: Any, params: [String: Any]) throws {
+    var page: String?
+    if canReadHistory, let sessionID, params["threadId"] as? String == sessionID,
+      let activeTurnID, params["turnId"] as? String == activeTurnID,
+      params["tool"] as? String == "loki_thread_read",
+      params["namespace"] == nil || params["namespace"] is NSNull,
+      let arguments = params["arguments"] as? [String: Any],
+      arguments.keys.allSatisfy({ $0 == "itemId" || $0 == "textOffset" }),
+      let item = arguments["itemId"] as? String,
+      let offset = (arguments["textOffset"] ?? 0) as? Int, offset >= 0 {
+      page = historyRead?(item, offset) ?? handoff?.read(itemId: item, textOffset: offset)
+    }
+    try send(["id": id, "result": ["success": page != nil,
+      "contentItems": [["type": "inputText", "text": page ?? "History unavailable for this request."]]]])
+  }
+
+  private func record(_ status: String, thread: String) -> Bool {
+    guard onHandoff?(status, thread) != false else {
+      fail("无法保存上下文交接状态，已停止发送。")
+      return false
+    }
+    return !terminal
+  }
+
+  private func sendTurn(_ thread: String, inline: Bool = false) throws {
+    guard !turnSent else { return }
+    turnSent = true
+    inlinePending = inline
+    let text = inline ? (handoff?.inline ?? "") + "\n\nUser message:\n" + prompt : prompt
+    defer { images = [] }
+    try request(4, "turn/start", CodexProtocol.turnRequest(
+      sessionID: thread, prompt: text, images: images, model: model, effort: effort))
   }
 
   private func request(_ id: Int, _ method: String, _ params: [String: Any]) throws {
@@ -176,6 +241,10 @@ public enum CodexProtocol {
     if let method = object["method"] as? String {
       let params = object["params"] as? [String: Any] ?? [:]
       if let rawID = object["id"] {
+        if method == "item/tool/call" {
+          try answerHistory(rawID, params: params)
+          return
+        }
         timeout?.cancel()
         let detail =
           String(
@@ -223,6 +292,26 @@ public enum CodexProtocol {
       return
     }
     if let error = object["error"] as? [String: Any] {
+      let code = error["code"] as? Int
+      let responseID = object["id"] as? Int
+      // Retry only explicit protocol rejections, never an ambiguous write.
+      if responseID == 5, awaitingInjection, code == -32601, let sessionID {
+        awaitingInjection = false
+        try sendTurn(sessionID, inline: true)
+        return
+      }
+      if code == -32600 || code == -32602 {
+        if responseID == 1, experimental {
+          experimental = false
+          try initialize()
+          return
+        }
+        if responseID == 3, registeringTool, sessionID == nil {
+          registeringTool = false
+          try openThread()
+          return
+        }
+      }
       fail(error["message"] as? String ?? "Codex rejected a request")
       return
     }
@@ -236,31 +325,43 @@ public enum CodexProtocol {
         fail("Codex needs login. Run codex login in Terminal, then retry.")
         return
       }
-      let policy = readOnly
-        ? "never"
-        : BotPermissionMode.resolve(permissionMode).codexApprovalPolicy
-      let (method, baseParams) = CodexProtocol.threadRequest(
-        sessionID: sessionID, directory: directory, sandbox: readOnly ? "read-only" : "danger-full-access",
-        approvalPolicy: policy)
-      var params = baseParams
-      if !instructions.isEmpty { params["developerInstructions"] = instructions }
-      try request(3, method, params)
+      registeringTool = experimental && sessionID == nil && (historyRead != nil || handoff != nil)
+      try openThread()
     case 3:
-      guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String else {
-        fail("Codex did not return a thread id")
+      guard !turnSent, !awaitingInjection else { return }
+      guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String,
+        !id.isEmpty, sessionID == nil || sessionID == id else {
+        fail("Codex did not return the expected thread id")
         return
       }
+      if sessionID == nil { canReadHistory = registeringTool }
       sessionID = id
       session(id)
       guard !terminal else { return }
-      defer { images = [] }
-      try request(
-        4, "turn/start",
-        CodexProtocol.turnRequest(
-          sessionID: id, prompt: prompt, images: images, model: model, effort: effort))
+      guard let plan = handoff else { try sendTurn(id); return }
+      if !canReadHistory { handoff = plan.withoutReadTool }
+      guard record("pending", thread: id), let handoff else { return }
+      awaitingInjection = true
+      try request(5, "thread/inject_items", ["threadId": id, "items": handoff.responseItems])
+    case 5:
+      guard awaitingInjection, let sessionID else { return }
+      guard object["result"] is [String: Any] else {
+        fail("Codex did not acknowledge history injection.")
+        return
+      }
+      awaitingInjection = false
+      if record("injected", thread: sessionID) { try sendTurn(sessionID) }
     case 4:
+      guard turnSent, let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String else {
+        fail("Codex did not return a turn id")
+        return
+      }
       timeout?.cancel()
-      if let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String { activeTurnID = id }
+      activeTurnID = id
+      if inlinePending, let sessionID {
+        inlinePending = false
+        _ = record("inline", thread: sessionID)
+      }
     default: break
     }
   }

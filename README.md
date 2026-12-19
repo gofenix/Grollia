@@ -78,7 +78,13 @@ Multica 源码仅用于理解协议和信息结构，SwiftUI 与 broker 独立�
 
 ## Group/session milestone
 
-新建菜单提供 Manage agents 和 New group room。可新增/编辑 identity 的姓名、instructions、domain keywords、默认工作目录与 runtime。Model ID 与 thinking effort ID 仅为 Codex 启用，使用已安装 app-server public schema 的 `turn/start.model` 和 `turn/start.effort`；空值沿用 runtime 默认，填写的 ID 由 CLI 校验。自定义值尚未实测供应商兼容性。切换既有 direct thread 的 runtime 会作废旧 CLI session（新 runtime 无法 resume 旧 session），下一次发送带着本地对话上下文重新开一个 session，不弹窗拦截。
+新建菜单提供 Manage agents 和 New group room。可新增/编辑 identity 的姓名、instructions、domain keywords、默认工作目录与 runtime。Model ID 与 thinking effort ID 仅为 Codex 启用，使用已安装 app-server public schema 的 `turn/start.model` 和 `turn/start.effort`；空值沿用 runtime 默认，填写的 ID 由 CLI 校验。自定义值尚未实测供应商兼容性。
+
+直聊切换 Harness 时，Loki 按运行时保留各自的原生会话。下一次发送时，若目标会话的配置仍匹配，就恢复该会话并补充游标之后的历史。首次使用或配置不匹配时，从本地可见历史重新选取上下文。交接记录按运行时和原生会话 ID 区分，记录已交付与省略的条目 ID，避免重复投递。
+
+Codex 优先调用 `thread/inject_items`，按 user / assistant 角色注入历史，确认成功后再发当前请求。只有明确返回方法不存在（`-32601`）才改用文本交接。其他运行时直接使用文本。交接结果不确定时停止本轮，后续发送放弃不确定的原生会话并从本地历史重建。
+
+直聊交接最多选取 64,000 字节的历史，实际额度还受当前请求和附件影响。支持并注册了动态工具的 Codex 会话可通过 `loki_thread_read` 读取当前会话省略的历史文本。用 `itemId="index"` 查看条目 ID，再按 ID 和 `nextTextOffset` 分页，每页最多 4,000 个字符。工具执行只作为历史文本提供，历史附件、推理状态和工具调用不会重放。
 
 群创建选择至少两个独立 Codex identity，可共用同一个安装的 codex。每个 `RoomMember` 持有独立 CLI session ID 和 context cursor，room 间也分离。新输入只提供该 member cursor 后的可见 room context，成功后推进到其回复序号。中断时清除该 member 的不确定 CLI session 并重置 cursor，下一次新建 session 从 room context 重建。默认使用 room 工作目录，初值来自第一个成员，可在 Thread settings 编辑。
 

@@ -5,6 +5,7 @@ struct RuntimeSessionRecord: Codable, Equatable, Sendable {
   var sessionID: String
   var cursor: Int
   var continuityKey: String
+  var supportsHistoryRead: Bool? = nil
 }
 
 extension ChatThread {
@@ -57,7 +58,68 @@ enum ContextHandoff {
     var text: String
     var sequence: Int
     var status: String?
+    var rendered: String { ContextHandoff.render(self) }
   }
+  struct Plan: Sendable {
+    var context: String
+    var inline: String
+    var selected: [Item]
+    var omitted: [Item]
+
+    static let toolNote =
+      "Use loki_thread_read(itemId: \"index\", textOffset: 0) to list all omitted IDs. Read an ID only when needed. Continue with nextTextOffset until null."
+    static let quoteNote = "This chat cannot read omitted items back. Ask the user to quote what you need."
+    var withoutReadTool: Plan {
+      var plan = self
+      plan.context = context.replacingOccurrences(of: Self.toolNote, with: Self.quoteNote)
+      if inline.hasPrefix(context) {
+        plan.inline = plan.context + inline.dropFirst(context.count)
+      }
+      return plan
+    }
+    static func message(_ role: String, _ text: String) -> [String: Any] {
+      ["type": "message", "role": role,
+        "content": [["type": role == "assistant" ? "output_text" : "input_text", "text": text]]]
+    }
+    var responseItems: [[String: Any]] {
+      (context.isEmpty ? [] : [Self.message("user", context)]) + selected.map { Self.message($0.role, $0.rendered) }
+    }
+
+    /// Only this transfer's omissions are addressable. Offsets count Swift characters.
+    func read(itemId: String, textOffset: Int) -> String? {
+      guard textOffset >= 0, !omitted.isEmpty else { return nil }
+      let source: String
+      if itemId == "index" {
+        source = omitted.map { "\($0.id) sequence=\($0.sequence) \($0.role) \($0.kind)" }.joined(separator: "\n")
+      } else {
+        guard let item = omitted.first(where: { $0.id == itemId }) else { return nil }
+        source = item.text
+      }
+      guard let start = source.index(source.startIndex, offsetBy: textOffset, limitedBy: source.endIndex),
+        start < source.endIndex else { return nil }
+      let page = source[start...].prefix(4_000)
+      let text = String(page)
+      let end = textOffset + text.count
+      let next: Any = page.endIndex == source.endIndex ? NSNull() as Any : end
+      let result: [String: Any] = ["itemId": itemId, "textOffset": textOffset, "text": text, "nextTextOffset": next]
+      guard let data = try? JSONSerialization.data(withJSONObject: result) else { return nil }
+      return String(decoding: data, as: UTF8.self)
+    }
+  }
+
+  static func plan(history: [Message], request: String, resumed: Bool, images: Int, files: Int,
+    excluding: Set<String>, canRead: Bool) -> Plan? {
+    var seen = excluding
+    let pending = items(from: history).filter { seen.insert($0.id).inserted }
+    guard let first = pending.first, let last = pending.last else { return nil }
+    // T3 caps history at four bytes per estimated token, reserving space for the new turn.
+    let requestBytes = (try? JSONEncoder().encode(request))?.count ?? request.utf8.count
+    let room = budget(currentBytes: requestBytes + allowance(images: images, files: files),
+      tokenCap: defaultTokenCap * 4)
+    return makePlan(items: pending, strategy: resumed ? "delta_since_target_last_seen" : "full_thread_summary",
+      coveredFrom: first.sequence, coveredTo: last.sequence, budget: room, canRead: canRead)
+  }
+
   static let defaultTokenCap = 16_000
   static let byteCap = 64_000
   static let defaultWindow = 128_000
@@ -126,31 +188,30 @@ enum ContextHandoff {
   }
   static func prompt(items: [Item], strategy: String, coveredFrom: Int, coveredTo: Int, budget: Int) -> String {
     guard !items.isEmpty else { return "" }
-    guard budget > 0 else { return overflowNote }
+    return makePlan(items: items, strategy: strategy, coveredFrom: coveredFrom, coveredTo: coveredTo,
+      budget: budget, canRead: false).inline
+  }
+
+  private static func makePlan(items: [Item], strategy: String, coveredFrom: Int, coveredTo: Int,
+    budget: Int, canRead: Bool) -> Plan {
+    let readNote = canRead ? Plan.toolNote : Plan.quoteNote
     let coverage = [
       "Context handoff (\(strategy)):",
       "Covered sequences: \(coveredFrom)-\(coveredTo).",
-      "Recover an omitted item only when the request needs it. This chat cannot read it back; ask the user to quote that message. Items included below need no read.",
+      readNote,
     ].joined(separator: "\n")
-    let selected = select(items: items, coverage: coverage, budget: budget)
-    let rendered = render(items: selected.items, context: selected.context)
-    if rendered.utf8.count <= budget { return rendered }
-    // Drop the preview index first if its UTF-8 size exceeds the estimate.
-    let compact = render(items: selected.items, context: selected.compactContext)
-    if compact.utf8.count <= budget { return compact }
-    return overflowNote.utf8.count <= budget ? overflowNote : ""
-  }
-
-  private static func select(items: [Item], coverage: String, budget: Int) -> (
-    items: [Item], context: String, compactContext: String) {
+    func cost(_ role: String, _ text: String) -> Int {
+      guard canRead else { return text.utf8.count + 2 }
+      let data = try? JSONSerialization.data(withJSONObject: Plan.message(role, text))
+      return (data?.count ?? byteCap) + 1
+    }
     let maxListed = 20
     var selected: Set<Int> = []
     let omittedLine: ([Item], Int) -> String = { omitted, total in
       guard !omitted.isEmpty else { return "" }
       let listed = Array(omitted.suffix(maxListed))
       let ids = listed.map { item in
-        let preview = item.text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-          .prefix(80)
+        let preview = String(item.text.prefix(80)).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
         return "\(item.sequence):\(item.id) \(preview)"
       }.joined(separator: ", ")
       let older = total > listed.count ? " \(total - listed.count) older omitted items are not listed." : ""
@@ -164,18 +225,18 @@ enum ContextHandoff {
         """
     }
     // Reserve room for the capped omitted-ID list before selecting items.
-    var remaining = budget - contextFor(0, [], false).utf8.count - budget / 8
+    var remaining = budget - cost("user", contextFor(0, [], false)) - budget / 8 - 32
     func tryAdd(_ index: Int) {
       guard items.indices.contains(index), !selected.contains(index) else { return }
       let item = items[index]
       guard item.text.utf8.count <= remaining else { return }
-      let cost = render(item).utf8.count + 2
-      guard cost <= remaining else { return }
+      let size = cost(item.role, item.rendered)
+      guard size <= remaining else { return }
       selected.insert(index)
-      remaining -= cost
+      remaining -= size
     }
     tryAdd(items.lastIndex { $0.role == "user" } ?? -1)
-    tryAdd(items.lastIndex { $0.role == "assistant" } ?? -1)
+    tryAdd(items.lastIndex { $0.kind == "assistant_message" || $0.kind == "proactive" } ?? -1)
     tryAdd(items.firstIndex { $0.role == "user" } ?? -1)
     if items.count > 1 {
       var index = items.count - 1
@@ -186,7 +247,19 @@ enum ContextHandoff {
     }
     let chosen = items.indices.filter { selected.contains($0) }.map { items[$0] }
     let omitted = items.indices.filter { !selected.contains($0) }.map { items[$0] }
-    return (chosen, contextFor(chosen.count, omitted, true), contextFor(chosen.count, omitted, false))
+    for previews in [true, false] {
+      let context = contextFor(chosen.count, omitted, previews)
+      let inline = render(items: chosen, context: context)
+      guard inline.utf8.count <= budget else { continue }
+      let plan = Plan(context: context, inline: inline, selected: chosen, omitted: omitted)
+      if canRead && ((try? JSONSerialization.data(withJSONObject: plan.responseItems))?.count ?? Int.max) > budget {
+        continue
+      }
+      return plan
+    }
+    let note = canRead ? "History omitted. " + readNote : overflowNote
+    // Even with no history allowance, emit one metadata message so an empty injection is never sent.
+    return Plan(context: note, inline: note, selected: [], omitted: items)
   }
 
   private static func render(_ item: Item) -> String {

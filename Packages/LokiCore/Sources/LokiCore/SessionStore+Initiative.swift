@@ -103,7 +103,7 @@ extension SessionStore {
         guard !message.hidden else { return false }
         if message.isWorkerTask {
           return thread.cliSessionID != nil
-            && message.run?.reportedToSessionID == thread.cliSessionID
+            && message.run?.hasReported(to: thread.cliSessionID, runtime: thread.sessionRuntime) == true
         }
         return true
       })
