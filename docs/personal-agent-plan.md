@@ -1,6 +1,6 @@
 # Loki 个人 Agent 技术决策稿
 
-本文是待实施方案。下表列出现有代码依据，后文的架构、规则和示例均为设计目标。验收步骤与反例见[验收矩阵](personal-agent-acceptance.md)。
+本文记录设计目标。当前可用入口、已知限制和验证方式见[实施说明](personal-agent-implementation.md)。验收步骤与反例见[验收矩阵](personal-agent-acceptance.md)。
 
 > 长期跟踪 T3 Code 和 Grok Bot。只有对 Loki 有实质影响时才提醒我，简单的改动直接提 PR。
 

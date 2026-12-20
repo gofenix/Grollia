@@ -133,6 +133,11 @@ public enum CodexProtocol {
   @ObservationIgnored private var inlinePending = false
   @ObservationIgnored private var turnSent = false
   @ObservationIgnored private var nextRequestID = 8
+  @ObservationIgnored private var steerAcks: [Int: () -> Void] = [:]
+  @ObservationIgnored var nextSteerAck: (() -> Void)?
+  @ObservationIgnored var onProcessExit: (() -> Void)?
+  @ObservationIgnored public private(set) var awaitingConfirmedExit = false
+  public var providesSteerAcknowledgement: Bool { true }
   @ObservationIgnored private var resolvingDefaults: Int?
   @ObservationIgnored private var defaultsTimeout: Task<Void, Never>?
   @ObservationIgnored private var resolveResumeOverrides = false
@@ -140,11 +145,17 @@ public enum CodexProtocol {
   public var effort = ""
   public var permissionMode = BotPermissionMode.storedDefault
   public var readOnly = false
+  /// Codex cannot be a Router: a read-only sandbox can still run commands.
+  public var isRouter = false
+  var preservesRawOutput = true
   private let instructions: String
   public init(instructions: String = "") { self.instructions = instructions }
   public func start(binary: String, directory: String, sessionID: String?, prompt: String,
     images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void) throws {
+    if isRouter {
+      throw RuntimeFailure("Codex 不能作为无工具 Router：只读沙箱仍可执行命令。")
+    }
     self.prompt = prompt
     self.directory = directory
     self.sessionID = sessionID
@@ -156,11 +167,14 @@ public enum CodexProtocol {
       receive: { [weak self] in self?.receive($0) }, exited: { [weak self] status in
         guard let self else { return }
         self.process.didExit()
+        self.awaitingConfirmedExit = false
+        defer { self.onProcessExit?() }
         if !self.terminal {
           self.fail(
             "Codex 在完成本轮前退出（状态 \(status)）。请在终端检查登录与 CLI 是否可用。")
         }
       })
+    awaitingConfirmedExit = true
     self.images = images
     try initialize()
     timeout = Task { [weak self] in
@@ -316,6 +330,7 @@ public enum CodexProtocol {
         let id = item["id"] as? String, let text = item["text"] as? String {
         let partial = itemText[id] ?? ""
         if text.hasPrefix(partial) { emit(.text(String(text.dropFirst(partial.count)))) }
+        else if preservesRawOutput, partial.isEmpty, !text.isEmpty { emit(.text(text)) }
       }
       if let reasoning = reasoningEvents(method, params) {
         for event in reasoning { emit(event) }
@@ -361,6 +376,11 @@ public enum CodexProtocol {
       return
     }
     let result = object["result"] as? [String: Any] ?? [:]
+    if let id = object["id"] as? Int, object["result"] != nil,
+      let ack = steerAcks.removeValue(forKey: id) {
+      ack()
+      return
+    }
     switch object["id"] as? Int {
     case 1:
       try send(["method": "initialized"])
@@ -418,6 +438,8 @@ public enum CodexProtocol {
     self.emit = emit
     let id = nextRequestID
     nextRequestID += 1
+    steerAcks[id] = nextSteerAck
+    nextSteerAck = nil
     try request(
       id, "turn/steer",
       [

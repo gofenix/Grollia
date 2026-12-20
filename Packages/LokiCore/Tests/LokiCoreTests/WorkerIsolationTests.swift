@@ -62,6 +62,8 @@ import Testing
     else { return nil }
     reply.text = "On it.\(DispatchMarker.open){\"task\": \"\(task)\"}\(DispatchMarker.close)"
     store.apply(.done, reply: reply, thread: thread)
+    #expect(!thread.messages.contains { $0.dispatchedTask == task })
+    _ = try? store.applyExplicitCommand("/loki start " + task, in: thread, sourceIDs: reply.sourceMessageIDs ?? [])
     return thread.orderedMessages.last { $0.dispatchedTask != nil }
   }
 
@@ -331,6 +333,8 @@ import Testing
     else { return nil }
     reply.text = "On it.\(DispatchMarker.open){\"task\": \"\(task)\"}\(DispatchMarker.close)"
     store.apply(.done, reply: reply, thread: thread)
+    #expect(!thread.messages.contains { $0.dispatchedTask == task })
+    _ = try? store.applyExplicitCommand("/loki start " + task, in: thread, sourceIDs: reply.sourceMessageIDs ?? [])
     return thread.orderedMessages.last { $0.dispatchedTask != nil }
   }
 
@@ -366,8 +370,8 @@ import Testing
 
     let workersAfter = thread.orderedMessages.filter { $0.dispatchedTask != nil }.count
     #expect(workersAfter == workersBefore)
-    // The marker is still stripped: protocol never reaches the reader.
-    #expect(!worker.text.contains(DispatchMarker.open))
+    // Raw agent output is preserved as inert text.
+    #expect(worker.text.contains(DispatchMarker.open))
   }
 
   /// The reader's stop reaches background work too.
@@ -496,6 +500,7 @@ import Testing
     let first = try #require(thread.orderedMessages.last { $0.role == .assistant })
     first.text = "On it.\(DispatchMarker.open){\"task\": \"查东西\"}\(DispatchMarker.close)"
     recorder.finish("")
+    _ = try store.applyExplicitCommand("/loki start 查东西", in: thread)
 
     let worker = try #require(thread.orderedMessages.last { $0.dispatchedTask != nil })
     worker.text = "结果是 MAGIC_9876"
@@ -524,6 +529,7 @@ import Testing
     let first = try #require(thread.orderedMessages.last { $0.role == .assistant })
     first.text = "On it.\(DispatchMarker.open){\"task\": \"查东西\"}\(DispatchMarker.close)"
     recorder.finish("")
+    _ = try store.applyExplicitCommand("/loki start 查东西", in: thread)
     let worker = try #require(thread.orderedMessages.last { $0.dispatchedTask != nil })
     // The worker is a real turn on the shared recorder: finish it so it stops
     // counting as running work.
@@ -565,6 +571,7 @@ import Testing
       thread.binaryPath = "/bin/echo"
       #expect(store.send("Start \(name)", in: thread))
       adapters.last?.finish("⟦dispatch⟧{\"task\":\"\(name)\"}⟦/dispatch⟧")
+      _ = try store.applyExplicitCommand("/loki start " + name, in: thread)
       let task = try #require(thread.orderedMessages.last)
       return (thread, task, try #require(adapters.last))
     }
@@ -614,6 +621,8 @@ import Testing
     #expect(prompt.components(separatedBy: "\n\n").count == 19)
     let markers = (0..<12).map { "⟦dispatch⟧{\"task\":\"Task \($0)\"}⟦/dispatch⟧" }
     adapters[1].finish(markers.joined())
+    #expect(!thread.messages.contains { $0.isWorkerTask })
+    for i in 0..<12 { _ = try store.applyExplicitCommand("/loki start Task \(i)", in: thread) }
     let workers = thread.orderedMessages.filter { $0.dispatchedTask != nil }
     #expect(workers.count == 12)
     #expect(workers.filter { $0.run?.status == .running }.count == 4)
@@ -741,6 +750,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -782,6 +793,7 @@ import Testing
 
     #expect(store.send("查下 APEC", in: thread))
     adapters.last?.finish("⟦dispatch⟧{\"task\":\"查 APEC\"}⟦/dispatch⟧")
+    _ = try store.applyExplicitCommand("/loki start 查 APEC", in: thread)
     let worker = try #require(thread.orderedMessages.last { $0.isWorkerTask })
     store.apply(.text("PARTIAL_PROGRESS"), reply: worker, thread: thread)
     store.apply(.toolUse(callID: "c1", name: "WebSearch", summary: "APEC 2026"),
@@ -827,7 +839,7 @@ import Testing
           turn = open(\(String(reflecting: turnFile.path))).read().strip() if __import__('os').path.exists(\(String(reflecting: turnFile.path))) else '1'
           if turn == '1':
               open(\(String(reflecting: turnFile.path)),'w').write('2')
-              print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧{"reply":"我去查","actions":[{"kind":"start","task":"查网络昵称土豆姐"}]}⟦/route⟧'}),flush=True)
+              print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧{"protocol_version":2,"route_revision":1,"reply":"我去查","actions":[{"kind":"start","task":"查网络昵称土豆姐"}]}⟦/route⟧'}),flush=True)
               line = sys.stdin.readline()
               if not line:
                   sys.exit(0)
@@ -835,7 +847,7 @@ import Testing
           import re
           m = re.search(r'([0-9A-Fa-f-]{36}) \\[running\\]', first)
           tid = m.group(1) if m else ''
-          out = json.dumps({'reply':'收到，已把这条线索加到正在查的任务里','actions':[{'kind':'steer','taskID':tid,'note':'X 上很热门的一个人'}]})
+          out = json.dumps({'protocol_version':2,'route_revision':int(first.split('Current route_revision: ')[-1].split()[0]),'reply':'收到，已把这条线索加到正在查的任务里','actions':[{'kind':'steer','taskID':tid,'expected_revision':1,'note':'X 上很热门的一个人'}]})
           print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧'+out+'⟦/route⟧'}),flush=True)
           time.sleep(0.2)
       else:
@@ -853,6 +865,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -940,6 +954,8 @@ import Testing
       store.cancelAll()
       withExtendedLifetime(container) {}
     }
+    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -1013,6 +1029,8 @@ import Testing
       store.cancelAll()
       withExtendedLifetime(container) {}
     }
+    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)

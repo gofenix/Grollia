@@ -2,15 +2,23 @@ import AppKit
 import AVFoundation
 import LokiCore
 import ImageIO
-import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct ConversationView: View {
-  @Bindable var thread: ChatThread
+  let threadID: UUID
   let store: SessionStore
   var searchJump: SearchMessageJump? = nil
-  @Query(sort: \Agent.name) private var agents: [Agent]
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var thread: WorkspaceThread {
+    workspace.conversation(threadID)?.thread ?? workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: nil,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+  private var agents: [WorkspaceAgent] { workspace.catalog.agents }
+  private var messages: [WorkspaceMessage] { workspace.messages(in: threadID) }
   @State private var showMembers = false
   @State private var showDetails = false
   @AppStorage("iori.conversationDetailsWidth") private var savedDetailsWidth = 320.0
@@ -18,7 +26,7 @@ struct ConversationView: View {
   @State private var detailsTab = ConversationDetails.Tab.activity
   @State private var previewedArtifact: ConversationArtifact?
   @State private var follow = true
-  @State private var transcriptOrder: [Message] = []
+  @State private var transcriptOrder: [WorkspaceMessage] = []
   @State private var seenFinishedWorkerIDs: Set<UUID> = []
   @State private var readReplySequence = -1
   @State private var unreadDividerSequence: Int?
@@ -32,19 +40,19 @@ struct ConversationView: View {
   @State private var quote: QuoteSelection?
   @FocusState private var composing: Bool
 
-  private var bot: Agent? { thread.kind == .direct ? thread.agent : nil }
-  private var composerDraft: ComposerDraftContent { store.composerDraft(in: thread) }
+  private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
+  private var composerDraft: ComposerDraftContent { workspace.composerDraft(in: threadID) }
 
-  private func avatar(for message: Message) -> AvatarStyle? {
+  private func avatar(for message: WorkspaceMessage) -> AvatarStyle? {
     if let id = message.senderAgentID, let agent = agents.first(where: { $0.id == id }) {
       return agent.avatarStyle
     }
-    return thread.agent?.avatarStyle
+    return bot?.avatarStyle
   }
 
-  private func byline(for message: Message) -> String {
+  private func byline(for message: WorkspaceMessage) -> String {
     guard let sender = message.senderName, !sender.isEmpty else {
-      return thread.agent?.name ?? "Bot"
+      return bot?.name ?? "Bot"
     }
     guard thread.kind == .group else { return sender }
     guard let runtime = message.senderRuntime, !runtime.isEmpty else { return sender }
@@ -65,19 +73,19 @@ struct ConversationView: View {
 
   // Retry appends a fresh turn because the CLI session has already advanced.
   private func retryAction(
-    for message: Message, at index: Int, in visible: [Message], newest: UUID?, busy: Bool
+    for message: WorkspaceMessage, at index: Int, in visible: [WorkspaceMessage], newest: UUID?, busy: Bool
   ) -> (() -> Void)? {
     guard message.role == .assistant, !thread.archived else { return nil }
     if message.isWorkerTask {
-      guard store.canRetryWorker(message) else { return nil }
-      return { follow = true; store.retryWorker(message) }
+      guard store.workspaceCanRetryWorker(message.id) else { return nil }
+      return { follow = true; _ = workspace.apply(.retryWorker(messageID: message.id)) }
     }
     guard !busy, index > 0 else { return nil }
     let status = message.run?.status
     if message.sourceMessageIDs != nil,
       (status == .failed || status == .cancelled)
     {
-      return { follow = true; store.retryReply(message, in: thread) }
+      return { follow = true; _ = workspace.apply(.retryReply(threadID: threadID, messageID: message.id)) }
     }
     let retryable = status == .failed || status == .cancelled || message.id == newest
     guard retryable,
@@ -86,7 +94,7 @@ struct ConversationView: View {
     else { return nil }
     return {
       follow = true
-      store.send(prompt, in: thread, preservingDraft: true)
+      _ = workspace.apply(.send(threadID: threadID, prompt: prompt, attachments: [], replyTo: nil, preservingDraft: true))
     }
   }
 
@@ -112,7 +120,7 @@ struct ConversationView: View {
               @unknown default: break
               }
             }
-          ConversationDetails(thread: thread, store: store, tab: $detailsTab,
+          ConversationDetails(threadID: threadID, store: store, tab: $detailsTab,
             close: { showDetails = false }, jumpTo: jumpTo,
             editMembers: { showMembers = true },
             openArtifact: { previewedArtifact = $0 })
@@ -123,11 +131,11 @@ struct ConversationView: View {
     .background(Theme.Palette.canvas)
     // Reorder on structural edits, not while a reply streams or a row is hovered.
     .onChange(of: messageOrderKey, initial: true) { _, _ in
-      transcriptOrder = thread.orderedMessages
+      transcriptOrder = messages.sorted { $0.sequence < $1.sequence }
     }
     .onChange(of: searchJump, initial: true) { _, request in
       guard let request else { return }
-      if store.activeWorkers(in: thread).contains(where: { $0.id == request.messageID }) {
+      if store.workspaceActiveWorkerIDs(in: threadID).contains(request.messageID) {
         requestedWorkerID = request.messageID
       } else {
         requestedWorkerID = nil
@@ -139,7 +147,7 @@ struct ConversationView: View {
         .keyboardShortcut("l", modifiers: .command).opacity(0)
         .accessibilityHidden(true).frame(width: 0, height: 0)
     )
-    .sheet(isPresented: $showMembers) { RoomMembersEditor(room: thread, store: store) }
+    .sheet(isPresented: $showMembers) { RoomMembersEditor(threadID: threadID, store: store) }
     .sheet(item: $previewedArtifact) { artifact in
       if let directory = store.artifactStore?.directory(for: artifact) {
         ArtifactPreview(item: artifact, directory: directory)
@@ -151,9 +159,17 @@ struct ConversationView: View {
     } message: {
       Text(recallError ?? "")
     }
+    .onChange(of: composerDraft.text) { _, _ in
+      workspace.persistDraft(in: threadID)
+    }
+    .onChange(of: composerDraft.attachments.map(\.id)) { _, _ in
+      workspace.persistDraft(in: threadID)
+    }
+    .onChange(of: composerDraft.replyToID) { _, _ in
+      workspace.persistDraft(in: threadID)
+    }
     .onDisappear {
-      store.syncComposerDraft(in: thread)
-      _ = store.save()
+      workspace.syncDraft(in: threadID)
     }
   }
 
@@ -162,14 +178,14 @@ struct ConversationView: View {
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
         PermissionRequestCard(
           request: request, stopLabel: thread.kind == .group ? "停止这轮回复" : "停止这次回复",
-          answer: { adapter.answer(request, approve: $0) }, stop: { store.cancelReply(in: thread) }
+          answer: { adapter.answer(request, approve: $0) }, stop: { _ = workspace.apply(.cancelReply(threadID: threadID)) }
         ) {
-          Text("允许 \(thread.agent?.name ?? "它") 继续？").font(Theme.Typography.h3)
+          Text("允许 \(bot?.name ?? "它") 继续？").font(Theme.Typography.h3)
             .foregroundStyle(Theme.Palette.textPrimary)
         }
         .padding(.horizontal, 20).padding(.bottom, 10)
       }
-      let activeWorkers = store.activeWorkers(in: thread)
+      let activeWorkers = messages.filter { store.workspaceActiveWorkerIDs(in: threadID).contains($0.id) }
       let visible = transcriptOrder.filter {
         !$0.hidden && !$0.isInFlightWorker
       }
@@ -178,10 +194,10 @@ struct ConversationView: View {
           ScrollView(.horizontal) {
             HStack {
               ForEach(thread.members.sorted { $0.position < $1.position }) { member in
-                if let agent = member.agent {
+                if let agent = member.agentID.flatMap({ workspace.agent($0) }) {
                   Button("@" + agent.name) {
                     composerDraft.text +=
-                      RoomPolicy.readableMention(agent, in: thread.members) + " "
+                      store.workspaceReadableMention(agentID: agent.id, inThread: threadID) + " "
                   }
                   .buttonStyle(QuietChipStyle()).help("插入提及 · " + agent.domain)
                 }
@@ -204,8 +220,8 @@ struct ConversationView: View {
       let newReplies = follow || latestReply <= readReplySequence ? 0 : visible.reversed()
         .prefix { $0.sequence > readReplySequence }.count(where: \.isTranscriptReply)
       let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
-      let busy = store.isBusy(thread)
-      let queuedIDs = store.queuedMessageIDs(in: thread)
+      let busy = store.workspaceIsBusy(threadID)
+      let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
       ZStack(alignment: .bottom) {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
@@ -235,9 +251,9 @@ struct ConversationView: View {
               showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
                 || message.run?.isDemo == true
                 || (message.senderAgentID != nil
-                  && message.senderAgentID != thread.agent?.id),
+                  && message.senderAgentID != thread.agentID),
               avatar: message.role == .user ? nil : avatar(for: message),
-              activity: store.activity(for: message),
+              activity: store.workspaceActivity(forMessage: message.id),
               retry: retry,
               isHighlighted: highlightedMessageID == message.id,
               jumpTo: jumpTo,
@@ -246,7 +262,7 @@ struct ConversationView: View {
                 composing = true
               },
               recallQueued: queuedIDs.contains(message.id) ? {
-                if store.recallQueuedMessage(message.id, in: thread) {
+                if workspace.apply(.recallQueued(threadID: threadID, messageID: message.id)).succeeded {
                   composing = true
                 } else {
                   recallError = store.errorMessage ?? "这条消息没有收回。"
@@ -255,8 +271,7 @@ struct ConversationView: View {
               } : nil,
               openArtifact: { previewedArtifact = $0 },
               react: { emoji in
-                message.reaction = message.reaction == emoji ? nil : emoji
-                store.save()
+                _ = workspace.apply(.setReaction(messageID: message.id, reaction: message.reaction == emoji ? nil : emoji))
               }
             )
             .gEntrance(isNew: Date.now.timeIntervalSince(message.createdAt) < 2)
@@ -267,8 +282,8 @@ struct ConversationView: View {
           unreadDividerSequence = thread.firstUnreadReplySequence
           if follow && searchJump == nil {
             seenFinishedWorkerIDs.formUnion(finishedWorkerIDs)
-            store.markTaskUpdatesRead(in: thread)
-            store.markRepliesRead(in: thread, through: latestReply)
+            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
+            _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply))
           }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LokiScrollToLatest"))) { note in
@@ -278,36 +293,36 @@ struct ConversationView: View {
         .onChange(of: latestReply, initial: true) { _, latest in
           if follow {
             readReplySequence = max(readReplySequence, latest)
-            if searchJump == nil { store.markRepliesRead(in: thread, through: latest) }
+            if searchJump == nil { _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latest)) }
           }
         }
         .onChange(of: thread.firstUnreadReplySequence) { _, first in
           guard let first else { return }
-          if follow { store.markRepliesRead(in: thread, through: latestReply) }
+          if follow { _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply)) }
           else if (unreadDividerSequence ?? -1) <= readReplySequence { unreadDividerSequence = first }
         }
         .onChange(of: finishedWorkerIDs, initial: true) { _, ids in
           if follow {
             seenFinishedWorkerIDs.formUnion(ids)
-            store.markTaskUpdatesRead(in: thread)
+            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
           }
         }
         .onChange(of: follow) { _, following in
           if following {
             readReplySequence = max(readReplySequence, latestReply)
             seenFinishedWorkerIDs.formUnion(finishedWorkerIDs)
-            store.markTaskUpdatesRead(in: thread)
-            store.markRepliesRead(in: thread, through: latestReply)
+            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
+            _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply))
           }
         }
         .onChange(of: thread.hasUnreadTaskUpdate) { _, unread in
           if follow, unread == true {
             seenFinishedWorkerIDs.formUnion(finishedWorkerIDs)
-            store.markTaskUpdatesRead(in: thread)
+            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
           }
         }
         .overlay {
-          if visible.isEmpty && (thread.messages.isEmpty || !transcriptOrder.isEmpty) {
+          if visible.isEmpty && (messages.isEmpty || !transcriptOrder.isEmpty) {
             ViewThatFits(in: .vertical) {
               welcomeHero.fixedSize(horizontal: false, vertical: true)
               ScrollView { welcomeHero.frame(maxWidth: .infinity) }
@@ -331,7 +346,7 @@ struct ConversationView: View {
                 Button {
                   seenFinishedWorkerIDs.insert(first.id)
                   jumpTo(first.id)
-                  if unseenUpdates.count <= 1 { store.markTaskUpdatesRead(in: thread) }
+                  if unseenUpdates.count <= 1 { _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID)) }
                 } label: {
                   Label(labelText, systemImage: "arrow.down").font(Theme.Typography.meta)
                     .foregroundStyle(Theme.Palette.textPrimary)
@@ -390,10 +405,10 @@ struct ConversationView: View {
         .overlay(alignment: .top) { floatingHeader }
 
         GlassEffectContainer(spacing: 0) {
-          ComposerView(thread: thread, store: store, draft: composerDraft,
+          ComposerView(threadID: threadID, store: store, draft: composerDraft,
             queued: queuedIDs.count, composing: $composing) {
             if !activeWorkers.isEmpty {
-              LiveWorkersCapsule(workers: activeWorkers, thread: thread, store: store,
+              LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
                 requestedWorkerID: requestedWorkerID)
             }
           }
@@ -408,7 +423,7 @@ struct ConversationView: View {
   }
 
   private var messageOrderKey: [UUID: Int] {
-    thread.messages.reduce(into: [:]) { $0[$1.id] = $1.sequence }
+    messages.reduce(into: [:]) { $0[$1.id] = $1.sequence }
   }
 
   private var floatingHeader: some View {
@@ -417,7 +432,7 @@ struct ConversationView: View {
         if let bot {
           AvatarView(style: bot.avatarStyle, size: 22)
         } else {
-          RoomMark(members: thread.members, size: 22)
+          RoomMark(members: thread.members, agents: agents, size: 22)
         }
         Text(thread.title).font(Theme.Typography.headerTitle)
           .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
@@ -442,7 +457,7 @@ struct ConversationView: View {
       if let bot {
         AvatarView(style: bot.avatarStyle, size: 68)
       } else {
-        RoomMark(members: thread.members, size: 68)
+        RoomMark(members: thread.members, agents: agents, size: 68)
       }
       Text(bot?.name ?? thread.title).font(Theme.Typography.h1)
         .foregroundStyle(Theme.Palette.textPrimary).accessibilityAddTraits(.isHeader)
@@ -513,7 +528,7 @@ struct ConversationView: View {
     .allowsHitTesting(false)
   }
 
-  private func spacingAfter(index: Int, in visible: [Message]) -> CGFloat {
+  private func spacingAfter(index: Int, in visible: [WorkspaceMessage]) -> CGFloat {
     guard index + 1 < visible.count else { return 0 }
     if showsDaySeparator(before: index + 1, in: visible) { return Theme.Metrics.turnSpacing }
     let current = visible[index]
@@ -531,7 +546,7 @@ struct ConversationView: View {
   }
 
   // The caller supplies the index so checking a date break stays constant time.
-  private func showsDaySeparator(before index: Int, in visible: [Message]) -> Bool {
+  private func showsDaySeparator(before index: Int, in visible: [WorkspaceMessage]) -> Bool {
     guard index > 0 else { return true }
     let previous = visible[index - 1].createdAt
     let date = visible[index].createdAt
@@ -574,14 +589,13 @@ struct ConversationView: View {
     guard !quoted.isEmpty else { return }
     let draft = composerDraft
     draft.text = quoted + draft.text
-    store.syncComposerDraft(in: thread)
-    _ = store.save()
+    workspace.syncDraft(in: threadID)
     quote = nil
     composing = true
   }
 
   @ViewBuilder private var statusBadge: some View {
-    if !store.isBusy(thread), let runtime = bot?.runtime,
+    if !store.workspaceIsBusy(threadID), let runtime = bot?.runtime,
       !RuntimeCapabilities.isVerified(runtime)
     {
       Text("未验证").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.warning)
@@ -673,13 +687,13 @@ private struct TranscriptJump: Equatable {
 }
 
 private struct TranscriptScroll<Row: View>: View {
-  let messages: [Message]
+  let messages: [WorkspaceMessage]
   let jump: TranscriptJump?
   @Binding var follow: Bool
   @Binding var scrolled: Bool
   let bottomClearance: CGFloat
   let onSelectionChange: (QuoteSelection?) -> Void
-  @ViewBuilder let row: (Int, Message) -> Row
+  @ViewBuilder let row: (Int, WorkspaceMessage) -> Row
 
   @State private var position = ScrollPosition()
   private enum Target: Hashable { case bottom }
@@ -751,23 +765,34 @@ private struct TranscriptScroll<Row: View>: View {
 }
 
 private struct RoomMembersEditor: View {
-  let room: ChatThread
+  let threadID: UUID
   let store: SessionStore
-  @Query(sort: \Agent.name) private var agents: [Agent]
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var agents: [WorkspaceAgent] {
+    workspace.catalog.agents.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+  }
+  private var room: WorkspaceThread {
+    workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .group, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: nil,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
   @Environment(\.dismiss) private var dismiss
   @State private var selection: [UUID]
   @State private var originalMemberships: [UUID]
   @State private var saveError: String?
 
-  init(room: ChatThread, store: SessionStore) {
-    self.room = room
+  init(threadID: UUID, store: SessionStore) {
+    self.threadID = threadID
     self.store = store
-    let members = room.members.sorted { $0.position < $1.position }
+    let members = (store.workspaceClient.thread(threadID)?.members ?? [])
+      .sorted { $0.position < $1.position }
     _originalMemberships = State(initialValue: members.map(\.id))
-    _selection = State(initialValue: members.compactMap { $0.agent?.id })
+    _selection = State(initialValue: members.compactMap(\.agentID))
   }
 
-  private var chosen: [Agent] { selection.compactMap { id in agents.first { $0.id == id } } }
+  private var chosen: [WorkspaceAgent] { selection.compactMap { id in agents.first { $0.id == id } } }
   private var valid: Bool {
     chosen.count == selection.count && chosen.count >= 2
       && chosen.allSatisfy { RuntimeCapabilities.isVerified($0.runtime) }
@@ -794,15 +819,17 @@ private struct RoomMembersEditor: View {
           .buttonStyle(QuietChipStyle()).keyboardShortcut(.cancelAction)
         Spacer()
         Button("保存") {
-          if store.updateRoomMembers(room, agents: chosen, expectedMemberIDs: originalMemberships) {
+          let result = workspace.apply(.updateRoomMembers(
+            threadID: threadID, agentIDs: chosen.map(\.id), expectedMemberIDs: originalMemberships))
+          if result.succeeded {
             dismiss()
           } else {
-            saveError = store.errorMessage
+            saveError = result.errorMessage ?? store.errorMessage
             store.errorMessage = nil
           }
         }
         .buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
-        .disabled(!valid || store.isBusy(room) || room.archived)
+        .disabled(!valid || store.workspaceIsBusy(threadID) || room.archived)
       }
     }
     .padding(22).frame(width: 600, height: 560)
@@ -872,13 +899,13 @@ private struct RoomMembersEditor: View {
 }
 
 private enum MentionCandidate: Identifiable {
-  case member(RoomMember)
-  case agent(Agent)
-  case group(ChatThread)
+  case member(WorkspaceMember, WorkspaceAgent?)
+  case agent(WorkspaceAgent)
+  case group(WorkspaceThread)
 
   var id: UUID {
     switch self {
-    case .member(let member): return member.id
+    case .member(let member, _): return member.id
     case .agent(let agent): return agent.id
     case .group(let room): return room.id
     }
@@ -886,7 +913,7 @@ private enum MentionCandidate: Identifiable {
 
   var title: String {
     switch self {
-    case .member(let member): return member.agent?.name ?? "Bot"
+    case .member(_, let agent): return agent?.name ?? "Bot"
     case .agent(let agent): return agent.name
     case .group(let room): return room.title
     }
@@ -894,13 +921,13 @@ private enum MentionCandidate: Identifiable {
 
   var avatarStyle: AvatarStyle? {
     switch self {
-    case .member(let member): return member.agent?.avatarStyle
+    case .member(_, let agent): return agent?.avatarStyle
     case .agent(let agent): return agent.avatarStyle
     case .group: return nil
     }
   }
 
-  var groupMembers: [RoomMember]? {
+  var groupMembers: [WorkspaceMember]? {
     if case .group(let room) = self { return room.members }
     return nil
   }
@@ -922,12 +949,21 @@ private enum MentionCandidate: Identifiable {
 }
 
 private struct ComposerView<Accessory: View>: View {
-  @Bindable var thread: ChatThread
+  let threadID: UUID
   let store: SessionStore
   @Bindable var draft: ComposerDraftContent
   let queued: Int
   @FocusState.Binding var composing: Bool
   @ViewBuilder let accessory: () -> Accessory
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var thread: WorkspaceThread {
+    workspace.conversation(threadID)?.thread ?? workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: nil,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+  private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
   @State private var attachmentError: String?
   private var pending: [AttachmentStore.Pending] {
     get { draft.attachments }
@@ -953,14 +989,18 @@ private struct ComposerView<Accessory: View>: View {
   private var composerPlaceholder: String {
     if !pending.isEmpty { return "输入消息，或直接发送" }
     if thread.kind == .group { return "给群聊发消息" }
-    return "给 \(thread.agent?.name ?? thread.title) 发消息"
+    return "给 \(bot?.name ?? thread.title) 发消息"
   }
 
   private func sendDraft() {
     guard canSend else { return }
     // Preserve staged files when the turn is refused.
-    store.syncComposerDraft(in: thread)
-    guard store.send(draft.text, in: thread, attachments: pending, replyingTo: replyingTo)
+    workspace.persistDraft(in: threadID)
+    let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
+    let attachments = pending.map(WorkspacePendingAttachment.init)
+    guard workspace.apply(.send(
+      threadID: threadID, prompt: draft.text, attachments: attachments, replyTo: replyingTo,
+      preservingDraft: false), id: commandID).succeeded
     else { return }
     withAnimation(reduceMotion ? nil : Theme.Motion.ease(Theme.Motion.standard)) {
       pending = []
@@ -1003,7 +1043,8 @@ private struct ComposerView<Accessory: View>: View {
     }
     .overlay(alignment: .topLeading) {
       if let mention, !offered.isEmpty {
-        MentionSuggestions(candidates: offered, selected: min(selectedMention, offered.count - 1),
+        MentionSuggestions(candidates: offered, agents: workspace.catalog.agents,
+          selected: min(selectedMention, offered.count - 1),
           highlight: { selectedMention = $0 }
         ) { candidate in
           complete(candidate, replacing: mention.range)
@@ -1022,10 +1063,10 @@ private struct ComposerView<Accessory: View>: View {
   }
 
   private func composerCard(offered: [MentionCandidate]) -> some View {
-    let isBusy = store.isBusy(thread)
+    let isBusy = store.workspaceIsBusy(threadID)
     let shape = RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
     return VStack(alignment: .leading, spacing: 8) {
-      if let replyingTo, let quoted = thread.messages.first(where: { $0.id == replyingTo }) {
+      if let replyingTo, let quoted = workspace.messages(in: threadID).first(where: { $0.id == replyingTo }) {
         HStack(spacing: 6) {
           Image(systemName: "arrowshape.turn.up.left")
             .font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
@@ -1069,8 +1110,8 @@ private struct ComposerView<Accessory: View>: View {
         .accessibilityLabel("输入框操作").disabled(thread.archived)
         .popover(isPresented: $showComposerActions, arrowEdge: .top) {
           ComposerActionsMenu(
-            canTeach: thread.kind == .direct && thread.agent != nil,
-            canSteer: isBusy && store.canSteer(thread)
+            canTeach: thread.kind == .direct && bot != nil,
+            canSteer: isBusy && store.workspaceCanSteer(threadID)
               && canSend && pending.isEmpty && replyingTo == nil,
             canPaste: pasteboardHasImage(),
             paste: {
@@ -1091,8 +1132,9 @@ private struct ComposerView<Accessory: View>: View {
             },
             steer: {
               showComposerActions = false
-              store.syncComposerDraft(in: thread)
-              _ = store.steer(draft.text, in: thread)
+              workspace.persistDraft(in: threadID)
+              let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
+              _ = workspace.apply(.steer(threadID: threadID, prompt: draft.text), id: commandID)
             })
         }
         TextField(
@@ -1113,11 +1155,11 @@ private struct ComposerView<Accessory: View>: View {
           }
         }
         .accessibilityLabel("消息")
-        if thread.kind == .direct, let agent = thread.agent {
+        if thread.kind == .direct, let agent = bot {
           HarnessPickerButton(agent: agent, thread: thread, store: store, compact: !draft.text.isEmpty)
         }
         if isBusy {
-          Button { store.cancelReply(in: thread) } label: {
+          Button { _ = workspace.apply(.cancelReply(threadID: threadID)) } label: {
             Image(systemName: "stop.fill").font(.system(size: 11, weight: .semibold))
               .foregroundStyle(Theme.Palette.actionGlyph).frame(width: 30, height: 30)
           }
@@ -1139,7 +1181,7 @@ private struct ComposerView<Accessory: View>: View {
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding(.leading, 38)
       }
       if isBusy && thread.kind == .group {
-        Text(store.nextRoomResponder[thread.id].map { "下一位 · \($0)" } ?? "等待本轮群聊结束")
+        Text(store.nextRoomResponder[threadID].map { "下一位 · \($0)" } ?? "等待本轮群聊结束")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding(.leading, 38)
       }
       if let attachmentError {
@@ -1171,7 +1213,7 @@ private struct ComposerView<Accessory: View>: View {
       }
     }
     .sheet(isPresented: $teachingRoutine) {
-      RoutineEditorSheet(thread: thread, store: store, initialPrompt: draft.text)
+      RoutineEditorSheet(threadID: threadID, store: store, initialPrompt: draft.text)
     }
     .opacity(reduceMotion || appeared ? 1 : 0)
     .scaleEffect(reduceMotion || appeared ? 1 : Theme.Motion.composerScale)
@@ -1328,13 +1370,14 @@ private struct ComposerView<Accessory: View>: View {
     if thread.kind == .group {
       return thread.members
         .filter { member in
-          guard let name = member.agent?.name.lowercased() else { return false }
+          guard let name = member.agentID.flatMap({ workspace.agent($0)?.name.lowercased() })
+          else { return false }
           return typed.isEmpty || name.hasPrefix(typed)
         }
         .sorted { $0.position < $1.position }
-        .map { .member($0) }
+        .map { .member($0, $0.agentID.flatMap(workspace.agent)) }
     }
-    let roster = store.mentionCandidates(excluding: thread.agent?.id)
+    let roster = store.workspaceMentionCandidates(excluding: bot?.id)
     let bots = roster.agents
       .filter { typed.isEmpty || $0.name.lowercased().hasPrefix(typed) }
       .map { MentionCandidate.agent($0) }
@@ -1349,15 +1392,13 @@ private struct ComposerView<Accessory: View>: View {
     let atEnd = target.upperBound == draft.text.endIndex
     let token: String
     switch candidate {
-    case .member(let member):
-      guard let agent = member.agent else { return }
-      token = RoomPolicy.readableMention(agent, in: thread.members)
+    case .member(let member, _):
+      guard let agentID = member.agentID else { return }
+      token = store.workspaceReadableMention(agentID: agentID, inThread: threadID)
     case .agent(let agent):
-      let agents = store.mentionCandidates(excluding: nil).agents
-      token = CrossMention.readableMention(agent, among: agents)
+      token = store.workspaceReadableMention(agentID: agent.id, inThread: threadID)
     case .group(let room):
-      let rooms = store.mentionCandidates(excluding: nil).groups
-      token = CrossMention.readableGroupMention(room, among: rooms)
+      token = store.workspaceReadableGroupMention(threadID: room.id)
     }
     let replacement = token + (atEnd ? " " : "")
     let offset = draft.text.distance(from: draft.text.startIndex, to: target.lowerBound)
@@ -1550,6 +1591,7 @@ private struct PendingAttachmentChip: View {
 
 private struct MentionSuggestions: View {
   let candidates: [MentionCandidate]
+  let agents: [WorkspaceAgent]
   let selected: Int
   let highlight: (Int) -> Void
   let pick: (MentionCandidate) -> Void
@@ -1566,7 +1608,7 @@ private struct MentionSuggestions: View {
         } label: {
           HStack(spacing: 10) {
             if let members = candidate.groupMembers {
-              RoomMark(members: members, size: 22)
+              RoomMark(members: members, agents: agents, size: 22)
             } else if let style = candidate.avatarStyle {
               AvatarView(style: style, size: 22)
             } else {
@@ -1636,7 +1678,7 @@ struct QuotedMessageBlock: View {
 }
 
 struct AttachmentStrip: View {
-  let attachments: [Attachment]
+  let attachments: [WorkspaceAttachment]
   var trailing = false
 
   var body: some View {
@@ -1657,7 +1699,7 @@ struct AttachmentStrip: View {
 }
 
 private struct AttachmentCard: View {
-  let attachment: Attachment
+  let attachment: WorkspaceAttachment
 
   private var size: String {
     ByteCountFormatter.string(fromByteCount: Int64(attachment.byteCount), countStyle: .file)
@@ -1683,7 +1725,7 @@ private struct AttachmentCard: View {
 }
 
 private struct MessageView: View {
-  let message: Message
+  let message: WorkspaceMessage
   let agentName: String
   let showSpeakerIdentity: Bool
   let avatar: AvatarStyle?
@@ -1768,7 +1810,7 @@ private struct MessageView: View {
         let running = message.run?.status == .running
         let separateWorkerBody = message.isWorkerTask
         // Keep trace-only stretches in chronological order with spoken bubbles.
-        let turns = separateWorkerBody ? [] : message.bubbles
+        let turns = separateWorkerBody ? [] : message.liveBubbles
         let lastSpokenID = turns.last(where: { $0.text.contains { !$0.isWhitespace } })?.id
         let hasSpoken = lastSpokenID != nil || (separateWorkerBody &&
           (message.run?.status == .completed || message.text.contains { !$0.isWhitespace }))
@@ -1888,7 +1930,7 @@ private struct MessageView: View {
     .onHover { hovering = $0 }
   }
 
-  private func quoteJump(_ quoted: Message) -> some View {
+  private func quoteJump(_ quoted: WorkspaceQuotedMessage) -> some View {
     Button { jumpTo(quoted.id) } label: {
       HStack(spacing: 4) {
         QuotedMessageBlock(text: quoted.quotePreviewText,
@@ -2100,32 +2142,32 @@ private struct SendGlyph: View {
 }
 
 private struct LiveWorkersCapsule: View {
-  let workers: [Message]
-  let thread: ChatThread
+  let workers: [WorkspaceMessage]
+  let threadID: UUID
   let store: SessionStore
   let requestedWorkerID: UUID?
   @State private var expanded = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @AccessibilityFocusState private var focusedPermission: UUID?
 
-  private var permissionWorkers: [Message] {
-    let pending = workers.filter { store.workerPermission(for: $0) != nil }
+  private var permissionWorkers: [WorkspaceMessage] {
+    let pending = workers.filter { store.workspaceWorkerPermission(for: $0.id) != nil }
     guard let requestedWorkerID,
       let requested = pending.first(where: { $0.id == requestedWorkerID }) else { return pending }
     return [requested] + pending.filter { $0.id != requestedWorkerID }
   }
-  private var runningWorkers: [Message] {
-    workers.filter { store.workerPermission(for: $0) == nil }
+  private var runningWorkers: [WorkspaceMessage] {
+    workers.filter { store.workspaceWorkerPermission(for: $0.id) == nil }
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       ForEach(permissionWorkers) { worker in
-        if let request = store.workerPermission(for: worker) {
+        if let request = store.workspaceWorkerPermission(for: worker.id) {
           PermissionRequestCard(
             request: request, compact: true, stopLabel: "停止",
-            answer: { store.answerWorkerPermission(request, for: worker, approve: $0) },
-            stop: { store.stopWorker(worker) }
+            answer: { store.workspaceAnswerWorkerPermission(request, for: worker.id, approve: $0) },
+            stop: { _ = store.workspaceClient.apply(.stopWorker(messageID: worker.id)) }
           ) {
             Label {
               Text("后台任务需要批准").font(Theme.Typography.metaMedium)
@@ -2134,7 +2176,7 @@ private struct LiveWorkersCapsule: View {
             } icon: {
               Image(systemName: "hand.raised.fill").font(.system(size: 10)).foregroundStyle(Theme.Palette.warning)
             }.labelStyle(.titleAndIcon)
-            Text(store.originPrompt(for: worker, in: thread))
+            Text(store.workspaceOriginPrompt(for: worker.id, in: threadID))
               .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
           }
           .overlay {
@@ -2172,12 +2214,12 @@ private struct LiveWorkersCapsule: View {
     let multiple = workers.count > 1
     return VStack(alignment: .leading, spacing: 10) {
       ForEach(workers) { worker in
-        let activity = store.activity(for: worker)
-        let trace = worker.traceRows
+        let activity = store.workspaceActivity(forMessage: worker.id)
+        let trace = worker.liveTraceRows
         VStack(alignment: .leading, spacing: 6) {
           if multiple {
             HStack(spacing: 6) {
-              progressLabel(store.originPrompt(for: worker, in: thread), worker: worker)
+              progressLabel(store.workspaceOriginPrompt(for: worker.id, in: threadID), worker: worker)
               stopButton(worker)
             }
           }
@@ -2194,7 +2236,7 @@ private struct LiveWorkersCapsule: View {
     .padding(12)
   }
 
-  private func progressHeader(_ workers: [Message]) -> some View {
+  private func progressHeader(_ workers: [WorkspaceMessage]) -> some View {
     let worker = workers.count == 1 ? workers.first : nil
     return HStack(spacing: 8) {
       Button { withAnimation(reduceMotion ? nil : Theme.Motion.snappy) { expanded.toggle() } } label: {
@@ -2204,7 +2246,7 @@ private struct LiveWorkersCapsule: View {
           } else if worker != nil {
             Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
           }
-          progressLabel(worker.map { store.originPrompt(for: $0, in: thread) }
+          progressLabel(worker.map { store.workspaceOriginPrompt(for: $0.id, in: threadID) }
             ?? "\(workers.count) 个后台任务进行中", worker: worker, count: workers.count)
           Image(systemName: expanded ? "chevron.down" : "chevron.up")
             .font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.Palette.textTertiary)
@@ -2215,13 +2257,13 @@ private struct LiveWorkersCapsule: View {
     .padding(.horizontal, 12).padding(.vertical, 7)
   }
 
-  @ViewBuilder private func progressLabel(_ title: String, worker: Message?, count: Int = 1) -> some View {
+  @ViewBuilder private func progressLabel(_ title: String, worker: WorkspaceMessage?, count: Int = 1) -> some View {
     Text(title).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
       .contentTransition(.numericText())
       .gAnimation(Theme.Motion.snappy, value: count)
     Spacer(minLength: 4)
     if let worker {
-      if let activity = store.activity(for: worker) {
+      if let activity = store.workspaceActivity(forMessage: worker.id) {
         let stage = activity.stage == .waitingForBackgroundCommand ? "等待命令" : activity.stage.label
         let steps = worker.run?.steps.count ?? 0
         Text(steps > 1 ? "\(stage) · \(steps) 步" : stage)
@@ -2235,8 +2277,8 @@ private struct LiveWorkersCapsule: View {
     }
   }
 
-  private func stopButton(_ worker: Message) -> some View {
-    Button("停止") { store.stopWorker(worker) }.buttonStyle(.borderless)
+  private func stopButton(_ worker: WorkspaceMessage) -> some View {
+    Button("停止") { _ = store.workspaceClient.apply(.stopWorker(messageID: worker.id)) }.buttonStyle(.borderless)
       .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
   }
 }

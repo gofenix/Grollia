@@ -22,30 +22,36 @@ extension SessionStore {
     thread.updatedAt = worker.createdAt
   }
 
-  func steerWorker(_ task: Message, note: String) {
+  func steerWorker(_ task: Message, note: String, alreadyVersioned: Bool = false) {
     guard let thread = task.thread, !thread.archived, task.run?.status == .running else { return }
+    if let record = ensureDelegation(for: task), !alreadyVersioned {
+      record.revision += 1
+      record.prompt = (record.prompt.isEmpty ? note : record.prompt + "\n\nAdditional user guidance: " + note)
+      record.updatedAt = delegationNow()
+      _ = save()
+    }
     if let adapter = workerAdapters[task.id], adapter.acceptsSteering {
       do {
-        try adapter.steer(note) { [weak self] event in
-          self?.apply(event, reply: task, thread: thread)
+        if let codex = adapter as? CodexAdapter, let record = delegationTask(forWorker: task.id) {
+          let id = record.id, revision = record.revision, token = record.fenceToken
+          codex.nextSteerAck = { [weak self] in
+            _ = self?.acknowledgeDelegationSteer(taskID: id, revision: revision, token: token)
+          }
         }
+        noteSteerSent(task)
+        try adapter.steer(note, emit: eventHandler(for: task, in: thread))
         setStage(.thinking, for: task.id)
         return
       } catch {
         // Fall through to stop-and-replace if the runtime closed its turn window.
       }
     }
-    guard let agent = thread.agent else { return }
-    let updatedTask = (task.dispatchedTask ?? "").isEmpty
-      ? note
-      : (task.dispatchedTask ?? "") + "\n\nAdditional user guidance: " + note
-    markWorkerStopped(task)
-    task.hidden = true
-    _ = makeWorker(updatedTask, sources: task.sourceMessageIDs ?? [], in: thread, agent: agent, previous: task)
-    if save() {
-      stopWorkerProcess(task.id)
-      drainWorkers()
-    }
+    // Without an acknowledgement the old attempt may already have written externally.
+    guard let record = delegationTask(forWorker: task.id) else { return }
+    pendingSteerAcks[record.id] = PendingDelegationSteer(
+      taskID: record.id, workerMessageID: task.id, revision: record.revision,
+      token: record.fenceToken, deadline: delegationNow())
+    expireSteerAcks()
   }
 
   func makeWorker(_ task: String, sources: [UUID], in thread: ChatThread,
@@ -59,24 +65,22 @@ extension SessionStore {
     thread.messages.append(worker)
     indexLiveReply(worker, in: thread)
     thread.updatedAt = .now
+    bindDelegation(to: worker, in: thread, agent: agent, previous: previous)
     return worker
   }
   func drainWorkers() {
     guard !startingWorkers, !shuttingDown, workerAdapters.count < workerLimit else { return }
     startingWorkers = true
     defer { startingWorkers = false }
-    let descriptor = FetchDescriptor<Message>(
-      predicate: #Predicate { $0.dispatchedTask != nil && $0.run == nil },
-      sortBy: [SortDescriptor(\.createdAt), SortDescriptor(\.sequence)])
-    guard let ready = try? context.fetch(descriptor) else { return }
+    tickDelegation()
+    let ready = scheduledWorkerMessages()
     for reply in ready {
       guard workerAdapters.count < workerLimit else { break }
       guard let thread = reply.thread, !thread.archived, let agent = thread.agent,
         let task = reply.dispatchedTask else { continue }
       if let previousID = reply.previousWorkerID, workerAdapters[previousID] != nil { continue }
-      let run = Run(status: .running)
-      reply.run = run
-      guard save() else { return }
+      guard claimDelegation(reply) else { continue }
+      guard let run = reply.run else { continue }
       let messages = (reply.sourceMessageIDs ?? []).compactMap { id in
         thread.messages.first { $0.id == id }
       }
@@ -95,10 +99,14 @@ extension SessionStore {
           was not requested, continue normally without creating one.
           """
       }
+      input = knowledgeAttachTurn(input, agent: agent, thread: thread, run: run, query: task,
+        resident: false, skills: true, sessionID: run.id.uuidString)
       startTurn(input, reply: reply, run: run, in: thread, agent: agent, images: AttachmentStore.images(of: attachments))
     }
   }
   func announceWorkerResult(_ reply: Message, in thread: ChatThread, failed: Bool) {
+    commitWorkerResult(reply, failed: failed)
+    guard beginOutboxDelivery(reply) else { return }
     thread.hasUnreadTaskUpdate = true
     if failed { thread.hasUnreadTaskFailure = true }
     deliverWorkerToTail(reply, in: thread)
@@ -108,15 +116,17 @@ extension SessionStore {
         destination: BotNoticeDestination(threadID: thread.id, messageID: reply.id),
         title: agent.name, body: failed ? "无法完成" : "任务完成")
     }
+    finishOutboxDelivery(reply, receipt: reply.id.uuidString)
   }
   func finishWorkerProcess(_ id: UUID, failed: Bool) {
     if failed { stopWorkerProcess(id) }
-    else if (workerAdapters[id] as? StreamAdapter)?.awaitingProcessExit != true { releaseWorker(id) }
+    else if workerAdapters[id]?.awaitingConfirmedExit != true { releaseWorker(id) }
   }
   func releaseWorker(_ id: UUID) {
     artifactStore?.discardStage(for: id)
     workerAdapters.removeValue(forKey: id)
     workerStarted.removeValue(forKey: id)
+    noteProcessExit(id)
     drainWorkers()
   }
   public func workerPermission(for task: Message) -> PermissionRequest? {
@@ -128,7 +138,7 @@ extension SessionStore {
   public func canStopWorker(_ task: Message) -> Bool {
     task.dispatchedTask != nil && (task.run == nil || task.run?.status == .running)
   }
-  func markWorkerStopped(_ task: Message) {
+  func markWorkerStopped(_ task: Message, cancelTask: Bool = true) {
     flushStreamUI()
     clearTurnState(task)
     let run = task.run ?? Run(status: .cancelled)
@@ -138,11 +148,12 @@ extension SessionStore {
     if let start = workerStarted[task.id] { run.duration = Date.now.timeIntervalSince(start) }
     finishTools(run, cancelled: true)
     pruneEmptyThinking(run)
+    if cancelTask { markDelegationCancelled(for: task) }
   }
   func stopWorkerProcess(_ id: UUID) {
     let adapter = workerAdapters[id]
     adapter?.cancel()
-    if (adapter as? StreamAdapter)?.awaitingProcessExit != true { releaseWorker(id) }
+    if adapter?.awaitingConfirmedExit != true { releaseWorker(id) }
   }
   public func stopWorker(_ task: Message) {
     guard canStopWorker(task) else { return }
@@ -154,6 +165,9 @@ extension SessionStore {
   public func canRetryWorker(_ task: Message) -> Bool {
     guard task.isWorkerTask, let thread = task.thread, !thread.archived,
       let run = task.run, run.status != .running, !hasActiveReplacement(for: task, in: thread) else { return false }
+    if let record = delegationTask(forWorker: task.id),
+      record.status == .frozen || record.status == .isolated
+    { return false }
     return true
   }
   public func retryWorker(_ task: Message) {
@@ -174,7 +188,12 @@ extension SessionStore {
       tasks[index].schedule(after: now, calendar: calendar)
       changed = true
       if calendar.isDate(due, inSameDayAs: now), !hasActiveTask(task.id, in: thread) {
-        makeWorker(task.prompt, sources: [], in: thread, agent: agent).savedTaskID = task.id
+        let worker = makeWorker(task.prompt, sources: [], in: thread, agent: agent)
+        worker.savedTaskID = task.id
+        if let record = ensureDelegation(for: worker) {
+          record.savedTaskID = task.id
+          record.priority = .routine
+        }
       }
     }
     guard changed else { return false }

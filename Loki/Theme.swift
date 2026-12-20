@@ -346,7 +346,7 @@ extension ConversationArtifact.Kind {
   var iconColor: AvatarColor { self == .app ? .violet : .teal }
 }
 
-extension Attachment {
+extension WorkspaceAttachment {
   func fileGlyph(size: CGFloat = 28) -> FeatureGlyph {
     if isImage { return FeatureGlyph(symbol: "photo.fill", color: .violet, size: size) }
     if mimeType.hasPrefix("audio/") { return FeatureGlyph(symbol: "waveform", color: .violet, size: size) }

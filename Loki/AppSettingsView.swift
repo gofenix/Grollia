@@ -1,11 +1,56 @@
 import AppKit
 import LokiCore
-import SwiftData
 import SwiftUI
 
 struct AppSettingsView: View {
   let store: SessionStore
+  private var workspace: WorkspaceClient { store.workspaceClient }
   @AppStorage("iori.appearance") private var appearance = "system"
+
+  @AppStorage(HostAppBootstrap.preference) private var backgroundHost = false
+
+  @State private var loginStatus: HostLoginItemStatus?
+  @State private var loginError: String?
+
+  private var loginDescription: String {
+    if let loginError { return loginError }
+    switch loginStatus?.state {
+    case .enabled: return "已启用。登录后由后台进程检查订阅和到期任务。"
+    case .awaitingApproval: return "等待批准。请在系统设置的“通用 → 登录项与扩展”中允许 Loki。"
+    case .unavailable: return "系统尚未识别此登录项。可将 Loki 放入“应用程序”后再试。"
+    default: return "登录后自动检查订阅和到期任务，无需打开主窗口。"
+    }
+  }
+
+  private func loginConfiguration() throws -> HostConfiguration {
+    HostConfiguration(storeURL: try HostAppBootstrap.resolvedLockURL(), allowLoginItemRegistration: true)
+  }
+
+  private func refreshLoginStatus() {
+    guard backgroundHost else { return }
+    do {
+      loginStatus = HostLoginItem.status(configuration: try loginConfiguration())
+      loginError = nil
+    } catch { loginError = error.localizedDescription }
+  }
+
+  @discardableResult
+  private func changeLoginRegistration(_ enabled: Bool) -> Bool {
+    do {
+      let configuration = try loginConfiguration()
+      if enabled {
+        loginStatus = try HostLoginItem.register(configuration: configuration)
+      } else {
+        try HostLoginItem.unregister(configuration: configuration)
+        loginStatus = HostLoginItem.status(configuration: configuration)
+      }
+      loginError = nil
+      return true
+    } catch {
+      loginError = error.localizedDescription
+      return false
+    }
+  }
 
   var body: some View {
     TabView {
@@ -15,6 +60,10 @@ struct AppSettingsView: View {
         .tabItem { Label("通知", systemImage: "bell.badge") }
     }
     .frame(width: 520)
+    .onAppear { refreshLoginStatus() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refreshLoginStatus()
+    }
   }
 
   private var generalTab: some View {
@@ -25,6 +74,32 @@ struct AppSettingsView: View {
             NSApp.appearance = AppAppearance.appearance(named: value)
           }
       }
+      Section {
+        Toggle(isOn: Binding(get: { backgroundHost }, set: { enabled in
+          guard enabled || changeLoginRegistration(false) else { return }
+          backgroundHost = enabled
+          refreshLoginStatus()
+        })) {
+          VStack(alignment: .leading, spacing: 4) {
+            Text("退出 Loki 后继续检查订阅")
+              .font(.system(size: 13)).foregroundStyle(Theme.Palette.textPrimary)
+            Text("Mac 保持登录且唤醒时，后台进程会检查订阅并处理到期任务。")
+              .font(.system(size: 11)).foregroundStyle(Theme.Palette.textSecondary)
+          }
+        }.toggleStyle(.switch)
+        if backgroundHost {
+          Toggle(isOn: Binding(get: { loginStatus?.requested == true }, set: { enabled in
+            changeLoginRegistration(enabled)
+          })) {
+            VStack(alignment: .leading, spacing: 4) {
+              Text("登录 Mac 时启动后台检查")
+                .font(.system(size: 13)).foregroundStyle(Theme.Palette.textPrimary)
+              Text(loginDescription).font(.system(size: 11)).foregroundStyle(Theme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }.toggleStyle(.switch)
+        }
+      }
       Section("已停用的 Bot") {
         if disabledBots.isEmpty {
           Text("没有停用的 Bot").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
@@ -34,7 +109,7 @@ struct AppSettingsView: View {
             AvatarView(style: agent.avatarStyle, size: 24)
             Text(agent.name)
             Spacer()
-            Button("启用") { store.setBotEnabled(true, for: agent) }
+            Button("启用") { _ = workspace.apply(.setBotEnabled(agentID: agent.id, enabled: true)) }
               .buttonStyle(.borderless)
           }
         }
@@ -61,9 +136,8 @@ struct AppSettingsView: View {
     .fixedSize(horizontal: false, vertical: true)
   }
 
-  private var disabledBots: [Agent] {
-    let bots = (try? store.context.fetch(FetchDescriptor<Agent>())) ?? []
-    return bots.filter { !$0.enabled }
+  private var disabledBots: [WorkspaceAgent] {
+    workspace.catalog.agents.filter { !$0.enabled }
   }
 
   private func noticeBinding(

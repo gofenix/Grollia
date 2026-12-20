@@ -3,8 +3,18 @@ import LokiCore
 import SwiftUI
 
 struct ConversationDetails: View {
-  let thread: ChatThread
+  let threadID: UUID
   let store: SessionStore
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var thread: WorkspaceThread {
+    workspace.conversation(threadID)?.thread ?? workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: nil,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+  private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
+  private var messages: [WorkspaceMessage] { workspace.messages(in: threadID) }
   @Binding var tab: Tab
   let close: () -> Void
   let jumpTo: (UUID) -> Void
@@ -44,7 +54,7 @@ struct ConversationDetails: View {
     enum Content {
       case artifact(ConversationArtifact)
       case result
-      case file(Attachment)
+      case file(WorkspaceAttachment)
       case link(ReplyMarkdown.LibraryLinkGroup)
     }
 
@@ -109,7 +119,7 @@ struct ConversationDetails: View {
       .padding(.horizontal, 14).padding(.top, 8)
 
       VStack(spacing: 10) {
-        if thread.kind == .direct, let agent = thread.agent {
+        if thread.kind == .direct, let agent = bot {
           Button {
             editingAvatar.toggle()
           } label: {
@@ -122,9 +132,8 @@ struct ConversationDetails: View {
               BotAvatarPicker(bot: agent, store: store)
               if !agent.avatarShape.isEmpty || !agent.avatarColor.isEmpty {
                 Button("恢复默认") {
-                  agent.avatarShape = ""
-                  agent.avatarColor = ""
-                  store.save()
+                  _ = workspace.apply(.updateBot(
+                    agentID: agent.id, settings: .init(avatarShape: "", avatarColor: "")))
                 }
                 .buttonStyle(.borderless)
               }
@@ -134,7 +143,7 @@ struct ConversationDetails: View {
           BotNameField(bot: agent, store: store).textFieldStyle(.plain).font(Theme.Typography.h2)
             .multilineTextAlignment(.center).help("编辑 Bot 名称")
         } else {
-          RoomMark(members: thread.members, size: 64)
+          RoomMark(members: thread.members, agents: workspace.catalog.agents, size: 64)
           Text(thread.title).font(Theme.Typography.h2).lineLimit(1)
         }
       }
@@ -204,11 +213,12 @@ struct ConversationDetails: View {
   }
 
   private var activity: some View {
-    let workers = store.activeWorkers(in: thread)
-    let working = store.isBusy(thread) || !workers.isEmpty
+    let workerIDs = Set(store.workspaceActiveWorkerIDs(in: threadID))
+    let workers = messages.filter { workerIDs.contains($0.id) }
+    let working = store.workspaceIsBusy(threadID) || !workers.isEmpty
     return VStack(alignment: .leading, spacing: 12) {
       if thread.kind == .direct {
-        RoutineSection(thread: thread, store: store, workers: workers, jumpTo: jumpTo)
+        RoutineSection(threadID: threadID, store: store, workers: workers, jumpTo: jumpTo)
       }
       sectionTitle("电脑")
       computerCard(working: working)
@@ -225,8 +235,10 @@ struct ConversationDetails: View {
   }
 
   private var computerKey: ComputerKey {
-    let runtimes = thread.agent.map { [$0.runtime] }
-      ?? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.runtime }
+    let runtimes = bot.map { [$0.runtime] }
+      ?? thread.members.sorted { $0.position < $1.position }.compactMap { member in
+        member.agentID.flatMap { workspace.agent($0)?.runtime }
+      }
     return ComputerKey(directory: thread.workingDirectory, binary: thread.binaryPath, runtimes: runtimes)
   }
 
@@ -274,7 +286,7 @@ struct ConversationDetails: View {
     VStack(alignment: .leading, spacing: 8) {
       sectionTitle("成员")
       ForEach(thread.members.sorted { $0.position < $1.position }) { member in
-        if let agent = member.agent {
+        if let agent = member.agentID.flatMap(workspace.agent) {
           HStack(spacing: 8) {
             AvatarView(style: agent.avatarStyle, size: 24)
             Text(agent.name).lineLimit(1)
@@ -285,30 +297,30 @@ struct ConversationDetails: View {
         }
       }
       Button("添加或管理成员", systemImage: "person.badge.plus", action: editMembers).buttonStyle(QuietChipStyle())
-        .disabled(store.isBusy(thread) || thread.archived)
+        .disabled(store.workspaceIsBusy(threadID) || thread.archived)
     }
   }
 
   @ViewBuilder private var settings: some View {
-    if let agent = thread.agent {
+    if let agent = bot {
       sectionTitle("这个 Bot")
-      BotSettingsPane(agent: agent, thread: thread, store: store,
-        harnessBlock: harnessSwitchBlock(thread, store: store))
+      BotSettingsPane(agentID: agent.id, threadID: threadID, store: store,
+        harnessBlock: harnessSwitchBlock(threadID, store: store))
     }
   }
 
-  @ViewBuilder private func workerRows(_ workers: [Message]) -> some View {
+  @ViewBuilder private func workerRows(_ workers: [WorkspaceMessage]) -> some View {
     if !workers.isEmpty {
       VStack(alignment: .leading, spacing: 9) {
         ForEach(workers, id: \.id) { worker in
           VStack(alignment: .leading, spacing: 4) {
-            Text(store.originPrompt(for: worker, in: thread)).font(Theme.Typography.metaMedium).lineLimit(2)
+            Text(store.workspaceOriginPrompt(for: worker.id, in: threadID)).font(Theme.Typography.metaMedium).lineLimit(2)
             HStack {
-              Text(worker.run == nil ? "排队中" : store.activity(for: worker)?.stage.label ?? "进行中")
+              Text(worker.run == nil ? "排队中" : store.workspaceActivity(forMessage: worker.id)?.stage.label ?? "进行中")
                 .foregroundStyle(Theme.Palette.textSecondary)
               Spacer()
-              if store.canStopWorker(worker) {
-                Button("停止") { store.stopWorker(worker) }.buttonStyle(.borderless)
+              if store.workspaceCanStopWorker(worker.id) {
+                Button("停止") { _ = workspace.apply(.stopWorker(messageID: worker.id)) }.buttonStyle(.borderless)
               }
             }
             .font(Theme.Typography.meta)
@@ -402,7 +414,8 @@ struct ConversationDetails: View {
   }
 
   private var library: some View {
-    let messages = thread.orderedMessages.filter { !$0.hidden && !$0.isInFlightWorker }
+    let messages = self.messages.sorted { $0.sequence < $1.sequence }
+      .filter { !$0.hidden && !$0.isInFlightWorker }
     let linkSources = libraryFilter.includesLinks
       ? messages.filter { $0.run?.status != .running } : []
     let loadingLinks = linkSources.contains { linksByMessage[$0.id] == nil }
@@ -446,7 +459,7 @@ struct ConversationDetails: View {
     .task(id: linkSources.map(\.id)) { await indexLibraryLinks(linkSources) }
   }
 
-  private func groupedLinks(from messages: [Message]) -> [ReplyMarkdown.LibraryLinkGroup] {
+  private func groupedLinks(from messages: [WorkspaceMessage]) -> [ReplyMarkdown.LibraryLinkGroup] {
     ReplyMarkdown.groupedLibraryLinks(messages.flatMap { message in
       (linksByMessage[message.id] ?? []).map { link in
         .init(messageID: message.id, date: message.createdAt, link: link)
@@ -454,7 +467,7 @@ struct ConversationDetails: View {
     })
   }
 
-  private func libraryEntries(_ messages: [Message], linkGroups: [ReplyMarkdown.LibraryLinkGroup],
+  private func libraryEntries(_ messages: [WorkspaceMessage], linkGroups: [ReplyMarkdown.LibraryLinkGroup],
     favorites: Set<String>) -> [LibraryEntry] {
     let query = libraryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     let matches: (String) -> Bool = { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
@@ -500,7 +513,7 @@ struct ConversationDetails: View {
     return entries.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date }
   }
 
-  @MainActor private func indexLibraryLinks(_ messages: [Message]) async {
+  @MainActor private func indexLibraryLinks(_ messages: [WorkspaceMessage]) async {
     let snapshots = messages.filter { linksByMessage[$0.id] == nil }.map {
       (id: $0.id, text: $0.displayReplyText, markdown: $0.role == .assistant)
     }
@@ -636,7 +649,7 @@ struct ConversationDetails: View {
     }
   }
 
-  private func thumbnailSource(_ file: Attachment) -> AttachmentThumbnailCache.Source? {
+  private func thumbnailSource(_ file: WorkspaceAttachment) -> AttachmentThumbnailCache.Source? {
     if file.isImage { return .file(file.url) }
     if file.mimeType.hasPrefix("video/") { return .video(file.url) }
     if file.mimeType.hasPrefix("audio/") { return .audio(file.url) }
@@ -672,7 +685,7 @@ struct ConversationDetails: View {
       .buttonStyle(PressableButtonStyle()).accessibilityLabel(label).help(label)
   }
 
-  private func saveCopy(of file: Attachment) {
+  private func saveCopy(of file: WorkspaceAttachment) {
     let panel = NSSavePanel()
     panel.nameFieldStringValue = file.filename
     guard panel.runModal() == .OK, let destination = panel.url else { return }
@@ -684,7 +697,7 @@ struct ConversationDetails: View {
     }
   }
 
-  private func resultTitle(_ result: Message, taskNames: [UUID: String]) -> String {
+  private func resultTitle(_ result: WorkspaceMessage, taskNames: [UUID: String]) -> String {
     if let taskID = result.savedTaskID,
       let name = taskNames[taskID], !name.isEmpty { return name }
     let excerpt = ReplyMarkdown.preview(result.displayReplyText, limit: 72)
@@ -776,8 +789,8 @@ private struct PickerModelName {
 }
 
 struct HarnessPickerButton: View {
-  let agent: Agent
-  let thread: ChatThread
+  let agent: WorkspaceAgent
+  let thread: WorkspaceThread
   let store: SessionStore
   var settings = false
   var compact = false
@@ -793,7 +806,7 @@ struct HarnessPickerButton: View {
   }
 
   var body: some View {
-    let block = harnessSwitchBlock(thread, store: store)
+    let block = harnessSwitchBlock(thread.id, store: store)
     let source = agent.model.isEmpty ? "跟随 CLI 默认" : agent.model
     let details = "\(agent.runtime.chooserLabel) · \(label)（\(source)）"
     Button { open = true } label: {
@@ -815,7 +828,7 @@ struct HarnessPickerButton: View {
     .buttonStyle(QuietHoverStyle(radius: 8)).disabled(block != nil)
     .help(block.map { details + "\n" + $0 } ?? details).accessibilityLabel("模型与运行时").accessibilityValue(details)
     .popover(isPresented: $open, arrowEdge: settings ? .leading : .top) {
-      HarnessModelChooser(agent: agent, thread: thread, store: store, inspector: inspector)
+      HarnessModelChooser(agentID: agent.id, threadID: thread.id, store: store, inspector: inspector)
     }
     .task(id: [agent.runtime.rawValue, thread.binaryPath, thread.workingDirectory]) {
       inspector.reset()
@@ -834,8 +847,8 @@ private struct ModelKey: Hashable, Codable {
 }
 
 private struct HarnessModelChooser: View {
-  let agent: Agent
-  let thread: ChatThread
+  let agentID: UUID
+  let threadID: UUID
   let store: SessionStore
   @Environment(\.dismiss) private var dismiss
   @AppStorage("loki.modelFavorites") private var saved = Data()
@@ -846,12 +859,28 @@ private struct HarnessModelChooser: View {
   @State private var failure: String?
   @FocusState private var searchFocused: Bool
 
-  init(agent: Agent, thread: ChatThread, store: SessionStore, inspector: RuntimeInspector) {
-    self.agent = agent
-    self.thread = thread
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var agent: WorkspaceAgent {
+    workspace.agent(agentID) ?? WorkspaceAgent(
+      id: agentID, name: "", model: "", effort: "", about: "", domain: "", defaultWorkdir: "",
+      runtime: .claude, avatarShape: "", avatarColor: "", botThreadID: nil, proactiveMinutes: 0,
+      enabled: false, permissionMode: "", harnessModels: [:])
+  }
+  private var thread: WorkspaceThread {
+    workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: agentID,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+
+  init(agentID: UUID, threadID: UUID, store: SessionStore, inspector: RuntimeInspector) {
+    self.agentID = agentID
+    self.threadID = threadID
     self.store = store
-    _provider = State(initialValue: agent.runtime)
-    _inspectors = State(initialValue: [agent.runtime: inspector])
+    let runtime = store.workspaceClient.agent(agentID)?.runtime ?? .claude
+    _provider = State(initialValue: runtime)
+    _inspectors = State(initialValue: [runtime: inspector])
   }
 
   private var favorites: [ModelKey] { (try? JSONDecoder().decode([ModelKey].self, from: saved)) ?? [] }
@@ -947,7 +976,7 @@ private struct HarnessModelChooser: View {
             if let id { proxy.scrollTo(id) }
           }
         }
-        if let reason = harnessSwitchBlock(thread, store: store) ?? failure {
+        if let reason = harnessSwitchBlock(threadID, store: store) ?? failure {
           Text(reason).font(.system(size: 12)).foregroundStyle(.secondary).padding(8)
         }
       }.frame(width: 310)
@@ -1079,30 +1108,33 @@ private struct HarnessModelChooser: View {
       let inspector = inspectors[runtime] ?? RuntimeInspector()
       if !force && inspector.checking { continue }
       inspectors[runtime] = inspector
-      inspector.refresh(runtime: runtime, override: thread.binaryPath(for: runtime),
+      inspector.refresh(
+        runtime: runtime, override: thread.binaryPath(for: runtime, agentRuntime: agent.runtime),
         directory: thread.workingDirectory, force: force)
     }
     searchFocused = true
   }
 
   private func commit(_ item: Row, effort: String? = nil) {
-    guard item.available, harnessSwitchBlock(thread, store: store) == nil else { return }
+    guard item.available, harnessSwitchBlock(threadID, store: store) == nil else { return }
     let previous = agent.modelSelection(for: item.id.runtime)
     let retained = previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
-    if store.selectHarness(item.id.runtime, model: .init(model: item.id.id, effort: effort ?? retained), in: thread) {
+    let result = workspace.apply(.selectHarness(
+      threadID: threadID, runtime: item.id.runtime, model: item.id.id, effort: effort ?? retained))
+    if result.succeeded {
       dismiss()
-    } else { failure = store.errorMessage ?? "未能切换，请重试。" }
+    } else { failure = result.errorMessage ?? store.errorMessage ?? "未能切换，请重试。" }
   }
 }
 
 struct BotNameField: View {
-  let bot: Agent
+  let bot: WorkspaceAgent
   let store: SessionStore
   @State private var draft: String
   @State private var hovered = false
   @FocusState private var focused: Bool
 
-  init(bot: Agent, store: SessionStore) {
+  init(bot: WorkspaceAgent, store: SessionStore) {
     self.bot = bot
     self.store = store
     _draft = State(initialValue: bot.name)
@@ -1126,9 +1158,13 @@ struct BotNameField: View {
       .onDisappear { commit() }
   }
 
+  private var liveName: String { store.workspaceClient.agent(bot.id)?.name ?? bot.name }
+
   private func commit() {
-    if draft != bot.name { store.renameBot(bot, to: draft) }
-    draft = bot.name
+    if draft != liveName {
+      _ = store.workspaceClient.apply(.renameBot(agentID: bot.id, name: draft))
+    }
+    draft = liveName
   }
 }
 
@@ -1164,13 +1200,6 @@ private struct FlowLayout: Layout {
 }
 
 @MainActor
-func harnessSwitchBlock(_ thread: ChatThread, store: SessionStore) -> String? {
-  if thread.archived { return "恢复会话后才能切换。" }
-  if store.isBusy(thread) { return "等当前回复结束，或停止回复后再切换。" }
-  let workers = store.activeWorkers(in: thread)
-  guard let worker = workers.first else { return nil }
-  if workers.count > 1 { return "还有 \(workers.count) 个后台任务，等任务结束或停止后再切换。" }
-  let title = thread.savedTasks.first(where: { $0.id == worker.savedTaskID })?.name
-    ?? String(store.originPrompt(for: worker, in: thread).prefix(32))
-  return "「\(title)」还未结束。任务结束或停止后可以切换。"
+func harnessSwitchBlock(_ threadID: UUID, store: SessionStore) -> String? {
+  store.workspaceHarnessSwitchBlock(threadID)
 }

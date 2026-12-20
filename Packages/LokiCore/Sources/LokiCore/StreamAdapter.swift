@@ -4,6 +4,10 @@ import Observation
 @MainActor public protocol RuntimeConnection: AnyObject {
   var permissions: [PermissionRequest] { get }
   var acceptsSteering: Bool { get }
+  /// True when steer success is not itself an ACK and the host must wait for one.
+  var providesSteerAcknowledgement: Bool { get }
+  /// True after cancel until the process is known to have exited.
+  var awaitingConfirmedExit: Bool { get }
   /// Reject images explicitly when the runtime cannot accept them.
   func start(binary: String, directory: String, sessionID: String?, prompt: String,
     images: [AttachmentStore.Image],
@@ -11,6 +15,10 @@ import Observation
   func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws
   func answer(_ request: PermissionRequest, approve: Bool)
   func cancel()
+}
+extension RuntimeConnection {
+  public var providesSteerAcknowledgement: Bool { false }
+  public var awaitingConfirmedExit: Bool { false }
 }
 extension CodexAdapter: RuntimeConnection {}
 
@@ -162,8 +170,15 @@ public enum StreamProtocol {
   }
 
   var isRouter = false
+  /// When true, Router launch requires a verified zero-tool qualification.
+  /// SessionStore integration must set this; fixture tests keep the default off.
+  var requireVerifiedRouter = false
+  var routerQualification: RouterQualification?
+  var onToolInventory: ((Bool) -> Void)?
   /// Side turns use the Router tool restrictions without its reply protocol.
   var toolsDisabled = false
+  /// Workers keep the CLI text as produced. Routing must not rewrite it here.
+  var preservesRawOutput = true
   private(set) var awaitingProcessExit = false
   var onProcessExit: (() -> Void)?
   @ObservationIgnored private var helpProbe: ClaudeHelpProbe?
@@ -207,6 +222,7 @@ public enum StreamProtocol {
   }
   /// Claude accepts another user record; Pi takes a steer command.
   public var acceptsSteering: Bool { (runtime == .claude || runtime == .pi) && !terminal && running }
+  public var awaitingConfirmedExit: Bool { awaitingProcessExit }
   public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
     guard acceptsSteering else { throw RuntimeFailure("当前运行时无法在回复中途接收新输入。") }
     self.emit = emit
@@ -269,22 +285,32 @@ public enum StreamProtocol {
     self.sessionID = resume
     if sessionID == nil, let resume { session(resume) }
     let restrictTools = isRouter || toolsDisabled
+    if isRouter {
+      guard RuntimeCapabilities.canDisableExecutionTools(runtime) else {
+        throw RuntimeFailure("This runtime does not support Personal Agent routing.")
+      }
+      if requireVerifiedRouter {
+        guard let qualification = routerQualification, qualification.eligible,
+          qualification.runtime == runtime else {
+          throw RuntimeFailure(routerQualification?.reason ?? RuntimeCapabilities.noQualifiedRouterNotice)
+        }
+      } else if let qualification = routerQualification, !qualification.eligible {
+        throw RuntimeFailure(qualification.reason)
+      }
+    }
     let selection = launchModel(binary: binary)
     launchedModel = selection
     // A resumed session may restore the previous model ahead of the current CLI default.
     let requested = sessionID == nil ? model : selection.id
+    // Workers keep the bot permission mode, including the default bypass. Only
+    // Router and isolated turns force tool denial.
     var arguments = StreamProtocol.arguments(
       runtime: runtime, sessionID: resume, prompt: prompt, model: requested, effort: effort,
       instructions: instructions, permissionMode: restrictTools ? BotPermissionMode.dontAsk.rawValue : permissionMode)
     if restrictTools {
       switch runtime {
-      case .claude:
-        arguments += [
-          "--tools", "", "--safe-mode", "--strict-mcp-config", "--mcp-config",
-          "{\"mcpServers\":{}}", "--disable-slash-commands", "--no-chrome",
-        ]
-      case .pi:
-        arguments += ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]
+      case .claude, .pi:
+        arguments += RuntimeCapabilities.zeroToolArguments(runtime)
       case .codex, .agy:
         if isRouter { throw RuntimeFailure("This runtime does not support Personal Agent routing.") }
       }
@@ -436,6 +462,16 @@ public enum StreamProtocol {
   }
   private func handle(_ object: [String: Any]) throws {
     let type = object["type"] as? String ?? ""
+    let isInventory = (runtime == .claude && type == "system" && object["subtype"] as? String == "init")
+      || (runtime == .pi && type == "session_init")
+    if isInventory {
+      let empty = (object["tools"] as? [Any])?.isEmpty == true
+      onToolInventory?(empty)
+      if isRouter && !empty {
+        fail("Router did not confirm an empty tool inventory.")
+        return
+      }
+    }
     if isRouter, runtime == .claude, type == "system", object["subtype"] as? String == "init" {
       noteProgress()
       if let tools = object["tools"] as? [String], !tools.isEmpty {
@@ -608,6 +644,12 @@ public enum StreamProtocol {
     if final.hasPrefix(partial) {
       let tail = String(final.dropFirst(partial.count))
       if !tail.isEmpty { emitText(tail) }
+    } else if preservesRawOutput, isRouter {
+      emit(.replaceTextTail(partial: partial, final: final))
+    } else if preservesRawOutput {
+      // Keep the streamed worker text. The final CLI record is appended only
+      // when it continues that text; otherwise the already emitted bytes stay.
+      if partial.isEmpty { emitText(final) }
     } else { emit(.replaceTextTail(partial: partial, final: final)) }
   }
   private func emitText(_ text: String) {

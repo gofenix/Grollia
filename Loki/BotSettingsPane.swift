@@ -2,15 +2,31 @@ import LokiCore
 import SwiftUI
 
 struct BotSettingsPane: View {
-  @Bindable var agent: Agent
-  let thread: ChatThread
+  let agentID: UUID
+  let threadID: UUID
   let store: SessionStore
   let harnessBlock: String?
   @State private var showPermissions = false
+  @State private var showPersonalAgentSettings = false
   @State private var aboutDraft: String?
   @State private var workdirDraft: String?
   @FocusState private var focusedField: Field?
   private enum Field: Hashable { case about, workdir }
+
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var agent: WorkspaceAgent {
+    workspace.agent(agentID) ?? WorkspaceAgent(
+      id: agentID, name: "", model: "", effort: "", about: "", domain: "", defaultWorkdir: "",
+      runtime: .claude, avatarShape: "", avatarColor: "", botThreadID: nil, proactiveMinutes: 0,
+      enabled: false, permissionMode: "", harnessModels: [:])
+  }
+  private var thread: WorkspaceThread {
+    workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: agentID,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -34,7 +50,15 @@ struct BotSettingsPane: View {
         fieldRow("默认工作目录", detail: "新会话从这里开始", placeholder: "绝对路径", field: .workdir)
           .help("已打开的会话有自己的工作目录，在「活动 → 这台 Mac」里改。")
         Hairline()
-        pickerRow("主动开口", detail: "对话安静够久时自己找话说", selection: $agent.proactiveMinutes) {
+        Button { showPersonalAgentSettings = true } label: {
+          row("订阅与资料库", detail: "明确订阅、记忆与已验证技能", value: personalAgentSummary)
+        }
+        .buttonStyle(QuietHoverStyle()).disabled(thread.archived)
+        .sheet(isPresented: $showPersonalAgentSettings) {
+          PersonalAgentSettingsSheet(agentID: agentID, threadID: threadID, store: store)
+        }
+        Hairline()
+        pickerRow("主动开口", detail: "对话安静够久时自己找话说", selection: proactiveBinding) {
           Text("从不").tag(0)
           Text("安静 15 分钟").tag(15)
           Text("安静 1 小时").tag(60)
@@ -44,8 +68,23 @@ struct BotSettingsPane: View {
       }
     }
     .onChange(of: focusedField) { old, _ in if let old { commit(old) } }
-    .onChange(of: agent.proactiveMinutes) { _, _ in store.save() }
     .onDisappear { commit(.about); commit(.workdir) }
+  }
+
+  private var personalAgentSummary: String {
+    switch store.personalAgentSettings(agentID: agentID, threadID: threadID)?.initiative.mode {
+    case .observe: "观察"
+    case .auto: "自动"
+    case .off, .none: "关闭"
+    }
+  }
+
+  private var proactiveBinding: Binding<Int> {
+    Binding(
+      get: { agent.proactiveMinutes },
+      set: { minutes in
+        _ = workspace.apply(.updateBot(agentID: agentID, settings: .init(proactiveMinutes: minutes)))
+      })
   }
 
   private func draft(_ field: Field) -> Binding<String> {
@@ -60,14 +99,13 @@ struct BotSettingsPane: View {
       guard let value = aboutDraft else { return }
       aboutDraft = nil
       guard value != agent.about else { return }
-      agent.about = value
+      _ = workspace.apply(.updateBot(agentID: agentID, settings: .init(about: value)))
     case .workdir:
       guard let value = workdirDraft else { return }
       workdirDraft = nil
       guard value != agent.defaultWorkdir else { return }
-      agent.defaultWorkdir = value
+      _ = workspace.apply(.updateBot(agentID: agentID, settings: .init(defaultWorkdir: value)))
     }
-    store.save()
   }
 
   private var permissionChooser: some View {
@@ -78,8 +116,7 @@ struct BotSettingsPane: View {
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
       ForEach(BotPermissionMode.allCases, id: \.rawValue) { mode in
         Button {
-          agent.permissionMode = mode.rawValue
-          store.save()
+          _ = workspace.apply(.updateBot(agentID: agentID, settings: .init(permissionMode: mode.rawValue)))
           showPermissions = false
         } label: {
           HStack(alignment: .top, spacing: 10) {

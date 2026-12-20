@@ -151,8 +151,266 @@ extension SessionStore {
     var advanced = false
     for thread in threads where enqueueScheduledTasks(in: thread, now: now) { advanced = true }
     if advanced { drainWorkers() }
+    tickSubscriptions(now: now)
+    tickDelegation()
+    Task { [weak self] in await self?.tickPublications(now: now) }
     for thread in threads where shouldSpeakUp(thread, now: now) { speakUp(thread, now: now) }
     announcePendingPermissions()
+  }
+
+  public func tickSubscriptions(now: Date = .now) {
+    SubscriptionRuntime.engine(for: self).tick(store: self, now: now)
+  }
+
+  public func installSubscriptionSources(_ catalog: SubscriptionSourceCatalog) {
+    SubscriptionRuntime.engine(for: self).catalog = catalog
+  }
+
+  public func subscriptionMetrics() -> SubscriptionMetrics {
+    SubscriptionRuntime.engine(for: self).metrics
+  }
+
+  public func setSubscriptionCrashBeforeReceipt(_ enabled: Bool) {
+    SubscriptionRuntime.engine(for: self).crashBeforeReceipt = enabled
+  }
+
+  public func setSubscriptionCrashAfterDispatch(_ enabled: Bool) {
+    SubscriptionRuntime.engine(for: self).crashAfterDispatch = enabled
+  }
+
+  public func setSubscriptionForceSaveFailure(_ enabled: Bool) {
+    SubscriptionRuntime.engine(for: self).forceSaveFailure = enabled
+  }
+
+  /// App wires this to post an OS notification with `notice.identifier`.
+  /// Delivery stays unknown until `acknowledgeSubscriptionDelivery` stores a real receipt.
+  public func setSubscriptionDeliveryHandler(_ handler: ((SubscriptionDeliveryNotice) -> Void)?) {
+    SubscriptionRuntime.engine(for: self).onDelivery = handler
+  }
+
+  public func confirmSubscriptionReceipt(_ dedupeKey: String, receipt: String) {
+    _ = acknowledgeSubscriptionDelivery(dedupeKey, receipt: receipt)
+  }
+
+  /// Persist a verified OS receipt. Does not post or re-post the notification.
+  @discardableResult public func acknowledgeSubscriptionDelivery(_ identifier: String, receipt: String,
+    now: Date = .now) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    return SubscriptionRuntime.engine(for: self)
+      .acknowledge(identifier: identifier, receipt: receipt, store: self, now: now)
+  }
+
+  public func subscriptionDeliveryIdentifier(for item: SubscriptionOutboxItem) -> String {
+    item.deliveryIdentifier.isEmpty ? item.id.uuidString : item.deliveryIdentifier
+  }
+
+  public func pendingSubscriptionDeliveries() -> [SubscriptionDeliveryNotice] {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return [] }
+    let threads = (try? context.fetch(FetchDescriptor<ChatThread>())) ?? []
+    return pendingSubscriptionNotices().compactMap { item in
+      guard item.status == .unknown else { return nil }
+      let thread = threads.first { $0.id == item.threadID }
+      return SubscriptionDeliveryNotice(
+        identifier: subscriptionDeliveryIdentifier(for: item), dedupeKey: item.dedupeKey,
+        threadID: item.threadID, messageID: item.inAppMessageID,
+        title: thread?.agent?.name ?? thread?.title ?? "", body: item.body)
+    }
+  }
+
+  @discardableResult public func setInitiativeMode(_ mode: InitiativeMode, for bot: Agent) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    let engine = SubscriptionRuntime.engine(for: self)
+    guard let policy = engine.policy(for: bot.id, store: self) else { return false }
+    policy.mode = mode
+    if mode != .auto {
+      let subscriptions = (try? context.fetch(FetchDescriptor<Subscription>())) ?? []
+      for subscription in subscriptions where subscription.botID == bot.id && subscription.origin == .auto {
+        subscription.enabled = false
+        revokePublications(subscription.id)
+        engine.revokeUnsent(subscriptionID: subscription.id, store: self)
+      }
+    }
+    return save()
+  }
+
+  public func initiativeMode(for bot: Agent) -> InitiativeMode {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return .off }
+    let policies = (try? context.fetch(FetchDescriptor<InitiativePolicy>())) ?? []
+    return policies.first { $0.botID == bot.id }?.mode ?? .off
+  }
+
+  @discardableResult public func setQuietHours(startMinute: Int?, endMinute: Int?,
+    timeZone: String = "Asia/Shanghai", for bot: Agent) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    guard let policy = SubscriptionRuntime.engine(for: self).policy(for: bot.id, store: self) else {
+      return false
+    }
+    policy.quietStartMinute = startMinute
+    policy.quietEndMinute = endMinute
+    policy.timeZoneIdentifier = timeZone
+    return save()
+  }
+
+  @discardableResult public func setDailyHostLimit(_ limit: Int, for bot: Agent) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    guard let policy = SubscriptionRuntime.engine(for: self).policy(for: bot.id, store: self) else {
+      return false
+    }
+    policy.dailyHostLimit = max(0, limit)
+    return save()
+  }
+
+  @discardableResult public func recordObserveCandidate(bot: Agent, sourceKind: SubscriptionSourceKind,
+    locator: String, evidence: String, proposedAction: String, now: Date = .now) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    context.insert(ObserveCandidate(botID: bot.id, sourceKind: sourceKind, locator: locator,
+      evidence: evidence, proposedAction: proposedAction, now: now))
+    return save()
+  }
+
+  public func observeCandidates(for bot: Agent) -> [ObserveCandidate] {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return [] }
+    return ((try? context.fetch(FetchDescriptor<ObserveCandidate>())) ?? [])
+      .filter { $0.botID == bot.id }
+  }
+
+  @discardableResult public func createExplicitSubscription(bot: Agent, thread: ChatThread,
+    sourceKind: SubscriptionSourceKind, locator: String, impactCriteria: String = "",
+    intervalSeconds: TimeInterval = 0, dailyMinute: Int? = nil, now: Date = .now) -> UUID? {
+    createSubscription(bot: bot, thread: thread, sourceKind: sourceKind, locator: locator,
+      origin: .explicit, impactCriteria: impactCriteria, intervalSeconds: intervalSeconds,
+      dailyMinute: dailyMinute, now: now)
+  }
+
+  @discardableResult public func createAutoSubscription(bot: Agent, thread: ChatThread,
+    sourceKind: SubscriptionSourceKind, locator: String, impactCriteria: String = "",
+    intervalSeconds: TimeInterval = 0, dailyMinute: Int? = nil, now: Date = .now) -> UUID? {
+    guard initiativeMode(for: bot) == .auto else { return nil }
+    return createSubscription(bot: bot, thread: thread, sourceKind: sourceKind, locator: locator,
+      origin: .auto, impactCriteria: impactCriteria, intervalSeconds: intervalSeconds,
+      dailyMinute: dailyMinute, now: now)
+  }
+
+  @discardableResult public func disableSubscription(_ id: UUID) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    guard let subscription = subscription(id) else { return false }
+    subscription.enabled = false
+    revokePublications(id)
+    SubscriptionRuntime.engine(for: self).revokeUnsent(subscriptionID: id, store: self)
+    return save()
+  }
+
+  @discardableResult public func cancelSubscriptionCheck(_ id: UUID, changeIDs: [String] = []) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    guard let subscription = subscription(id) else { return false }
+    var cancelled = subscription.cancelledChangeIDs
+    changeIDs.forEach { cancelled.insert($0) }
+    subscription.cancelledChangeIDs = cancelled
+    // An empty change set cancels only the active probe, not unrelated approved publications.
+    if !changeIDs.isEmpty { revokePublications(id, changes: Set(changeIDs)) }
+    SubscriptionRuntime.engine(for: self)
+      .cancelCheck(subscriptionID: id, generation: subscription.checkGeneration)
+    return save()
+  }
+
+  @discardableResult public func markSubscriptionNoticeRead(_ dedupeKey: String) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    let items = (try? context.fetch(FetchDescriptor<SubscriptionOutboxItem>())) ?? []
+    guard let item = items.first(where: { $0.dedupeKey == dedupeKey }) else { return false }
+    item.read = true
+    if item.status == .deferred || item.status == .pending { item.status = .skippedRead }
+    return save()
+  }
+
+  @discardableResult public func resumeSourceAfterAuthorization(subscriptionID: UUID) -> Bool {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return false }
+    guard !shuttingDown, let subscription = subscription(subscriptionID), subscription.enabled else { return false }
+    let cursor = SubscriptionRuntime.engine(for: self).cursor(for: subscription, store: self)
+    guard cursor.authPaused else { return false }
+    for alert in pendingSubscriptionNotices() where alert.subscriptionID == subscriptionID
+      && alert.dedupeKey.hasPrefix("auth|") && alert.status != .unknown {
+      alert.status = .cancelled
+    }
+    subscription.checkGeneration += 1
+    cursor.authAlertSent = false
+    cursor.authPaused = false
+    cursor.backoffUntil = nil
+    cursor.lastError = ""
+    return save()
+  }
+
+  public func subscriptionSnapshots(for bot: Agent) -> [SubscriptionSnapshot] {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return [] }
+    let subscriptions = ((try? context.fetch(FetchDescriptor<Subscription>())) ?? [])
+      .filter { $0.botID == bot.id }
+    let cursors = (try? context.fetch(FetchDescriptor<SourceCursor>())) ?? []
+    return subscriptions.map { subscription in
+      let cursor = cursors.first { $0.subscriptionID == subscription.id }
+      return SubscriptionSnapshot(
+        id: subscription.id, botID: subscription.botID, threadID: subscription.threadID,
+        sourceKind: subscription.sourceKind, locator: subscription.locator, origin: subscription.origin,
+        enabled: subscription.enabled, baselineEstablished: subscription.baselineEstablished,
+        cursorToken: cursor?.token ?? "", cursorSequence: cursor?.sequence ?? 0,
+        lastError: cursor.flatMap { $0.lastError.isEmpty ? nil : $0.lastError },
+        coverageGap: cursor.flatMap { $0.coverageGap.isEmpty ? nil : $0.coverageGap },
+        nextCheckAt: subscription.nextCheckAt, authPaused: cursor?.authPaused ?? false)
+    }
+  }
+
+  public func pendingSubscriptionNotices() -> [SubscriptionOutboxItem] {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return [] }
+    return ((try? context.fetch(FetchDescriptor<SubscriptionOutboxItem>())) ?? [])
+      .filter { $0.status == .pending || $0.status == .deferred || $0.status == .unknown }
+  }
+
+  public func subscriptionDecisions(for id: UUID) -> [InitiativeDecision] {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return [] }
+    return ((try? context.fetch(FetchDescriptor<InitiativeDecision>())) ?? [])
+      .filter { $0.subscriptionID == id }
+  }
+
+  @discardableResult public func addOneShotCommitment(bot: Agent, thread: ChatThread, title: String,
+    dueAt: Date) -> UUID? {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return nil }
+    let item = OneShotCommitment(botID: bot.id, threadID: thread.id, title: title, dueAt: dueAt)
+    context.insert(item)
+    return save() ? item.id : nil
+  }
+
+  public func setSyntheticSnapshot(locator: String, snapshot: SyntheticSource.Snapshot) {
+    SubscriptionRuntime.engine(for: self).catalog.synthetic.setSnapshot(locator: locator, snapshot: snapshot)
+  }
+
+  public func forceSyntheticProbe(locator: String, result: SourceProbeResult?) {
+    if let result {
+      SubscriptionRuntime.engine(for: self).catalog.synthetic.forcedStatus[locator] = result
+    } else {
+      SubscriptionRuntime.engine(for: self).catalog.synthetic.forcedStatus.removeValue(forKey: locator)
+    }
+  }
+
+  private func createSubscription(bot: Agent, thread: ChatThread, sourceKind: SubscriptionSourceKind,
+    locator: String, origin: SubscriptionOrigin, impactCriteria: String, intervalSeconds: TimeInterval,
+    dailyMinute: Int?, now: Date) -> UUID? {
+    guard SubscriptionPersistence.isRegistered(in: context) else { return nil }
+    if sourceKind == .githubReleases, GitHubReleaseSource.normalizedLocator(locator) == nil {
+      return nil
+    }
+    if sourceKind == .localGit {
+      let path = URL(filePath: locator).standardizedFileURL.path
+      guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+    }
+    let subscription = Subscription(botID: bot.id, threadID: thread.id, sourceKind: sourceKind,
+      locator: locator, origin: origin, impactCriteria: impactCriteria,
+      intervalSeconds: intervalSeconds, dailyMinute: dailyMinute, now: now)
+    context.insert(subscription)
+    _ = SubscriptionRuntime.engine(for: self).cursor(for: subscription, store: self)
+    _ = SubscriptionRuntime.engine(for: self).policy(for: bot.id, store: self)
+    return save() ? subscription.id : nil
+  }
+
+  private func subscription(_ id: UUID) -> Subscription? {
+    ((try? context.fetch(FetchDescriptor<Subscription>())) ?? []).first { $0.id == id }
   }
   func scheduleRunning(_ kind: String, in thread: ChatThread) -> Bool {
     thread.messages.contains {

@@ -22,6 +22,37 @@ struct HandoffDelivery: Codable {
     itemIDs = plan.selected.map(\.id)
     omittedIDs = plan.omitted.map(\.id)
   }
+
+  var isAcknowledged: Bool { status == .injected || status == .inline }
+  var isUncertain: Bool { status == .pending }
+
+  /// A receipt may bind a session only while delivery is still pending.
+  mutating func bind(sessionID: String) -> Bool {
+    guard status == .pending, !sessionID.isEmpty else { return false }
+    self.sessionID = sessionID
+    updatedAt = .now
+    return true
+  }
+
+  /// Confirm delivery only after the same native session acknowledges it.
+  /// Injected receipts must already be bound; a lost or mismatched receipt
+  /// stays pending and cannot advance the cursor.
+  mutating func acknowledge(_ next: Status, sessionID: String?) -> Bool {
+    guard status == .pending, next == .injected || next == .inline else { return false }
+    if next == .injected {
+      guard let sessionID, let bound = self.sessionID, bound == sessionID else { return false }
+    } else {
+      if let sessionID, let bound = self.sessionID, bound != sessionID { return false }
+      if self.sessionID == nil { self.sessionID = sessionID }
+    }
+    status = next
+    updatedAt = .now
+    return true
+  }
+
+  func canAdvanceMainCursor(boundSession: String?) -> Bool {
+    isAcknowledged && sessionID != nil && sessionID == boundSession
+  }
 }
 
 extension Run {
@@ -63,4 +94,6 @@ struct HandoffHistory {
     }
     omitted.subtract(delivered)
   }
+
+  var shouldRetireSession: Bool { uncertain }
 }

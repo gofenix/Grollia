@@ -283,6 +283,8 @@ import Testing
     thread.binaryPath = binary.path
     thread.workingDirectory = root.path
 
+    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0", helpText: "--tools",
+      protocolZeroTools: true), binary: binary.path)
     #expect(store.send("first thought", in: thread))
     // The adapter is live but has not finished, so a second message can join it.
     for _ in 0..<200 where !store.canSteer(thread) {

@@ -1,0 +1,63 @@
+import AppKit
+import LokiCore
+import SwiftData
+
+/// While the UI needs process-local models, only one process may own this store.
+@MainActor
+enum HostAppBootstrap {
+  private(set) static var lock: HostLock?
+  static let preference = "loki.backgroundHost"
+  static var helperURL: URL {
+    Bundle.main.bundleURL.appending(path: "Contents/Library/LoginItems/LokiHost.app")
+  }
+
+  static func resolvedLockURL() throws -> URL {
+    #if DEBUG
+    return try HostConfiguration.resolvedStoreURL(defaultToUserStore: true)
+    #else
+    return try HostConfiguration.resolvedStoreURL(environment: [:], defaultToUserStore: true)
+    #endif
+  }
+
+  static func openDefaultWorkspace() async throws -> (container: ModelContainer, store: SessionStore) {
+    let url = try resolvedLockURL()
+    if let pid = HostLock.inspectHolder(storeURL: url),
+       let owner = NSRunningApplication(processIdentifier: pid),
+       owner.bundleIdentifier == HostConfiguration.defaultHostBundleIdentifier,
+       owner.bundleURL?.resolvingSymlinksInPath() == helperURL.resolvingSymlinksInPath(),
+       owner.terminate() {
+      let deadline = ContinuousClock.now + .seconds(12)
+      while HostLock.inspectHolder(storeURL: url) == pid && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+    }
+    let acquired = try HostLock.acquire(storeURL: url)
+    do {
+      let container = try Persistence.makeContainer(at: url)
+      let store = SessionStore(context: container.mainContext)
+      try store.seedIfNeeded()
+      lock = acquired
+      return (container, store)
+    } catch {
+      acquired.release()
+      throw error
+    }
+  }
+
+  static func shutdown(store: SessionStore) {
+    guard let acquired = lock else { return }
+    store.cancelAll()
+    let saved = store.save()
+    acquired.release()
+    lock = nil
+    guard saved, UserDefaults.standard.bool(forKey: preference) else { return }
+    let helper = Process()
+    helper.executableURL = helperURL.appending(path: "Contents/MacOS/LokiHost")
+    var environment = ProcessInfo.processInfo.environment
+    environment["LOKI_STORE_PATH"] = acquired.storeURL.path
+    environment["LOKI_HOST_ROLE"] = HostRole.independent.rawValue
+    environment["LOKI_HOST_XPC"] = "anonymous"
+    helper.environment = environment
+    do { try helper.run() } catch { NSLog("LokiHost launch failed: %@", error.localizedDescription) }
+  }
+}

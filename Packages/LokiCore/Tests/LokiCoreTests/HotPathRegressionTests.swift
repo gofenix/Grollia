@@ -77,6 +77,8 @@ import Testing
     let context = container.mainContext
     let store = SessionStore(context: context)
     store.coalescesStreamUI = true
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let thread = thread("Router", in: context)
     let source = Message(role: .user, text: "Please reply", sequence: 0)
     let reply = Message(role: .assistant, text: "", sequence: 1)

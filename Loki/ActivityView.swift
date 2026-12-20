@@ -120,10 +120,19 @@ struct ElapsedLabel: View {
 }
 
 struct RoutineSection: View {
-  let thread: ChatThread
+  let threadID: UUID
   let store: SessionStore
-  let workers: [Message]
+  let workers: [WorkspaceMessage]
   let jumpTo: (UUID) -> Void
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var thread: WorkspaceThread {
+    workspace.conversation(threadID)?.thread ?? workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: nil,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+  private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
   @Environment(\.calendar) private var calendar
   @Environment(\.locale) private var locale
   @Environment(\.timeZone) private var timeZone
@@ -155,7 +164,7 @@ struct RoutineSection: View {
           .disabled(thread.archived).accessibilityLabel("添加常用任务")
       }
       VStack(alignment: .leading, spacing: 7) {
-        if !thread.archived, thread.agent?.enabled == false {
+        if !thread.archived, bot?.enabled == false {
           Text("Bot 已停用，自动常用任务已暂停。仍可手动运行。")
             .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         }
@@ -180,20 +189,22 @@ struct RoutineSection: View {
       .insetCard()
     }
     .sheet(item: $editor) { selected in
-      RoutineEditorSheet(thread: thread, store: store, task: selected.task)
+      RoutineEditorSheet(threadID: threadID, store: store, task: selected.task)
     }
     .alert("移除常用任务？", isPresented: Binding(get: { pendingRemoval != nil },
       set: { if !$0 { pendingRemoval = nil } }), presenting: pendingRemoval) { task in
         Button("取消", role: .cancel) {}
-        Button("移除常用任务", role: .destructive) { store.removeTask(task.id, in: thread) }
+        Button("移除常用任务", role: .destructive) {
+          _ = workspace.apply(.removeTask(threadID: threadID, taskID: task.id))
+        }
       } message: { task in
         Text("「\(task.name)」不会再自动运行。聊天记录会保留，已提交的运行不会停止。")
       }
   }
 
-  private func lastRuns() -> [UUID: Message] {
-    var workers: [UUID: Message] = [:]
-    for message in thread.messages where !message.hidden {
+  private func lastRuns() -> [UUID: WorkspaceMessage] {
+    var workers: [UUID: WorkspaceMessage] = [:]
+    for message in workspace.messages(in: threadID) where !message.hidden {
       if let id = message.savedTaskID, let status = message.run?.status, status != .running {
         if workers[id].map({ $0.sequence < message.sequence }) ?? true { workers[id] = message }
       }
@@ -201,7 +212,7 @@ struct RoutineSection: View {
     return workers
   }
 
-  private func routineRow(_ task: BotTask, running: Bool, last: Message?) -> some View {
+  private func routineRow(_ task: BotTask, running: Bool, last: WorkspaceMessage?) -> some View {
     HStack(alignment: .top, spacing: 8) {
       FeatureGlyph(symbol: task.dailyMinute == nil ? "bolt" : "calendar", color: .teal)
       VStack(alignment: .leading, spacing: 3) {
@@ -222,14 +233,17 @@ struct RoutineSection: View {
       }.font(Theme.Typography.meta)
       Spacer(minLength: 0)
       Menu {
-        Button("立即运行", systemImage: "play.fill") { store.runTask(task.id, in: thread) }
+        Button("立即运行", systemImage: "play.fill") {
+          _ = workspace.apply(.runTask(threadID: threadID, taskID: task.id))
+        }
           .disabled(thread.archived || running)
         Button("编辑常用任务", systemImage: "pencil") { editor = .edit(task) }
           .disabled(thread.archived || running)
         if task.dailyMinute != nil {
           Button(task.nextRun == nil ? "恢复每日运行" : "暂停每日运行",
             systemImage: task.nextRun == nil ? "play.circle" : "pause.circle") {
-            store.pauseTask(task.id, paused: task.nextRun != nil, in: thread)
+            _ = workspace.apply(.pauseTask(
+              threadID: threadID, taskID: task.id, paused: task.nextRun != nil))
           }
           .disabled(thread.archived)
         }
@@ -246,11 +260,11 @@ struct RoutineSection: View {
     if thread.archived { return "会话已归档" }
     guard task.dailyMinute != nil else { return "仅手动运行" }
     guard let next = task.nextRun else { return "每日运行已暂停" }
-    if thread.agent?.enabled == false { return "随 Bot 暂停" }
+    if bot?.enabled == false { return "随 Bot 暂停" }
     return "下次 · \(shortDate(next))"
   }
 
-  private func lastRunLabel(_ last: Message) -> String {
+  private func lastRunLabel(_ last: WorkspaceMessage) -> String {
     let status = switch last.run?.status {
     case .failed, .unavailable: "上次未完成"
     case .cancelled: "上次已停止"
@@ -266,7 +280,7 @@ struct RoutineSection: View {
 }
 
 struct RoutineEditorSheet: View {
-  let thread: ChatThread
+  let threadID: UUID
   let store: SessionStore
   let task: BotTask?
   @Environment(\.dismiss) private var dismiss
@@ -276,8 +290,18 @@ struct RoutineEditorSheet: View {
   @State private var time: Date
   @State private var savingFailed = false
 
-  init(thread: ChatThread, store: SessionStore, initialPrompt: String = "", task: BotTask? = nil) {
-    self.thread = thread
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var thread: WorkspaceThread {
+    workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: nil,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+  private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
+
+  init(threadID: UUID, store: SessionStore, initialPrompt: String = "", task: BotTask? = nil) {
+    self.threadID = threadID
     self.store = store
     self.task = task
     _name = State(initialValue: task?.name ?? "")
@@ -303,7 +327,7 @@ struct RoutineEditorSheet: View {
         Text("使用本机时间。仅在 Mac 和 Loki 保持运行时调度。").font(Theme.Typography.meta).foregroundStyle(.secondary)
         if let task, task.dailyMinute != nil, task.nextRun == nil {
           Text("此常用任务已暂停。保存不会自动恢复。").font(Theme.Typography.meta).foregroundStyle(.secondary)
-        } else if thread.agent?.enabled == false {
+        } else if bot?.enabled == false {
           Text("Bot 已停用。重新启用后才会自动运行。").font(Theme.Typography.meta).foregroundStyle(.secondary)
         }
       }
@@ -326,8 +350,9 @@ struct RoutineEditorSheet: View {
   private func save() {
     let components = Calendar.current.dateComponents([.hour, .minute], from: time)
     let minute = (components.hour ?? 0) * 60 + (components.minute ?? 0)
-    if store.teachTask(editing: task?.id, name: name, prompt: prompt,
-      dailyMinute: daily ? minute : nil, in: thread) {
+    if workspace.apply(.teachTask(
+      threadID: threadID, editing: task?.id, name: name, prompt: prompt,
+      dailyMinute: daily ? minute : nil)).succeeded {
       dismiss()
     } else {
       savingFailed = true

@@ -102,6 +102,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -149,6 +151,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -189,6 +193,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -211,6 +217,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -240,7 +248,7 @@ import Testing
 
     store.apply(.text("⟦route"), reply: routeReply, thread: thread)
     #expect(routeReply.text.isEmpty)
-    store.apply(.text("⟧{\"reply\":\"已安排\",\"actions\":[{\"kind\":\"start\",\"task\":\"查日志\"}]}"),
+    store.apply(.text("⟧{\"protocol_version\":2,\"route_revision\":1,\"reply\":\"已安排\",\"actions\":[{\"kind\":\"start\",\"task\":\"查日志\"}]}"),
       reply: routeReply, thread: thread)
     #expect(routeReply.text.isEmpty)
     store.apply(.text("⟦/route⟧"), reply: routeReply, thread: thread)
@@ -254,6 +262,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -270,7 +280,7 @@ import Testing
     #expect(reply.text == "我去查一下")
     store.apply(.text("日历。"), reply: reply, thread: thread)
     #expect(reply.text == "我去查一下日历。")
-    store.apply(.text("⟦route⟧{\"actions\":[{\"kind\":\"start\",\"task\":\"查下周三日历\"}]}⟦/route⟧"),
+    store.apply(.text("⟦route⟧{\"protocol_version\":2,\"route_revision\":0,\"actions\":[{\"kind\":\"start\",\"task\":\"查下周三日历\"}]}⟦/route⟧"),
       reply: reply, thread: thread)
     #expect(reply.text == "我去查一下日历。")
     store.apply(.done, reply: reply, thread: thread)
@@ -284,6 +294,8 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
+    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
+      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))

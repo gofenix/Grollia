@@ -3,7 +3,7 @@ import LokiCore
 import SwiftUI
 
 struct MessageActions: View {
-  let message: Message
+  let message: WorkspaceMessage
   let showTime: Bool
   var retry: (() -> Void)?
   var reply: (() -> Void)?

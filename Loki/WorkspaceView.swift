@@ -1,6 +1,5 @@
 import AppKit
 import LokiCore
-import SwiftData
 import SwiftUI
 
 struct SearchMessageJump: Equatable {
@@ -45,12 +44,10 @@ private struct RosterGroupEdit: Identifiable {
 }
 
 struct WorkspaceView: View {
-  @Environment(\.modelContext) private var modelContext
   @Environment(\.openWindow) private var openWindow
   @Environment(\.scenePhase) private var scenePhase
-  @Query(sort: \ChatThread.updatedAt, order: .reverse) private var threads: [ChatThread]
-  @Query(sort: \Agent.name) private var agents: [Agent]
   @State private var store: SessionStore
+  private var workspace: WorkspaceClient { store.workspaceClient }
   let navigation: LokiNavigation
   @State private var selection: UUID?
   @State private var search = ""
@@ -84,24 +81,28 @@ struct WorkspaceView: View {
     self.navigation = navigation
   }
 
-  private var selectedThread: ChatThread? { threads.first { $0.id == selection } }
+  private var threads: [WorkspaceThread] { workspace.catalog.threads }
+  private var agents: [WorkspaceAgent] { workspace.catalog.agents }
+  private var selectedThread: WorkspaceThread? { threads.first { $0.id == selection } }
 
-  private func home(_ bot: Agent) -> ChatThread? {
+  private func home(_ bot: WorkspaceAgent) -> WorkspaceThread? {
     bot.botThreadID.flatMap { id in threads.first { $0.id == id } }
   }
 
   private func createBot() {
-    let defaults = NewBotDefaults.resolve(selected: selectedThread, recent: threads)
-    guard let bot = store.createBot(
+    let defaults = NewBotDefaults.resolve(selected: selectedThread, recent: threads, agents: agents)
+    let created = workspace.apply(.createBot(
       name: newBotName, runtime: defaults.runtime,
       workdir: FileManager.default.homeDirectoryForCurrentUser.path,
-      shape: newBotAvatar.shape, color: newBotAvatar.color, selection: defaults.selection) else { return }
+      shape: newBotAvatar.shape.rawValue, color: newBotAvatar.color.rawValue,
+      model: defaults.selection.model, effort: defaults.selection.effort))
+    guard created.succeeded, let botID = created.createdID, let bot = workspace.agent(botID) else { return }
     showNewBot = false
-    if let thread = store.homeThread(for: bot) { selection = thread.id }
+    if let thread = home(bot) { selection = thread.id }
   }
 
   private func repairBotHomes() {
-    for bot in agents where home(bot) == nil { _ = store.homeThread(for: bot) }
+    for bot in agents where home(bot) == nil { _ = workspace.apply(.ensureHomeThread(agentID: bot.id)) }
   }
 
   private func startNewBot() {
@@ -112,8 +113,8 @@ struct WorkspaceView: View {
     showNewBot = true
   }
 
-  private var roster: [RosterEntry] {
-    store.roster(threads, bots: agents, query: "", archived: showArchived)
+  private var roster: [WorkspaceRosterEntry] {
+    workspace.roster(archived: showArchived)
   }
 
   private var rosterOrganization: RosterOrganization {
@@ -142,17 +143,17 @@ struct WorkspaceView: View {
     openConversation(entry.thread.id)
   }
 
-  private var nextUnreadEntry: RosterEntry? {
+  private var nextUnreadEntry: WorkspaceRosterEntry? {
     nextUnreadEntry(in: roster, organization: rosterOrganization)
   }
 
   private func nextUnreadEntry(
-    in entries: [RosterEntry], organization: RosterOrganization
-  ) -> RosterEntry? {
+    in entries: [WorkspaceRosterEntry], organization: RosterOrganization
+  ) -> WorkspaceRosterEntry? {
     entries.first { entry in
       let thread = entry.thread
       return organization.manualUnread.contains(thread.id)
-        || store.hasUnreadReply(in: thread)
+        || thread.firstUnreadReplySequence != nil
         || thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true
     }
   }
@@ -165,21 +166,10 @@ struct WorkspaceView: View {
   private func searchMessages(_ request: MessageSearchRequest) -> MessageSearchResult {
     let query = request.query
     let archived = request.archived
-    var descriptor = FetchDescriptor<Message>(
-      predicate: #Predicate<Message> {
-        !$0.hidden && $0.thread?.archived == archived && $0.text.localizedStandardContains(query)
-      },
-      sortBy: [SortDescriptor(\Message.createdAt, order: .reverse)]
-    )
-    // Search candidates without loading every conversation’s history.
-    descriptor.fetchLimit = 80
-    guard let messages = try? modelContext.fetch(descriptor) else { return .unavailable }
-    return .matches(Array(messages.lazy.compactMap { message -> MessageSearchMatch? in
-      guard let thread = message.thread, !message.isInFlightWorker else { return nil }
-      return MessageSearchMatch(
-        id: message.id, threadID: thread.id, title: thread.title,
-        excerpt: searchExcerpt(message.text, query: query))
-    }.prefix(40)))
+    guard let matches = workspace.search(query: query, archived: archived) else { return .unavailable }
+    return .matches(matches.map {
+      MessageSearchMatch(id: $0.id, threadID: $0.threadID, title: $0.title, excerpt: $0.excerpt)
+    })
   }
 
   private func searchExcerpt(_ text: String, query: String) -> String {
@@ -475,7 +465,7 @@ struct WorkspaceView: View {
       Group {
         if let thread = selectedThread {
           ConversationView(
-            thread: thread, store: store,
+            threadID: thread.id, store: store,
             searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil)
             .id(thread.id)
         } else {
@@ -506,8 +496,7 @@ struct WorkspaceView: View {
     .background(SidebarToggleRemover(trafficLightClearance: $trafficLightClearance, chromeTopInset: $chromeTopInset))
     .onChange(of: scenePhase) { _, phase in
       guard phase != .active else { return }
-      for thread in threads { store.syncComposerDraft(in: thread) }
-      _ = store.save()
+      workspace.syncAllDrafts()
     }
     .sheet(isPresented: $showRoom) {
       VStack(alignment: .leading, spacing: 14) {
@@ -554,10 +543,11 @@ struct WorkspaceView: View {
             .buttonStyle(QuietChipStyle())
           Spacer()
           Button("创建") {
-            if let room = store.createRoom(
-              title: "群聊", agents: agents.filter { chosen.contains($0.id) })
+            let created = workspace.apply(.createRoom(
+              title: "群聊", agentIDs: agents.filter { chosen.contains($0.id) }.map(\.id)))
+            if created.succeeded, let roomID = created.createdID
             {
-              selection = room.id
+              selection = roomID
               chosen = []
               showRoom = false
             }
@@ -660,7 +650,7 @@ struct WorkspaceView: View {
       guard let thread = threads.first(where: { $0.id == target.threadID }) else { return }
       showArchived = thread.archived
       let messageID = target.messageID.flatMap { id in
-        thread.messages.first { $0.id == id && !$0.hidden }?.id
+        workspace.messages(in: thread.id).first { $0.id == id && !$0.hidden }?.id
       }
       openConversation(thread.id, at: messageID)
     }
@@ -686,7 +676,7 @@ struct WorkspaceView: View {
   }
 
   @ViewBuilder private func organizedRows(
-    _ entries: [RosterEntry], organization: RosterOrganization
+    _ entries: [WorkspaceRosterEntry], organization: RosterOrganization
   ) -> some View {
     if showArchived {
       rosterRows(entries, organization: organization)
@@ -739,7 +729,7 @@ struct WorkspaceView: View {
     }
   }
 
-  private func rosterOrder(_ entries: [RosterEntry], organization: RosterOrganization) -> [UUID] {
+  private func rosterOrder(_ entries: [WorkspaceRosterEntry], organization: RosterOrganization) -> [UUID] {
     guard !showArchived else { return entries.map(\.id) }
     let pinned = entries.filter { organization.pinned.contains($0.id) }
     let other = Dictionary(grouping: entries.filter { !organization.pinned.contains($0.id) }) {
@@ -754,10 +744,10 @@ struct WorkspaceView: View {
   }
 
   private func rosterRows(
-    _ entries: [RosterEntry], organization: RosterOrganization
+    _ entries: [WorkspaceRosterEntry], organization: RosterOrganization
   ) -> some View {
     ForEach(entries) { entry in
-      RosterEntryButton(selected: selection == entry.id, compact: rosterCompact) {
+      WorkspaceRosterEntryButton(selected: selection == entry.id, compact: rosterCompact) {
         if selection == entry.id, let event = NSApp.currentEvent,
           event.type == .leftMouseUp, event.clickCount == 2 {
           NotificationCenter.default.post(name: .init("LokiScrollToLatest"), object: entry.thread.id)
@@ -773,7 +763,7 @@ struct WorkspaceView: View {
     }
   }
 
-  private func rosterContent(_ entry: RosterEntry, organization: RosterOrganization,
+  private func rosterContent(_ entry: WorkspaceRosterEntry, organization: RosterOrganization,
     inPalette: Bool = false, highlighted: Bool = false
   ) -> some View {
     RosterRow(entry: entry, store: store, isMainBot: entry.bot?.id.uuidString == mainBotID,
@@ -832,12 +822,12 @@ struct WorkspaceView: View {
   }
 
   @ViewBuilder private func conversationActions(
-    for entry: RosterEntry, organization: RosterOrganization
+    for entry: WorkspaceRosterEntry, organization: RosterOrganization
   ) -> some View {
     let thread = entry.thread
     let isPinned = organization.pinned.contains(thread.id)
     let isUnread = organization.manualUnread.contains(thread.id)
-      || store.hasUnreadReply(in: thread)
+      || thread.firstUnreadReplySequence != nil
       || thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true
     if !thread.archived {
       Button(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin") {
@@ -869,8 +859,8 @@ struct WorkspaceView: View {
     Button(isUnread ? "标记为已读" : "标记为未读", systemImage: isUnread ? "envelope.open" : "envelope") {
       if isUnread {
         clearManualUnread(for: thread.id)
-        store.markRepliesRead(in: thread, through: .max)
-        store.markTaskUpdatesRead(in: thread)
+        _ = workspace.apply(.markRepliesRead(threadID: thread.id, through: .max))
+        _ = workspace.apply(.markTaskUpdatesRead(threadID: thread.id))
       } else {
         updateRoster { $0.manualUnread.insert(thread.id) }
       }
@@ -888,26 +878,27 @@ struct WorkspaceView: View {
       Divider()
     }
     Button(thread.archived ? "恢复会话" : "归档会话") {
-      store.archive(thread, archived: !thread.archived)
-      if thread.archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
+      let archived = !thread.archived
+      _ = workspace.apply(.archive(threadID: thread.id, archived: archived))
+      if archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
     }
   }
 }
 
 struct DetachedConversationWindow: View {
   static let sceneID = "conversation"
-  @Query private var threads: [ChatThread]
+  let threadID: UUID
   let store: SessionStore
 
   init(threadID: UUID, store: SessionStore) {
+    self.threadID = threadID
     self.store = store
-    _threads = Query(filter: #Predicate<ChatThread> { $0.id == threadID })
   }
 
   var body: some View {
     Group {
-      if let thread = threads.first {
-        ConversationView(thread: thread, store: store)
+      if let thread = store.workspaceClient.thread(threadID) {
+        ConversationView(threadID: thread.id, store: store)
           .navigationTitle("会话 · \(thread.title)")
           .id(thread.id)
       } else {
@@ -924,7 +915,7 @@ struct DetachedConversationWindow: View {
 private struct SearchCommandPalette: View {
   @Binding var query: String
   var searching: FocusState<Bool>.Binding
-  let entries: [RosterEntry]
+  let entries: [WorkspaceRosterEntry]
   let request: MessageSearchRequest
   let searchedMessages: (request: MessageSearchRequest, result: MessageSearchResult)?
   let selectedThreadID: UUID?
@@ -937,12 +928,12 @@ private struct SearchCommandPalette: View {
   let markUnread: () -> Void
   let showShortcuts: () -> Void
   let openConnections: () -> Void
-  let rosterContent: (RosterEntry, Bool) -> AnyView
+  let rosterContent: (WorkspaceRosterEntry, Bool) -> AnyView
   // A cursor of -1 leaves Return with the search field.
   @State private var cursor = -1
 
   private enum Row: Identifiable {
-    case conversation(RosterEntry)
+    case conversation(WorkspaceRosterEntry)
     case message(threadID: UUID, messageID: UUID)
     case action(id: String, run: () -> Void)
 
@@ -997,7 +988,7 @@ private struct SearchCommandPalette: View {
     }
   }
 
-  private var filteredEntries: [RosterEntry] {
+  private var filteredEntries: [WorkspaceRosterEntry] {
     let q = request.query
     guard !q.isEmpty else { return Array(entries.prefix(8)) }
     return entries.filter { entry in
@@ -1147,7 +1138,7 @@ private struct SearchCommandPalette: View {
 
 // Read the persisted draft so typing does not invalidate roster rows.
 @MainActor
-private func rosterDraftPreview(thread: ChatThread) -> String? {
+private func rosterDraftPreview(thread: WorkspaceThread) -> String? {
   let draft = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !draft.isEmpty else { return nil }
   let clipped = draft.count > 36 ? String(draft.prefix(36)) + "…" : draft
@@ -1155,7 +1146,7 @@ private func rosterDraftPreview(thread: ChatThread) -> String? {
 }
 
 private struct RosterRow: View {
-  let entry: RosterEntry
+  let entry: WorkspaceRosterEntry
   let store: SessionStore
   let isMainBot: Bool
   let isPinned: Bool
@@ -1163,11 +1154,11 @@ private struct RosterRow: View {
   let compact: Bool
   let highlighted: Bool
 
-  private var thread: ChatThread { entry.thread }
+  private var thread: WorkspaceThread { entry.thread }
   private var title: String { entry.bot?.name ?? thread.title }
   private var unreadLabel: String? {
     if thread.hasUnreadTaskFailure == true { return "后台任务失败" }
-    if isManuallyUnread || store.hasUnreadReply(in: thread) { return "有未读回复" }
+    if isManuallyUnread || thread.firstUnreadReplySequence != nil { return "有未读回复" }
     return thread.hasUnreadTaskUpdate == true ? "有新的任务结果" : nil
   }
 
@@ -1176,8 +1167,8 @@ private struct RosterRow: View {
     if let bot = entry.bot {
       AvatarView(style: bot.avatarStyle, size: size)
     } else if thread.kind == .group {
-      RoomMark(members: thread.members, size: size)
-    } else if let agent = thread.agent {
+      RoomMark(members: thread.members, agents: store.workspaceClient.catalog.agents, size: size)
+    } else if let agent = thread.agentID.flatMap({ store.workspaceClient.agent($0) }) {
       AvatarView(style: agent.avatarStyle, size: size)
     } else {
       Image(systemName: "bubble.left.fill").font(.system(size: 11.5))
@@ -1267,7 +1258,7 @@ private struct RosterRow: View {
           }.accessibilityElement(children: .combine)
         } else if let draft = rosterDraftPreview(thread: thread) {
           preview(draft, color: Theme.Palette.warning)
-        } else if let activity = store.activity(for: thread) {
+        } else if let activity = store.workspaceActivity(forThread: thread.id) {
           LiveStatusLine(activity: activity, compact: true)
         } else {
           let text = thread.preview
@@ -1284,7 +1275,7 @@ private struct RosterRow: View {
   }
 }
 
-private struct RosterEntryButton<Label: View, Actions: View>: View {
+private struct WorkspaceRosterEntryButton<Label: View, Actions: View>: View {
   let selected: Bool
   let compact: Bool
   let activate: () -> Void
@@ -1426,7 +1417,7 @@ private final class SidebarToggleHostingView: NSView {
 }
 
 struct ConversationAdvancedSettings: View {
-  @Bindable var thread: ChatThread
+  let threadID: UUID
   let store: SessionStore
   @Environment(\.dismiss) private var dismiss
   @State private var roomTitle: String
@@ -1435,15 +1426,25 @@ struct ConversationAdvancedSettings: View {
   @FocusState private var focusedField: Field?
   private enum Field: Hashable { case title, workdir, binary }
 
-  init(thread: ChatThread, store: SessionStore) {
-    self.thread = thread
+  init(thread: WorkspaceThread, store: SessionStore) {
+    self.threadID = thread.id
     self.store = store
     _roomTitle = State(initialValue: thread.title)
     _workdir = State(initialValue: thread.workingDirectory)
     _binaryPath = State(initialValue: thread.binaryPath)
   }
 
-  private var busy: Bool { store.isBusy(thread) || !store.activeWorkers(in: thread).isEmpty }
+  private var thread: WorkspaceThread {
+    store.workspaceClient.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: roomTitle, kind: .direct, createdAt: .now, updatedAt: .now,
+      archived: true, hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil,
+      firstUnreadReplySequence: nil, savedTasks: [], members: [], draft: "",
+      workingDirectory: workdir, binaryPath: binaryPath, agentID: nil, preview: "",
+      harnessBinaries: [:], messageCount: 0)
+  }
+  private var busy: Bool {
+    store.workspaceIsBusy(threadID) || !store.workspaceActiveWorkerIDs(in: threadID).isEmpty
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -1459,7 +1460,7 @@ struct ConversationAdvancedSettings: View {
             Text("只影响本会话。新会话默认用 Bot 设置里的默认目录。").font(Theme.Typography.meta)
               .foregroundStyle(Theme.Palette.textSecondary).fixedSize(horizontal: false, vertical: true)
             sheetField("CLI 路径", text: $binaryPath, placeholder: "留空则自动查找", field: .binary)
-            if let agent = thread.agent, thread.kind == .direct {
+            if let agent = thread.agentID.flatMap({ store.workspaceClient.agent($0) }), thread.kind == .direct {
               Hairline().padding(.vertical, 2)
               RuntimeSettingsView(
                 agent: agent, override: thread.binaryPath, directory: thread.workingDirectory)
@@ -1490,12 +1491,14 @@ struct ConversationAdvancedSettings: View {
   @discardableResult
   private func commit(includingTitle: Bool = false) -> Bool {
     guard !busy else { return true }
-    if thread.workingDirectory != workdir { thread.workingDirectory = workdir }
-    if thread.binaryPath != binaryPath { thread.binaryPath = binaryPath }
-    if includingTitle, thread.kind == .group, roomTitle != thread.title {
-      store.rename(thread, to: roomTitle)
+    if thread.workingDirectory != workdir || thread.binaryPath != binaryPath {
+      _ = store.workspaceClient.apply(.updateThreadComputer(
+        threadID: threadID, workingDirectory: workdir, binaryPath: binaryPath))
     }
-    return store.save()
+    if includingTitle, thread.kind == .group, roomTitle != thread.title {
+      _ = store.workspaceClient.apply(.renameThread(threadID: threadID, title: roomTitle))
+    }
+    return store.errorMessage == nil
   }
 
   private func settingsCard<Content: View>(
@@ -1557,7 +1560,7 @@ struct PathBrowseButton: View {
 }
 
 private struct RuntimeSettingsView: View {
-  let agent: Agent
+  let agent: WorkspaceAgent
   var override = ""
   let directory: String
   @State private var inspector = RuntimeInspector()

@@ -21,12 +21,163 @@ struct PiSelection: Decodable, Equatable, Sendable {
     return try? JSONDecoder().decode(Self.self, from: data)
   }
 }
+/// Parsed CLI version. Missing or unreadable versions never qualify a Router.
+public struct CLIVersion: Equatable, Sendable, Comparable {
+  public let major: Int
+  public let minor: Int
+  public let patch: Int
+  public let raw: String
+  public init(major: Int, minor: Int, patch: Int, raw: String) {
+    self.major = major
+    self.minor = minor
+    self.patch = patch
+    self.raw = raw
+  }
+  public static func parse(_ text: String) -> CLIVersion? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let pattern = #/(?:^|[^0-9])v?(?<major>\d+)\.(?<minor>\d+)(?:\.(?<patch>\d+))?/#
+    guard let match = trimmed.firstMatch(of: pattern),
+      let major = Int(match.major), let minor = Int(match.minor) else { return nil }
+    let patch = match.patch.flatMap { Int($0) } ?? 0
+    return CLIVersion(major: major, minor: minor, patch: patch, raw: trimmed)
+  }
+  public static func < (lhs: CLIVersion, rhs: CLIVersion) -> Bool {
+    (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+  }
+}
+
+/// Evidence collected from a local CLI without starting a chat turn.
+public struct RouterEvidence: Equatable, Sendable {
+  public var runtime: RuntimeKind
+  public var versionText: String
+  public var helpText: String
+  /// True only after a protocol check observed zero execution tools.
+  public var protocolZeroTools: Bool
+  /// A1 counterexample: a read-only sandbox that can still run `pwd`.
+  public var readOnlySandboxExecutedCommand: Bool
+  public init(runtime: RuntimeKind, versionText: String, helpText: String,
+    protocolZeroTools: Bool, readOnlySandboxExecutedCommand: Bool = false) {
+    self.runtime = runtime
+    self.versionText = versionText
+    self.helpText = helpText
+    self.protocolZeroTools = protocolZeroTools
+    self.readOnlySandboxExecutedCommand = readOnlySandboxExecutedCommand
+  }
+}
+
+public struct RouterQualification: Equatable, Sendable {
+  public var eligible: Bool
+  public var runtime: RuntimeKind
+  public var version: CLIVersion?
+  public var reason: String
+  public init(eligible: Bool, runtime: RuntimeKind, version: CLIVersion?, reason: String) {
+    self.eligible = eligible
+    self.runtime = runtime
+    self.version = version
+    self.reason = reason
+  }
+}
+
 public enum RuntimeCapabilities {
+  /// Compatibility with legacy session keys, never sufficient to authorize actions.
   public static func supportsPersonalAgent(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
   public static func isVerified(_ runtime: RuntimeKind) -> Bool { runtime != .agy }
+  /// Worker execution is independent of routing and process residency.
+  public static func supportsWorker(_ runtime: RuntimeKind) -> Bool { isVerified(runtime) }
+  /// Only these CLIs advertise a hard tool-disable switch. Eligibility still
+  /// requires version, help and a protocol zero-tool check.
+  public static func canDisableExecutionTools(_ runtime: RuntimeKind) -> Bool {
+    runtime == .claude || runtime == .pi
+  }
   // Claude and Pi accept another turn on their existing stdin.
-  public static func keepsProcessAlive(_ runtime: RuntimeKind) -> Bool { supportsPersonalAgent(runtime) }
+  public static func keepsProcessAlive(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
   public static func acceptsImages(_ runtime: RuntimeKind) -> Bool { runtime != .agy }
+  public static let noQualifiedRouterNotice =
+    "当前运行时不能作为无工具路由。自然语言分派不可用，请使用显式后台命令接单、查询或取消。"
+  public static let routerProtocolVersion = 2
+
+  /// Flags that disable execution tools. Workers must not receive these.
+  public static func zeroToolArguments(_ runtime: RuntimeKind) -> [String] {
+    switch runtime {
+    case .claude:
+      [
+        "--tools", "", "--safe-mode", "--strict-mcp-config", "--mcp-config",
+        "{\"mcpServers\":{}}", "--disable-slash-commands", "--no-chrome",
+      ]
+    case .pi:
+      ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]
+    case .codex, .agy:
+      []
+    }
+  }
+
+  public static func helpAdvertisesToolDisable(_ runtime: RuntimeKind, help: String) -> Bool {
+    switch runtime {
+    case .claude: return advertisesFlag(help, "--tools")
+    case .pi: return advertisesFlag(help, "--no-tools")
+    case .codex, .agy: return false
+    }
+  }
+
+  /// Qualify a Router from local evidence. Never treat Codex as eligible: a
+  /// read-only sandbox can still execute `pwd`. Missing version or help fails closed.
+  public static func qualifyRouter(_ evidence: RouterEvidence) -> RouterQualification {
+    let version = CLIVersion.parse(evidence.versionText)
+    func reject(_ reason: String) -> RouterQualification {
+      RouterQualification(eligible: false, runtime: evidence.runtime, version: version, reason: reason)
+    }
+    if evidence.runtime == .agy {
+      return reject("agy 适配器未验证，不能充当 Router。")
+    }
+    if evidence.runtime == .codex || evidence.readOnlySandboxExecutedCommand {
+      return reject("只读沙箱仍可执行命令，不具备无工具 Router 资格。")
+    }
+    guard canDisableExecutionTools(evidence.runtime) else {
+      return reject("该运行时不能硬性禁用执行工具，不能充当 Router。")
+    }
+    guard let version else {
+      return reject("无法解析 CLI 版本，未通过 Router 资格验证。")
+    }
+    guard helpAdvertisesToolDisable(evidence.runtime, help: evidence.helpText) else {
+      return reject("CLI 帮助未声明硬性禁用执行工具的开关，不能充当 Router。")
+    }
+    guard evidence.protocolZeroTools else {
+      return reject("协议测试未确认执行工具已全部禁用，不能充当 Router。")
+    }
+    return RouterQualification(
+      eligible: true, runtime: evidence.runtime, version: version,
+      reason: "已按 CLI 版本、帮助开关和零工具协议确认 Router 资格。")
+  }
+
+  /// Route only on the requested runtime. Never silently switch provider.
+  public static func selectRouter(preferred: RuntimeKind, evidence: [RuntimeKind: RouterEvidence])
+    -> RouterQualification
+  {
+    if let item = evidence[preferred] { return qualifyRouter(item) }
+    return RouterQualification(
+      eligible: false, runtime: preferred, version: nil,
+      reason: noQualifiedRouterNotice)
+  }
+
+  public static func routerArguments(runtime: RuntimeKind, qualification: RouterQualification) throws
+    -> [String]
+  {
+    guard qualification.eligible, qualification.runtime == runtime else {
+      throw RuntimeFailure(qualification.reason.isEmpty ? noQualifiedRouterNotice : qualification.reason)
+    }
+    let flags = zeroToolArguments(runtime)
+    guard !flags.isEmpty else {
+      throw RuntimeFailure("该运行时不能硬性禁用执行工具，不能充当 Router。")
+    }
+    return flags
+  }
+
+  private static func advertisesFlag(_ help: String, _ flag: String) -> Bool {
+    let escaped = NSRegularExpression.escapedPattern(for: flag)
+    let pattern = "(^|[^A-Za-z0-9_-])\(escaped)([^A-Za-z0-9_-]|$)"
+    return help.range(of: pattern, options: .regularExpression) != nil
+  }
   public static func verification(_ runtime: RuntimeKind) -> String {
     switch runtime {
     case .codex: "Codex · 文本/续聊与群聊历史已验证"
@@ -60,6 +211,53 @@ public enum RuntimeCapabilities {
     if result["requiresOpenaiAuth"] as? Bool == true { return "需要登录。请在终端运行 codex login。" }
     if result["requiresOpenaiAuth"] as? Bool == false { return "CLI 报告当前配置的运行时无需登录。" }
     return "无法确认登录状态；登录仍由 CLI 自行管理。"
+  }
+}
+
+/// Reads `--version` and `--help` only. Never starts a chat turn or answers a permission request.
+@MainActor public final class CLICapabilityProbe {
+  private let versionProbe = TextCommandProbe<String>()
+  private(set) var evidence: RouterEvidence?
+  private let helpProbe = TextCommandProbe<String>()
+  private var cancelled = false
+  public init() {}
+  public func start(runtime: RuntimeKind, binary: String, directory: String,
+    protocolZeroTools: Bool, readOnlySandboxExecutedCommand: Bool = false,
+    completion: @escaping (Result<RouterQualification, Error>) -> Void) throws {
+    cancelled = false
+    try versionProbe.start(binary: binary, arguments: ["--version"], directory: directory,
+      timeout: .seconds(10), limit: 64 * 1024, unavailable: "无法读取 CLI 版本。",
+      timedOut: "CLI version probe timed out.", oversized: "CLI version output exceeded its size limit.",
+      parse: { $0 }) { [weak self] versionResult in
+      guard let self, !self.cancelled else { return }
+      switch versionResult {
+      case .failure(let error): completion(.failure(error))
+      case .success(let versionText):
+        do {
+          try self.helpProbe.start(binary: binary, arguments: ["--help"], directory: directory,
+            timeout: .seconds(10), limit: 1024 * 1024, unavailable: "无法读取 CLI 帮助。",
+            timedOut: "CLI help probe timed out.", oversized: "CLI help exceeded its size limit.",
+            parse: { $0 }) { [weak self] helpResult in
+            guard let self, !self.cancelled else { return }
+            switch helpResult {
+            case .failure(let error): completion(.failure(error))
+            case .success(let helpText):
+              let evidence = RouterEvidence(
+                runtime: runtime, versionText: versionText, helpText: helpText,
+                protocolZeroTools: protocolZeroTools,
+                readOnlySandboxExecutedCommand: readOnlySandboxExecutedCommand)
+              self.evidence = evidence
+              completion(.success(RuntimeCapabilities.qualifyRouter(evidence)))
+            }
+          }
+        } catch { completion(.failure(error)) }
+      }
+    }
+  }
+  public func cancel() {
+    cancelled = true
+    versionProbe.cancel("CLI capability probe cancelled.")
+    helpProbe.cancel("CLI capability probe cancelled.")
   }
 }
 

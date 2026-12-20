@@ -49,6 +49,40 @@ extension ChatThread {
   }
 }
 
+/// Resume a parked native session only when continuity still matches and the
+/// previous handoff was acknowledged. Uncertain delivery retires the session.
+enum RetainedSessionHandoff {
+  struct Decision: Equatable, Sendable {
+    var resume: Bool
+    var sessionID: String?
+    var cursor: Int
+    var retire: Bool
+    var strategy: String
+  }
+
+  static func decide(saved: RuntimeSessionRecord?, continuityKey: String, history: HandoffHistory)
+    -> Decision
+  {
+    if history.shouldRetireSession {
+      return Decision(resume: false, sessionID: nil, cursor: -1, retire: true,
+        strategy: "full_thread_summary")
+    }
+    guard let saved, saved.continuityKey == continuityKey, !saved.sessionID.isEmpty else {
+      return Decision(resume: false, sessionID: nil, cursor: -1, retire: saved != nil,
+        strategy: "full_thread_summary")
+    }
+    return Decision(resume: true, sessionID: saved.sessionID, cursor: saved.cursor, retire: false,
+      strategy: "delta_since_target_last_seen")
+  }
+
+  /// Returning to a known session sends only items that session has not seen.
+  static func unseen(history: [Message], cursor: Int, delivered: Set<String>) -> [Message] {
+    history.filter { message in
+      message.sequence > cursor && !delivered.contains(message.id.uuidString)
+    }
+  }
+}
+
 /// Prioritize the latest user and assistant items and the first user item, then fit newer history first.
 enum ContextHandoff {
   struct Item: Equatable, Sendable {
@@ -112,12 +146,26 @@ enum ContextHandoff {
     var seen = excluding
     let pending = items(from: history).filter { seen.insert($0.id).inserted }
     guard let first = pending.first, let last = pending.last else { return nil }
+    return planItems(pending, request: request, resumed: resumed, images: images, files: files,
+      canRead: canRead, coveredFrom: first.sequence, coveredTo: last.sequence)
+  }
+
+  static func retainedPlan(history: [Message], request: String, cursor: Int, delivered: Set<String>,
+    images: Int, files: Int, canRead: Bool) -> Plan? {
+    let unseen = RetainedSessionHandoff.unseen(history: history, cursor: cursor, delivered: delivered)
+    return plan(history: unseen, request: request, resumed: true, images: images, files: files,
+      excluding: delivered, canRead: canRead)
+  }
+
+  private static func planItems(_ pending: [Item], request: String, resumed: Bool, images: Int,
+    files: Int, canRead: Bool, coveredFrom: Int, coveredTo: Int) -> Plan? {
+    guard !pending.isEmpty else { return nil }
     // T3 caps history at four bytes per estimated token, reserving space for the new turn.
     let requestBytes = (try? JSONEncoder().encode(request))?.count ?? request.utf8.count
     let room = budget(currentBytes: requestBytes + allowance(images: images, files: files),
       tokenCap: defaultTokenCap * 4)
     return makePlan(items: pending, strategy: resumed ? "delta_since_target_last_seen" : "full_thread_summary",
-      coveredFrom: first.sequence, coveredTo: last.sequence, budget: room, canRead: canRead)
+      coveredFrom: coveredFrom, coveredTo: coveredTo, budget: room, canRead: canRead)
   }
 
   static let defaultTokenCap = 16_000

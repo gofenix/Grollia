@@ -131,12 +131,23 @@ private struct CharacterSilhouette: Shape {
 }
 
 struct RoomMark: View {
-  let members: [RoomMember]
+  let styles: [AvatarStyle]
   var size: CGFloat = 22
 
+  init(members: [WorkspaceMember], agents: [WorkspaceAgent], size: CGFloat = 22) {
+    let byID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
+    self.styles = Array(members.sorted { $0.position < $1.position }
+      .compactMap { $0.agentID.flatMap { byID[$0]?.avatarStyle } }.prefix(4))
+    self.size = size
+  }
+
+  init(styles: [AvatarStyle], size: CGFloat = 22) {
+    self.styles = Array(styles.prefix(4))
+    self.size = size
+  }
+
   var body: some View {
-    let styles = Array(members.sorted { $0.position < $1.position }
-      .compactMap { $0.agent?.avatarStyle }.prefix(4))
+    let styles = styles
     Group {
       if styles.isEmpty {
         Image(systemName: "person.2.fill").font(.system(size: size * 0.43))
@@ -253,22 +264,20 @@ extension NSColor {
 }
 
 struct BotAvatarPicker: View {
-  let bot: Agent
+  let bot: WorkspaceAgent
   let store: SessionStore
 
   var body: some View {
     AvatarPicker(
       shape: Binding(get: { bot.avatarStyle.shape }, set: { shape in
-        let color = bot.avatarStyle.color
-        bot.avatarShape = shape.rawValue
-        bot.avatarColor = color.rawValue
-        store.save()
+        _ = store.workspaceClient.apply(.updateBot(
+          agentID: bot.id,
+          settings: .init(avatarShape: shape.rawValue, avatarColor: bot.avatarStyle.color.rawValue)))
       }),
       color: Binding(get: { bot.avatarStyle.color }, set: { color in
-        let shape = bot.avatarStyle.shape
-        bot.avatarShape = shape.rawValue
-        bot.avatarColor = color.rawValue
-        store.save()
+        _ = store.workspaceClient.apply(.updateBot(
+          agentID: bot.id,
+          settings: .init(avatarShape: bot.avatarStyle.shape.rawValue, avatarColor: color.rawValue)))
       }),
       previewSize: 0
     )

@@ -10,16 +10,8 @@ struct LokiApp: App {
 
   var body: some Scene {
     Window("Loki", id: "workspace") {
-      switch lifecycle.workspace {
-      case .success(let workspace):
-        WorkspaceView(store: workspace.store, navigation: lifecycle.navigation)
-          .modelContainer(workspace.container)
-      case .failure(let error):
-        ContentUnavailableView(
-          "无法打开本地存储", systemImage: "externaldrive.badge.exclamationmark",
-          description: Text(error.localizedDescription)
-        )
-        .padding(40)
+      LokiRootView(lifecycle: lifecycle) { store in
+        WorkspaceView(store: store, navigation: lifecycle.navigation)
       }
     }
     .defaultSize(width: 1120, height: 820)
@@ -27,9 +19,10 @@ struct LokiApp: App {
     .windowStyle(.hiddenTitleBar)
 
     WindowGroup("会话窗口", id: DetachedConversationWindow.sceneID, for: UUID.self) { $threadID in
-      if let threadID, case .success(let workspace) = lifecycle.workspace {
-        DetachedConversationWindow(threadID: threadID, store: workspace.store)
-          .modelContainer(workspace.container)
+      if let threadID {
+        LokiRootView(lifecycle: lifecycle) { store in
+          DetachedConversationWindow(threadID: threadID, store: store)
+        }
       }
     }
     .defaultSize(width: 760, height: 720)
@@ -38,9 +31,28 @@ struct LokiApp: App {
     .commandsRemoved()
 
     Settings {
-      if case .success(let workspace) = lifecycle.workspace {
-        AppSettingsView(store: workspace.store)
-      }
+      LokiRootView(lifecycle: lifecycle) { store in AppSettingsView(store: store) }
+    }
+  }
+}
+
+private struct LokiRootView<Content: View>: View {
+  @ObservedObject var lifecycle: LokiLifecycle
+  @ViewBuilder var content: (SessionStore) -> Content
+
+  var body: some View {
+    switch lifecycle.workspace {
+    case nil:
+      ProgressView()
+    case .success(let workspace):
+      content(workspace.store)
+        .modelContainer(workspace.container)
+    case .failure(let error):
+      ContentUnavailableView(
+        "无法打开本地存储", systemImage: "externaldrive.badge.exclamationmark",
+        description: Text(error.localizedDescription)
+      )
+      .padding(40)
     }
   }
 }
@@ -54,21 +66,9 @@ struct LokiApp: App {
   @ObservationIgnored var openWorkspace: (() -> Void)?
 }
 
-@MainActor private final class LokiLifecycle: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+@MainActor private final class LokiLifecycle: NSObject, ObservableObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
   let navigation = LokiNavigation()
-  lazy var workspace: Result<(container: ModelContainer, store: SessionStore), Error> = Result {
-    #if DEBUG
-    let environment = ProcessInfo.processInfo.environment
-    let storePath = environment["LOKI_STORE_PATH"]
-      ?? environment["IORI_STORE_PATH"] ?? environment["GROLLIA_STORE_PATH"]
-    let container = try Persistence.makeContainer(at: storePath.map { URL(filePath: $0) })
-    #else
-    let container = try Persistence.makeContainer()
-    #endif
-    let store = SessionStore(context: container.mainContext)
-    try store.seedIfNeeded()
-    return (container, store)
-  }
+  @Published private(set) var workspace: Result<(container: ModelContainer, store: SessionStore), Error>?
   private func applyAppearanceOverride() {
     if let chosen = AppAppearance.saved() {
       NSApp.appearance = chosen
@@ -83,10 +83,24 @@ struct LokiApp: App {
     #endif
   }
   private var automation: Task<Void, Never>?
+  private var subscriptionBridge: SubscriptionNotificationBridge?
+  private var wakeObserver: NSObjectProtocol?
+  private var handlingWake = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     applyAppearanceOverride()
     UNUserNotificationCenter.current().delegate = self
+    Task { @MainActor in
+      do {
+        workspace = .success(try await HostAppBootstrap.openDefaultWorkspace())
+        startAutomation()
+      } catch {
+        workspace = .failure(error)
+      }
+    }
+  }
+
+  private func startAutomation() {
     guard case .success(let workspace) = workspace else { return }
     let store = workspace.store
     store.onNotice = { notice in
@@ -107,14 +121,45 @@ struct LokiApp: App {
         }
       }
     }
+    // Default path still owns the in-process store, so this process posts subscription notices.
+    do {
+      let bridge = SubscriptionNotificationBridge(
+        store: store, center: SystemSubscriptionNotificationCenter())
+      subscriptionBridge = bridge
+      if wakeObserver == nil {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+          forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+          Task { @MainActor in await self?.handleWake() }
+        }
+      }
+    }
     automation = Task { @MainActor in
+      await subscriptionBridge?.start()
       store.resumePendingWork()
+      store.checkInitiative()
+      await subscriptionBridge?.flush()
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(30))
         guard !Task.isCancelled else { break }
+        store.tickDelegation()
         store.checkInitiative()
+        await subscriptionBridge?.flush()
       }
     }
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    Task { @MainActor in await subscriptionBridge?.refreshAuthorization() }
+  }
+
+  private func handleWake() async {
+    guard !handlingWake, case .success(let workspace) = workspace else { return }
+    handlingWake = true
+    defer { handlingWake = false }
+    await subscriptionBridge?.handleWake()
+    workspace.store.tickDelegation()
+    await subscriptionBridge?.flush()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -157,6 +202,16 @@ struct LokiApp: App {
 
   func applicationWillTerminate(_ notification: Notification) {
     automation?.cancel()
-    if case .success(let workspace) = workspace { workspace.store.cancelAll() }
+    if let wakeObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+      self.wakeObserver = nil
+    }
+    subscriptionBridge?.detach()
+    subscriptionBridge = nil
+    if case .success(let workspace) = workspace {
+      HostAppBootstrap.shutdown(store: workspace.store)
+    } else {
+      HostAppBootstrap.lock?.release()
+    }
   }
 }
