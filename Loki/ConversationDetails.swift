@@ -937,6 +937,7 @@ private struct HarnessModelChooser: View {
   var body: some View {
     let list = rows
     let current = highlightedRow(in: list)
+    let showsEfforts = !checking && list.contains { !$0.efforts.isEmpty }
     HStack(spacing: 0) {
       VStack(spacing: 4) {
         railButton(nil)
@@ -954,38 +955,43 @@ private struct HarnessModelChooser: View {
             .onKeyPress(.leftArrow) { changeProvider(-1) }
             .onKeyPress(.rightArrow) { changeProvider(1) }
           if checking {
-            ProgressView().controlSize(.small).accessibilityLabel("正在读取模型")
+            ProgressView().controlSize(.small).frame(width: 18, height: 18).accessibilityLabel("正在读取模型")
           } else {
             Button("刷新模型列表", systemImage: "arrow.clockwise") { refresh(force: true) }
-              .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary).help("刷新模型列表")
+              .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+              .frame(width: 18, height: 18).help("刷新模型列表")
           }
-        }.padding(.horizontal, 12).frame(height: 38)
+        }.padding(.horizontal, 12).frame(width: 461, height: 38)
         Hairline()
-        heading(provider?.chooserLabel ?? "收藏")
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(spacing: 0) {
-              ForEach(list) { item in modelRow(item, highlighted: current?.id == item.id) }
-              if let notice = notice(list) {
-                Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
-                  .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+        HStack(alignment: .top, spacing: 0) {
+          VStack(spacing: 0) {
+            heading(provider?.chooserLabel ?? "收藏")
+            ScrollViewReader { proxy in
+              ScrollView {
+                LazyVStack(spacing: 0) {
+                  ForEach(list) { item in modelRow(item, highlighted: current?.id == item.id) }
+                  if let notice = notice(list) {
+                    Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
+                      .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                  }
+                }.padding(.horizontal, 6)
               }
-            }.padding(.horizontal, 6)
-          }
-          .onChange(of: current?.id, initial: true) { _, id in
-            if let id { proxy.scrollTo(id) }
+              .onChange(of: current?.id, initial: true) { _, id in
+                if let id { proxy.scrollTo(id) }
+              }
+            }
+            if let reason = harnessSwitchBlock(threadID, store: store) ?? failure {
+              Text(reason).font(.system(size: 12)).foregroundStyle(.secondary).padding(8)
+            }
+          }.frame(width: showsEfforts ? 310 : 461)
+          if showsEfforts, let current {
+            divider
+            effortColumn(current)
           }
         }
-        if let reason = harnessSwitchBlock(threadID, store: store) ?? failure {
-          Text(reason).font(.system(size: 12)).foregroundStyle(.secondary).padding(8)
-        }
-      }.frame(width: 310)
-      if let current, list.contains(where: { !$0.efforts.isEmpty }) {
-        divider
-        effortColumn(current)
-      }
+      }.frame(width: 461)
     }
-    .font(.system(size: 13)).frame(height: 346)
+    .font(.system(size: 13)).frame(width: 510, height: 346)
     .onAppear { refresh() }
     .onChange(of: search) { _, _ in focus = nil }
     .onExitCommand { dismiss() }
