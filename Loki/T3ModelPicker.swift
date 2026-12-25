@@ -1,0 +1,744 @@
+import LokiCore
+import SwiftUI
+
+// MARK: - Marks & labels
+
+struct T3HarnessMark: View {
+  let runtime: RuntimeKind
+  var size: CGFloat = 14
+
+  var body: some View {
+    Group {
+      switch runtime {
+      case .codex: Image(systemName: "terminal")
+      case .claude: Image(systemName: "sun.max")
+      case .pi: Text("π").font(.system(size: size * 0.92, weight: .semibold))
+      case .agy: Image(systemName: "sparkles")
+      }
+    }
+    .font(.system(size: size * 0.86, weight: .medium))
+    .foregroundStyle(Theme.Palette.textPrimary)
+    .frame(width: size, height: size, alignment: .center)
+    .accessibilityHidden(true)
+  }
+}
+
+func t3EffortLabel(_ effort: String) -> String {
+  switch effort {
+  case "": "CLI 默认"
+  case "off": "关闭"
+  case "minimal": "最低"
+  case "low": "低"
+  case "medium": "中"
+  case "high": "高"
+  case "xhigh": "超高"
+  case "max": "最高"
+  case "ultra": "极限"
+  case "persistent": "持久"
+  default: effort
+  }
+}
+
+struct T3EffortBars: View {
+  let effort: String
+
+  private var filled: Int {
+    switch effort {
+    case "off": 0
+    case "minimal", "low": 1
+    case "", "medium": 2
+    case "high": 3
+    default: 4
+    }
+  }
+
+  var body: some View {
+    let heights: [CGFloat] = [4, 6.5, 9, 11.5]
+    HStack(alignment: .bottom, spacing: 1.5) {
+      ForEach(0..<4, id: \.self) { index in
+        RoundedRectangle(cornerRadius: 1, style: .continuous)
+          .fill(index < filled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary.opacity(0.28))
+          .frame(width: 2, height: heights[index])
+      }
+    }
+    .frame(height: 12, alignment: .bottom)
+    .accessibilityHidden(true)
+  }
+}
+
+private struct T3PickerModelName {
+  let title: String
+  let alias: String?
+
+  init(_ name: String, id: String, runtime: RuntimeKind) {
+    guard runtime == .claude, ClaudeCapabilities.fallbackModels.contains(id),
+      name.caseInsensitiveCompare(id) != .orderedSame else {
+      title = name
+      alias = nil
+      return
+    }
+    let suffix = " (\(id.capitalized))"
+    title = name.lowercased().hasSuffix(suffix.lowercased()) ? String(name.dropLast(suffix.count)) : name
+    alias = id.capitalized
+  }
+
+  var compact: String { alias.map { $0 + " · " + title } ?? title }
+}
+
+private struct T3ModelKey: Hashable, Codable {
+  let runtime: RuntimeKind
+  let id: String
+}
+
+@MainActor
+private func t3ModelDisplayName(
+  agent: WorkspaceAgent, inspector: RuntimeInspector
+) -> String {
+  let model = agent.model.isEmpty ? inspector.configuredDefault
+    : inspector.modelChoices.first { $0.id == agent.model }
+  return model.map { T3PickerModelName($0.name, id: $0.id, runtime: agent.runtime).compact }
+    ?? (agent.model.isEmpty ? "CLI 默认" : agent.model)
+}
+
+@MainActor
+private func t3ActiveEfforts(agent: WorkspaceAgent, inspector: RuntimeInspector) -> [String] {
+  if agent.model.isEmpty {
+    return inspector.configuredDefault?.efforts ?? inspector.claude?.efforts ?? []
+  }
+  return inspector.modelChoices.first { $0.id == agent.model }?.efforts ?? []
+}
+
+@MainActor
+private func t3PresentedBinding(_ external: Binding<Bool>?, local: Binding<Bool>) -> Binding<Bool> {
+  Binding(
+    get: { external?.wrappedValue ?? local.wrappedValue },
+    set: { value in
+      external?.wrappedValue = value
+      local.wrappedValue = value
+    })
+}
+
+// MARK: - Composer trigger
+
+struct T3ModelAndEffortTrigger: View {
+  let agent: WorkspaceAgent
+  let thread: WorkspaceThread
+  let store: SessionStore
+  var openModelPicker: Binding<Bool>? = nil
+  var openEffortPicker: Binding<Bool>? = nil
+  @State private var modelOpen = false
+  @State private var effortOpen = false
+  @State private var inspector = RuntimeInspector()
+
+  private var modelPresented: Binding<Bool> { t3PresentedBinding(openModelPicker, local: $modelOpen) }
+  private var effortPresented: Binding<Bool> { t3PresentedBinding(openEffortPicker, local: $effortOpen) }
+  private var modelName: String { t3ModelDisplayName(agent: agent, inspector: inspector) }
+  private var efforts: [String] { t3ActiveEfforts(agent: agent, inspector: inspector) }
+  private var showsEffortPill: Bool { !efforts.isEmpty || !agent.effort.isEmpty }
+
+  var body: some View {
+    let block = harnessSwitchBlock(thread.id, store: store)
+    let source = agent.model.isEmpty ? "跟随 CLI 默认" : agent.model
+    let details = "\(agent.runtime.chooserLabel) · \(modelName)（\(source)）"
+    HStack(spacing: 4) {
+      Button { modelPresented.wrappedValue = true } label: {
+        HStack(spacing: 6) {
+          T3HarnessMark(runtime: agent.runtime, size: 14)
+          Text(modelName)
+            .lineLimit(1).truncationMode(.tail)
+            .frame(maxWidth: 196, alignment: .leading)
+        }
+        .font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .padding(.horizontal, 7)
+        .frame(height: 28)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(QuietHoverStyle(radius: 7))
+      .disabled(block != nil)
+      .help(block.map { details + "\n" + $0 } ?? details)
+      .accessibilityLabel("模型与运行时")
+      .accessibilityValue(details)
+      .popover(isPresented: modelPresented, arrowEdge: .top) {
+        T3HarnessModelPopover(
+          agentID: agent.id, threadID: thread.id, store: store, inspector: inspector)
+      }
+
+      if showsEffortPill {
+        T3EffortQuickButton(
+          agent: agent, thread: thread, store: store, efforts: efforts,
+          open: effortPresented)
+      }
+    }
+    .task(id: [agent.runtime.rawValue, thread.binaryPath, thread.workingDirectory]) {
+      inspector.reset()
+      try? await Task.sleep(for: .milliseconds(300))
+      guard !Task.isCancelled, !modelPresented.wrappedValue else { return }
+      inspector.refresh(
+        runtime: agent.runtime, override: thread.binaryPath,
+        directory: thread.workingDirectory, force: false)
+    }
+    .onDisappear { inspector.cancel() }
+  }
+}
+
+struct T3EffortQuickButton: View {
+  let agent: WorkspaceAgent
+  let thread: WorkspaceThread
+  let store: SessionStore
+  let efforts: [String]
+  var open: Binding<Bool>
+  @State private var failure: String?
+
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var shortLabel: String { agent.effort.isEmpty ? "默认" : t3EffortLabel(agent.effort) }
+  private var options: [String] { [""] + efforts }
+
+  var body: some View {
+    let block = harnessSwitchBlock(thread.id, store: store)
+    Button { open.wrappedValue = true } label: {
+      HStack(spacing: 5) {
+        T3EffortBars(effort: agent.effort)
+        Text(shortLabel).lineLimit(1).truncationMode(.tail)
+      }
+      .font(Theme.Typography.meta)
+      .foregroundStyle(Theme.Palette.textSecondary)
+      .padding(.horizontal, 7)
+      .frame(height: 28)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(QuietHoverStyle(radius: 7))
+    .disabled(block != nil)
+    .help(block ?? "思考深度 · \(t3EffortLabel(agent.effort))")
+    .accessibilityLabel("思考深度")
+    .accessibilityValue(t3EffortLabel(agent.effort))
+    .popover(isPresented: open, arrowEdge: .top) {
+      VStack(alignment: .leading, spacing: 0) {
+        Text("思考深度").font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 4)
+        ForEach(options, id: \.self) { effort in
+          let chosen = agent.effort == effort
+          Button { commit(effort) } label: {
+            HStack(spacing: 8) {
+              T3EffortBars(effort: effort)
+              Text(t3EffortLabel(effort))
+                .foregroundStyle(Theme.Palette.textPrimary)
+              Spacer(minLength: 4)
+              if chosen {
+                Image(systemName: "checkmark").font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(Theme.Palette.textPrimary)
+              }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(QuietHoverStyle(radius: 7))
+          .accessibilityAddTraits(chosen ? .isSelected : [])
+        }
+        if let failure {
+          Text(failure).font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+        }
+      }
+      .padding(.horizontal, 4).padding(.bottom, 6)
+      .frame(width: 184)
+      .popoverPlate(radius: 12, shadow: 12, lift: 8)
+    }
+  }
+
+  private func commit(_ effort: String) {
+    guard harnessSwitchBlock(thread.id, store: store) == nil else { return }
+    let result = workspace.apply(.selectHarness(
+      threadID: thread.id, runtime: agent.runtime, model: agent.model, effort: effort))
+    if result.succeeded {
+      failure = nil
+      open.wrappedValue = false
+    } else {
+      failure = result.errorMessage ?? store.errorMessage ?? "未能切换，请重试。"
+    }
+  }
+}
+
+// MARK: - 3-column popover
+
+struct T3HarnessModelPopover: View {
+  let agentID: UUID
+  let threadID: UUID
+  let store: SessionStore
+  @Environment(\.dismiss) private var dismiss
+  @AppStorage("loki.modelFavorites") private var saved = Data()
+  @State private var provider: RuntimeKind?
+  @State private var search = ""
+  @State private var inspectors: [RuntimeKind: RuntimeInspector]
+  @State private var ownedInspectors: Set<RuntimeKind>
+  @State private var focus: T3ModelKey?
+  @State private var failure: String?
+  @FocusState private var searchFocused: Bool
+  private let sharedInspector: RuntimeInspector
+
+  private var workspace: WorkspaceClient { store.workspaceClient }
+  private var agent: WorkspaceAgent {
+    workspace.agent(agentID) ?? WorkspaceAgent(
+      id: agentID, name: "", model: "", effort: "", about: "", domain: "", defaultWorkdir: "",
+      runtime: .claude, avatarShape: "", avatarColor: "", botThreadID: nil, proactiveMinutes: 0,
+      enabled: false, permissionMode: "", harnessModels: [:])
+  }
+  private var thread: WorkspaceThread {
+    workspace.thread(threadID) ?? WorkspaceThread(
+      id: threadID, title: "", kind: .direct, createdAt: .now, updatedAt: .now, archived: true,
+      hasUnreadTaskUpdate: nil, hasUnreadTaskFailure: nil, firstUnreadReplySequence: nil,
+      savedTasks: [], members: [], draft: "", workingDirectory: "", binaryPath: "", agentID: agentID,
+      preview: "", harnessBinaries: [:], messageCount: 0)
+  }
+
+  init(agentID: UUID, threadID: UUID, store: SessionStore, inspector: RuntimeInspector) {
+    self.agentID = agentID
+    self.threadID = threadID
+    self.store = store
+    self.sharedInspector = inspector
+    let runtime = store.workspaceClient.agent(agentID)?.runtime ?? .claude
+    _provider = State(initialValue: runtime)
+    _inspectors = State(initialValue: [runtime: inspector])
+    _ownedInspectors = State(initialValue: [])
+  }
+
+  private var favorites: [T3ModelKey] { (try? JSONDecoder().decode([T3ModelKey].self, from: saved)) ?? [] }
+  private var active: T3ModelKey { T3ModelKey(runtime: agent.runtime, id: agent.model) }
+  private var filter: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var searching: Bool { !filter.isEmpty }
+  private var showsHarnessIcon: Bool { searching || provider == nil }
+  private var listedRuntimes: [RuntimeKind] {
+    if searching { return RuntimeKind.chooserOrder }
+    if let provider { return [provider] }
+    return RuntimeKind.chooserOrder.filter { runtime in favorites.contains { $0.runtime == runtime } }
+  }
+  private var checking: Bool { listedRuntimes.contains { inspectors[$0]?.checking == true } }
+
+  private struct Row: Identifiable {
+    let id: T3ModelKey
+    let name: T3PickerModelName
+    let efforts: [String]
+    let available: Bool
+    var help: String { id.runtime.chooserLabel + " · " + (id.id.isEmpty ? name.title : id.id) }
+  }
+
+  private var rows: [Row] {
+    var catalog: [T3ModelKey: RuntimeModel] = [:]
+    var keys = (provider == nil && !searching) ? favorites : []
+    for runtime in listedRuntimes {
+      let inspector = inspectors[runtime]
+      let cli = T3ModelKey(runtime: runtime, id: "")
+      catalog[cli] = inspector?.configuredDefault
+      if provider != nil || searching { keys.append(cli) }
+      for model in inspector?.modelChoices ?? [] where !model.id.isEmpty {
+        let key = T3ModelKey(runtime: runtime, id: model.id)
+        if (provider != nil || searching) && catalog[key] == nil { keys.append(key) }
+        catalog[key] = model
+      }
+      let savedModel = agent.modelSelection(for: runtime).model
+      let key = T3ModelKey(runtime: runtime, id: savedModel)
+      if (provider != nil || searching) && !savedModel.isEmpty && catalog[key] == nil {
+        keys.insert(key, at: min(1, keys.count))
+      }
+    }
+    let query = filter
+    return keys.compactMap { key in
+      let inspector = inspectors[key.runtime]
+      let model = catalog[key]
+      let name = key.id.isEmpty ? "CLI 默认" + (model.map { " · " + $0.name } ?? "") : model?.name ?? key.id
+      let item = Row(
+        id: key, name: T3PickerModelName(name, id: key.id, runtime: key.runtime),
+        efforts: model?.efforts ?? (key.id.isEmpty ? inspector?.claude?.efforts ?? [] : []),
+        available: inspector?.binary != nil && inspector?.checking == false
+          && (key.id.isEmpty || model != nil))
+      return query.isEmpty || name.localizedCaseInsensitiveContains(query)
+        || item.help.localizedCaseInsensitiveContains(query)
+        || key.runtime.chooserLabel.localizedCaseInsensitiveContains(query) ? item : nil
+    }
+  }
+
+  private func highlightedRow(in list: [Row]) -> Row? {
+    list.first { $0.id == focus } ?? list.first { $0.id == active } ?? list.first
+  }
+
+  var body: some View {
+    let list = rows
+    let current = highlightedRow(in: list)
+    HStack(spacing: 0) {
+      rail
+      Hairline(vertical: true).frame(width: 1)
+      modelColumn(list: list, current: current)
+      Hairline(vertical: true).frame(width: 1)
+      effortColumn(current)
+    }
+    .font(Theme.Typography.meta)
+    .frame(width: 548, height: 364)
+    .background(Theme.Palette.surfaceRaised)
+    .clipped()
+    .onAppear {
+      prefetchAll()
+      searchFocused = true
+    }
+    .onChange(of: search) { _, _ in focus = nil }
+    .onExitCommand { dismiss() }
+    .onDisappear {
+      for runtime in ownedInspectors where inspectors[runtime] !== sharedInspector {
+        inspectors[runtime]?.cancel()
+      }
+    }
+  }
+
+  private var rail: some View {
+    VStack(spacing: 4) {
+      railButton(nil)
+      ForEach(RuntimeKind.chooserOrder, id: \.self) { railButton($0) }
+      Spacer(minLength: 0)
+    }
+    .padding(.vertical, 8)
+    .frame(width: 46)
+    .frame(maxHeight: .infinity)
+    .background(Theme.Palette.surface.opacity(0.65))
+  }
+
+  private func modelColumn(list: [Row], current: Row?) -> some View {
+    VStack(spacing: 0) {
+      SearchField(spacing: 7) {
+        TextField("搜索模型或 Harness…", text: $search)
+          .focused($searchFocused)
+          .onSubmit { if let target = highlightedRow(in: rows) { commit(target) } }
+          .onKeyPress(.downArrow) { move(1) }
+          .onKeyPress(.upArrow) { move(-1) }
+          .onKeyPress(.leftArrow) { changeProvider(-1) }
+          .onKeyPress(.rightArrow) { changeProvider(1) }
+        if checking {
+          ProgressView().controlSize(.small).frame(width: 18, height: 18)
+            .accessibilityLabel("正在读取模型")
+        } else {
+          Button("刷新模型列表", systemImage: "arrow.clockwise") { prefetchAll(force: true) }
+            .labelStyle(.iconOnly).buttonStyle(.plain)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(width: 18, height: 18).help("刷新模型列表")
+        }
+      }
+      .padding(.horizontal, 12)
+      .frame(height: 38)
+      Hairline()
+      Text(headingTitle)
+        .font(Theme.Typography.micro)
+        .foregroundStyle(Theme.Palette.textTertiary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(spacing: 0) {
+            ForEach(list) { item in
+              modelRow(item, highlighted: current?.id == item.id)
+            }
+            if let notice = notice(list) {
+              Text(notice).font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textTertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8).padding(.vertical, 8)
+            }
+          }
+          .padding(.horizontal, 6).padding(.bottom, 6)
+        }
+        .onChange(of: current?.id, initial: true) { _, id in
+          if let id { proxy.scrollTo(id) }
+        }
+      }
+      .frame(maxHeight: .infinity)
+      Hairline()
+      Text(harnessSwitchBlock(threadID, store: store) ?? failure ?? " ")
+        .font(Theme.Typography.micro)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .lineLimit(2)
+        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+        .padding(.horizontal, 10)
+        .opacity((harnessSwitchBlock(threadID, store: store) ?? failure) == nil ? 0 : 1)
+    }
+    .frame(width: 314)
+    .frame(maxHeight: .infinity)
+  }
+
+  private var headingTitle: String {
+    if searching { return "搜索结果" }
+    return provider?.chooserLabel ?? "收藏"
+  }
+
+  private func notice(_ list: [Row]) -> String? {
+    if !searching && provider == nil && favorites.isEmpty { return "点击模型旁的星标即可收藏。" }
+    if checking { return nil }
+    if searching {
+      return list.isEmpty ? "没有匹配的模型。" : nil
+    }
+    if let provider, let inspector = inspectors[provider] {
+      if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
+      if provider == .agy { return "此运行时不提供模型选择。" }
+      if inspector.modelChoices.isEmpty { return "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" }
+    }
+    return list.isEmpty ? "没有匹配的模型。" : nil
+  }
+
+  private func railButton(_ option: RuntimeKind?) -> some View {
+    let title = option?.chooserLabel ?? "收藏"
+    let selected = searching ? false : option == provider
+    return Button {
+      provider = option
+      search = ""
+      if let option { refresh(option, force: false) }
+    } label: {
+      Group {
+        if let option { T3HarnessMark(runtime: option, size: 15) }
+        else {
+          Image(systemName: "star")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Theme.Palette.textPrimary)
+        }
+      }
+      .frame(width: 34, height: 30)
+      .overlay(alignment: .trailing) {
+        if option == agent.runtime {
+          Circle().fill(Theme.Palette.textPrimary).frame(width: 4, height: 4).padding(.trailing, 3)
+        }
+      }
+      .background(
+        Theme.Palette.menuSelection.opacity(selected ? 1 : 0),
+        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+    .buttonStyle(QuietHoverStyle(radius: 8, fill: Theme.Palette.rowHover))
+    .help(title).accessibilityLabel(title)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+
+  private func modelRow(_ item: Row, highlighted: Bool) -> some View {
+    let starred = favorites.contains(item.id)
+    let selected = active == item.id
+    return HStack(spacing: 0) {
+      Button { commit(item) } label: {
+        HStack(spacing: 6) {
+          if showsHarnessIcon { T3HarnessMark(runtime: item.id.runtime, size: 13) }
+          Text(item.name.title).lineLimit(1).truncationMode(.tail)
+            .foregroundStyle(Theme.Palette.textPrimary)
+          Spacer(minLength: 2)
+          if let alias = item.name.alias {
+            Text(alias).font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textTertiary).fixedSize()
+          }
+          if !item.available && inspectors[item.id.runtime]?.checking != true {
+            Text("不可用").font(Theme.Typography.micro)
+              .foregroundStyle(Theme.Palette.textTertiary)
+          }
+          if selected {
+            Image(systemName: "checkmark").font(.system(size: 11, weight: .medium))
+              .foregroundStyle(Theme.Palette.textPrimary)
+          }
+        }
+        .padding(.leading, 8)
+        .frame(height: 34)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain).disabled(!item.available)
+      .help(item.help).accessibilityLabel(item.help)
+      .accessibilityAddTraits(selected ? .isSelected : [])
+      Button {
+        var keys = favorites.filter { $0 != item.id }
+        if !starred { keys.append(item.id) }
+        if let data = try? JSONEncoder().encode(keys) { saved = data }
+      } label: {
+        Image(systemName: starred ? "star.fill" : "star")
+          .font(.system(size: 11))
+          .foregroundStyle(starred ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+          .frame(width: 28, height: 34)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain).help(starred ? "取消收藏" : "收藏")
+      .accessibilityLabel((starred ? "取消收藏 " : "收藏 ") + item.help)
+    }
+    .background(
+      Theme.Palette.menuSelection.opacity(highlighted ? 1 : 0),
+      in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    .onHover { if $0 { focus = item.id } }
+  }
+
+  private func effortColumn(_ item: Row?) -> some View {
+    let efforts = item?.efforts ?? []
+    let previewName = item?.name.compact ?? "—"
+    return VStack(spacing: 0) {
+      HStack(spacing: 6) {
+        Text("思考深度")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .fixedSize()
+        Text(previewName)
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .lineLimit(1).truncationMode(.tail)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 10)
+      .frame(height: 38)
+      Hairline()
+      if let item, !efforts.isEmpty {
+        ScrollView {
+          VStack(spacing: 0) {
+            ForEach([""] + efforts, id: \.self) { effort in
+              effortRow(item, effort: effort)
+            }
+          }
+          .padding(.horizontal, 6).padding(.vertical, 6)
+        }
+      } else {
+        Text("此模型不支持调节思考深度")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .multilineTextAlignment(.leading)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .padding(.horizontal, 12).padding(.top, 12)
+      }
+    }
+    .frame(width: 186)
+    .frame(maxHeight: .infinity)
+    .background(Theme.Palette.surface.opacity(0.55))
+  }
+
+  private func effortRow(_ item: Row, effort: String) -> some View {
+    let selection = agent.modelSelection(for: item.id.runtime)
+    let chosen = selection.model == item.id.id && selection.effort == effort
+    return Button { commit(item, effort: effort) } label: {
+      HStack(spacing: 8) {
+        Image(systemName: chosen ? "circle.inset.filled" : "circle")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(chosen ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+        T3EffortBars(effort: effort)
+        Text(t3EffortLabel(effort))
+          .foregroundStyle(Theme.Palette.textPrimary)
+          .lineLimit(1)
+        Spacer(minLength: 2)
+        if chosen {
+          Image(systemName: "checkmark").font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.Palette.textPrimary)
+        }
+      }
+      .padding(.horizontal, 8)
+      .frame(height: 32)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(QuietHoverStyle(radius: 7))
+    .accessibilityAddTraits(chosen ? .isSelected : [])
+  }
+
+  private func move(_ delta: Int) -> KeyPress.Result {
+    let list = rows
+    let current = highlightedRow(in: list)
+    let options = list.filter(\.available)
+    guard !options.isEmpty else { return .handled }
+    let index = options.firstIndex { $0.id == current?.id } ?? (delta > 0 ? -1 : 0)
+    focus = options[(index + delta + options.count) % options.count].id
+    return .handled
+  }
+
+  private func changeProvider(_ delta: Int) -> KeyPress.Result {
+    guard search.isEmpty else { return .ignored }
+    let options: [RuntimeKind?] = [nil] + RuntimeKind.chooserOrder
+    let index = options.firstIndex(of: provider) ?? 0
+    provider = options[(index + delta + options.count) % options.count]
+    if let provider { refresh(provider, force: false) }
+    focus = nil
+    return .handled
+  }
+
+  private func prefetchAll(force: Bool = false) {
+    failure = nil
+    for runtime in RuntimeKind.chooserOrder { refresh(runtime, force: force) }
+    searchFocused = true
+  }
+
+  private func refresh(_ runtime: RuntimeKind, force: Bool) {
+    let inspector: RuntimeInspector
+    if let existing = inspectors[runtime] {
+      inspector = existing
+    } else {
+      inspector = RuntimeInspector()
+      inspectors[runtime] = inspector
+      ownedInspectors.insert(runtime)
+    }
+    if !force && inspector.checking { return }
+    inspector.refresh(
+      runtime: runtime,
+      override: thread.binaryPath(for: runtime, agentRuntime: agent.runtime),
+      directory: thread.workingDirectory, force: force)
+  }
+
+  private func commit(_ item: Row, effort: String? = nil) {
+    guard item.available, harnessSwitchBlock(threadID, store: store) == nil else { return }
+    let previous = agent.modelSelection(for: item.id.runtime)
+    let retained = previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
+    let result = workspace.apply(.selectHarness(
+      threadID: threadID, runtime: item.id.runtime, model: item.id.id, effort: effort ?? retained))
+    if result.succeeded {
+      dismiss()
+    } else {
+      failure = result.errorMessage ?? store.errorMessage ?? "未能切换，请重试。"
+    }
+  }
+}
+
+// MARK: - Settings row
+
+struct T3ModelSettingsRow: View {
+  let agent: WorkspaceAgent
+  let thread: WorkspaceThread
+  let store: SessionStore
+  @State private var open = false
+  @State private var inspector = RuntimeInspector()
+
+  private var modelName: String { t3ModelDisplayName(agent: agent, inspector: inspector) }
+
+  var body: some View {
+    let block = harnessSwitchBlock(thread.id, store: store)
+    let source = agent.model.isEmpty ? "跟随 CLI 默认" : agent.model
+    let details = "\(agent.runtime.chooserLabel) · \(modelName)（\(source)）"
+    Button { open = true } label: {
+      HStack(spacing: 8) {
+        Text("模型与运行时")
+          .foregroundStyle(Theme.Palette.textPrimary)
+          .fixedSize()
+        Spacer(minLength: 4)
+        T3HarnessMark(runtime: agent.runtime, size: 14)
+        Text(modelName)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .lineLimit(1).truncationMode(.tail)
+        Image(systemName: "chevron.right")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textTertiary)
+      }
+      .font(Theme.Typography.meta)
+      .padding(.horizontal, 8)
+      .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(QuietHoverStyle(radius: 8))
+    .disabled(block != nil)
+    .help(block.map { details + "\n" + $0 } ?? details)
+    .accessibilityLabel("模型与运行时")
+    .accessibilityValue(details)
+    .popover(isPresented: $open, arrowEdge: .leading) {
+      T3HarnessModelPopover(
+        agentID: agent.id, threadID: thread.id, store: store, inspector: inspector)
+    }
+    .task(id: [agent.runtime.rawValue, thread.binaryPath, thread.workingDirectory]) {
+      inspector.reset()
+      try? await Task.sleep(for: .milliseconds(300))
+      guard !Task.isCancelled, !open else { return }
+      inspector.refresh(
+        runtime: agent.runtime, override: thread.binaryPath,
+        directory: thread.workingDirectory, force: false)
+    }
+    .onDisappear { inspector.cancel() }
+  }
+}
