@@ -1,0 +1,71 @@
+import LokiCore
+import SwiftUI
+
+struct T3ChatHeader: View {
+  let title: String
+  let avatar: AvatarStyle?
+  var groupMembers: [WorkspaceMember] = []
+  var agents: [WorkspaceAgent] = []
+  var runtimeLabel: String? = nil
+  var isUnverified = false
+  let isInspectorOpen: Bool
+  let activeInspectorTab: T3InspectorTab
+  var leadingClearance: CGFloat = 0
+  let onSelectTab: (T3InspectorTab) -> Void
+  let onToggleInspector: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if let avatar {
+        AvatarView(style: avatar, size: 20)
+      } else {
+        RoomMark(members: groupMembers, agents: agents, size: 20)
+      }
+      Text(title).font(Theme.Typography.headerTitle).foregroundStyle(Theme.Palette.textPrimary)
+        .lineLimit(1).help(title)
+      if let runtimeLabel, !runtimeLabel.isEmpty {
+        ViewThatFits(in: .horizontal) {
+          pill(runtimeLabel, color: Theme.Palette.textSecondary)
+          Color.clear.frame(width: 0, height: 0)
+        }.layoutPriority(-1)
+      }
+      if isUnverified {
+        pill("未验证", color: Theme.Palette.warning)
+      }
+      Spacer(minLength: 0)
+      HStack(spacing: 2) {
+        icon("books.vertical", "资料库", active: isInspectorOpen && activeInspectorTab == .library) {
+          onSelectTab(.library)
+        }
+        icon("slider.horizontal.3", "Bot 设置", active: isInspectorOpen && activeInspectorTab == .settings) {
+          onSelectTab(.settings)
+        }
+        icon("sidebar.right", "切换详情栏", active: isInspectorOpen, action: onToggleInspector)
+      }.fixedSize()
+    }
+    .monospacedDigit()
+    .padding(.leading, 12 + leadingClearance).padding(.trailing, 12)
+    .frame(maxWidth: .infinity).frame(height: 48)
+    .background(Theme.Palette.canvas)
+    .overlay(alignment: .bottom) { Hairline() }
+  }
+
+  private func pill(_ text: String, color: Color) -> some View {
+    Text(text).font(Theme.Typography.micro).foregroundStyle(color)
+      .padding(.horizontal, 7).padding(.vertical, 3)
+      .background(Theme.Palette.surface, in: Capsule()).fixedSize()
+  }
+
+  private func icon(_ symbol: String, _ label: String, active: Bool,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+        .foregroundStyle(active ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+        .frame(width: 28, height: 28)
+        .background(active ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 7))
+    }
+    .buttonStyle(QuietHoverStyle(radius: 7))
+    .accessibilityLabel(label).accessibilityAddTraits(active ? .isSelected : []).help(label)
+  }
+}
