@@ -1,0 +1,420 @@
+import AppKit
+import SwiftUI
+
+@MainActor @Observable
+final class T3ComposerEditorController {
+  @ObservationIgnored fileprivate weak var textView: T3NSTextView?
+
+  func focus() {
+    guard let textView else { return }
+    textView.window?.makeFirstResponder(textView)
+  }
+
+  func replaceUTF16Range(_ range: NSRange, with replacement: String) {
+    textView?.replaceUTF16Range(range, with: replacement)
+  }
+
+  func setTextAndMoveCursorToEnd(_ text: String) {
+    textView?.setPlainText(text, moveCursorToEnd: true)
+  }
+
+  func insertNewlineAtCursor() {
+    textView?.insertNewlineIgnoringFieldEditor(nil)
+  }
+
+  func currentCursorUTF16() -> Int {
+    guard let textView else { return 0 }
+    return textView.selectedRange().location
+  }
+}
+
+struct T3ComposerTextView: NSViewRepresentable {
+  @Binding var text: String
+  @Binding var cursorUTF16: Int
+  @Binding var measuredHeight: CGFloat
+  @Binding var isFocused: Bool
+  var placeholder: String
+  var isEditable: Bool = true
+  var minHeight: CGFloat = 48
+  var maxHeight: CGFloat = 208
+  var controller: T3ComposerEditorController? = nil
+  var isMenuOpen: () -> Bool = { false }
+  var onSubmit: () -> Void
+  var onAcceptMenu: () -> Bool
+  var onMoveMenu: (Int) -> Void
+  var onHistoryNavigate: (Int) -> Bool
+  var onEscape: () -> Bool
+  var onPasteImages: () -> Bool
+  var onDropFileURLs: ([URL]) -> Bool
+
+  func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = T3ComposerScrollView()
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
+    scroll.scrollerStyle = .overlay
+    scroll.backgroundColor = .clear
+    scroll.focusRingType = .none
+
+    let textView = T3NSTextView()
+    textView.delegate = context.coordinator
+    textView.configureChrome()
+    textView.applyPlaceholder(placeholder)
+    textView.minHeight = minHeight
+    textView.maxHeight = maxHeight
+    textView.isEditable = isEditable
+    textView.isSelectable = true
+    textView.string = text
+    textView.applyTypingStyle()
+    textView.syncMeasuredHeight()
+    context.coordinator.textView = textView
+    context.coordinator.bind(textView)
+    controller?.textView = textView
+    scroll.documentView = textView
+    textView.frame = NSRect(origin: .zero, size: scroll.contentSize)
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.parent = self
+    guard let textView = scroll.documentView as? T3NSTextView else { return }
+    context.coordinator.textView = textView
+    context.coordinator.bind(textView)
+    controller?.textView = textView
+    textView.minHeight = minHeight
+    textView.maxHeight = maxHeight
+    textView.isEditable = isEditable
+    textView.applyPlaceholder(placeholder)
+    textView.applyThemeColors()
+    if textView.string != text, !textView.hasMarkedText() {
+      let selected = min(cursorUTF16, text.utf16.count)
+      textView.string = text
+      textView.applyTypingStyle()
+      textView.setSelectedRange(NSRange(location: selected, length: 0))
+      textView.needsDisplay = true
+    }
+    textView.syncMeasuredHeight()
+  }
+
+  @MainActor
+  final class Coordinator: NSObject, NSTextViewDelegate {
+    var parent: T3ComposerTextView
+    weak var textView: T3NSTextView?
+
+    init(parent: T3ComposerTextView) {
+      self.parent = parent
+    }
+
+    func bind(_ textView: T3NSTextView) {
+      textView.isMenuOpen = { [weak self] in self?.parent.isMenuOpen() ?? false }
+      textView.onSubmit = { [weak self] in self?.parent.onSubmit() }
+      textView.onAcceptMenu = { [weak self] in self?.parent.onAcceptMenu() ?? false }
+      textView.onMoveMenu = { [weak self] delta in self?.parent.onMoveMenu(delta) }
+      textView.onHistoryNavigate = { [weak self] delta in self?.parent.onHistoryNavigate(delta) ?? false }
+      textView.onEscape = { [weak self] in self?.parent.onEscape() ?? false }
+      textView.onPasteImages = { [weak self] in self?.parent.onPasteImages() ?? false }
+      textView.onDropFileURLs = { [weak self] urls in self?.parent.onDropFileURLs(urls) ?? false }
+      textView.onMeasuredHeight = { [weak self] height in
+        guard let self else { return }
+        if abs(self.parent.measuredHeight - height) > 0.5 {
+          self.parent.measuredHeight = height
+        }
+      }
+      textView.onFocusChange = { [weak self] focused in
+        guard let self, self.parent.isFocused != focused else { return }
+        self.parent.isFocused = focused
+      }
+    }
+
+    func textDidChange(_ notification: Notification) {
+      guard let textView = notification.object as? T3NSTextView else { return }
+      parent.text = textView.string
+      parent.cursorUTF16 = textView.selectedRange().location
+      textView.needsDisplay = true
+      textView.syncMeasuredHeight()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+      guard let textView = notification.object as? T3NSTextView else { return }
+      parent.cursorUTF16 = textView.selectedRange().location
+    }
+
+    func textDidBeginEditing(_ notification: Notification) {
+      parent.isFocused = true
+    }
+
+    func textDidEndEditing(_ notification: Notification) {
+      parent.isFocused = false
+    }
+  }
+}
+
+private final class T3ComposerScrollView: NSScrollView {
+  override var acceptsFirstResponder: Bool { false }
+}
+
+final class T3NSTextView: NSTextView {
+  var placeholder = ""
+  var minHeight: CGFloat = 48
+  var maxHeight: CGFloat = 208
+  var isMenuOpen: () -> Bool = { false }
+  var onSubmit: () -> Void = {}
+  var onAcceptMenu: () -> Bool = { false }
+  var onMoveMenu: (Int) -> Void = { _ in }
+  var onHistoryNavigate: (Int) -> Bool = { _ in false }
+  var onEscape: () -> Bool = { false }
+  var onPasteImages: () -> Bool = { false }
+  var onDropFileURLs: ([URL]) -> Bool = { _ in false }
+  var onMeasuredHeight: (CGFloat) -> Void = { _ in }
+  var onFocusChange: (Bool) -> Void = { _ in }
+
+  private var lastPublishedHeight: CGFloat = 0
+  private var heightPublishScheduled = false
+
+  override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
+    super.init(frame: frameRect, textContainer: container)
+    configureChrome()
+  }
+
+  convenience init() {
+    self.init(frame: .zero, textContainer: nil)
+  }
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
+    configureChrome()
+  }
+
+  func configureChrome() {
+    isRichText = false
+    allowsUndo = true
+    importsGraphics = false
+    isAutomaticQuoteSubstitutionEnabled = false
+    isAutomaticDashSubstitutionEnabled = false
+    isAutomaticTextReplacementEnabled = false
+    isAutomaticSpellingCorrectionEnabled = false
+    isContinuousSpellCheckingEnabled = false
+    isGrammarCheckingEnabled = false
+    smartInsertDeleteEnabled = false
+    drawsBackground = false
+    backgroundColor = .clear
+    insertionPointColor = NSColor(Theme.Palette.textPrimary)
+    font = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
+    textColor = NSColor(Theme.Palette.textPrimary)
+    textContainerInset = NSSize(width: 2, height: 6)
+    isHorizontallyResizable = false
+    isVerticallyResizable = true
+    autoresizingMask = [.width]
+    minSize = NSSize(width: 0, height: minHeight)
+    maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    textContainer?.widthTracksTextView = true
+    textContainer?.heightTracksTextView = false
+    textContainer?.lineFragmentPadding = 2
+    textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+    isAutomaticLinkDetectionEnabled = false
+    usesFindBar = false
+    registerForDraggedTypes([.fileURL])
+    applyTypingStyle()
+  }
+
+  func applyPlaceholder(_ value: String) {
+    if placeholder != value {
+      placeholder = value
+      needsDisplay = true
+    }
+  }
+
+  func applyThemeColors() {
+    let ink = NSColor(Theme.Palette.textPrimary)
+    if textColor != ink { textColor = ink }
+    insertionPointColor = ink
+    applyTypingStyle()
+  }
+
+  func applyTypingStyle() {
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = 4
+    let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
+    self.font = font
+    defaultParagraphStyle = style
+    typingAttributes = [
+      .font: font,
+      .foregroundColor: NSColor(Theme.Palette.textPrimary),
+      .paragraphStyle: style,
+    ]
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    applyThemeColors()
+    needsDisplay = true
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    let ok = super.becomeFirstResponder()
+    if ok { onFocusChange(true) }
+    return ok
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let ok = super.resignFirstResponder()
+    if ok { onFocusChange(false) }
+    return ok
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    guard string.isEmpty, !hasMarkedText(), !placeholder.isEmpty else { return }
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = 4
+    let attrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: Theme.Typography.bodySize),
+      .foregroundColor: NSColor(Theme.Palette.textTertiary),
+      .paragraphStyle: style,
+    ]
+    let padding = textContainer?.lineFragmentPadding ?? 0
+    let origin = NSPoint(x: textContainerInset.width + padding, y: textContainerInset.height)
+    placeholder.draw(at: origin, withAttributes: attrs)
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if hasMarkedText() {
+      super.keyDown(with: event)
+      return
+    }
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+      .subtracting([.numericPad, .function, .capsLock])
+    let noMods = flags.isEmpty
+    switch event.keyCode {
+    case 36, 76:
+      if flags == .shift {
+        insertNewlineIgnoringFieldEditor(nil)
+        return
+      }
+      if noMods {
+        if isMenuOpen(), onAcceptMenu() { return }
+        onSubmit()
+        return
+      }
+    case 126:
+      if noMods {
+        if isMenuOpen() {
+          onMoveMenu(-1)
+          return
+        }
+        if cursorAtStart(), onHistoryNavigate(-1) { return }
+      }
+    case 125:
+      if noMods {
+        if isMenuOpen() {
+          onMoveMenu(1)
+          return
+        }
+        if cursorAtEnd(), onHistoryNavigate(1) { return }
+      }
+    case 48:
+      if noMods, isMenuOpen(), onAcceptMenu() { return }
+    case 53:
+      if onEscape() { return }
+    default:
+      break
+    }
+    super.keyDown(with: event)
+  }
+
+  override func paste(_ sender: Any?) {
+    if onPasteImages() { return }
+    super.paste(sender)
+  }
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if !fileURLs(from: sender).isEmpty { return .copy }
+    return super.draggingEntered(sender)
+  }
+
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if !fileURLs(from: sender).isEmpty { return .copy }
+    return super.draggingUpdated(sender)
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    let urls = fileURLs(from: sender)
+    if !urls.isEmpty, onDropFileURLs(urls) { return true }
+    return super.performDragOperation(sender)
+  }
+
+  override func didChangeText() {
+    super.didChangeText()
+    needsDisplay = true
+    syncMeasuredHeight()
+  }
+
+  func replaceUTF16Range(_ range: NSRange, with replacement: String) {
+    let utf16 = (string as NSString)
+    let max = utf16.length
+    let location = min(max, range.location)
+    let length = min(range.length, max - location)
+    let safe = NSRange(location: location, length: length)
+    if shouldChangeText(in: safe, replacementString: replacement) {
+      replaceCharacters(in: safe, with: replacement)
+      didChangeText()
+      let cursor = location + (replacement as NSString).length
+      setSelectedRange(NSRange(location: cursor, length: 0))
+    }
+  }
+
+  func setPlainText(_ text: String, moveCursorToEnd: Bool) {
+    string = text
+    applyTypingStyle()
+    if moveCursorToEnd {
+      let end = (text as NSString).length
+      setSelectedRange(NSRange(location: end, length: 0))
+    }
+    didChangeText()
+    needsDisplay = true
+  }
+
+  func syncMeasuredHeight() {
+    let next = clampedHeight()
+    guard abs(next - lastPublishedHeight) > 0.5 else { return }
+    lastPublishedHeight = next
+    guard !heightPublishScheduled else { return }
+    heightPublishScheduled = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.heightPublishScheduled = false
+      let height = self.clampedHeight()
+      self.lastPublishedHeight = height
+      self.onMeasuredHeight(height)
+    }
+  }
+
+  private func clampedHeight() -> CGFloat {
+    guard let layoutManager, let container = textContainer else { return minHeight }
+    layoutManager.ensureLayout(for: container)
+    let used = layoutManager.usedRect(for: container)
+    let raw = ceil(used.height + textContainerInset.height * 2)
+    return min(max(raw, minHeight), maxHeight)
+  }
+
+  private func cursorAtStart() -> Bool {
+    let range = selectedRange()
+    return range.location == 0 && range.length == 0
+  }
+
+  private func cursorAtEnd() -> Bool {
+    let range = selectedRange()
+    let end = (string as NSString).length
+    return range.location + range.length >= end && range.length == 0
+  }
+
+  private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
+    let pb = sender.draggingPasteboard
+    let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+    return urls ?? []
+  }
+}

@@ -1,0 +1,793 @@
+import AppKit
+import LokiCore
+import SwiftUI
+
+struct T3QueuedMessageItem: Identifiable, Equatable {
+  var id: UUID
+  var text: String
+  var imagePaths: [URL]
+  var attachmentNames: [String]
+  var canPromote: Bool
+  var canEdit: Bool
+}
+
+struct T3TriggerOption: Identifiable, Equatable {
+  enum Kind: Equatable {
+    case file, folder, bot, group, skill, command
+  }
+
+  var id: String
+  var kind: Kind
+  var title: String
+  var subtitle: String
+  var badge: String?
+  var symbol: String
+  var avatarStyle: AvatarStyle?
+  var groupMembers: [WorkspaceMember]?
+  var payload: String
+}
+
+struct T3ComposerFooterContext: Equatable {
+  var workdirPath: String
+  var workdirLabel: String
+  var branchName: String?
+  var localBranches: [String]
+  var isGitRepo: Bool
+}
+
+struct T3ComposerPendingItem: Identifiable, Equatable {
+  var id: UUID
+  var filename: String
+  var isImage: Bool
+  var fileURL: URL?
+  var stagedData: Data?
+}
+
+struct T3ComposerReplyQuote: Equatable {
+  var sender: String
+  var text: String
+}
+
+struct T3QueuedMessagesDock: View {
+  var items: [T3QueuedMessageItem]
+  var editingID: UUID? = nil
+  var onPromote: (UUID) -> Void
+  var onMove: (UUID, Int) -> Void
+  var onEdit: (UUID) -> Void
+  var onDelete: (UUID) -> Void
+  var onCancelEdit: () -> Void
+  @State private var expanded = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var foldable: Bool { items.count > 3 && editingID == nil }
+  private var visible: [T3QueuedMessageItem] {
+    if foldable, !expanded { return Array(items.prefix(2)) }
+    return items
+  }
+
+  var body: some View {
+    if !items.isEmpty {
+      VStack(alignment: .trailing, spacing: 8) {
+        ForEach(Array(visible.enumerated()), id: \.element.id) { _, item in
+          queuedCard(item, index: items.firstIndex(where: { $0.id == item.id }) ?? 0)
+        }
+        if foldable {
+          Button(expanded ? "收起" : "展开其余 \(items.count - 2) 条") {
+            expanded.toggle()
+          }
+          .buttonStyle(QuietHoverStyle(radius: 7))
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .padding(.horizontal, 8).padding(.vertical, 4)
+        }
+      }
+      .frame(maxWidth: Theme.Metrics.readingWidth, alignment: .trailing)
+      .frame(maxWidth: .infinity, alignment: .trailing)
+      .gAnimation(Theme.Motion.snappy, value: items.map(\.id))
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: expanded)
+      .onChange(of: items.count) { _, count in
+        if count <= 3 { expanded = false }
+      }
+    }
+  }
+
+  private func queuedCard(_ item: T3QueuedMessageItem, index: Int) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    let editing = editingID == item.id
+    return VStack(alignment: .leading, spacing: 8) {
+      if !item.imagePaths.isEmpty {
+        HStack(spacing: 6) {
+          ForEach(item.imagePaths, id: \.self) { url in
+            AttachmentThumbnail(id: Self.stableID(for: url), source: .file(url), size: 36, radius: 8) {
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Theme.Palette.surfaceRaised)
+                .frame(width: 36, height: 36)
+            }
+          }
+        }
+      }
+      Text(item.text.isEmpty ? (item.attachmentNames.first ?? "排队消息") : item.text)
+        .font(Theme.Typography.body)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .lineLimit(3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      if !item.attachmentNames.isEmpty {
+        Text(item.attachmentNames.joined(separator: " · "))
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .lineLimit(1)
+      }
+      actionBar(item, index: index, editing: editing)
+    }
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.Palette.surface.opacity(0.75), in: shape)
+    .overlay {
+      shape.strokeBorder(
+        Theme.Palette.hairlineStrong,
+        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+      )
+      .allowsHitTesting(false)
+    }
+    .opacity(editing ? 0.72 : 1)
+    .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
+  }
+
+  @ViewBuilder
+  private func actionBar(_ item: T3QueuedMessageItem, index: Int, editing: Bool) -> some View {
+    if editing {
+      HStack(spacing: 8) {
+        Text("正在输入框编辑 · 取消")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+        Spacer(minLength: 0)
+        Button("取消", action: onCancelEdit)
+          .buttonStyle(QuietHoverStyle(radius: 7))
+          .font(Theme.Typography.metaMedium)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .padding(.horizontal, 6).padding(.vertical, 3)
+      }
+    } else {
+      HStack(spacing: 4) {
+        Button {
+          onPromote(item.id)
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.up")
+            Text("立即发送")
+          }
+          .font(Theme.Typography.metaMedium)
+          .foregroundStyle(item.canPromote ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+          .padding(.horizontal, 8).padding(.vertical, 4)
+        }
+        .buttonStyle(QuietHoverStyle(radius: 7))
+        .disabled(!item.canPromote)
+        .help("立即发送")
+
+        if items.count > 1 {
+          iconButton("arrow.up", help: "上移") { onMove(item.id, -1) }
+            .disabled(index == 0)
+          iconButton("arrow.down", help: "下移") { onMove(item.id, 1) }
+            .disabled(index == items.count - 1)
+        }
+
+        Spacer(minLength: 0)
+
+        iconButton("pencil", help: "编辑") { onEdit(item.id) }
+          .disabled(!item.canEdit)
+        iconButton("xmark", help: "删除") { onDelete(item.id) }
+      }
+    }
+  }
+
+  private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .frame(width: 24, height: 24)
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+    .buttonStyle(QuietHoverStyle(radius: 6))
+    .help(help)
+    .accessibilityLabel(help)
+  }
+
+  private static func stableID(for url: URL) -> UUID {
+    var bytes = [UInt8](repeating: 0, count: 16)
+    for (index, byte) in url.path.utf8.enumerated() {
+      bytes[index % 16] ^= byte &+ UInt8(truncatingIfNeeded: index)
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40
+    bytes[8] = (bytes[8] & 0x3F) | 0x80
+    return UUID(uuid: (
+      bytes[0], bytes[1], bytes[2], bytes[3],
+      bytes[4], bytes[5], bytes[6], bytes[7],
+      bytes[8], bytes[9], bytes[10], bytes[11],
+      bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+  }
+}
+
+struct T3ComposerTriggerPopover: View {
+  var header: String
+  var options: [T3TriggerOption]
+  var selectedIndex: Int
+  var isLoading: Bool = false
+  var emptyMessage: String = "没有匹配项"
+  var agents: [WorkspaceAgent] = []
+  var onHover: (Int) -> Void
+  var onPick: (T3TriggerOption) -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text(header)
+        .font(Theme.Typography.micro)
+        .foregroundStyle(Theme.Palette.textTertiary)
+        .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 4)
+        .accessibilityAddTraits(.isHeader)
+
+      if isLoading {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("正在查找…")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 12)
+      } else if options.isEmpty {
+        Text(emptyMessage)
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .padding(.horizontal, 10).padding(.vertical, 12)
+      } else {
+        ScrollViewReader { proxy in
+          ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                row(option, index: index)
+                  .id(option.id)
+              }
+            }
+          }
+          .frame(maxHeight: 228)
+          .onChange(of: selectedIndex) { _, index in
+            guard options.indices.contains(index) else { return }
+            proxy.scrollTo(options[index].id, anchor: .center)
+          }
+        }
+      }
+    }
+    .frame(width: 320, alignment: .leading)
+    .frame(maxHeight: 260, alignment: .top)
+    .popoverPlate(radius: 12)
+  }
+
+  private func row(_ option: T3TriggerOption, index: Int) -> some View {
+    let selected = index == selectedIndex
+    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+    return Button {
+      onPick(option)
+    } label: {
+      HStack(spacing: 8) {
+        leadingMark(option)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(option.title)
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .lineLimit(1)
+          if !option.subtitle.isEmpty {
+            Text(option.subtitle)
+              .font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textTertiary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+        }
+        Spacer(minLength: 8)
+        if let badge = option.badge, !badge.isEmpty {
+          Text(badge)
+            .font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textTertiary)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Theme.Palette.surface, in: Capsule())
+        }
+      }
+      .padding(.horizontal, 8)
+      .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34, alignment: .leading)
+      .background(selected ? Theme.Palette.menuSelection : Color.clear, in: shape)
+      .contentShape(shape)
+    }
+    .buttonStyle(.plain)
+    .onHover { if $0 { onHover(index) } }
+    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: selected)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityLabel(option.badge.map { "\(option.title)，\($0)" } ?? option.title)
+  }
+
+  @ViewBuilder
+  private func leadingMark(_ option: T3TriggerOption) -> some View {
+    if option.kind == .group, let members = option.groupMembers, !members.isEmpty {
+      RoomMark(members: members, agents: agents, size: 22)
+    } else if let style = option.avatarStyle {
+      AvatarView(style: style, size: 22)
+    } else {
+      Image(systemName: option.symbol)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .frame(width: 22, height: 22)
+    }
+  }
+}
+
+struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
+  @Binding var text: String
+  @Binding var cursorUTF16: Int
+  @Binding var editorHeight: CGFloat
+  @Binding var isFocused: Bool
+  var placeholder: String
+  var isEditable: Bool = true
+  var isBusy: Bool = false
+  var canSend: Bool = false
+  var queued: [T3QueuedMessageItem] = []
+  var editingQueuedID: UUID? = nil
+  var replyQuote: T3ComposerReplyQuote? = nil
+  var pendingItems: [T3ComposerPendingItem] = []
+  var isDropTargeted: Bool = false
+  var statusHint: String? = nil
+  var attachmentError: String? = nil
+  var footer: T3ComposerFooterContext
+  var triggerOpen: Bool = false
+  var triggerHeader: String = ""
+  var triggerOptions: [T3TriggerOption] = []
+  var triggerSelectedIndex: Int = 0
+  var triggerLoading: Bool = false
+  var triggerEmptyMessage: String = "没有匹配项"
+  var agents: [WorkspaceAgent] = []
+  var voice: T3VoiceDictationController
+  var editorController: T3ComposerEditorController? = nil
+  var canPasteImages: Bool = false
+
+  var onSubmit: () -> Void = {}
+  var onStop: () -> Void = {}
+  var onSend: () -> Void = {}
+  var onAcceptMenu: () -> Bool = { false }
+  var onMoveMenu: (Int) -> Void = { _ in }
+  var onHistoryNavigate: (Int) -> Bool = { _ in false }
+  var onEscape: () -> Bool = { false }
+  var onPasteImages: () -> Bool = { false }
+  var onDropFileURLs: ([URL]) -> Bool = { _ in false }
+  var onChooseImages: () -> Void = {}
+  var onChooseFiles: () -> Void = {}
+  var onRemovePending: (UUID) -> Void = { _ in }
+  var onCancelReply: () -> Void = {}
+  var onPromoteQueued: (UUID) -> Void = { _ in }
+  var onMoveQueued: (UUID, Int) -> Void = { _, _ in }
+  var onEditQueued: (UUID) -> Void = { _ in }
+  var onDeleteQueued: (UUID) -> Void = { _ in }
+  var onCancelQueuedEdit: () -> Void = {}
+  var onHoverTrigger: (Int) -> Void = { _ in }
+  var onPickTrigger: (T3TriggerOption) -> Void = { _ in }
+  var onOpenWorkdir: () -> Void = {}
+  var onSelectBranch: (String) -> Void = { _ in }
+  @ViewBuilder var modelControl: () -> ModelControl
+  @ViewBuilder var accessory: () -> Accessory
+
+  @State private var showActions = false
+  @State private var dropping = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    VStack(spacing: 8) {
+      T3QueuedMessagesDock(
+        items: queued, editingID: editingQueuedID,
+        onPromote: onPromoteQueued, onMove: onMoveQueued, onEdit: onEditQueued,
+        onDelete: onDeleteQueued, onCancelEdit: onCancelQueuedEdit
+      )
+      accessory()
+      composerCard
+      contextStrip
+    }
+    .frame(maxWidth: Theme.Metrics.composerWidth)
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, Theme.Metrics.gutter)
+    .dropDestination(for: URL.self) { urls, _ in
+      onDropFileURLs(urls)
+    } isTargeted: { dropping = $0 }
+  }
+
+  private var composerCard: some View {
+    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+    let targeted = isDropTargeted || dropping
+    return VStack(alignment: .leading, spacing: 8) {
+      if editingQueuedID != nil {
+        HStack(spacing: 8) {
+          Image(systemName: "pencil")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(Theme.Palette.textTertiary)
+          Text("正在输入框编辑")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+          Spacer(minLength: 0)
+          Button("取消", action: onCancelQueuedEdit)
+            .buttonStyle(QuietHoverStyle(radius: 7))
+            .font(Theme.Typography.metaMedium)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .gSurface(Theme.Metrics.radiusRow)
+        .gHairlineBorder(Theme.Metrics.radiusRow)
+      }
+
+      if let replyQuote {
+        HStack(spacing: 6) {
+          Image(systemName: "arrowshape.turn.up.left")
+            .font(.system(size: 10))
+            .foregroundStyle(Theme.Palette.textTertiary)
+          QuotedMessageBlock(text: replyQuote.text, sender: replyQuote.sender)
+          Spacer(minLength: 4)
+          Button(action: onCancelReply) {
+            Image(systemName: "xmark")
+              .font(.system(size: 9, weight: .semibold))
+              .foregroundStyle(Theme.Palette.textTertiary)
+          }
+          .buttonStyle(PressableButtonStyle())
+          .help("取消引用")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .gSurface(Theme.Metrics.radiusRow)
+        .gHairlineBorder(Theme.Metrics.radiusRow)
+      }
+
+      if !pendingItems.isEmpty {
+        pendingStrip
+      }
+
+      T3ComposerTextView(
+        text: $text,
+        cursorUTF16: $cursorUTF16,
+        measuredHeight: $editorHeight,
+        isFocused: $isFocused,
+        placeholder: placeholder,
+        isEditable: isEditable,
+        minHeight: 48,
+        maxHeight: 208,
+        controller: editorController,
+        isMenuOpen: { triggerOpen && (triggerLoading || !triggerOptions.isEmpty) },
+        onSubmit: onSubmit,
+        onAcceptMenu: onAcceptMenu,
+        onMoveMenu: onMoveMenu,
+        onHistoryNavigate: onHistoryNavigate,
+        onEscape: onEscape,
+        onPasteImages: onPasteImages,
+        onDropFileURLs: onDropFileURLs
+      )
+      .frame(height: editorHeight)
+      .frame(maxWidth: .infinity)
+
+      HStack(spacing: 8) {
+        paperclipButton
+        Spacer(minLength: 8)
+        modelControl()
+        T3ComposerVoiceButton(
+          controller: voice,
+          disabled: !isEditable,
+          onCommitTranscript: commitTranscript
+        )
+        if isBusy {
+          Button(action: onStop) {
+            Image(systemName: "stop.fill")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(Color.white)
+              .frame(width: 30, height: 30)
+          }
+          .buttonStyle(PressableButtonStyle())
+          .background(T3ComposerChrome.stopFill, in: Circle())
+          .help("停止这次回复")
+          .accessibilityLabel("停止这次回复")
+        }
+        Button(action: onSend) {
+          T3ComposerSendGlyph(canSend: canSend)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(!canSend)
+        .accessibilityLabel("发送")
+        .help("发送")
+      }
+      .frame(height: 36)
+
+      if let statusHint, !statusHint.isEmpty {
+        Text(statusHint)
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+      }
+      if let attachmentError, !attachmentError.isEmpty {
+        Label(attachmentError, systemImage: "exclamationmark.circle")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.danger)
+      }
+    }
+    .padding(10)
+    .background(Theme.Palette.composer, in: shape)
+    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
+    .overlay {
+      shape.strokeBorder(
+        isFocused ? Theme.Palette.hairlineStrong : Theme.Palette.composerRestingBorder,
+        lineWidth: 0.5
+      )
+      .allowsHitTesting(false)
+    }
+    .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
+    .overlay {
+      if targeted {
+        shape.fill(Theme.Palette.unreadSoft)
+          .overlay {
+            shape.strokeBorder(
+              Theme.Palette.hairlineStrong,
+              style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+            )
+          }
+          .overlay {
+            Label("拖放文件以添加到聊天", systemImage: "arrow.down.doc.fill")
+              .font(Theme.Typography.metaMedium)
+              .foregroundStyle(Theme.Palette.textPrimary)
+              .padding(.horizontal, 12).padding(.vertical, 6)
+              .background(Theme.Palette.surfaceRaised, in: Capsule())
+              .gHairlineBorder(999)
+          }
+          .allowsHitTesting(false)
+          .transition(.opacity)
+      }
+    }
+    .overlay(alignment: .topLeading) {
+      if triggerOpen {
+        T3ComposerTriggerPopover(
+          header: triggerHeader,
+          options: triggerOptions,
+          selectedIndex: triggerSelectedIndex,
+          isLoading: triggerLoading,
+          emptyMessage: triggerEmptyMessage,
+          agents: agents,
+          onHover: onHoverTrigger,
+          onPick: onPickTrigger
+        )
+        .fixedSize(horizontal: true, vertical: true)
+        .padding(.leading, 4)
+        .alignmentGuide(.top) { $0[.bottom] + 8 }
+        .transition(reduceMotion ? .identity : .opacity)
+      }
+    }
+    .gAnimation(Theme.Motion.snappy, value: isFocused)
+    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: targeted)
+    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: triggerOpen)
+    .onAppear {
+      if editorHeight < 48 { editorHeight = 48 }
+    }
+  }
+
+  private var paperclipButton: some View {
+    Button {
+      showActions.toggle()
+    } label: {
+      Image(systemName: "paperclip")
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .frame(width: 30, height: 30)
+        .contentShape(Circle())
+    }
+    .buttonStyle(QuietHoverStyle(radius: 999))
+    .background(Theme.Palette.composerControl, in: Circle())
+    .help("添加附件")
+    .accessibilityLabel("添加附件")
+    .disabled(!isEditable)
+    .popover(isPresented: $showActions, arrowEdge: .top) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text("添加到消息")
+          .font(Theme.Typography.metaMedium)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .accessibilityAddTraits(.isHeader)
+          .padding(.horizontal, 8).padding(.vertical, 4)
+        actionRow("添加图片", symbol: "photo") {
+          showActions = false
+          onChooseImages()
+        }
+        actionRow("添加文件", symbol: "paperclip") {
+          showActions = false
+          onChooseFiles()
+        }
+        actionRow("粘贴图片", symbol: "clipboard") {
+          showActions = false
+          _ = onPasteImages()
+        }
+        .disabled(!canPasteImages)
+      }
+      .padding(8).frame(width: 220)
+    }
+  }
+
+  private func actionRow(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 9) {
+        Image(systemName: symbol)
+          .frame(width: 18)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .accessibilityHidden(true)
+        Text(title)
+        Spacer(minLength: 8)
+      }
+      .font(Theme.Typography.metaMedium)
+      .padding(.horizontal, 8).padding(.vertical, 7)
+    }
+    .buttonStyle(QuietHoverStyle(radius: 7))
+  }
+
+  @ViewBuilder
+  private var pendingStrip: some View {
+    let images = pendingItems.filter(\.isImage)
+    let files = pendingItems.filter { !$0.isImage }
+    VStack(alignment: .leading, spacing: 6) {
+      if !images.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            ForEach(images) { item in
+              pendingImage(item)
+            }
+          }
+        }
+      }
+      if !files.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            ForEach(files) { item in
+              pendingFile(item)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private func pendingImage(_ item: T3ComposerPendingItem) -> some View {
+    ZStack(alignment: .topTrailing) {
+      AttachmentThumbnail(id: item.id, source: thumbnailSource(item), size: 72, radius: 12) {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .fill(Theme.Palette.surface)
+          .frame(width: 72, height: 72)
+      }
+      .gHairlineBorder(12)
+      Button {
+        onRemovePending(item.id)
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 8, weight: .bold))
+          .foregroundStyle(.white)
+          .frame(width: 16, height: 16)
+          .background(Color.black.opacity(0.55), in: Circle())
+      }
+      .buttonStyle(.plain)
+      .padding(4)
+      .help("移除 \(item.filename)")
+      .accessibilityLabel("移除 \(item.filename)")
+    }
+  }
+
+  private func pendingFile(_ item: T3ComposerPendingItem) -> some View {
+    HStack(spacing: 5) {
+      FeatureGlyph(symbol: fileSymbol(item.filename), size: 18)
+      Text(item.filename)
+        .font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .lineLimit(1)
+      Button {
+        onRemovePending(item.id)
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 8, weight: .bold))
+          .foregroundStyle(Theme.Palette.textTertiary)
+      }
+      .buttonStyle(PressableButtonStyle())
+      .help("移除 \(item.filename)")
+    }
+    .padding(.horizontal, 8).padding(.vertical, 4)
+    .gSurface(Theme.Metrics.radiusChip)
+    .gHairlineBorder(Theme.Metrics.radiusChip)
+  }
+
+  private var contextStrip: some View {
+    HStack(spacing: 10) {
+      Button(action: onOpenWorkdir) {
+        HStack(spacing: 5) {
+          Image(systemName: "internaldrive")
+            .font(.system(size: 10, weight: .medium))
+          Text("本地工作副本 · \(footer.workdirLabel.isEmpty ? footer.workdirPath : footer.workdirLabel)")
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        .font(Theme.Typography.micro)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .padding(.horizontal, 6)
+        .frame(height: 22)
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+      }
+      .buttonStyle(QuietHoverStyle(radius: 6))
+      .help(footer.workdirPath)
+
+      Spacer(minLength: 8)
+
+      if footer.isGitRepo {
+        Menu {
+          ForEach(footer.localBranches, id: \.self) { branch in
+            Button(branch) { onSelectBranch(branch) }
+          }
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "arrow.triangle.branch")
+              .font(.system(size: 10, weight: .medium))
+            Text(footer.branchName ?? "分支")
+              .lineLimit(1)
+          }
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .padding(.horizontal, 6)
+          .frame(height: 22)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help("切换分支")
+      }
+    }
+    .frame(height: 26)
+    .padding(.horizontal, 4)
+  }
+
+  private func commitTranscript(_ transcript: String) {
+    let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    if text.isEmpty {
+      text = trimmed
+    } else if text.hasSuffix(" ") || text.hasSuffix("\n") {
+      text += trimmed
+    } else {
+      text += " " + trimmed
+    }
+    cursorUTF16 = text.utf16.count
+    editorController?.setTextAndMoveCursorToEnd(text)
+  }
+
+  private func thumbnailSource(_ item: T3ComposerPendingItem) -> AttachmentThumbnailCache.Source {
+    if let data = item.stagedData { return .staged(data) }
+    if let url = item.fileURL { return .file(url) }
+    return .staged(Data())
+  }
+
+  private func fileSymbol(_ name: String) -> String {
+    let ext = (name as NSString).pathExtension.lowercased()
+    if ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(ext) { return "photo.fill" }
+    if ["mp3", "wav", "aac", "m4a"].contains(ext) { return "waveform" }
+    if ["mp4", "mov", "m4v"].contains(ext) { return "film.fill" }
+    if ext == "pdf" { return "doc.richtext.fill" }
+    return "doc.fill"
+  }
+}
+
+private enum T3ComposerChrome {
+  static let stopFill = Color(nsColor: NSColor(srgbRed: 0xE5 / 255.0, green: 0x48 / 255.0, blue: 0x4D / 255.0, alpha: 1))
+}
+
+private struct T3ComposerSendGlyph: View {
+  let canSend: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    Image(systemName: "arrow.up")
+      .font(.system(size: 13, weight: .bold))
+      .symbolEffect(.bounce, value: canSend)
+      .symbolEffectsRemoved(reduceMotion || !canSend)
+      .foregroundStyle(canSend ? Theme.Palette.actionGlyph : Theme.Palette.textTertiary)
+      .frame(width: 30, height: 30)
+      .background(canSend ? Theme.Palette.actionFill : Theme.Palette.composerControl, in: Circle())
+      .contentShape(Circle())
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
+  }
+}
