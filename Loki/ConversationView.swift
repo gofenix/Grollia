@@ -142,11 +142,6 @@ struct ConversationView: View {
         jumpTo(request.messageID)
       }
     }
-    .background(
-      Button("引用选中内容") { quoteSelection() }
-        .keyboardShortcut("l", modifiers: .command).opacity(0)
-        .accessibilityHidden(true).frame(width: 0, height: 0)
-    )
     .sheet(isPresented: $showMembers) { RoomMembersEditor(threadID: threadID, store: store) }
     .sheet(item: $previewedArtifact) { artifact in
       if let directory = store.artifactStore?.directory(for: artifact) {
@@ -559,29 +554,6 @@ struct ConversationView: View {
     let width = max(selection.container.width, 240)
     let centred = selection.rect.midX - halfPill
     return min(max(centred, 0), width - halfPill * 2)
-  }
-
-  // Fall back to AppKit copy when the watcher has yet to report the selection.
-  private func quoteSelection() {
-    if let quote {
-      quoteIntoDraft(quote)
-      return
-    }
-    let pasteboard = NSPasteboard.general
-    let saved = pasteboard.pasteboardItems?.map { item -> NSPasteboardItem in
-      let copy = NSPasteboardItem()
-      for type in item.types {
-        if let data = item.data(forType: type) { copy.setData(data, forType: type) }
-      }
-      return copy
-    }
-    guard NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil),
-      let text = pasteboard.string(forType: .string),
-      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    else { return }
-    pasteboard.clearContents()
-    if let saved { pasteboard.writeObjects(saved) }
-    quoteIntoDraft(QuoteSelection(text: text, rect: .zero, container: .zero))
   }
 
   private func quoteIntoDraft(_ selection: QuoteSelection) {
@@ -1144,15 +1116,20 @@ private struct ComposerView<Accessory: View>: View {
         .textFieldStyle(.plain).lineLimit(1...10).font(Theme.Typography.body).padding(.vertical, 5)
         .frame(minHeight: 30, alignment: .bottomLeading).foregroundStyle(Theme.Palette.textPrimary)
         .focused($composing)
+        .onKeyPress(.return) {
+          guard composing, !hasMarkedText(),
+            let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+          else { return .ignored }
+          editor.insertNewlineIgnoringFieldEditor(nil)
+          return .handled
+        }
         .onKeyPress(.upArrow) { moveMention(by: -1, count: offered.count) }
         .onKeyPress(.downArrow) { moveMention(by: 1, count: offered.count) }
         .onKeyPress(.tab) { acceptMention() ? .handled : .ignored }
         .background {
-          LocalKeyMonitor(
+          ComposerPasteMenu(
             paste: composing ? .init(accept: acceptPastedImages, hasImage: pasteboardHasImage) : nil
-          ) { event, window in
-            composing && composerKey(event, in: window)
-          }
+          )
         }
         .accessibilityLabel("消息")
         if thread.kind == .direct, let agent = bot {
@@ -1173,8 +1150,8 @@ private struct ComposerView<Accessory: View>: View {
           SendGlyph(canSend: canSend)
         }
         .buttonStyle(PressableButtonStyle()).disabled(!canSend)
-        .keyboardShortcut(.return, modifiers: .command).accessibilityLabel("发送")
-        .help("发送（Return，⇧Return 换行）")
+        .accessibilityLabel("发送")
+        .help("发送")
       }
       if queued > 0 {
         Text(queued == 1 ? "1 条消息在排队" : "\(queued) 条消息在排队")
@@ -1260,22 +1237,6 @@ private struct ComposerView<Accessory: View>: View {
     }
   }
 
-  private func composerKey(_ event: NSEvent, in window: NSWindow) -> Bool {
-    let flags = event.modifierFlags
-    if event.keyCode == 9,
-      flags.intersection([.command, .shift, .control, .option]) == .command {
-      return event.isARepeat || acceptPastedImages()
-    }
-    guard event.keyCode == 36 || event.keyCode == 76,
-      flags.intersection([.command, .option]).isEmpty else { return false }
-    if hasMarkedText(in: window) { return false }
-    if !event.isARepeat {
-      if flags.contains(.shift) { insertLineBreak() }
-      else if !acceptMention(), canSend { sendDraft() }
-    }
-    return true
-  }
-
   private func hasMarkedText(in window: NSWindow? = NSApp.keyWindow) -> Bool {
     guard let input = window?.firstResponder as? NSTextInputClient else { return false }
     let markedRange = input.markedRange()
@@ -1347,11 +1308,6 @@ private struct ComposerView<Accessory: View>: View {
     var n = 2
     while used.contains("粘贴的图片 \(n).\(ext)") { n += 1 }
     return "粘贴的图片 \(n).\(ext)"
-  }
-
-  private func insertLineBreak() {
-    draft.text += "\n"
-    selection = TextSelection(insertionPoint: draft.text.endIndex)
   }
 
   // Work from the draft suffix. AppKit selection indices can trap on CJK text.
@@ -2101,7 +2057,7 @@ private struct ComposerActionsMenu: View {
         .padding(.horizontal, 8).padding(.vertical, 4)
       row("添加图片", symbol: "photo", action: chooseImages)
       row("添加文件", symbol: "paperclip", action: chooseFiles)
-      row("粘贴图片", symbol: "clipboard", shortcut: "⌘V", action: paste).disabled(!canPaste)
+      row("粘贴图片", symbol: "clipboard", action: paste).disabled(!canPaste)
       if canTeach || canSteer { Hairline().padding(.vertical, 3) }
       if canTeach { row("添加常用任务", symbol: "record.circle", action: teach) }
       if canSteer { row("补充到当前回复", symbol: "arrow.turn.down.right", action: steer) }
@@ -2109,16 +2065,13 @@ private struct ComposerActionsMenu: View {
     .padding(8).frame(width: 260)
   }
 
-  private func row(_ title: String, symbol: String, shortcut: String? = nil, action: @escaping () -> Void) -> some View {
+  private func row(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       HStack(spacing: 9) {
         Image(systemName: symbol).frame(width: 18).foregroundStyle(Theme.Palette.textSecondary)
           .accessibilityHidden(true)
         Text(title)
         Spacer(minLength: 8)
-        if let shortcut {
-          Text(shortcut).font(Theme.Typography.micro.monospaced()).foregroundStyle(Theme.Palette.textTertiary)
-        }
       }
       .font(Theme.Typography.metaMedium).padding(.horizontal, 8).padding(.vertical, 7)
     }

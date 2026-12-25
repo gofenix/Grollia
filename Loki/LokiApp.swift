@@ -6,29 +6,28 @@ import UserNotifications
 
 @main
 struct LokiApp: App {
+  @Environment(\.openWindow) private var openWindow
   @NSApplicationDelegateAdaptor private var lifecycle: LokiLifecycle
+
+  init() {
+    HostAppBootstrap.claimGUI()
+  }
 
   var body: some Scene {
     Window("Loki", id: "workspace") {
       LokiRootView(lifecycle: lifecycle) { store in
         WorkspaceView(store: store, navigation: lifecycle.navigation)
       }
+      .onAppear { [openWindow] in
+        lifecycle.openWorkspace = { openWindow(id: "workspace") }
+      }
     }
     .defaultSize(width: 1120, height: 820)
     .windowResizability(.automatic)
     .windowStyle(.hiddenTitleBar)
-
-    WindowGroup("会话窗口", id: DetachedConversationWindow.sceneID, for: UUID.self) { $threadID in
-      if let threadID {
-        LokiRootView(lifecycle: lifecycle) { store in
-          DetachedConversationWindow(threadID: threadID, store: store)
-        }
-      }
+    .commands {
+      CommandGroup(replacing: .newItem) {}
     }
-    .defaultSize(width: 760, height: 720)
-    .windowStyle(.hiddenTitleBar)
-    .defaultLaunchBehavior(.suppressed)
-    .commandsRemoved()
 
     Settings {
       LokiRootView(lifecycle: lifecycle) { store in AppSettingsView(store: store) }
@@ -63,7 +62,6 @@ private struct LokiRootView<Content: View>: View {
     let id = UUID()
   }
   var pending: Request?
-  @ObservationIgnored var openWorkspace: (() -> Void)?
 }
 
 @MainActor private final class LokiLifecycle: NSObject, ObservableObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -86,6 +84,33 @@ private struct LokiRootView<Content: View>: View {
   private var subscriptionBridge: SubscriptionNotificationBridge?
   private var wakeObserver: NSObjectProtocol?
   private var handlingWake = false
+
+  var openWorkspace: (() -> Void)?
+
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    DistributedNotificationCenter.default().addObserver(
+      self, selector: #selector(handleReopen(_:)), name: HostAppBootstrap.reopenNotification,
+      object: nil, suspensionBehavior: .deliverImmediately)
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    showWorkspace()
+    return false
+  }
+
+  @objc private func handleReopen(_ notification: Notification) { showWorkspace() }
+
+  private func showWorkspace() {
+    if let window = NSApp.windows.first(where: {
+      $0.canBecomeMain && $0.title == "Loki" && ($0.isVisible || $0.isMiniaturized)
+    }) {
+      if window.isMiniaturized { window.deminiaturize(nil) }
+      window.makeKeyAndOrderFront(nil)
+    } else {
+      openWorkspace?()
+    }
+    NSApp.activate(ignoringOtherApps: true)
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     applyAppearanceOverride()
@@ -187,20 +212,12 @@ private struct LokiRootView<Content: View>: View {
     let destination = BotNoticeDestination(threadID: threadID, messageID: message.flatMap(UUID.init(uuidString:)))
     await MainActor.run {
       navigation.pending = .init(destination: destination)
-      if let window = NSApp.windows.first(where: {
-        $0.canBecomeMain && $0.title == "Loki" && ($0.isVisible || $0.isMiniaturized)
-      }) {
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-      } else if let openWorkspace = navigation.openWorkspace {
-        openWorkspace()
-        NSApp.activate(ignoringOtherApps: true)
-      }
+      showWorkspace()
     }
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    DistributedNotificationCenter.default().removeObserver(self)
     automation?.cancel()
     if let wakeObserver {
       NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)

@@ -5,6 +5,26 @@ import SwiftData
 /// While the UI needs process-local models, only one process may own this store.
 @MainActor
 enum HostAppBootstrap {
+  // Keep the GUI lease for the process lifetime, including the handoff to LokiHost.
+  // Unlike the writer lock below, its identity never depends on the selected store.
+  private static var guiLease: HostLock?
+  private static let appID = Bundle.main.bundleIdentifier ?? "com.gofenix.Grollia"
+  static let reopenNotification = Notification.Name(appID + ".showWorkspace")
+
+  static func claimGUI() {
+    let identity = URL.applicationSupportDirectory.appending(path: appID).appending(path: "gui")
+    do {
+      guiLease = try HostLock.acquire(storeURL: identity)
+    } catch HostError.lockHeld {
+      DistributedNotificationCenter.default().postNotificationName(
+        reopenNotification, object: nil, userInfo: nil, deliverImmediately: true)
+      exit(EXIT_SUCCESS)
+    } catch {
+      NSLog("Loki GUI lock failed: %@", error.localizedDescription)
+      exit(EXIT_FAILURE)
+    }
+  }
+
   private(set) static var lock: HostLock?
   static let preference = "loki.backgroundHost"
   static var helperURL: URL {

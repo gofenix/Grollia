@@ -76,7 +76,7 @@ final class SelectionWatcher: NSObject {
   func start() {
     guard monitor == nil else { return }
     monitor = NSEvent.addLocalMonitorForEvents(
-      matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .keyDown]
+      matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown]
     ) { [weak self] event in
       self?.handle(event)
       return event
@@ -118,15 +118,6 @@ final class SelectionWatcher: NSObject {
 
   private func handle(_ event: NSEvent) {
     guard let transcript, let window = transcript.window, event.window === window else { return }
-    if event.type == .keyDown {
-      if let responder = window.firstResponder as? NSView, contains(responder) {
-        scheduleRefresh()
-      } else if last != nil {
-        report(nil)
-      }
-      return
-    }
-
     let viewport = transcript.contentView
     let inside = viewport.bounds.contains(viewport.convert(event.locationInWindow, from: nil))
     let tracking = dragTimer?.isValid == true
@@ -231,28 +222,22 @@ struct AddToChatPill: View {
     Button(action: add) {
       HStack(spacing: 6) {
         Text("引用").font(Theme.Typography.byline).foregroundStyle(Theme.Palette.textPrimary)
-        Text("⌘L").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
-          .padding(.horizontal, 4).padding(.vertical, 1)
-          .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 4))
-          .overlay(RoundedRectangle(cornerRadius: 4)
-              .strokeBorder(Theme.Palette.hairline, lineWidth: 1))
       }
       .padding(.horizontal, 10).padding(.vertical, 6)
       .contentShape(Capsule())
       .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
       .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
     }
-    .buttonStyle(PressableButtonStyle(scale: 0.96)).accessibilityLabel("引用选中内容到输入框").help("将选中内容引用到输入框（⌘L）")
+    .buttonStyle(PressableButtonStyle(scale: 0.96)).accessibilityLabel("引用选中内容到输入框").help("将选中内容引用到输入框")
   }
 }
 
-struct LocalKeyMonitor: NSViewRepresentable {
+struct ComposerPasteMenu: NSViewRepresentable {
   struct Paste {
     let accept: () -> Bool
     let hasImage: () -> Bool
   }
   var paste: Paste? = nil
-  let handle: (NSEvent, NSWindow) -> Bool
 
   func makeNSView(context: Context) -> NSView {
     let view = NSView()
@@ -264,7 +249,6 @@ struct LocalKeyMonitor: NSViewRepresentable {
 
   func updateNSView(_ view: NSView, context: Context) {
     let coordinator = context.coordinator
-    coordinator.handle = handle
     let wasEnabled = coordinator.paste != nil
     coordinator.paste = paste
     if paste == nil { coordinator.restoreMenu() }
@@ -275,21 +259,11 @@ struct LocalKeyMonitor: NSViewRepresentable {
 
   @MainActor final class Coordinator: NSObject {
     private weak var host: NSView?
-    private var monitor: Any?
     private var pasteItems: [PasteItem] = []
     var paste: Paste?
-    var handle: ((NSEvent, NSWindow) -> Bool)?
 
     func start(host: NSView) {
       self.host = host
-      monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-        let handled = MainActor.assumeIsolated {
-          guard let window = self?.host?.window, NSApp.keyWindow === window,
-            event.window == nil || event.window === window else { return false }
-          return self?.handle?(event, window) == true
-        }
-        return handled ? nil : event
-      }
       let center = NotificationCenter.default
       center.addObserver(self, selector: #selector(menuBegan(_:)),
         name: NSMenu.didBeginTrackingNotification, object: nil)
@@ -298,8 +272,6 @@ struct LocalKeyMonitor: NSViewRepresentable {
     }
 
     func stop() {
-      if let monitor { NSEvent.removeMonitor(monitor) }
-      monitor = nil
       NotificationCenter.default.removeObserver(self)
       restoreMenu()
     }

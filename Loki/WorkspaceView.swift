@@ -44,7 +44,6 @@ private struct RosterGroupEdit: Identifiable {
 }
 
 struct WorkspaceView: View {
-  @Environment(\.openWindow) private var openWindow
   @Environment(\.scenePhase) private var scenePhase
   @State private var store: SessionStore
   private var workspace: WorkspaceClient { store.workspaceClient }
@@ -236,11 +235,11 @@ struct WorkspaceView: View {
     let collapsed = columnVisibility == .detailOnly
     return chromeButton("sidebar.left", label: collapsed ? "显示侧栏" : "折叠侧栏") {
       columnVisibility = collapsed ? .all : .detailOnly
-    }.keyboardShortcut("s", modifiers: [.control, .command])
+    }
   }
 
   private var searchButton: some View {
-    chromeButton("magnifyingglass", label: "搜索", help: "搜索 (⌘F / ⌘K)") {
+    chromeButton("magnifyingglass", label: "搜索") {
       if let window = NSApp.keyWindow { openSearch(in: window) }
     }
   }
@@ -283,7 +282,6 @@ struct WorkspaceView: View {
       Divider()
       if !rosterCompact {
         Button("隐藏侧栏", systemImage: "sidebar.left") { columnVisibility = .detailOnly }
-          .keyboardShortcut("s", modifiers: [.control, .command])
       }
       Button(rosterCompact ? "展开侧栏" : "紧凑侧栏", systemImage: "sidebar.left") {
         rosterCompact.toggle()
@@ -295,7 +293,7 @@ struct WorkspaceView: View {
     }
     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 32, height: 32)
     .glassEffect(.regular.interactive(), in: .circle).accessibilityLabel("新建与更多")
-    .help("新建 Bot、群聊或分组（⌘N 新建 Bot）")
+    .help("新建 Bot、群聊或分组")
   }
 
   private var newBotSheet: some View {
@@ -572,29 +570,8 @@ struct WorkspaceView: View {
     .gAnimation(Theme.Motion.snappy, value: searchOpen)
     .sheet(isPresented: $showConnections) { AppConnectionsSheet() }
     .tint(Theme.Palette.accent)
-    .background {
-      LocalKeyMonitor { event, window in
-        guard !showNewBot, !showRoom, groupEdit == nil, !searchOpen, !showConnections,
-          window.attachedSheet == nil, NSApp.modalWindow == nil, !event.isARepeat else { return false }
-        let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
-        let key = event.charactersIgnoringModifiers?.lowercased()
-        if modifiers == [.control, .command], key == "s" {
-          columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-          return true
-        }
-        guard modifiers == .command else { return false }
-        switch key {
-        case "n": startNewBot()
-        case "k", "f": openSearch(in: window)
-        default: return false
-        }
-        return true
-      }.frame(width: 0, height: 0).accessibilityHidden(true)
-    }
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
-      let showWorkspace = openWindow
-      navigation.openWorkspace = { showWorkspace(id: "workspace") }
       repairBotHomes()
       if selection == nil {
         selection = entries.first(where: { $0.bot?.id.uuidString == mainBotID })?.id
@@ -826,10 +803,6 @@ struct WorkspaceView: View {
         updateRoster { $0.manualUnread.insert(thread.id) }
       }
     }
-    Button("在新窗口打开", systemImage: "macwindow") {
-      clearManualUnread(for: thread.id)
-      openWindow(id: DetachedConversationWindow.sceneID, value: thread.id)
-    }
     Divider()
     if let bot = entry.bot, !thread.archived {
       let isMainBot = bot.id.uuidString == mainBotID
@@ -843,33 +816,6 @@ struct WorkspaceView: View {
       _ = workspace.apply(.archive(threadID: thread.id, archived: archived))
       if archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
     }
-  }
-}
-
-struct DetachedConversationWindow: View {
-  static let sceneID = "conversation"
-  let threadID: UUID
-  let store: SessionStore
-
-  init(threadID: UUID, store: SessionStore) {
-    self.threadID = threadID
-    self.store = store
-  }
-
-  var body: some View {
-    Group {
-      if let thread = store.workspaceClient.thread(threadID) {
-        ConversationView(threadID: thread.id, store: store)
-          .navigationTitle("会话 · \(thread.title)")
-          .id(thread.id)
-      } else {
-        ContentUnavailableView("会话已不存在", systemImage: "bubble.left")
-      }
-    }
-    .frame(minWidth: 520, minHeight: 460)
-    .background(Theme.Palette.canvas)
-    .tint(Theme.Palette.accent)
-    .background(SidebarToggleRemover())
   }
 }
 
