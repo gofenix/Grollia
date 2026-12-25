@@ -244,6 +244,48 @@ extension SessionStore {
     return queuedMessageIDs(in: thread)
   }
 
+  public func workspaceContextUsage(for threadID: UUID) -> ContextWindowUsage? {
+    guard let thread = fetchThread(threadID) else { return nil }
+    if let usage = contextUsageByThread[threadID] { return usage }
+    // Roughly four ASCII characters per token, one per CJK character or other non-ASCII scalar.
+    var quarters = 0
+    for message in thread.messages where !message.hidden && !message.isInFlightWorker {
+      let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      for scalar in text.unicodeScalars { quarters += scalar.isASCII ? 1 : 4 }
+    }
+    return quarters > 0 ? ContextWindowUsage(usedTokens: (quarters + 3) / 4, isEstimated: true) : nil
+  }
+
+  public func workspaceComposerSkills(agentID: UUID?, workingDirectory: String) -> [ComposerSkillItem] {
+    let local = ComposerSkillCatalog.localSkills(workingDirectory: workingDirectory)
+    // SkillRecord.botID is required by the current schema. Never expose another bot's skills.
+    guard let agentID else { return local }
+    let records = personalAgentSkills(agentID: agentID).filter { $0.status != .disabled }
+    guard !records.isEmpty else { return local }
+    let versions = (try? context.fetch(FetchDescriptor<SkillVersion>())) ?? []
+    let bySkill = Dictionary(grouping: versions, by: \.skillID)
+    let knowledge = records.map { skill in
+      let version = bySkill[skill.id]?.first { $0.version == skill.currentVersion }
+      let steps = version?.steps.map(\.instruction) ?? []
+      return ComposerSkillItem(id: skill.id.uuidString, name: skill.name,
+        description: steps.first ?? version?.verificationMethod ?? "", source: "knowledge",
+        instruction: steps.isEmpty ? nil : steps.joined(separator: "\n"))
+    }
+    return ComposerSkillCatalog.merged(local: local, knowledge: knowledge)
+  }
+
+  public func workspacePromptHistory(in threadID: UUID, limit: Int = 40) -> [String] {
+    guard limit > 0, let thread = fetchThread(threadID) else { return [] }
+    var prompts: [String] = []
+    for message in thread.orderedMessages.reversed() where !message.hidden && message.role == .user {
+      let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if text.isEmpty || prompts.last == text { continue }
+      prompts.append(text)
+      if prompts.count == limit { break }
+    }
+    return prompts.reversed()
+  }
+
   public func workspaceCanSteer(_ threadID: UUID) -> Bool {
     guard let thread = fetchThread(threadID) else { return false }
     return canSteer(thread)
@@ -513,7 +555,22 @@ extension SessionStore {
       WorkspaceCommandResult(
         commandID: command.id, succeeded: false, errorMessage: message ?? errorMessage)
     }
+    func edit(_ action: QueueEdit, _ threadID: UUID, _ messageID: UUID) -> WorkspaceCommandResult {
+      guard let thread = fetchThread(threadID) else { return fail("会话已不存在。") }
+      return editQueue(action, messageID: messageID, in: thread) ? ok() : fail()
+    }
     switch command.body {
+    case .promoteQueued(let threadID, let messageID):
+      return edit(.promote, threadID, messageID)
+    case .deleteQueued(let threadID, let messageID):
+      return edit(.delete, threadID, messageID)
+    case .reorderQueued(let threadID, let messageID, let moveUp):
+      return edit(.reorder(moveUp: moveUp), threadID, messageID)
+    case .updateQueued(let threadID, let messageID, let text):
+      return edit(.update(text), threadID, messageID)
+    case .freshSession(let threadID):
+      guard let thread = fetchThread(threadID) else { return fail("会话已不存在。") }
+      return freshSession(in: thread) ? ok() : fail()
     case .send(let threadID, let prompt, let attachments, let replyTo, let preservingDraft):
       guard let thread = fetchThread(threadID) else { return fail("会话已不存在。") }
       persistWorkspaceDraft(in: threadID, pendingCommandID: command.id)

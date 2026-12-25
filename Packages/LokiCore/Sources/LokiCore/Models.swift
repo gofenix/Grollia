@@ -119,6 +119,7 @@ public struct ReplyBubble: Identifiable, Sendable {
 }
 
 public enum RuntimeEvent: Sendable {
+  case usage(ContextWindowUsage)
   case text(String)
   case replaceTextTail(partial: String, final: String)
   case thinking(String)

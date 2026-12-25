@@ -70,7 +70,19 @@ public enum CodexProtocol {
     if !effort.isEmpty { params["effort"] = effort }
     return params
   }
+  public static func usageEvent(method: String, params: [String: Any]) -> ContextWindowUsage? {
+    guard method == "thread/tokenUsage/updated" || method == "turn/completed" else { return nil }
+    let turn = params["turn"] as? [String: Any] ?? [:]
+    guard let usage = turn["tokenUsage"] as? [String: Any] ?? turn["usage"] as? [String: Any]
+      ?? params["tokenUsage"] as? [String: Any] ?? params["usage"] as? [String: Any] else { return nil }
+    // "total" accumulates billing over many requests. "last" describes the occupied window.
+    let counts = usage["last"] as? [String: Any] ?? usage["total"] as? [String: Any] ?? usage
+    let window = usage["modelContextWindow"] ?? turn["modelContextWindow"] ?? params["modelContextWindow"]
+    return ContextWindowUsage.parse(counts, window: window, separateCache: false)
+  }
+
   public static func events(method: String, params: [String: Any]) -> [RuntimeEvent] {
+    if let usage = usageEvent(method: method, params: params) { return [.usage(usage)] }
     let delta = params["delta"] as? String ?? ""
     switch method {
     case "item/agentMessage/delta": return [.text(delta)]

@@ -49,6 +49,7 @@ import SwiftData
   public let context: ModelContext
   public let artifactStore: ArtifactStore?
   public var errorMessage: String?
+  public private(set) var contextUsageByThread: [UUID: ContextWindowUsage] = [:]
   public var onNotice: ((BotNotice) -> Void)?
   public var noticePreferences: BotNoticePreferences
   public var notificationsDenied = false
@@ -1234,11 +1235,14 @@ import SwiftData
     // Persist durable events immediately and checkpoint streaming deltas in batches.
     var persists = false
     switch event {
+    case .usage(let usage):
+      contextUsageByThread[thread.id] = usage
+      return
     case .thinking: break
     default: flushStreamUI()
     }
     switch event {
-    case .text: return // Handled without the terminal-event bookkeeping above.
+    case .text, .usage: return // Handled without the terminal-event bookkeeping above.
     case .replaceTextTail(let partial, let final):
       if isWrapUp {
         let pending = silencePrefixes[replyID] ?? ""
@@ -1478,7 +1482,9 @@ import SwiftData
     }
     agent.model = selection.model
     agent.effort = selection.effort
-    return save()
+    guard save() else { return false }
+    contextUsageByThread.removeValue(forKey: thread.id)
+    return true
   }
 
   @discardableResult public func teachTask(
@@ -1778,10 +1784,83 @@ import SwiftData
     return true
   }
 
+  func freshSession(in thread: ChatThread) -> Bool {
+    guard !thread.archived, !isBusy(thread) else {
+      errorMessage = "请先恢复会话并等待当前回复结束。"
+      return false
+    }
+    if let runtime = thread.sessionRuntime ?? thread.agent?.runtime.rawValue {
+      thread.removeRuntimeSession(runtime)
+    }
+    thread.cliSessionID = nil
+    thread.sessionRuntime = nil
+    thread.contextKey = nil
+    thread.contextCursor = -1
+    guard save() else { return false }
+    discardResident(thread)
+    contextUsageByThread.removeValue(forKey: thread.id)
+    return true
+  }
+
+  enum QueueEdit {
+    case promote, delete, reorder(moveUp: Bool), update(String)
+  }
+
+  func editQueue(_ edit: QueueEdit, messageID: UUID, in thread: ChatThread) -> Bool {
+    let ids = queuedMessageIDs(in: thread)
+    let queue = thread.orderedMessages.filter { ids.contains($0.id) }
+    guard !thread.archived, let index = queue.firstIndex(where: { $0.id == messageID }) else {
+      errorMessage = "这条消息已不在可编辑的队列中。"
+      return false
+    }
+    let message = queue[index]
+    switch edit {
+    case .delete:
+      let paths = message.attachments.map(\.relativePath)
+      context.delete(message)
+      guard save() else { return false }
+      paths.forEach { AttachmentStore.remove(relativePath: $0) }
+      return true
+    case .update(let text):
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty || !message.attachments.isEmpty else {
+        errorMessage = "请输入消息内容或保留附件。"
+        return false
+      }
+      message.text = trimmed
+    case .reorder(let moveUp):
+      let other = index + (moveUp ? -1 : 1)
+      guard queue.indices.contains(other) else {
+        errorMessage = "这条消息已在队列边界。"
+        return false
+      }
+      swap(&message.sequence, &queue[other].sequence)
+    case .promote:
+      let busy = isBusy(thread)
+      if busy, canSteer(thread), message.attachments.isEmpty, message.replyToID == nil {
+        return steer(message.text, in: thread, replacingQueued: message)
+      }
+      // Rotate only the queued slots. Leave intervening replies and other inputs in place.
+      let first = queue[0].sequence
+      for i in (0..<index).reversed() { queue[i].sequence = queue[i + 1].sequence }
+      message.sequence = first
+      guard save() else { return false }
+      if !busy {
+        if thread.kind == .group { drainGroup(thread) } else { drain(thread) }
+      }
+      return true
+    }
+    return save()
+  }
+
   public func canSteer(_ thread: ChatThread) -> Bool {
     thread.kind == .direct && !thread.archived && active[thread.id]?.acceptsSteering == true
   }
   @discardableResult public func steer(_ prompt: String, in thread: ChatThread) -> Bool {
+    steer(prompt, in: thread, replacingQueued: nil)
+  }
+
+  private func steer(_ prompt: String, in thread: ChatThread, replacingQueued queued: Message?) -> Bool {
     let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty, thread.kind == .direct, !thread.archived,
       let adapter = active[thread.id], adapter.acceptsSteering,
@@ -1798,9 +1877,14 @@ import SwiftData
       }
       thread.messages.append(user)
       thread.updatedAt = .now
-      thread.draft = ""
-      composerDrafts[thread.id]?.text = ""
-      _ = save()
+      if let queued {
+        // Only remove the pending input after the connection accepted steer, in the same save.
+        context.delete(queued)
+      } else {
+        thread.draft = ""
+        composerDrafts[thread.id]?.text = ""
+      }
+      guard save() else { return false }
       setStage(.thinking, for: reply.id)
       run.duration = Date.now.timeIntervalSince(clock(for: reply, in: thread))
       return true
@@ -2336,6 +2420,7 @@ import SwiftData
   }
   func invalidate(_ thread: ChatThread, reply: Message) {
     guard reply.dispatchedTask == nil, !reply.isGuestReply else { return }
+    contextUsageByThread.removeValue(forKey: thread.id)
     if thread.kind == .group {
       if let member = thread.members.first(where: { $0.agent?.id == reply.senderAgentID }) {
         member.sessionID = nil

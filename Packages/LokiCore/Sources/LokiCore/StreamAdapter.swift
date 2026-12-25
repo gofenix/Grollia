@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import Observation
 
@@ -21,6 +22,35 @@ extension RuntimeConnection {
   public var awaitingConfirmedExit: Bool { false }
 }
 extension CodexAdapter: RuntimeConnection {}
+
+extension ContextWindowUsage {
+  static func parse(_ counts: [String: Any], window: Any?, separateCache: Bool) -> Self? {
+    func count(_ value: Any?) -> Int? {
+      guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+        let result = Int(number.stringValue), result >= 0 else { return nil }
+      return result
+    }
+    let input = count(counts["inputTokens"] ?? counts["input_tokens"] ?? counts["input"])
+    let output = count(counts["outputTokens"] ?? counts["output_tokens"] ?? counts["output"])
+    let cached = count(counts["cachedInputTokens"] ?? counts["cached_input_tokens"]
+      ?? counts["cache_read_input_tokens"] ?? counts["cacheReadInputTokens"] ?? counts["cacheRead"])
+    let written = count(counts["cache_creation_input_tokens"] ?? counts["cacheCreationInputTokens"] ?? counts["cacheWrite"])
+    let explicit = count(counts["totalTokens"] ?? counts["total_tokens"] ?? counts["total"])
+    // Codex includes cache hits in input. Claude and Pi report reads and writes separately.
+    let parts = (separateCache ? [input, output, cached, written] : [input, output]).compactMap { $0 }
+    guard explicit != nil || !parts.isEmpty else { return nil }
+    var used = explicit ?? 0
+    if explicit == nil {
+      for part in parts {
+        guard part <= Int.max - used else { return nil }
+        used += part
+      }
+    }
+    let maximum = count(window) ?? count(counts["contextWindow"] ?? counts["modelContextWindow"])
+      ?? count(counts["context_window"] ?? counts["model_context_window"])
+    return Self(usedTokens: used, maxTokens: maximum, inputTokens: input, cachedInputTokens: cached, outputTokens: output)
+  }
+}
 
 public enum StreamProtocol {
   public static func arguments(runtime: RuntimeKind, sessionID: String?, prompt: String, model: String = "",
@@ -47,7 +77,35 @@ public enum StreamProtocol {
     return args
   }
 
+  public static func usageEvent(runtime: RuntimeKind, object: [String: Any]) -> ContextWindowUsage? {
+    let type = object["type"] as? String
+    let message = object["message"] as? [String: Any] ?? [:]
+    let counts = (message["usage"] ?? object["usage"]) as? [String: Any]
+    var window = object["contextWindow"] ?? message["contextWindow"]
+    switch runtime {
+    case .claude where type == "assistant" || type == "result":
+      let models = object["modelUsage"] as? [String: [String: Any]] ?? [:]
+      let model = (message["model"] ?? object["model"]) as? String
+      let selected = model.flatMap { models[$0] } ?? models.values.max {
+        ($0["inputTokens"] as? Int ?? 0) < ($1["inputTokens"] as? Int ?? 0)
+      }
+      window = selected?["contextWindow"] ?? window
+      guard let usage = counts ?? selected else { return nil }
+      return ContextWindowUsage.parse(usage, window: window, separateCache: true)
+    case .pi where type == "message_end" || type == "turn_end":
+      guard let counts else { return nil }
+      return ContextWindowUsage.parse(counts, window: window, separateCache: true)
+    default: return nil
+    }
+  }
+
   public static func events(_ object: [String: Any], runtime: RuntimeKind) -> [RuntimeEvent] {
+    let events = contentEvents(object, runtime: runtime)
+    guard let usage = usageEvent(runtime: runtime, object: object) else { return events }
+    return [.usage(usage)] + events
+  }
+
+  private static func contentEvents(_ object: [String: Any], runtime: RuntimeKind) -> [RuntimeEvent] {
     let type = object["type"] as? String ?? ""
     if type == "error" { return [.error(describe(object["error"] ?? object["message"]))] }
     if runtime == .pi {
@@ -195,6 +253,7 @@ public enum StreamProtocol {
   private var terminal = false
   @ObservationIgnored private var completed = false
   @ObservationIgnored private var receivedText = false
+  @ObservationIgnored private var lastAssistantUsage: ContextWindowUsage?
   @ObservationIgnored private var streamedMessageText = ""
   // Each open operation has an independent deadline.
   @ObservationIgnored private var backgroundTasks: [String: ContinuousClock.Instant] = [:]
@@ -380,6 +439,7 @@ public enum StreamProtocol {
     guard !running else { throw RuntimeFailure("A turn is already running.") }
     self.emit = emit
     receivedText = false
+    lastAssistantUsage = nil
     streamedMessageText = ""
     completed = false
     openToolCalls = [:]
@@ -550,6 +610,17 @@ public enum StreamProtocol {
       if !final.isEmpty { reconcileMessageText(final) }
     }
     for event in StreamProtocol.events(object, runtime: runtime) {
+      if case .usage(let usage) = event {
+        if runtime == .claude, type == "assistant" { lastAssistantUsage = usage }
+        // Claude's result can sum several tool rounds. Keep the last request and add the model limit.
+        if runtime == .claude, type == "result", let last = lastAssistantUsage {
+          emit(.usage(ContextWindowUsage(usedTokens: last.usedTokens, maxTokens: usage.maxTokens ?? last.maxTokens,
+            inputTokens: last.inputTokens, cachedInputTokens: last.cachedInputTokens, outputTokens: last.outputTokens)))
+        } else {
+          emit(event)
+        }
+        continue
+      }
       if case .toolUse(let callID, _, _) = event {
         guard allowsTool("The Router attempted to execute a tool.") else { return }
         if openToolCalls[callID] == nil { openToolCalls[callID] = ContinuousClock.now.advanced(by: toolDeadline) }
