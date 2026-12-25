@@ -71,7 +71,6 @@ struct WorkspaceView: View {
   @AppStorage("rosterCompact") private var rosterCompact = false
   @State private var searchOpen = false
   @State private var restoreSearchFocus: (() -> Void)?
-  @State private var showKeyboardShortcuts = false
   @FocusState private var searching: Bool
   @State private var trafficLightClearance: CGFloat = 80
   @State private var chromeTopInset: CGFloat = 5
@@ -355,38 +354,6 @@ struct WorkspaceView: View {
     searchOpen = false
   }
 
-  private var keyboardShortcutsSheet: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HStack {
-        Text("键盘快捷键").font(Theme.Typography.h2)
-        Spacer()
-        Button("完成") { showKeyboardShortcuts = false }
-          .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
-      }
-      VStack(alignment: .leading, spacing: 8) {
-        shortcutRow("搜索与命令面板", keys: "⌘F / ⌘K")
-        shortcutRow("显示或隐藏侧栏", keys: "⌃⌘S")
-        shortcutRow("新建 Bot", keys: "⌘N")
-        shortcutRow("发送", keys: "Return")
-        shortcutRow("换行", keys: "⇧Return")
-        shortcutRow("关闭面板", keys: "Esc")
-      }
-    }
-    .padding(24).frame(width: 360)
-    .background(Theme.Palette.canvas)
-    .onExitCommand { showKeyboardShortcuts = false }
-  }
-
-  private func shortcutRow(_ title: String, keys: String) -> some View {
-    HStack {
-      Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textPrimary)
-      Spacer()
-      Text(keys).font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: 6))
-    }
-  }
-
   var body: some View {
     let entries = roster
     let organization = rosterOrganization
@@ -447,7 +414,6 @@ struct WorkspaceView: View {
                   Text("Loki").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
                 }
                 Spacer(minLength: 0)
-                chromeButton("command.square", label: "键盘快捷键") { showKeyboardShortcuts = true }
                 archiveButton
               }
               .padding(.horizontal, 16).frame(height: 54)
@@ -591,10 +557,6 @@ struct WorkspaceView: View {
             }
             closeSearch()
           },
-          showShortcuts: {
-            closeSearch()
-            showKeyboardShortcuts = true
-          },
           openConnections: {
             closeSearch()
             showConnections = true
@@ -608,12 +570,11 @@ struct WorkspaceView: View {
       }
     }
     .gAnimation(Theme.Motion.snappy, value: searchOpen)
-    .sheet(isPresented: $showKeyboardShortcuts) { keyboardShortcutsSheet }
     .sheet(isPresented: $showConnections) { AppConnectionsSheet() }
     .tint(Theme.Palette.accent)
     .background {
       LocalKeyMonitor { event, window in
-        guard !showNewBot, !showRoom, groupEdit == nil, !searchOpen, !showConnections, !showKeyboardShortcuts,
+        guard !showNewBot, !showRoom, groupEdit == nil, !searchOpen, !showConnections,
           window.attachedSheet == nil, NSApp.modalWindow == nil, !event.isARepeat else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
         let key = event.charactersIgnoringModifiers?.lowercased()
@@ -926,7 +887,6 @@ private struct SearchCommandPalette: View {
   let newBot: () -> Void
   let newGroup: () -> Void
   let markUnread: () -> Void
-  let showShortcuts: () -> Void
   let openConnections: () -> Void
   let rosterContent: (WorkspaceRosterEntry, Bool) -> AnyView
   // A cursor of -1 leaves Return with the search field.
@@ -967,7 +927,6 @@ private struct SearchCommandPalette: View {
       .init(id: "newBot", title: "新建 Bot", symbol: "plus", run: newBot),
       .init(id: "newGroup", title: "新建群聊", symbol: "person.badge.plus", run: newGroup),
       .init(id: "markUnread", title: "标为未读", symbol: "bell", detail: "当前会话", run: markUnread),
-      .init(id: "shortcuts", title: "键盘快捷键", symbol: "keyboard", detail: "帮助", run: showShortcuts),
       .init(id: "connections", title: "应用连接", symbol: "link", detail: "MCP 连接器", run: openConnections),
     ]
   }
