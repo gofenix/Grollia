@@ -94,7 +94,7 @@ struct T3QueuedMessagesDock: View {
   private func queuedCard(_ item: T3QueuedMessageItem, index: Int) -> some View {
     let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
     let editing = editingID == item.id
-    return VStack(alignment: .leading, spacing: 8) {
+    return VStack(alignment: .leading, spacing: 6) {
       if !item.imagePaths.isEmpty {
         HStack(spacing: 6) {
           ForEach(item.imagePaths, id: \.self) { url in
@@ -109,7 +109,8 @@ struct T3QueuedMessagesDock: View {
       Text(item.text.isEmpty ? (item.attachmentNames.first ?? "排队消息") : item.text)
         .font(Theme.Typography.body)
         .foregroundStyle(Theme.Palette.textPrimary)
-        .lineLimit(3)
+        .lineLimit(4)
+        .multilineTextAlignment(.leading)
         .frame(maxWidth: .infinity, alignment: .leading)
       if !item.attachmentNames.isEmpty {
         Text(item.attachmentNames.joined(separator: " · "))
@@ -119,17 +120,17 @@ struct T3QueuedMessagesDock: View {
       }
       actionBar(item, index: index, editing: editing)
     }
-    .padding(.horizontal, 12).padding(.vertical, 10)
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .frame(maxWidth: 460, alignment: .leading)
     .background(Theme.Palette.surface.opacity(0.75), in: shape)
     .overlay {
       shape.strokeBorder(
-        Theme.Palette.hairlineStrong,
+        editing ? Theme.Palette.textPrimary.opacity(0.45) : Theme.Palette.hairlineStrong,
         style: StrokeStyle(lineWidth: 1, dash: [4, 3])
       )
       .allowsHitTesting(false)
     }
-    .opacity(editing ? 0.72 : 1)
+    .opacity(editing ? 0.85 : 1)
     .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
   }
 
@@ -137,7 +138,7 @@ struct T3QueuedMessagesDock: View {
   private func actionBar(_ item: T3QueuedMessageItem, index: Int, editing: Bool) -> some View {
     if editing {
       HStack(spacing: 8) {
-        Text("正在输入框编辑 · 取消")
+        Text("正在输入框编辑")
           .font(Theme.Typography.meta)
           .foregroundStyle(Theme.Palette.textSecondary)
         Spacer(minLength: 0)
@@ -249,8 +250,10 @@ struct T3ComposerTriggerPopover: View {
                   .id(option.id)
               }
             }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 4)
           }
-          .frame(maxHeight: 228)
+          .frame(height: min(232, CGFloat(options.count) * 34 + 4))
           .onChange(of: selectedIndex) { _, index in
             guard options.indices.contains(index) else { return }
             proxy.scrollTo(options[index].id, anchor: .center)
@@ -258,6 +261,7 @@ struct T3ComposerTriggerPopover: View {
         }
       }
     }
+    .fixedSize(horizontal: false, vertical: true)
     .frame(width: 320, alignment: .leading)
     .frame(maxHeight: 260, alignment: .top)
     .popoverPlate(radius: 12)
@@ -347,10 +351,14 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var voice: T3VoiceDictationController
   var editorController: T3ComposerEditorController? = nil
   var canPasteImages: Bool = false
+  var canTeach: Bool = false
+  var canSteer: Bool = false
 
   var onSubmit: () -> Void = {}
   var onStop: () -> Void = {}
   var onSend: () -> Void = {}
+  var onSteer: () -> Void = {}
+  var onTeachRoutine: () -> Void = {}
   var onAcceptMenu: () -> Bool = { false }
   var onMoveMenu: (Int) -> Void = { _ in }
   var onHistoryNavigate: (Int) -> Bool = { _ in false }
@@ -370,6 +378,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var onPickTrigger: (T3TriggerOption) -> Void = { _ in }
   var onOpenWorkdir: () -> Void = {}
   var onSelectBranch: (String) -> Void = { _ in }
+  var onRefreshGit: () -> Void = {}
   @ViewBuilder var modelControl: () -> ModelControl
   @ViewBuilder var accessory: () -> Accessory
 
@@ -385,6 +394,27 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         onDelete: onDeleteQueued, onCancelEdit: onCancelQueuedEdit
       )
       accessory()
+      Color.clear
+        .frame(height: 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottomLeading) {
+          if triggerOpen {
+            T3ComposerTriggerPopover(
+              header: triggerHeader,
+              options: triggerOptions,
+              selectedIndex: triggerSelectedIndex,
+              isLoading: triggerLoading,
+              emptyMessage: triggerEmptyMessage,
+              agents: agents,
+              onHover: onHoverTrigger,
+              onPick: onPickTrigger
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 4)
+            .transition(reduceMotion ? .identity : .opacity)
+          }
+        }
+        .zIndex(20)
       composerCard
       contextStrip
     }
@@ -483,17 +513,19 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
               .frame(width: 30, height: 30)
           }
           .buttonStyle(PressableButtonStyle())
-          .background(T3ComposerChrome.stopFill, in: Circle())
+          .background(Theme.Palette.stopRed, in: Circle())
           .help("停止这次回复")
           .accessibilityLabel("停止这次回复")
         }
-        Button(action: onSend) {
-          T3ComposerSendGlyph(canSend: canSend)
+        if !isBusy || canSend || editingQueuedID != nil {
+          Button(action: onSend) {
+            T3ComposerSendGlyph(canSend: canSend, isEditing: editingQueuedID != nil)
+          }
+          .buttonStyle(PressableButtonStyle())
+          .disabled(!canSend)
+          .accessibilityLabel(editingQueuedID != nil ? "保存修改" : (isBusy ? "加入队列" : "发送"))
+          .help(editingQueuedID != nil ? "保存排队消息（Return）" : (isBusy ? "加入队列（Return，⇧Return 换行）" : "发送（Return，⇧Return 换行）"))
         }
-        .buttonStyle(PressableButtonStyle())
-        .disabled(!canSend)
-        .accessibilityLabel("发送")
-        .help("发送")
       }
       .frame(height: 36)
 
@@ -509,8 +541,11 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       }
     }
     .padding(10)
-    .background(Theme.Palette.composer, in: shape)
-    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
+    .background {
+      shape
+        .fill(Theme.Palette.composer)
+        .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
+    }
     .overlay {
       shape.strokeBorder(
         isFocused ? Theme.Palette.hairlineStrong : Theme.Palette.composerRestingBorder,
@@ -538,24 +573,6 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           }
           .allowsHitTesting(false)
           .transition(.opacity)
-      }
-    }
-    .overlay(alignment: .topLeading) {
-      if triggerOpen {
-        T3ComposerTriggerPopover(
-          header: triggerHeader,
-          options: triggerOptions,
-          selectedIndex: triggerSelectedIndex,
-          isLoading: triggerLoading,
-          emptyMessage: triggerEmptyMessage,
-          agents: agents,
-          onHover: onHoverTrigger,
-          onPick: onPickTrigger
-        )
-        .fixedSize(horizontal: true, vertical: true)
-        .padding(.leading, 4)
-        .alignmentGuide(.top) { $0[.bottom] + 8 }
-        .transition(reduceMotion ? .identity : .opacity)
       }
     }
     .gAnimation(Theme.Motion.snappy, value: isFocused)
@@ -601,8 +618,21 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           _ = onPasteImages()
         }
         .disabled(!canPasteImages)
+        if canTeach || canSteer { Hairline().padding(.vertical, 3) }
+        if canTeach {
+          actionRow("添加常用任务", symbol: "record.circle") {
+            showActions = false
+            onTeachRoutine()
+          }
+        }
+        if canSteer {
+          actionRow("补充到当前回复", symbol: "arrow.turn.down.right") {
+            showActions = false
+            onSteer()
+          }
+        }
       }
-      .padding(8).frame(width: 220)
+      .padding(8).frame(width: 230)
     }
   }
 
@@ -718,8 +748,19 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       if footer.isGitRepo {
         Menu {
           ForEach(footer.localBranches, id: \.self) { branch in
-            Button(branch) { onSelectBranch(branch) }
+            Button {
+              onSelectBranch(branch)
+            } label: {
+              if branch == footer.branchName {
+                Label(branch, systemImage: "checkmark")
+              } else {
+                Text(branch)
+              }
+            }
+            .disabled(branch == footer.branchName)
           }
+          if !footer.localBranches.isEmpty { Divider() }
+          Button("刷新分支状态", systemImage: "arrow.clockwise", action: onRefreshGit)
         } label: {
           HStack(spacing: 5) {
             Image(systemName: "arrow.triangle.branch")
@@ -771,16 +812,13 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   }
 }
 
-private enum T3ComposerChrome {
-  static let stopFill = Color(nsColor: NSColor(srgbRed: 0xE5 / 255.0, green: 0x48 / 255.0, blue: 0x4D / 255.0, alpha: 1))
-}
-
 private struct T3ComposerSendGlyph: View {
   let canSend: Bool
+  var isEditing: Bool = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    Image(systemName: "arrow.up")
+    Image(systemName: isEditing ? "checkmark" : "arrow.up")
       .font(.system(size: 13, weight: .bold))
       .symbolEffect(.bounce, value: canSend)
       .symbolEffectsRemoved(reduceMotion || !canSend)

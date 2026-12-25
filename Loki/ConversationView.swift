@@ -9,6 +9,7 @@ struct ConversationView: View {
   let threadID: UUID
   let store: SessionStore
   var searchJump: SearchMessageJump? = nil
+  var leadingClearance: CGFloat = 0
   private var workspace: WorkspaceClient { store.workspaceClient }
   private var thread: WorkspaceThread {
     workspace.conversation(threadID)?.thread ?? workspace.thread(threadID) ?? WorkspaceThread(
@@ -20,10 +21,10 @@ struct ConversationView: View {
   private var agents: [WorkspaceAgent] { workspace.catalog.agents }
   private var messages: [WorkspaceMessage] { workspace.messages(in: threadID) }
   @State private var showMembers = false
-  @State private var showDetails = false
-  @AppStorage("iori.conversationDetailsWidth") private var savedDetailsWidth = 320.0
+  @AppStorage("loki.rightInspectorOpen") private var showDetails = true
+  @AppStorage("loki.rightInspectorWidth") private var savedDetailsWidth = 288.0
   @GestureState private var detailsDrag: CGFloat = 0
-  @State private var detailsTab = ConversationDetails.Tab.activity
+  @State private var inspectorTab = T3InspectorTab.overview
   @State private var previewedArtifact: ConversationArtifact?
   @State private var follow = true
   @State private var transcriptOrder: [WorkspaceMessage] = []
@@ -33,12 +34,24 @@ struct ConversationView: View {
   @State private var transcriptJump: TranscriptJump?
   @State private var highlightedMessageID: UUID?
   @State private var requestedWorkerID: UUID?
-  @State private var recallError: String?
+  @State private var actionError: String?
   @State private var highlightTask: Task<Void, Never>?
   @State private var scrolled = false
   @State private var composerDockHeight: CGFloat = 0
   @State private var quote: QuoteSelection?
-  @FocusState private var composing: Bool
+  @State private var composerFocused = false
+  @State private var openModelPicker = false
+  @State private var openEffortPicker = false
+  @State private var teachingRoutine = false
+  @State private var configuringComputer = false
+  @State private var personalAgentTab: PersonalAgentSettingsTab?
+  @State private var gitSnapshot = GitWorkspaceSnapshot.nonRepo(directory: "")
+  @State private var gitRefreshNonce = 0
+  @State private var machineLoad: T3InspectorMachineLoad?
+  @State private var machineSampler = MachineLoadSampler()
+  @State private var fileIndex = WorkspaceFileIndex()
+  @State private var editorController = T3ComposerEditorController()
+  @State private var voiceController = T3VoiceDictationController()
 
   private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
   private var composerDraft: ComposerDraftContent { workspace.composerDraft(in: threadID) }
@@ -100,30 +113,28 @@ struct ConversationView: View {
 
   var body: some View {
     GeometryReader { geometry in
-      let availableDetailsWidth = max(212, geometry.size.width - 318)
-      let detailsWidth = min(availableDetailsWidth, max(212, savedDetailsWidth - detailsDrag))
+      let inspectorVisible = showDetails && geometry.size.width >= 680
+      let maxDetailsWidth = max(244, min(400, geometry.size.width - 340))
+      let detailsWidth = min(maxDetailsWidth, max(244, savedDetailsWidth - detailsDrag))
       HStack(spacing: 0) {
         chatColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
-        if showDetails {
+        if inspectorVisible {
           InspectorResizeHandle(dragging: detailsDrag != 0)
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
               .updating($detailsDrag) { value, state, _ in state = value.translation.width }
               .onEnded { value in
-                savedDetailsWidth = min(availableDetailsWidth, max(212, savedDetailsWidth - value.translation.width))
+                savedDetailsWidth = min(maxDetailsWidth, max(244, savedDetailsWidth - value.translation.width))
               })
             .accessibilityLabel("调整详情栏宽度")
             .accessibilityValue("\(Int(detailsWidth)) 点")
             .accessibilityAdjustableAction { direction in
               switch direction {
-              case .increment: savedDetailsWidth = min(availableDetailsWidth, detailsWidth + 16)
-              case .decrement: savedDetailsWidth = max(212, detailsWidth - 16)
+              case .increment: savedDetailsWidth = min(maxDetailsWidth, detailsWidth + 16)
+              case .decrement: savedDetailsWidth = max(244, detailsWidth - 16)
               @unknown default: break
               }
             }
-          ConversationDetails(threadID: threadID, store: store, tab: $detailsTab,
-            close: { showDetails = false }, jumpTo: jumpTo,
-            editMembers: { showMembers = true },
-            openArtifact: { previewedArtifact = $0 })
+          rightInspector
             .frame(width: detailsWidth)
         }
       }
@@ -142,17 +153,55 @@ struct ConversationView: View {
         jumpTo(request.messageID)
       }
     }
+    .task(id: gitPollKey) {
+      let directory = thread.workingDirectory
+      guard !directory.isEmpty else {
+        gitSnapshot = .nonRepo(directory: "")
+        return
+      }
+      let snapshot = await GitWorkspaceInspector.inspect(directory: directory)
+      guard !Task.isCancelled else { return }
+      gitSnapshot = snapshot
+    }
+    .task(id: machineLoadPollKey) {
+      guard showDetails && inspectorTab == .overview else { return }
+      let diskPath = thread.workingDirectory.isEmpty ? "/" : thread.workingDirectory
+      while !Task.isCancelled {
+        let sample = await machineSampler.sample(diskPath: diskPath)
+        guard !Task.isCancelled else { return }
+        machineLoad = T3InspectorMachineLoad(
+          hostName: sample.hostName,
+          cpuPercent: sample.cpuPercent,
+          memoryUsedBytes: sample.memoryUsedBytes,
+          memoryTotalBytes: sample.memoryTotalBytes,
+          diskUsedBytes: sample.diskUsedBytes,
+          diskTotalBytes: sample.diskTotalBytes)
+        try? await Task.sleep(for: .seconds(3))
+      }
+    }
     .sheet(isPresented: $showMembers) { RoomMembersEditor(threadID: threadID, store: store) }
+    .sheet(isPresented: $teachingRoutine) {
+      RoutineEditorSheet(threadID: threadID, store: store, initialPrompt: composerDraft.text)
+    }
+    .sheet(isPresented: $configuringComputer, onDismiss: { gitRefreshNonce &+= 1 }) {
+      ConversationAdvancedSettings(thread: thread, store: store)
+    }
+    .sheet(item: $personalAgentTab) { initialTab in
+      if let bot {
+        PersonalAgentSettingsSheet(
+          agentID: bot.id, threadID: threadID, store: store, initialTab: initialTab)
+      }
+    }
     .sheet(item: $previewedArtifact) { artifact in
       if let directory = store.artifactStore?.directory(for: artifact) {
         ArtifactPreview(item: artifact, directory: directory)
       }
     }
-    .alert("未收回消息", isPresented: Binding(get: { recallError != nil },
-      set: { if !$0 { recallError = nil } })) {
-      Button("好") { recallError = nil }
+    .alert("未完成操作", isPresented: Binding(get: { actionError != nil },
+      set: { if !$0 { actionError = nil } })) {
+      Button("好") { actionError = nil }
     } message: {
-      Text(recallError ?? "")
+      Text(actionError ?? "")
     }
     .onChange(of: composerDraft.text) { _, _ in
       workspace.persistDraft(in: threadID)
@@ -164,12 +213,218 @@ struct ConversationView: View {
       workspace.persistDraft(in: threadID)
     }
     .onDisappear {
+      voiceController.cancel()
       workspace.syncDraft(in: threadID)
+    }
+  }
+
+  private var gitPollKey: String {
+    "\(threadID.uuidString)|\(thread.workingDirectory)|\(messages.count)|\(gitRefreshNonce)"
+  }
+
+  private var machineLoadPollKey: String {
+    "\(showDetails)|\(inspectorTab.rawValue)|\(thread.workingDirectory)"
+  }
+
+  private var rightInspector: some View {
+    let workerIDs = Set(store.workspaceActiveWorkerIDs(in: threadID))
+    let isBusy = store.workspaceIsBusy(threadID)
+    let activeWorkers = messages.filter { workerIDs.contains($0.id) }.map { worker in
+      let activity = store.workspaceActivity(forMessage: worker.id)
+      return T3InspectorWorkerItem(
+        id: worker.id,
+        title: store.workspaceOriginPrompt(for: worker.id, in: threadID),
+        statusLabel: worker.run == nil ? "排队中" : (activity?.stage.label ?? "进行中"),
+        startedAt: activity?.startedAt,
+        isRunning: worker.run?.status == .running,
+        canStop: store.workspaceCanStopWorker(worker.id))
+    }
+    let pastWorkers = transcriptOrder.reversed()
+      .filter { $0.isWorkerTask && !workerIDs.contains($0.id) && ($0.run?.status == .completed || $0.run?.status == .failed || $0.run?.status == .cancelled) }
+      .prefix(12)
+      .map { worker in
+        let status: String = switch worker.run?.status {
+        case .completed: "已完成"
+        case .failed: "失败"
+        case .cancelled: "已停止"
+        default: "已结束"
+        }
+        return T3InspectorWorkerItem(
+          id: worker.id,
+          title: store.workspaceOriginPrompt(for: worker.id, in: threadID),
+          statusLabel: status,
+          startedAt: nil,
+          isRunning: false,
+          canStop: false)
+      }
+    let status = inspectorStatus(working: isBusy || !activeWorkers.isEmpty)
+    let modelSummary: String = {
+      if let bot {
+        let model = bot.model.isEmpty ? "CLI 默认" : bot.model
+        return "\(bot.runtime.chooserLabel) · \(model)"
+      }
+      return "\(thread.members.count) 位成员"
+    }()
+    let usage = store.workspaceContextUsage(for: threadID).map { value in
+      T3InspectorContextUsage(
+        usedTokens: value.usedTokens,
+        maxTokens: value.maxTokens,
+        inputTokens: value.inputTokens,
+        cachedInputTokens: value.cachedInputTokens,
+        outputTokens: value.outputTokens,
+        isEstimated: value.isEstimated,
+        summaryText: value.formattedSummary,
+        fraction: value.usedPercentage.map { $0 / 100 })
+    }
+    let gitInfo = T3InspectorGitInfo(
+      isGitRepo: gitSnapshot.isGitRepo,
+      branch: gitSnapshot.branch,
+      upstream: gitSnapshot.upstream,
+      addedLines: gitSnapshot.addedLines,
+      deletedLines: gitSnapshot.deletedLines,
+      changedFiles: gitSnapshot.changedFiles.map {
+        T3InspectorGitChangedFile(path: $0.path, status: $0.status, added: $0.added, deleted: $0.deleted)
+      },
+      localBranches: gitSnapshot.localBranches)
+    let members = thread.members.sorted { $0.position < $1.position }.compactMap { $0.agentID.flatMap(workspace.agent) }
+    return T3RightInspector(
+      tab: $inspectorTab,
+      isGroup: thread.kind == .group,
+      runtime: bot?.runtime,
+      modelSummary: modelSummary,
+      harnessStatusLabel: status.label,
+      statusTone: status.tone,
+      workingDirectory: thread.workingDirectory,
+      savedTasks: thread.savedTasks,
+      gitInfo: gitInfo,
+      activeWorkers: activeWorkers,
+      pastWorkers: pastWorkers,
+      groupMembers: members,
+      contextUsage: usage,
+      machineLoad: machineLoad,
+      callbacks: inspectorCallbacks,
+      onClose: { showDetails = false },
+      libraryContent: {
+        ConversationLibraryPane(
+          threadID: threadID, store: store, jumpTo: jumpTo, openArtifact: { previewedArtifact = $0 })
+      },
+      settingsContent: {
+        ConversationSettingsPane(
+          threadID: threadID, store: store, editMembers: { showMembers = true }, jumpTo: jumpTo)
+      })
+  }
+
+  private var inspectorCallbacks: T3InspectorCallbacks {
+    T3InspectorCallbacks(
+      onOpenComputerSettings: { configuringComputer = true },
+      onChooseWorkdir: chooseWorkingDirectory,
+      onOpenInFinder: {
+        guard !thread.workingDirectory.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: (thread.workingDirectory as NSString).expandingTildeInPath, isDirectory: true))
+      },
+      onOpenInApp: { appURL in
+        guard !thread.workingDirectory.isEmpty else { return }
+        let dirURL = URL(fileURLWithPath: (thread.workingDirectory as NSString).expandingTildeInPath, isDirectory: true)
+        NSWorkspace.shared.open([dirURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+      },
+      onCopyPath: {
+        guard !thread.workingDirectory.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(thread.workingDirectory, forType: .string)
+      },
+      onAddRoutine: { teachingRoutine = true },
+      onRunRoutine: { taskID in _ = workspace.apply(.runTask(threadID: threadID, taskID: taskID)) },
+      onToggleRoutinePause: { taskID, paused in
+        _ = workspace.apply(.pauseTask(threadID: threadID, taskID: taskID, paused: paused))
+      },
+      onSwitchBranch: switchGitBranch,
+      onRefreshGit: { gitRefreshNonce &+= 1 },
+      onStopWorker: { workerID in _ = workspace.apply(.stopWorker(messageID: workerID)) },
+      onJumpToMessage: jumpTo,
+      onOpenPersonalAgent: { if bot != nil { personalAgentTab = .subscriptions } },
+      onEditMembers: { showMembers = true },
+      onOpenSettingsTab: { inspectorTab = .settings })
+  }
+
+  private func inspectorStatus(working: Bool) -> (label: String, tone: StatusTone) {
+    if thread.archived { return ("已归档", .idle) }
+    if working { return ("工作中", .warning) }
+    var isDirectory: ObjCBool = false
+    let runtimes = bot.map { [$0.runtime] }
+      ?? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agentID.flatMap { workspace.agent($0)?.runtime } }
+    if !thread.workingDirectory.hasPrefix("/")
+      || !FileManager.default.fileExists(atPath: thread.workingDirectory, isDirectory: &isDirectory)
+      || !isDirectory.boolValue {
+      return ("目录不可用", .danger)
+    }
+    if runtimes.isEmpty { return ("无成员", .danger) }
+    if Set(runtimes).contains(where: { RuntimeDiscovery.find($0, override: thread.binaryPath) == nil }) {
+      return ("缺少 CLI", .danger)
+    }
+    if runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
+      return ("未验证", .warning)
+    }
+    return ("就绪", .ready)
+  }
+
+  private func chooseWorkingDirectory() {
+    guard !thread.archived else { return }
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.message = "选择工作目录"
+    if !thread.workingDirectory.isEmpty {
+      panel.directoryURL = URL(fileURLWithPath: (thread.workingDirectory as NSString).expandingTildeInPath, isDirectory: true)
+    }
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    let result = workspace.apply(.updateThreadComputer(
+      threadID: threadID, workingDirectory: url.path, binaryPath: nil))
+    if result.succeeded {
+      Task { await fileIndex.invalidate() }
+      gitRefreshNonce &+= 1
+    } else {
+      actionError = result.errorMessage ?? store.errorMessage ?? "无法更新工作目录。"
+      store.errorMessage = nil
+    }
+  }
+
+  private func switchGitBranch(_ branch: String) {
+    let dir = thread.workingDirectory
+    guard !dir.isEmpty else { return }
+    Task {
+      do {
+        try await GitWorkspaceInspector.switchBranch(branch, in: dir)
+        await fileIndex.invalidate(directory: dir)
+        gitRefreshNonce &+= 1
+      } catch {
+        actionError = error.localizedDescription
+      }
     }
   }
 
   private var chatColumn: some View {
     VStack(spacing: 0) {
+      T3ChatHeader(
+        title: thread.title,
+        avatar: bot?.avatarStyle,
+        groupMembers: thread.members,
+        agents: agents,
+        runtimeLabel: bot?.runtime.chooserLabel,
+        isUnverified: bot.map { !RuntimeCapabilities.isVerified($0.runtime) } ?? false,
+        isInspectorOpen: showDetails,
+        activeInspectorTab: inspectorTab,
+        leadingClearance: leadingClearance,
+        onSelectTab: { tab in
+          if showDetails && inspectorTab == tab {
+            showDetails = false
+          } else {
+            inspectorTab = tab
+            showDetails = true
+          }
+        },
+        onToggleInspector: { showDetails.toggle() })
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
         PermissionRequestCard(
           request: request, stopLabel: thread.kind == .group ? "停止这轮回复" : "停止这次回复",
@@ -178,11 +433,13 @@ struct ConversationView: View {
           Text("允许 \(bot?.name ?? "它") 继续？").font(Theme.Typography.h3)
             .foregroundStyle(Theme.Palette.textPrimary)
         }
-        .padding(.horizontal, 20).padding(.bottom, 10)
+        .padding(.horizontal, 20).padding(.vertical, 10)
       }
       let activeWorkers = messages.filter { store.workspaceActiveWorkerIDs(in: threadID).contains($0.id) }
+      let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
+      let queuedMessages = transcriptOrder.filter { queuedIDs.contains($0.id) }
       let visible = transcriptOrder.filter {
-        !$0.hidden && !$0.isInFlightWorker
+        !$0.hidden && !$0.isInFlightWorker && !queuedIDs.contains($0.id)
       }
       if thread.kind == .group, !visible.isEmpty {
         HStack(alignment: .top) {
@@ -193,13 +450,14 @@ struct ConversationView: View {
                   Button("@" + agent.name) {
                     composerDraft.text +=
                       store.workspaceReadableMention(agentID: agent.id, inThread: threadID) + " "
+                    editorController.setTextAndMoveCursorToEnd(composerDraft.text)
                   }
                   .buttonStyle(QuietChipStyle()).help("插入提及 · " + agent.domain)
                 }
               }
             }
           }
-        }.padding(.horizontal, 20).padding(.bottom, 8)
+        }.padding(.horizontal, 20).padding(.vertical, 6)
       }
       let finishedWorkers = visible.filter {
         $0.isWorkerTask && ($0.run?.status == .completed || $0.run?.status == .failed)
@@ -216,11 +474,10 @@ struct ConversationView: View {
         .prefix { $0.sequence > readReplySequence }.count(where: \.isTranscriptReply)
       let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
       let busy = store.workspaceIsBusy(threadID)
-      let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
       ZStack(alignment: .bottom) {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
-          bottomClearance: max(60, composerDockHeight + 12),
+          bottomClearance: max(80, composerDockHeight + 16),
           onSelectionChange: { quote = $0 }
         ) { index, message in
           let retry = retryAction(for: message, at: index, in: visible, newest: newest, busy: busy)
@@ -254,16 +511,10 @@ struct ConversationView: View {
               jumpTo: jumpTo,
               reply: thread.archived ? nil : {
                 composerDraft.replyToID = message.id
-                composing = true
+                composerFocused = true
+                editorController.focus()
               },
-              recallQueued: queuedIDs.contains(message.id) ? {
-                if workspace.apply(.recallQueued(threadID: threadID, messageID: message.id)).succeeded {
-                  composing = true
-                } else {
-                  recallError = store.errorMessage ?? "这条消息没有收回。"
-                  store.errorMessage = nil
-                }
-              } : nil,
+              recallQueued: nil,
               openArtifact: { previewedArtifact = $0 },
               react: { emoji in
                 _ = workspace.apply(.setReaction(messageID: message.id, reaction: message.reaction == emoji ? nil : emoji))
@@ -322,7 +573,7 @@ struct ConversationView: View {
               welcomeHero.fixedSize(horizontal: false, vertical: true)
               ScrollView { welcomeHero.frame(maxWidth: .infinity) }
             }
-            .padding(.top, 44).padding(.bottom, composerDockHeight)
+            .padding(.top, 24).padding(.bottom, composerDockHeight)
           }
         }
         .overlay(alignment: .bottom) {
@@ -388,7 +639,7 @@ struct ConversationView: View {
         .overlay(alignment: .topLeading) {
           if let quote, quote.rect.intersects(CGRect(origin: .zero, size: quote.container)) {
             AddToChatPill { quoteIntoDraft(quote) }
-              .offset(x: pillOffset(for: quote), y: max(44, quote.rect.minY - 42))
+              .offset(x: pillOffset(for: quote), y: max(12, quote.rect.minY - 42))
               .transition(.scale(scale: 0.86).combined(with: .opacity))
           }
         }
@@ -397,16 +648,33 @@ struct ConversationView: View {
           transcriptFade(top: true).opacity(scrolled ? 1 : 0)
             .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: scrolled)
         }
-        .overlay(alignment: .top) { floatingHeader }
 
         GlassEffectContainer(spacing: 0) {
-          ComposerView(threadID: threadID, store: store, draft: composerDraft,
-            queued: queuedIDs.count, composing: $composing) {
+          T3ConversationComposer(
+            threadID: threadID,
+            store: store,
+            draft: composerDraft,
+            queuedMessages: queuedMessages,
+            gitSnapshot: gitSnapshot,
+            fileIndex: fileIndex,
+            editorController: editorController,
+            voiceController: voiceController,
+            isFocused: $composerFocused,
+            openModelPicker: $openModelPicker,
+            openEffortPicker: $openEffortPicker,
+            onTeachRoutine: { teachingRoutine = true },
+            onOpenPersonalAgent: { tab in if bot != nil { personalAgentTab = tab } },
+            onChooseWorkdir: chooseWorkingDirectory,
+            onSwitchBranch: switchGitBranch,
+            onRefreshGit: { gitRefreshNonce &+= 1 },
+            onError: { actionError = $0 },
+            onFollowLatest: { follow = true }) {
             if !activeWorkers.isEmpty {
               LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
                 requestedWorkerID: requestedWorkerID)
             }
           }
+          .padding(.bottom, 8)
         }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { composerDockHeight = $0 }
       }
@@ -419,29 +687,6 @@ struct ConversationView: View {
 
   private var messageOrderKey: [UUID: Int] {
     messages.reduce(into: [:]) { $0[$1.id] = $1.sequence }
-  }
-
-  private var floatingHeader: some View {
-    Button { showDetails.toggle() } label: {
-      HStack(spacing: 8) {
-        if let bot {
-          AvatarView(style: bot.avatarStyle, size: 22)
-        } else {
-          RoomMark(members: thread.members, agents: agents, size: 22)
-        }
-        Text(thread.title).font(Theme.Typography.headerTitle)
-          .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-      }
-      .padding(.leading, 6).padding(.trailing, 11).padding(.vertical, 5)
-    }
-    .buttonStyle(QuietHoverStyle(radius: 999))
-    .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
-    .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
-    .accessibilityLabel(showDetails ? "收起会话详情" : "查看会话详情")
-    .accessibilityValue(thread.title).help(showDetails ? "收起会话详情" : "查看会话详情")
-    .padding(.horizontal, 62).padding(.top, 7)
-    .frame(maxWidth: .infinity)
-    .overlay(alignment: .trailing) { statusBadge.padding(.trailing, 20).padding(.top, 7) }
   }
 
   private var welcomeHero: some View {
@@ -506,7 +751,9 @@ struct ConversationView: View {
         let draft = composerDraft
         if draft.text.isEmpty { draft.text = prompt.text }
         else { draft.text += "\n" + prompt.text }
-        composing = true
+        editorController.setTextAndMoveCursorToEnd(draft.text)
+        composerFocused = true
+        editorController.focus()
       }
       .buttonStyle(QuietChipStyle())
     }
@@ -563,17 +810,9 @@ struct ConversationView: View {
     draft.text = quoted + draft.text
     workspace.syncDraft(in: threadID)
     quote = nil
-    composing = true
-  }
-
-  @ViewBuilder private var statusBadge: some View {
-    if !store.workspaceIsBusy(threadID), let runtime = bot?.runtime,
-      !RuntimeCapabilities.isVerified(runtime)
-    {
-      Text("未验证").font(Theme.Typography.micro).foregroundStyle(Theme.Palette.warning)
-        .padding(.horizontal, 7).padding(.vertical, 3).gSurface(999)
-        .help("\(runtime.chooserLabel) 尚未完成兼容验证。")
-    }
+    editorController.setTextAndMoveCursorToEnd(draft.text)
+    composerFocused = true
+    editorController.focus()
   }
 }
 
@@ -684,7 +923,7 @@ private struct TranscriptScroll<Row: View>: View {
       .frame(maxWidth: .infinity, alignment: .top)
       .background(TranscriptSelectionProbe(onChange: onSelectionChange))
     }
-    .contentMargins(.top, 54, for: .scrollContent)
+    .contentMargins(.top, 14, for: .scrollContent)
     .defaultScrollAnchor(.bottom)
     .defaultScrollAnchor(.top, for: .alignment)
     .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
@@ -870,63 +1109,27 @@ private struct RoomMembersEditor: View {
   }
 }
 
-private enum MentionCandidate: Identifiable {
-  case member(WorkspaceMember, WorkspaceAgent?)
-  case agent(WorkspaceAgent)
-  case group(WorkspaceThread)
-
-  var id: UUID {
-    switch self {
-    case .member(let member, _): return member.id
-    case .agent(let agent): return agent.id
-    case .group(let room): return room.id
-    }
-  }
-
-  var title: String {
-    switch self {
-    case .member(_, let agent): return agent?.name ?? "Bot"
-    case .agent(let agent): return agent.name
-    case .group(let room): return room.title
-    }
-  }
-
-  var avatarStyle: AvatarStyle? {
-    switch self {
-    case .member(_, let agent): return agent?.avatarStyle
-    case .agent(let agent): return agent.avatarStyle
-    case .group: return nil
-    }
-  }
-
-  var groupMembers: [WorkspaceMember]? {
-    if case .group(let room) = self { return room.members }
-    return nil
-  }
-
-  var kindLabel: String {
-    switch self {
-    case .member, .agent: return "Bot"
-    case .group: return "群聊"
-    }
-  }
-
-  var kindDetail: String? {
-    if case .group(let room) = self {
-      let n = room.members.count
-      return n == 1 ? "1 Bot" : "\(n) Bots"
-    }
-    return nil
-  }
-}
-
-private struct ComposerView<Accessory: View>: View {
+private struct T3ConversationComposer<Accessory: View>: View {
   let threadID: UUID
   let store: SessionStore
   @Bindable var draft: ComposerDraftContent
-  let queued: Int
-  @FocusState.Binding var composing: Bool
+  let queuedMessages: [WorkspaceMessage]
+  let gitSnapshot: GitWorkspaceSnapshot
+  let fileIndex: WorkspaceFileIndex
+  let editorController: T3ComposerEditorController
+  let voiceController: T3VoiceDictationController
+  @Binding var isFocused: Bool
+  @Binding var openModelPicker: Bool
+  @Binding var openEffortPicker: Bool
+  let onTeachRoutine: () -> Void
+  let onOpenPersonalAgent: (PersonalAgentSettingsTab) -> Void
+  let onChooseWorkdir: () -> Void
+  let onSwitchBranch: (String) -> Void
+  let onRefreshGit: () -> Void
+  let onError: (String) -> Void
+  let onFollowLatest: () -> Void
   @ViewBuilder let accessory: () -> Accessory
+
   private var workspace: WorkspaceClient { store.workspaceClient }
   private var thread: WorkspaceThread {
     workspace.conversation(threadID)?.thread ?? workspace.thread(threadID) ?? WorkspaceThread(
@@ -936,7 +1139,45 @@ private struct ComposerView<Accessory: View>: View {
       preview: "", harnessBinaries: [:], messageCount: 0)
   }
   private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
+
+  private struct DismissedTrigger: Equatable {
+    let kind: ComposerTriggerKind
+    let utf16Range: NSRange
+    let text: String
+  }
+
+  private struct BuiltinSlashCommand: Equatable {
+    let command: String
+    let title: String
+    let description: String
+    let symbol: String
+  }
+
+  private static var builtinCommands: [BuiltinSlashCommand] {
+    [
+      .init(command: "model", title: "/model", description: "切换模型与 Harness", symbol: "cpu"),
+      .init(command: "effort", title: "/effort", description: "调整思考深度", symbol: "slider.horizontal.3"),
+      .init(command: "new", title: "/new", description: "开启新会话（保留历史记录）", symbol: "plus.bubble"),
+      .init(command: "stop", title: "/stop", description: "停止当前回复", symbol: "stop.circle"),
+      .init(command: "task", title: "/task", description: "添加常用任务", symbol: "record.circle"),
+      .init(command: "wiki", title: "/wiki", description: "打开记忆与资料库", symbol: "book.closed"),
+      .init(command: "sub", title: "/sub", description: "打开主动订阅设置", symbol: "bell.badge"),
+      .init(command: "clear", title: "/clear", description: "清空输入框与附件", symbol: "trash"),
+    ]
+  }
+
+  @State private var cursorUTF16 = 0
+  @State private var editorHeight: CGFloat = 48
   @State private var attachmentError: String?
+  @State private var indexedFiles: [WorkspaceFileEntry] = []
+  @State private var triggerLoading = false
+  @State private var selectedTriggerIndex = 0
+  @State private var dismissedTrigger: DismissedTrigger?
+  @State private var editingQueuedID: UUID?
+  @State private var stashedDraft: (text: String, attachments: [AttachmentStore.Pending], replyToID: UUID?)?
+  @State private var historyIndex: Int?
+  @State private var savedDraftBeforeHistory = ""
+
   private var pending: [AttachmentStore.Pending] {
     get { draft.attachments }
     nonmutating set { draft.attachments = newValue }
@@ -945,39 +1186,529 @@ private struct ComposerView<Accessory: View>: View {
     get { draft.replyToID }
     nonmutating set { draft.replyToID = newValue }
   }
-  @State private var dropping = false
-  @State private var selection: TextSelection?
-  @State private var selectedMention = 0
-  @State private var appeared = false
-  @State private var teachingRoutine = false
-  @State private var showComposerActions = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var isBusy: Bool { store.workspaceIsBusy(threadID) }
 
   private var canSend: Bool {
+    if thread.archived { return false }
     let hasText = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    return (hasText || !pending.isEmpty) && !thread.archived
+    if let editingQueuedID,
+      let queued = queuedMessages.first(where: { $0.id == editingQueuedID })
+    {
+      return hasText || !queued.attachments.isEmpty
+    }
+    return hasText || !pending.isEmpty
   }
 
-  private var composerPlaceholder: String {
+  private var placeholder: String {
+    if editingQueuedID != nil { return "修改这条排队消息…" }
     if !pending.isEmpty { return "输入消息，或直接发送" }
-    if thread.kind == .group { return "给群聊发消息" }
-    return "给 \(bot?.name ?? thread.title) 发消息"
+    if thread.kind == .group { return "给群聊发消息。@ 提及 Bot 或引用文件，$ 使用技能，/ 输入命令" }
+    return "想问什么都可以。@ 引用文件，$ 使用技能，/ 输入命令"
+  }
+
+  private var activeTrigger: ComposerTriggerMatch? {
+    guard !thread.archived, editingQueuedID == nil,
+      let match = ComposerTriggerParser.parse(text: draft.text, cursorUTF16: cursorUTF16)
+    else { return nil }
+    if let dismissed = dismissedTrigger,
+      dismissed.kind == match.kind,
+      dismissed.utf16Range == match.utf16Range,
+      dismissed.text == draft.text
+    {
+      return nil
+    }
+    return match
+  }
+
+  private var mentionFileQueryKey: String {
+    guard let trigger = activeTrigger, trigger.kind == .mention else { return "" }
+    return "\(thread.workingDirectory)|\(trigger.query)"
+  }
+
+  private func triggerHeader(for kind: ComposerTriggerKind) -> String {
+    switch kind {
+    case .mention: thread.kind == .group ? "提及成员与引用文件" : "引用文件与 Bot"
+    case .skill: "使用技能"
+    case .slash: "输入命令"
+    }
+  }
+
+  private func triggerOptions(for match: ComposerTriggerMatch) -> [T3TriggerOption] {
+    let query = match.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch match.kind {
+    case .mention:
+      var options: [T3TriggerOption] = []
+      if thread.kind == .group {
+        let members = thread.members.sorted { $0.position < $1.position }
+        for member in members {
+          guard let agent = member.agentID.flatMap(workspace.agent) else { continue }
+          if query.isEmpty || agent.name.lowercased().contains(query) {
+            options.append(T3TriggerOption(
+              id: "member:\(member.id)",
+              kind: .bot,
+              title: agent.name,
+              subtitle: agent.domain,
+              badge: "成员",
+              symbol: "person.fill",
+              avatarStyle: agent.avatarStyle,
+              groupMembers: nil,
+              payload: store.workspaceReadableMention(agentID: agent.id, inThread: threadID)))
+          }
+        }
+      } else {
+        let roster = store.workspaceMentionCandidates(excluding: bot?.id)
+        for agent in roster.agents where query.isEmpty || agent.name.lowercased().contains(query) {
+          options.append(T3TriggerOption(
+            id: "bot:\(agent.id)",
+            kind: .bot,
+            title: agent.name,
+            subtitle: agent.domain,
+            badge: "Bot",
+            symbol: "person.fill",
+            avatarStyle: agent.avatarStyle,
+            groupMembers: nil,
+            payload: store.workspaceReadableMention(agentID: agent.id, inThread: threadID)))
+        }
+        for room in roster.groups where query.isEmpty || room.title.lowercased().contains(query) {
+          options.append(T3TriggerOption(
+            id: "group:\(room.id)",
+            kind: .group,
+            title: room.title,
+            subtitle: "\(room.members.count) Bots",
+            badge: "群聊",
+            symbol: "person.3",
+            avatarStyle: nil,
+            groupMembers: room.members,
+            payload: store.workspaceReadableGroupMention(threadID: room.id)))
+        }
+      }
+      for entry in indexedFiles {
+        options.append(T3TriggerOption(
+          id: "file:\(entry.relativePath)",
+          kind: entry.isDirectory ? .folder : .file,
+          title: entry.name,
+          subtitle: entry.parentPath.isEmpty ? entry.relativePath : entry.parentPath,
+          badge: entry.isDirectory ? "目录" : nil,
+          symbol: entry.isDirectory ? "folder" : "doc.text",
+          avatarStyle: nil,
+          groupMembers: nil,
+          payload: "@\(entry.relativePath)"))
+      }
+      return options
+
+    case .skill:
+      return skillOptions(query: query)
+
+    case .slash:
+      var options: [T3TriggerOption] = Self.builtinCommands.compactMap { cmd in
+        let matches = query.isEmpty
+          || cmd.command.contains(query)
+          || cmd.description.localizedCaseInsensitiveContains(query)
+        guard matches else { return nil }
+        return T3TriggerOption(
+          id: "cmd:\(cmd.command)",
+          kind: .command,
+          title: cmd.title,
+          subtitle: cmd.description,
+          badge: "命令",
+          symbol: cmd.symbol,
+          avatarStyle: nil,
+          groupMembers: nil,
+          payload: cmd.command)
+      }
+      options += skillOptions(query: query)
+      return options
+    }
+  }
+
+  private func skillOptions(query: String) -> [T3TriggerOption] {
+    store.workspaceComposerSkills(agentID: bot?.id, workingDirectory: thread.workingDirectory)
+      .filter {
+        query.isEmpty
+          || $0.name.localizedCaseInsensitiveContains(query)
+          || $0.description.localizedCaseInsensitiveContains(query)
+      }
+      .prefix(30)
+      .map { skill in
+        T3TriggerOption(
+          id: "skill:\(skill.id)",
+          kind: .skill,
+          title: skill.name,
+          subtitle: skill.description,
+          badge: skill.source == "knowledge" ? "已验证" : "技能",
+          symbol: "wand.and.stars",
+          avatarStyle: nil,
+          groupMembers: nil,
+          payload: "$\(skill.name)")
+      }
+  }
+
+  private var footerContext: T3ComposerFooterContext {
+    let dir = thread.workingDirectory
+    let label = dir.isEmpty ? "未选择目录" : URL(fileURLWithPath: dir).lastPathComponent
+    return T3ComposerFooterContext(
+      workdirPath: dir,
+      workdirLabel: label.isEmpty ? dir : label,
+      branchName: gitSnapshot.branch.isEmpty ? nil : gitSnapshot.branch,
+      localBranches: gitSnapshot.localBranches,
+      isGitRepo: gitSnapshot.isGitRepo)
+  }
+
+  private var queuedItems: [T3QueuedMessageItem] {
+    queuedMessages.map { message in
+      let ordered = message.orderedAttachments
+      return T3QueuedMessageItem(
+        id: message.id,
+        text: message.text,
+        imagePaths: ordered.filter(\.isImage).map(\.url),
+        attachmentNames: ordered.filter { !$0.isImage }.map(\.filename),
+        canPromote: !thread.archived,
+        canEdit: !thread.archived)
+    }
+  }
+
+  private var pendingItems: [T3ComposerPendingItem] {
+    pending.map { item in
+      T3ComposerPendingItem(
+        id: item.id,
+        filename: item.filename,
+        isImage: item.isImage,
+        fileURL: nil,
+        stagedData: item.isImage ? item.data : nil)
+    }
+  }
+
+  private var replyQuote: T3ComposerReplyQuote? {
+    guard editingQueuedID == nil,
+      let replyingTo,
+      let quoted = workspace.messages(in: threadID).first(where: { $0.id == replyingTo })
+    else { return nil }
+    return T3ComposerReplyQuote(
+      sender: quoted.role == .user ? "你" : (quoted.senderName ?? thread.title),
+      text: quoted.quotePreviewText)
+  }
+
+  private var statusHint: String? {
+    if isBusy && thread.kind == .group {
+      return store.nextRoomResponder[threadID].map { "下一位 · \($0)" } ?? "等待本轮群聊结束"
+    }
+    return nil
+  }
+
+  var body: some View {
+    let match = activeTrigger
+    let options = match.map(triggerOptions(for:)) ?? []
+    let triggerOpen = match != nil && (triggerLoading || !options.isEmpty)
+    let clampedIndex = options.isEmpty ? 0 : min(max(0, selectedTriggerIndex), options.count - 1)
+    let canSteer = isBusy && store.workspaceCanSteer(threadID) && canSend && pending.isEmpty && replyingTo == nil && editingQueuedID == nil
+
+    T3ComposerDock(
+      text: $draft.text,
+      cursorUTF16: $cursorUTF16,
+      editorHeight: $editorHeight,
+      isFocused: $isFocused,
+      placeholder: placeholder,
+      isEditable: !thread.archived,
+      isBusy: isBusy,
+      canSend: canSend,
+      queued: queuedItems,
+      editingQueuedID: editingQueuedID,
+      replyQuote: replyQuote,
+      pendingItems: editingQueuedID == nil ? pendingItems : [],
+      statusHint: statusHint,
+      attachmentError: attachmentError,
+      footer: footerContext,
+      triggerOpen: triggerOpen,
+      triggerHeader: match.map { triggerHeader(for: $0.kind) } ?? "",
+      triggerOptions: options,
+      triggerSelectedIndex: clampedIndex,
+      triggerLoading: triggerLoading,
+      agents: workspace.catalog.agents,
+      voice: voiceController,
+      editorController: editorController,
+      canPasteImages: pasteboardHasImage(),
+      canTeach: thread.kind == .direct && bot != nil,
+      canSteer: canSteer,
+      onSubmit: submitOrSave,
+      onStop: { _ = workspace.apply(.cancelReply(threadID: threadID)) },
+      onSend: submitOrSave,
+      onSteer: steerDraft,
+      onTeachRoutine: onTeachRoutine,
+      onAcceptMenu: { acceptTrigger(match: match, options: options, index: clampedIndex) },
+      onMoveMenu: { delta in
+        guard !options.isEmpty else { return }
+        selectedTriggerIndex = (clampedIndex + delta + options.count) % options.count
+      },
+      onHistoryNavigate: navigateHistory,
+      onEscape: {
+        if let match, triggerOpen {
+          dismissedTrigger = DismissedTrigger(kind: match.kind, utf16Range: match.utf16Range, text: draft.text)
+          return true
+        }
+        if editingQueuedID != nil {
+          cancelQueuedEdit()
+          return true
+        }
+        return false
+      },
+      onPasteImages: acceptPastedImages,
+      onDropFileURLs: { urls in
+        addFiles(urls)
+        return true
+      },
+      onChooseImages: { chooseAttachments(imagesOnly: true) },
+      onChooseFiles: { chooseAttachments(imagesOnly: false) },
+      onRemovePending: { id in pending.removeAll { $0.id == id } },
+      onCancelReply: { replyingTo = nil },
+      onPromoteQueued: promoteQueued,
+      onMoveQueued: moveQueued,
+      onEditQueued: beginQueuedEdit,
+      onDeleteQueued: deleteQueued,
+      onCancelQueuedEdit: cancelQueuedEdit,
+      onHoverTrigger: { selectedTriggerIndex = $0 },
+      onPickTrigger: { option in
+        guard let match else { return }
+        applyTrigger(option, match: match)
+      },
+      onOpenWorkdir: onChooseWorkdir,
+      onSelectBranch: onSwitchBranch,
+      onRefreshGit: onRefreshGit,
+      modelControl: {
+        if thread.kind == .direct, let agent = bot {
+          T3ModelAndEffortTrigger(
+            agent: agent, thread: thread, store: store,
+            openModelPicker: $openModelPicker,
+            openEffortPicker: $openEffortPicker)
+        }
+      },
+      accessory: accessory)
+    .task(id: mentionFileQueryKey) {
+      guard let trigger = activeTrigger, trigger.kind == .mention else {
+        indexedFiles = []
+        triggerLoading = false
+        return
+      }
+      let dir = thread.workingDirectory
+      guard !dir.isEmpty else {
+        indexedFiles = []
+        triggerLoading = false
+        return
+      }
+      triggerLoading = indexedFiles.isEmpty
+      let found = await fileIndex.files(in: dir, query: trigger.query, limit: 25)
+      guard !Task.isCancelled else { return }
+      indexedFiles = found
+      triggerLoading = false
+    }
+    .onChange(of: match?.query) { _, _ in selectedTriggerIndex = 0 }
+    .onChange(of: match?.kind) { _, _ in selectedTriggerIndex = 0 }
+    .onChange(of: draft.text) { _, newValue in
+      if let dismissed = dismissedTrigger, dismissed.text != newValue {
+        dismissedTrigger = nil
+      }
+    }
+  }
+
+  private func submitOrSave() {
+    guard canSend else { return }
+    if editingQueuedID != nil {
+      saveQueuedEdit()
+    } else {
+      sendDraft()
+    }
   }
 
   private func sendDraft() {
     guard canSend else { return }
-    // Preserve staged files when the turn is refused.
+    historyIndex = nil
+    savedDraftBeforeHistory = ""
     workspace.persistDraft(in: threadID)
     let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
     let attachments = pending.map(WorkspacePendingAttachment.init)
-    guard workspace.apply(.send(
+    let result = workspace.apply(.send(
       threadID: threadID, prompt: draft.text, attachments: attachments, replyTo: replyingTo,
-      preservingDraft: false), id: commandID).succeeded
-    else { return }
-    withAnimation(reduceMotion ? nil : Theme.Motion.ease(Theme.Motion.standard)) {
+      preservingDraft: false), id: commandID)
+    guard result.succeeded else {
+      onError(result.errorMessage ?? store.errorMessage ?? "未能发送消息。")
+      store.errorMessage = nil
+      return
+    }
+    pending = []
+    attachmentError = nil
+    replyingTo = nil
+    cursorUTF16 = 0
+    editorController.setTextAndMoveCursorToEnd("")
+    onFollowLatest()
+  }
+
+  private func steerDraft() {
+    guard canSend else { return }
+    workspace.persistDraft(in: threadID)
+    let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
+    let result = workspace.apply(.steer(threadID: threadID, prompt: draft.text), id: commandID)
+    if result.succeeded {
+      historyIndex = nil
+      savedDraftBeforeHistory = ""
+      cursorUTF16 = 0
+      editorController.setTextAndMoveCursorToEnd("")
+    } else {
+      onError(result.errorMessage ?? store.errorMessage ?? "未能补充到当前回复。")
+      store.errorMessage = nil
+    }
+  }
+
+  private func acceptTrigger(match: ComposerTriggerMatch?, options: [T3TriggerOption], index: Int) -> Bool {
+    guard let match, options.indices.contains(index) else { return false }
+    applyTrigger(options[index], match: match)
+    return true
+  }
+
+  private func applyTrigger(_ option: T3TriggerOption, match: ComposerTriggerMatch) {
+    dismissedTrigger = nil
+    if option.kind == .command {
+      editorController.replaceUTF16Range(match.utf16Range, with: "")
+      runSlashCommand(option.payload)
+    } else {
+      editorController.replaceUTF16Range(match.utf16Range, with: option.payload + " ")
+      isFocused = true
+      editorController.focus()
+    }
+  }
+
+  private func runSlashCommand(_ command: String) {
+    switch command {
+    case "model":
+      openModelPicker = true
+    case "effort":
+      openEffortPicker = true
+    case "new":
+      let result = workspace.apply(.freshSession(threadID: threadID))
+      if !result.succeeded {
+        onError(result.errorMessage ?? store.errorMessage ?? "无法开启新会话。")
+        store.errorMessage = nil
+      }
+    case "stop":
+      _ = workspace.apply(.cancelReply(threadID: threadID))
+    case "task":
+      onTeachRoutine()
+    case "wiki":
+      onOpenPersonalAgent(.memory)
+    case "sub":
+      onOpenPersonalAgent(.subscriptions)
+    case "clear":
+      draft.text = ""
       pending = []
-      attachmentError = nil
       replyingTo = nil
+      attachmentError = nil
+      cursorUTF16 = 0
+      editorController.setTextAndMoveCursorToEnd("")
+    default:
+      break
+    }
+  }
+
+  private func navigateHistory(_ delta: Int) -> Bool {
+    guard editingQueuedID == nil else { return false }
+    let history = store.workspacePromptHistory(in: threadID, limit: 40)
+    guard !history.isEmpty else { return false }
+    if delta < 0 {
+      if let current = historyIndex {
+        let next = max(0, current - 1)
+        historyIndex = next
+        let text = history[next]
+        draft.text = text
+        editorController.setTextAndMoveCursorToEnd(text)
+      } else {
+        guard draft.text.isEmpty else { return false }
+        savedDraftBeforeHistory = draft.text
+        let next = history.count - 1
+        historyIndex = next
+        let text = history[next]
+        draft.text = text
+        editorController.setTextAndMoveCursorToEnd(text)
+      }
+      return true
+    } else {
+      guard let current = historyIndex else { return false }
+      if current + 1 < history.count {
+        let next = current + 1
+        historyIndex = next
+        let text = history[next]
+        draft.text = text
+        editorController.setTextAndMoveCursorToEnd(text)
+      } else {
+        let restored = savedDraftBeforeHistory
+        historyIndex = nil
+        draft.text = restored
+        editorController.setTextAndMoveCursorToEnd(restored)
+      }
+      return true
+    }
+  }
+
+  private func promoteQueued(_ messageID: UUID) {
+    let result = workspace.apply(.promoteQueued(threadID: threadID, messageID: messageID))
+    if !result.succeeded {
+      onError(result.errorMessage ?? store.errorMessage ?? "无法立即发送这条排队消息。")
+      store.errorMessage = nil
+    }
+  }
+
+  private func moveQueued(_ messageID: UUID, delta: Int) {
+    let result = workspace.apply(.reorderQueued(threadID: threadID, messageID: messageID, moveUp: delta < 0))
+    if !result.succeeded {
+      onError(result.errorMessage ?? store.errorMessage ?? "无法调整排队顺序。")
+      store.errorMessage = nil
+    }
+  }
+
+  private func beginQueuedEdit(_ messageID: UUID) {
+    guard let message = queuedMessages.first(where: { $0.id == messageID }) else { return }
+    if editingQueuedID == nil {
+      stashedDraft = (draft.text, pending, replyingTo)
+    }
+    editingQueuedID = messageID
+    draft.text = message.text
+    editorController.setTextAndMoveCursorToEnd(message.text)
+    isFocused = true
+    editorController.focus()
+  }
+
+  private func saveQueuedEdit() {
+    guard let id = editingQueuedID else { return }
+    let result = workspace.apply(.updateQueued(threadID: threadID, messageID: id, text: draft.text))
+    guard result.succeeded else {
+      onError(result.errorMessage ?? store.errorMessage ?? "未能更新排队消息。")
+      store.errorMessage = nil
+      return
+    }
+    restoreStashedDraft()
+  }
+
+  private func cancelQueuedEdit() {
+    restoreStashedDraft()
+  }
+
+  private func restoreStashedDraft() {
+    editingQueuedID = nil
+    if let stashed = stashedDraft {
+      draft.text = stashed.text
+      pending = stashed.attachments
+      replyingTo = stashed.replyToID
+      editorController.setTextAndMoveCursorToEnd(stashed.text)
+    } else {
+      draft.text = ""
+      editorController.setTextAndMoveCursorToEnd("")
+    }
+    stashedDraft = nil
+  }
+
+  private func deleteQueued(_ messageID: UUID) {
+    if editingQueuedID == messageID { cancelQueuedEdit() }
+    let result = workspace.apply(.deleteQueued(threadID: threadID, messageID: messageID))
+    if !result.succeeded {
+      onError(result.errorMessage ?? store.errorMessage ?? "未能删除排队消息。")
+      store.errorMessage = nil
     }
   }
 
@@ -1003,258 +1734,6 @@ private struct ComposerView<Accessory: View>: View {
     panel.message = imagesOnly ? "添加图片" : "添加文件"
     if imagesOnly { panel.allowedContentTypes = [.image] }
     if panel.runModal() == .OK { addFiles(panel.urls) }
-  }
-
-  var body: some View {
-    let mention = mentionTarget
-    let offered = mention.map { suggestions(for: $0.prefix) } ?? []
-    VStack(spacing: 0) {
-      accessory()
-      composerCard(offered: offered)
-        .padding(.top, 4).padding(.bottom, 16)
-    }
-    .overlay(alignment: .topLeading) {
-      if let mention, !offered.isEmpty {
-        MentionSuggestions(candidates: offered, agents: workspace.catalog.agents,
-          selected: min(selectedMention, offered.count - 1),
-          highlight: { selectedMention = $0 }
-        ) { candidate in
-          complete(candidate, replacing: mention.range)
-        }
-        .fixedSize(horizontal: true, vertical: true)
-        .padding(.leading, 8).padding(.bottom, 8)
-        // Anchor above the dock without depending on the height of either view.
-        .alignmentGuide(.top) { $0[.bottom] }
-        .transition(reduceMotion ? .identity : .opacity)
-      }
-    }
-    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: offered.map(\.id))
-    .frame(maxWidth: Theme.Metrics.composerWidth).frame(maxWidth: .infinity)
-    .padding(.horizontal, Theme.Metrics.gutter)
-    .onChange(of: mention?.prefix) { _, _ in selectedMention = 0 }
-  }
-
-  private func composerCard(offered: [MentionCandidate]) -> some View {
-    let isBusy = store.workspaceIsBusy(threadID)
-    let shape = RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
-    return VStack(alignment: .leading, spacing: 8) {
-      if let replyingTo, let quoted = workspace.messages(in: threadID).first(where: { $0.id == replyingTo }) {
-        HStack(spacing: 6) {
-          Image(systemName: "arrowshape.turn.up.left")
-            .font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
-          QuotedMessageBlock(text: quoted.quotePreviewText,
-            sender: quoted.role == .user ? "你" : quoted.senderName ?? thread.title)
-          Spacer(minLength: 4)
-          Button {
-            self.replyingTo = nil
-          } label: {
-            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-              .foregroundStyle(Theme.Palette.textTertiary)
-          }
-          .buttonStyle(PressableButtonStyle()).help("取消引用")
-        }
-        .padding(.horizontal, 10).padding(.vertical, 5).gSurface(Theme.Metrics.radiusRow)
-        .gHairlineBorder(Theme.Metrics.radiusRow)
-        .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
-        .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: replyingTo)
-      }
-      if !pending.isEmpty {
-        VStack(alignment: .leading, spacing: 6) {
-          pendingStrip(pending.filter(\.isImage), spacing: 8) { item in
-            PendingImageThumb(file: item) { pending.removeAll { $0.id == item.id } }
-          }
-          pendingStrip(pending.filter { !$0.isImage }, spacing: 6) { item in
-            PendingAttachmentChip(file: item) { pending.removeAll { $0.id == item.id } }
-          }
-        }
-        .gAnimation(Theme.Motion.ease(Theme.Motion.standard), value: pending.count)
-      }
-      HStack(alignment: .bottom, spacing: 8) {
-        Button {
-          showComposerActions.toggle()
-        } label: {
-          Image(systemName: "plus").font(.system(size: 13, weight: .medium))
-            .foregroundStyle(Theme.Palette.textPrimary).frame(width: 30, height: 30)
-            .contentShape(Circle())
-        }
-        .buttonStyle(QuietHoverStyle(radius: 999))
-        .background(Theme.Palette.composerControl, in: Circle()).help("输入框操作")
-        .accessibilityLabel("输入框操作").disabled(thread.archived)
-        .popover(isPresented: $showComposerActions, arrowEdge: .top) {
-          ComposerActionsMenu(
-            canTeach: thread.kind == .direct && bot != nil,
-            canSteer: isBusy && store.workspaceCanSteer(threadID)
-              && canSend && pending.isEmpty && replyingTo == nil,
-            canPaste: pasteboardHasImage(),
-            paste: {
-              showComposerActions = false
-              _ = acceptPastedImages()
-            },
-            chooseImages: {
-              showComposerActions = false
-              chooseAttachments(imagesOnly: true)
-            },
-            chooseFiles: {
-              showComposerActions = false
-              chooseAttachments(imagesOnly: false)
-            },
-            teach: {
-              showComposerActions = false
-              teachingRoutine = true
-            },
-            steer: {
-              showComposerActions = false
-              workspace.persistDraft(in: threadID)
-              let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
-              _ = workspace.apply(.steer(threadID: threadID, prompt: draft.text), id: commandID)
-            })
-        }
-        TextField(
-          composerPlaceholder,
-          text: $draft.text, selection: $selection, axis: .vertical
-        )
-        .textFieldStyle(.plain).lineLimit(1...10).font(Theme.Typography.body).padding(.vertical, 5)
-        .frame(minHeight: 30, alignment: .bottomLeading).foregroundStyle(Theme.Palette.textPrimary)
-        .focused($composing)
-        .onKeyPress(.return) {
-          guard composing, !hasMarkedText(),
-            let editor = NSApp.keyWindow?.firstResponder as? NSTextView
-          else { return .ignored }
-          editor.insertNewlineIgnoringFieldEditor(nil)
-          return .handled
-        }
-        .onKeyPress(.upArrow) { moveMention(by: -1, count: offered.count) }
-        .onKeyPress(.downArrow) { moveMention(by: 1, count: offered.count) }
-        .onKeyPress(.tab) { acceptMention() ? .handled : .ignored }
-        .background {
-          ComposerPasteMenu(
-            paste: composing ? .init(accept: acceptPastedImages, hasImage: pasteboardHasImage) : nil
-          )
-        }
-        .accessibilityLabel("消息")
-        if thread.kind == .direct, let agent = bot {
-          HarnessPickerButton(agent: agent, thread: thread, store: store, compact: !draft.text.isEmpty)
-        }
-        if isBusy {
-          Button { _ = workspace.apply(.cancelReply(threadID: threadID)) } label: {
-            Image(systemName: "stop.fill").font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(Theme.Palette.actionGlyph).frame(width: 30, height: 30)
-          }
-          .buttonStyle(PressableButtonStyle())
-          .background(Theme.Palette.actionFill, in: Circle())
-          .help("停止这次回复").accessibilityLabel("停止这次回复")
-        }
-        Button {
-          sendDraft()
-        } label: {
-          SendGlyph(canSend: canSend)
-        }
-        .buttonStyle(PressableButtonStyle()).disabled(!canSend)
-        .accessibilityLabel("发送")
-        .help("发送")
-      }
-      if queued > 0 {
-        Text(queued == 1 ? "1 条消息在排队" : "\(queued) 条消息在排队")
-          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding(.leading, 38)
-      }
-      if isBusy && thread.kind == .group {
-        Text(store.nextRoomResponder[threadID].map { "下一位 · \($0)" } ?? "等待本轮群聊结束")
-          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary).padding(.leading, 38)
-      }
-      if let attachmentError {
-        Label(attachmentError, systemImage: "exclamationmark.circle")
-          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger).padding(.leading, 38)
-      }
-    }
-    .padding(6)
-    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
-    .background(Theme.Palette.composer, in: shape)
-    .overlay { shape.strokeBorder(Theme.Palette.composerRestingBorder, lineWidth: 0.5).allowsHitTesting(false) }
-    .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
-    .overlay {
-      if dropping {
-        shape.fill(Theme.Palette.unreadSoft)
-          .overlay {
-            shape.strokeBorder(Theme.Palette.unread.opacity(0.55),
-              style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-          }
-          .overlay {
-            Label("拖放文件以添加到聊天", systemImage: "arrow.down.doc.fill")
-              .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
-              .padding(.horizontal, 12).padding(.vertical, 6)
-              .background(Theme.Palette.surfaceRaised, in: Capsule())
-              .gHairlineBorder(999)
-          }
-          .allowsHitTesting(false)
-          .transition(.opacity)
-      }
-    }
-    .sheet(isPresented: $teachingRoutine) {
-      RoutineEditorSheet(threadID: threadID, store: store, initialPrompt: draft.text)
-    }
-    .opacity(reduceMotion || appeared ? 1 : 0)
-    .scaleEffect(reduceMotion || appeared ? 1 : Theme.Motion.composerScale)
-    .gAnimation(Theme.Motion.snappy, value: composing)
-    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: dropping)
-    .onAppear {
-      guard !appeared else { return }
-      guard !reduceMotion else {
-        appeared = true
-        return
-      }
-      withAnimation(Theme.Motion.ease(Theme.Motion.composerIn)) { appeared = true }
-    }
-    .dropDestination(for: URL.self) { urls, _ in
-      addFiles(urls)
-      return true
-    } isTargeted: { dropping = $0 }
-    .onPasteCommand(of: [.image, .fileURL]) { providers in
-      for provider in providers {
-        if provider.canLoadObject(ofClass: URL.self) {
-          _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            guard let url else { return }
-            Task { @MainActor in addFiles([url]) }
-          }
-        } else if provider.canLoadObject(ofClass: NSImage.self) {
-          _ = provider.loadObject(ofClass: NSImage.self) { object, _ in
-            guard let image = object as? NSImage,
-              let png = image.pastedPNG()
-            else { return }
-            Task { @MainActor in addPastedImage(data: png, mimeType: "image/png") }
-          }
-        }
-      }
-    }
-  }
-
-  @ViewBuilder private func pendingStrip<Item: View>(_ items: [AttachmentStore.Pending], spacing: CGFloat,
-    @ViewBuilder item: @escaping (AttachmentStore.Pending) -> Item
-  ) -> some View {
-    if !items.isEmpty {
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: spacing) { ForEach(items, content: item) }
-      }
-    }
-  }
-
-  private func hasMarkedText(in window: NSWindow? = NSApp.keyWindow) -> Bool {
-    guard let input = window?.firstResponder as? NSTextInputClient else { return false }
-    let markedRange = input.markedRange()
-    return input.hasMarkedText() || (markedRange.location != NSNotFound && markedRange.length > 0)
-  }
-
-  private func moveMention(by step: Int, count: Int) -> KeyPress.Result {
-    guard count > 0, !hasMarkedText() else { return .ignored }
-    selectedMention = (min(selectedMention, count - 1) + count + step) % count
-    return .handled
-  }
-
-  private func acceptMention() -> Bool {
-    guard !hasMarkedText(), let target = mentionTarget else { return false }
-    let matches = suggestions(for: target.prefix)
-    guard !matches.isEmpty else { return false }
-    complete(matches[min(selectedMention, matches.count - 1)], replacing: target.range)
-    return true
   }
 
   private func pasteboardImageFiles() -> [URL] {
@@ -1308,61 +1787,6 @@ private struct ComposerView<Accessory: View>: View {
     var n = 2
     while used.contains("粘贴的图片 \(n).\(ext)") { n += 1 }
     return "粘贴的图片 \(n).\(ext)"
-  }
-
-  // Work from the draft suffix. AppKit selection indices can trap on CJK text.
-  private var mentionTarget: (range: Range<String.Index>, prefix: Substring)? {
-    let draft = draft.text
-    guard !draft.isEmpty else { return nil }
-    let caret = draft.endIndex
-    let start = draft[..<caret].lastIndex(where: \.isWhitespace).map { draft.index(after: $0) }
-      ?? draft.startIndex
-    guard start < caret, draft[start] == "@" else { return nil }
-    return (start..<caret, draft[draft.index(after: start)..<caret])
-  }
-
-  private func suggestions(for prefix: Substring) -> [MentionCandidate] {
-    let typed = prefix.lowercased()
-    if thread.kind == .group {
-      return thread.members
-        .filter { member in
-          guard let name = member.agentID.flatMap({ workspace.agent($0)?.name.lowercased() })
-          else { return false }
-          return typed.isEmpty || name.hasPrefix(typed)
-        }
-        .sorted { $0.position < $1.position }
-        .map { .member($0, $0.agentID.flatMap(workspace.agent)) }
-    }
-    let roster = store.workspaceMentionCandidates(excluding: bot?.id)
-    let bots = roster.agents
-      .filter { typed.isEmpty || $0.name.lowercased().hasPrefix(typed) }
-      .map { MentionCandidate.agent($0) }
-    let rooms = roster.groups
-      .filter { typed.isEmpty || $0.title.lowercased().hasPrefix(typed) }
-      .map { MentionCandidate.group($0) }
-    return bots + rooms
-  }
-
-  private func complete(_ candidate: MentionCandidate, replacing target: Range<String.Index>) {
-    guard mentionTarget?.range == target else { return }
-    let atEnd = target.upperBound == draft.text.endIndex
-    let token: String
-    switch candidate {
-    case .member(let member, _):
-      guard let agentID = member.agentID else { return }
-      token = store.workspaceReadableMention(agentID: agentID, inThread: threadID)
-    case .agent(let agent):
-      token = store.workspaceReadableMention(agentID: agent.id, inThread: threadID)
-    case .group(let room):
-      token = store.workspaceReadableGroupMention(threadID: room.id)
-    }
-    let replacement = token + (atEnd ? " " : "")
-    let offset = draft.text.distance(from: draft.text.startIndex, to: target.lowerBound)
-    draft.text.replaceSubrange(target, with: replacement)
-    let index = draft.text.index(draft.text.startIndex,
-      offsetBy: offset + replacement.count + (atEnd ? 0 : 1))
-    selection = TextSelection(insertionPoint: index)
-    composing = true
   }
 }
 
@@ -1488,131 +1912,6 @@ struct AttachmentThumbnail<Placeholder: View>: View {
       let image = await AttachmentThumbnailCache.load(id, source: source)
       if !Task.isCancelled { loaded = image }
     }
-  }
-}
-
-private struct PendingImageThumb: View {
-  let file: AttachmentStore.Pending
-  let remove: () -> Void
-  @State private var hovering = false
-
-  var body: some View {
-    ZStack(alignment: .topTrailing) {
-      AttachmentThumbnail(id: file.id, source: .staged(file.data), size: 72, radius: 12) {
-        RoundedRectangle(cornerRadius: 12).fill(Theme.Palette.surface).frame(width: 72, height: 72)
-      }
-      .gHairlineBorder(12)
-      Button(action: remove) {
-        Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
-          .frame(width: 16, height: 16)
-          .background(Color.black.opacity(0.55), in: Circle())
-      }
-      .buttonStyle(.plain).padding(4).opacity(hovering ? 1 : 0)
-      .scaleEffect(hovering ? 1 : 0.8, anchor: .topTrailing)
-      .gAnimation(Theme.Motion.snappy, value: hovering)
-      .allowsHitTesting(hovering).accessibilityLabel("移除 \(file.filename)").help("移除 \(file.filename)")
-    }
-    .onHover { hovering = $0 }
-  }
-}
-
-private struct PendingAttachmentChip: View {
-  let file: AttachmentStore.Pending
-  let remove: () -> Void
-
-  private var glyph: FeatureGlyph {
-    if file.mimeType.hasPrefix("audio/") { return FeatureGlyph(symbol: "waveform", color: .violet, size: 18) }
-    if file.mimeType.hasPrefix("video/") { return FeatureGlyph(symbol: "film.fill", color: .violet, size: 18) }
-    if file.mimeType == "application/pdf" {
-      return FeatureGlyph(symbol: "doc.richtext.fill", color: .coral, size: 18)
-    }
-    return FeatureGlyph(symbol: "doc.fill", color: .sky, size: 18)
-  }
-
-  var body: some View {
-    HStack(spacing: 5) {
-      glyph
-      Text(file.filename).font(Theme.Typography.meta)
-        .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-      Button(action: remove) {
-        Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
-          .foregroundStyle(Theme.Palette.textTertiary)
-      }
-      .buttonStyle(PressableButtonStyle()).help("移除 \(file.filename)")
-    }
-    .padding(.horizontal, 8).padding(.vertical, 4).gSurface(Theme.Metrics.radiusChip)
-    .gHairlineBorder(Theme.Metrics.radiusChip)
-  }
-}
-
-private struct MentionSuggestions: View {
-  let candidates: [MentionCandidate]
-  let agents: [WorkspaceAgent]
-  let selected: Int
-  let highlight: (Int) -> Void
-  let pick: (MentionCandidate) -> Void
-
-  private var rowShape: RoundedRectangle {
-    RoundedRectangle(cornerRadius: 8, style: .continuous)
-  }
-
-  private var list: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      ForEach(candidates.enumerated(), id: \.element.id) { index, candidate in
-        Button {
-          pick(candidate)
-        } label: {
-          HStack(spacing: 10) {
-            if let members = candidate.groupMembers {
-              RoomMark(members: members, agents: agents, size: 22)
-            } else if let style = candidate.avatarStyle {
-              AvatarView(style: style, size: 22)
-            } else {
-              Image(systemName: "person.3").font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Theme.Palette.textSecondary).frame(width: 22, height: 22)
-                .background(Theme.Palette.surface.opacity(0.8), in: Circle())
-            }
-            HStack(spacing: 6) {
-              Text(candidate.title).font(.system(size: 14, weight: .regular))
-                .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-              if let detail = candidate.kindDetail {
-                Text(detail).font(.system(size: 12, weight: .regular))
-                  .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
-              }
-            }
-            Spacer(minLength: 8)
-            Text(candidate.kindLabel).font(.system(size: 12, weight: .regular))
-              .foregroundStyle(Theme.Palette.textTertiary)
-          }
-          .padding(.horizontal, 8)
-          .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
-          .background(
-            index == selected ? Theme.Palette.menuSelection.opacity(0.92) : Color.clear,
-            in: rowShape
-          )
-          .contentShape(rowShape)
-        }
-        .buttonStyle(.plain)
-        .onHover { if $0 { highlight(index) } }
-        .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: index == selected)
-        .accessibilityAddTraits(index == selected ? .isSelected : [])
-        .accessibilityLabel("\(candidate.title)，\(candidate.kindLabel)")
-      }
-    }
-  }
-
-  var body: some View {
-    Group {
-      if candidates.count > 8 {
-        ScrollView(.vertical, showsIndicators: false) { list }
-        .frame(maxHeight: 288)
-      } else {
-        list
-      }
-    }
-    .padding(.horizontal, 4).padding(.top, 4).padding(.bottom, 4)
-    .frame(width: candidates.contains { $0.kindDetail != nil } ? 280 : 220, alignment: .leading)
-    .popoverPlate()
   }
 }
 
@@ -2037,60 +2336,6 @@ private extension View {
 
   func assistantBubble() -> some View {
     replyBubble().measureBubble()
-  }
-}
-
-private struct ComposerActionsMenu: View {
-  let canTeach: Bool
-  let canSteer: Bool
-  let canPaste: Bool
-  let paste: () -> Void
-  let chooseImages: () -> Void
-  let chooseFiles: () -> Void
-  let teach: () -> Void
-  let steer: () -> Void
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text("添加到消息").font(Theme.Typography.metaMedium)
-        .foregroundStyle(Theme.Palette.textTertiary).accessibilityAddTraits(.isHeader)
-        .padding(.horizontal, 8).padding(.vertical, 4)
-      row("添加图片", symbol: "photo", action: chooseImages)
-      row("添加文件", symbol: "paperclip", action: chooseFiles)
-      row("粘贴图片", symbol: "clipboard", action: paste).disabled(!canPaste)
-      if canTeach || canSteer { Hairline().padding(.vertical, 3) }
-      if canTeach { row("添加常用任务", symbol: "record.circle", action: teach) }
-      if canSteer { row("补充到当前回复", symbol: "arrow.turn.down.right", action: steer) }
-    }
-    .padding(8).frame(width: 260)
-  }
-
-  private func row(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      HStack(spacing: 9) {
-        Image(systemName: symbol).frame(width: 18).foregroundStyle(Theme.Palette.textSecondary)
-          .accessibilityHidden(true)
-        Text(title)
-        Spacer(minLength: 8)
-      }
-      .font(Theme.Typography.metaMedium).padding(.horizontal, 8).padding(.vertical, 7)
-    }
-    .buttonStyle(QuietHoverStyle(radius: 7))
-  }
-}
-
-private struct SendGlyph: View {
-  let canSend: Bool
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
-      .symbolEffect(.bounce, value: canSend)
-      .symbolEffectsRemoved(reduceMotion || !canSend)
-      .foregroundStyle(canSend ? Theme.Palette.actionGlyph : Theme.Palette.textTertiary)
-      .frame(width: 30, height: 30)
-      .background(canSend ? Theme.Palette.actionFill : Theme.Palette.composerControl, in: Circle()).contentShape(Circle())
-      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
   }
 }
 

@@ -2,6 +2,32 @@ import AppKit
 import LokiCore
 import SwiftUI
 
+struct ConversationLibraryPane: View {
+  let threadID: UUID
+  let store: SessionStore
+  let jumpTo: (UUID) -> Void
+  let openArtifact: (ConversationArtifact) -> Void
+
+  var body: some View {
+    ConversationDetails(
+      threadID: threadID, store: store, tab: .constant(.library),
+      close: {}, jumpTo: jumpTo, editMembers: {}, openArtifact: openArtifact, embedded: true)
+  }
+}
+
+struct ConversationSettingsPane: View {
+  let threadID: UUID
+  let store: SessionStore
+  let editMembers: () -> Void
+  let jumpTo: (UUID) -> Void
+
+  var body: some View {
+    ConversationDetails(
+      threadID: threadID, store: store, tab: .constant(.activity),
+      close: {}, jumpTo: jumpTo, editMembers: editMembers, openArtifact: { _ in }, embedded: true)
+  }
+}
+
 struct ConversationDetails: View {
   let threadID: UUID
   let store: SessionStore
@@ -20,6 +46,7 @@ struct ConversationDetails: View {
   let jumpTo: (UUID) -> Void
   let editMembers: () -> Void
   let openArtifact: (ConversationArtifact) -> Void
+  var embedded = false
   @State private var editingAvatar = false
   @State private var configuringComputer = false
   @State private var computerCheck = ComputerStatus.checking
@@ -101,80 +128,73 @@ struct ConversationDetails: View {
   }
 
   var body: some View {
-    VStack(spacing: 14) {
-      HStack {
-        if tab == .library {
-          CircleGlyphButton(symbol: "magnifyingglass", label: "搜索资料库") {
-            searchingLibrary.toggle()
-            if searchingLibrary {
-              librarySearchFocused = true
-            } else {
-              libraryQuery = ""
-            }
-          }
-        }
-        Spacer()
-        CloseCircleButton(label: "收起会话详情", action: close)
-      }
-      .padding(.horizontal, 14).padding(.top, 8)
-
-      VStack(spacing: 10) {
-        if thread.kind == .direct, let agent = bot {
-          Button {
-            editingAvatar.toggle()
-          } label: {
-            EditableBotAvatar(style: agent.avatarStyle)
-          }
-          .buttonStyle(PressableButtonStyle()).accessibilityLabel("编辑 Bot 头像").help("编辑 Bot 头像")
-          .popover(isPresented: $editingAvatar, arrowEdge: .leading) {
-            VStack(alignment: .leading, spacing: 14) {
-              Text("Bot 头像").font(Theme.Typography.h3)
-              BotAvatarPicker(bot: agent, store: store)
-              if !agent.avatarShape.isEmpty || !agent.avatarColor.isEmpty {
-                Button("恢复默认") {
-                  _ = workspace.apply(.updateBot(
-                    agentID: agent.id, settings: .init(avatarShape: "", avatarColor: "")))
-                }
-                .buttonStyle(.borderless)
+    VStack(spacing: embedded ? 10 : 14) {
+      if !embedded {
+        HStack {
+          if tab == .library {
+            CircleGlyphButton(symbol: "magnifyingglass", label: "搜索资料库") {
+              searchingLibrary.toggle()
+              if searchingLibrary {
+                librarySearchFocused = true
+              } else {
+                libraryQuery = ""
               }
             }
-            .padding(16)
           }
-          BotNameField(bot: agent, store: store).textFieldStyle(.plain).font(Theme.Typography.h2)
-            .multilineTextAlignment(.center).help("编辑 Bot 名称")
-        } else {
-          RoomMark(members: thread.members, agents: workspace.catalog.agents, size: 64)
-          Text(thread.title).font(Theme.Typography.h2).lineLimit(1)
+          Spacer()
+          CloseCircleButton(label: "收起会话详情", action: close)
         }
+        .padding(.horizontal, 14).padding(.top, 8)
       }
-      .padding(.horizontal, 16)
 
-      HStack(spacing: 4) {
-        ForEach(Tab.allCases, id: \.self) { tab in
-          let on = self.tab == tab
-          Button { self.tab = tab } label: {
-            Text(tab.rawValue).font(Theme.Typography.metaMedium)
-              .foregroundStyle(on ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-              .padding(.horizontal, 12).padding(.vertical, 6)
-              .background {
-                if on {
-                  Capsule().fill(Theme.Palette.surfaceRaised)
-                    .shadow(color: Theme.Palette.composerShadow, radius: 3, y: 1)
-                    .matchedGeometryEffect(id: "selectedTab", in: tabSelection)
+      if !embedded {
+        identityHeader
+        HStack(spacing: 4) {
+          ForEach(Tab.allCases, id: \.self) { tab in
+            let on = self.tab == tab
+            Button { self.tab = tab } label: {
+              Text(tab.rawValue).font(Theme.Typography.metaMedium)
+                .foregroundStyle(on ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background {
+                  if on {
+                    Capsule().fill(Theme.Palette.surfaceRaised)
+                      .shadow(color: Theme.Palette.composerShadow, radius: 3, y: 1)
+                      .matchedGeometryEffect(id: "selectedTab", in: tabSelection)
+                  }
                 }
-              }
-              .contentShape(Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityAddTraits(on ? .isSelected : [])
           }
-          .buttonStyle(PressableButtonStyle())
-          .accessibilityAddTraits(on ? .isSelected : [])
         }
+        .padding(3)
+        .background(Theme.Palette.surface, in: Capsule()).gHairlineBorder(999)
+        .gAnimation(Theme.Motion.snappy, value: tab)
+        .frame(maxWidth: .infinity)
       }
-      .padding(3)
-      .background(Theme.Palette.surface, in: Capsule()).gHairlineBorder(999)
-      .gAnimation(Theme.Motion.snappy, value: tab)
-      .frame(maxWidth: .infinity)
-      if tab == .library { libraryFilters }
-      if tab == .library && searchingLibrary {
+      if tab == .library {
+        if embedded {
+          HStack(spacing: 6) {
+            SearchField(spacing: 6) {
+              TextField("搜索资料库", text: $libraryQuery).font(Theme.Typography.meta)
+                .focused($librarySearchFocused)
+              if !libraryQuery.isEmpty {
+                Button("清除搜索", systemImage: "xmark.circle.fill") { libraryQuery = "" }
+                  .labelStyle(.iconOnly).buttonStyle(.plain).font(Theme.Typography.meta)
+                  .foregroundStyle(Theme.Palette.textTertiary)
+              }
+            }
+            .padding(.horizontal, 10).frame(height: 30)
+            .background(Theme.Palette.surfaceRaised, in: Capsule())
+            .gHairlineBorder(999)
+          }
+          .padding(.horizontal, 12).padding(.top, 10)
+        }
+        libraryFilters
+      }
+      if !embedded && tab == .library && searchingLibrary {
         SearchField(spacing: 6) {
           TextField("搜索资料库", text: $libraryQuery).font(Theme.Typography.meta)
             .focused($librarySearchFocused)
@@ -192,15 +212,22 @@ struct ConversationDetails: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
           switch tab {
-          case .activity: activity
+          case .activity:
+            if embedded {
+              identityHeader
+                .frame(maxWidth: .infinity)
+                .padding(.top, 6)
+            }
+            activity
           case .library: library
           }
         }
-        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, embedded ? 12 : 14).padding(.bottom, 16)
       }
       .frame(maxHeight: .infinity)
     }
-    .background(Theme.Palette.inspector)
+    .background(embedded ? Color.clear : Theme.Palette.inspector)
     .accessibilityElement(children: .contain).accessibilityLabel("会话详情")
     .task(id: computerKey) { checkComputer() }
     .sheet(isPresented: $configuringComputer, onDismiss: checkComputer) {
@@ -210,6 +237,39 @@ struct ConversationDetails: View {
       set: { if !$0 { libraryError = nil } })) {
       Button("好") { libraryError = nil }
     } message: { Text(libraryError ?? "") }
+  }
+
+  private var identityHeader: some View {
+    VStack(spacing: 10) {
+      if thread.kind == .direct, let agent = bot {
+        Button {
+          editingAvatar.toggle()
+        } label: {
+          EditableBotAvatar(style: agent.avatarStyle)
+        }
+        .buttonStyle(PressableButtonStyle()).accessibilityLabel("编辑 Bot 头像").help("编辑 Bot 头像")
+        .popover(isPresented: $editingAvatar, arrowEdge: .leading) {
+          VStack(alignment: .leading, spacing: 14) {
+            Text("Bot 头像").font(Theme.Typography.h3)
+            BotAvatarPicker(bot: agent, store: store)
+            if !agent.avatarShape.isEmpty || !agent.avatarColor.isEmpty {
+              Button("恢复默认") {
+                _ = workspace.apply(.updateBot(
+                  agentID: agent.id, settings: .init(avatarShape: "", avatarColor: "")))
+              }
+              .buttonStyle(.borderless)
+            }
+          }
+          .padding(16)
+        }
+        BotNameField(bot: agent, store: store).textFieldStyle(.plain).font(Theme.Typography.h2)
+          .multilineTextAlignment(.center).help("编辑 Bot 名称")
+      } else {
+        RoomMark(members: thread.members, agents: workspace.catalog.agents, size: 64)
+        Text(thread.title).font(Theme.Typography.h2).lineLimit(1)
+      }
+    }
+    .padding(.horizontal, 16)
   }
 
   private var activity: some View {
@@ -375,8 +435,7 @@ struct ConversationDetails: View {
               .foregroundStyle(on ? Theme.Palette.actionGlyph : Theme.Palette.textSecondary)
               .padding(.horizontal, 11).padding(.vertical, 6)
               .background(on ? Theme.Palette.actionFill : Theme.Palette.surfaceRaised, in: Capsule())
-              .overlay(
-                Capsule().strokeBorder(on ? Color.clear : Theme.Palette.hairline, lineWidth: 1))
+              .gHairlineBorder(999, color: on ? .clear : Theme.Palette.hairline)
               .contentShape(Capsule())
           }
           .buttonStyle(PressableButtonStyle())

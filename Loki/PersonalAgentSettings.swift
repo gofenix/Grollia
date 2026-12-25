@@ -1,12 +1,34 @@
 import LokiCore
 import SwiftUI
 
+enum PersonalAgentSettingsTab: String, CaseIterable, Identifiable {
+  case subscriptions, memory, skills
+  var id: String { rawValue }
+  var title: String {
+    switch self {
+    case .subscriptions: "订阅"
+    case .memory: "记忆"
+    case .skills: "技能"
+    }
+  }
+}
+
 struct PersonalAgentSettingsSheet: View {
   let agentID: UUID
   let threadID: UUID
   let store: SessionStore
   @Environment(\.dismiss) private var dismiss
-  @State private var tab: Tab = .subscriptions
+  @State private var tab: PersonalAgentSettingsTab
+
+  init(
+    agentID: UUID, threadID: UUID, store: SessionStore,
+    initialTab: PersonalAgentSettingsTab = .subscriptions
+  ) {
+    self.agentID = agentID
+    self.threadID = threadID
+    self.store = store
+    _tab = State(initialValue: initialTab)
+  }
   @State private var snapshot: PersonalAgentSettingsSnapshot?
   @State private var wikiQuery = ""
   @State private var adding = false
@@ -26,18 +48,6 @@ struct PersonalAgentSettingsSheet: View {
   @State private var versioningSkillID: UUID?
   @State private var statusMessage: String?
 
-  private enum Tab: String, CaseIterable, Identifiable {
-    case subscriptions, memory, skills
-    var id: String { rawValue }
-    var title: String {
-      switch self {
-      case .subscriptions: "订阅"
-      case .memory: "记忆"
-      case .skills: "技能"
-      }
-    }
-  }
-
   private struct SkillVerifyTarget: Identifiable {
     var skillID: UUID
     var version: Int
@@ -48,7 +58,7 @@ struct PersonalAgentSettingsSheet: View {
     NavigationStack {
       VStack(alignment: .leading, spacing: 12) {
         Picker("分区", selection: $tab) {
-          ForEach(Tab.allCases) { item in
+          ForEach(PersonalAgentSettingsTab.allCases) { item in
             Text(item.title).tag(item)
           }
         }

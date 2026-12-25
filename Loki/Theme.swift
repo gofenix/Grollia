@@ -41,7 +41,10 @@ enum Theme {
     static let unread = link
     static let unreadSoft = adaptive(light: 0x007AFF, dark: 0x4C9EFF, alpha: (0.10, 0.15))
     static let danger = adaptive(light: 0xD93830, dark: 0xFF6961)
+    static let stopRed = adaptive(light: 0xE5484D, dark: 0xE5484D)
     static let warning = adaptive(light: 0xB26B00, dark: 0xF0B94A)
+    static let inspectorBarTrack = hairlineStrong.opacity(0.65)
+    static let inspectorBarFill = textSecondary.opacity(0.85)
 
     static let actionFill = textPrimary
     static let actionGlyph = canvas
@@ -112,7 +115,7 @@ enum Theme {
     static let radiusReply: CGFloat = 16
     static let radiusInlineCode: CGFloat = 4
     static let radiusCode: CGFloat = 8
-    static let radiusComposer: CGFloat = 21
+    static let radiusComposer: CGFloat = 16
 
     static let turnSpacing: CGFloat = 14
     static let sameSenderSpacing: CGFloat = 4

@@ -194,7 +194,7 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
     let host = machineLoad?.hostName ?? ProcessInfo.processInfo.hostName
     Button(action: callbacks.onOpenComputerSettings) {
       InspectorRow("laptopcomputer", host) {
-        Circle().fill(machineLoad == nil ? Theme.Palette.textTertiary : Theme.Palette.success)
+        Circle().fill(statusTone.color)
           .frame(width: 6, height: 6)
       }
     }.help("电脑设置")

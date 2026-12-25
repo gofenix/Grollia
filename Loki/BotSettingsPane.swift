@@ -31,7 +31,7 @@ struct BotSettingsPane: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       section {
-        HarnessPickerButton(agent: agent, thread: thread, store: store, settings: true)
+        T3ModelSettingsRow(agent: agent, thread: thread, store: store)
         if let harnessBlock {
           Text(harnessBlock).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textTertiary)
             .padding(.horizontal, 8).padding(.bottom, 6)

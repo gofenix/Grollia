@@ -430,7 +430,8 @@ struct WorkspaceView: View {
         if let thread = selectedThread {
           ConversationView(
             threadID: thread.id, store: store,
-            searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil)
+            searchJump: messageJump?.threadID == thread.id ? messageJump?.jump : nil,
+            leadingClearance: columnVisibility == .detailOnly ? trafficLightClearance + 42 : 0)
             .id(thread.id)
         } else {
           VStack(spacing: 10) {

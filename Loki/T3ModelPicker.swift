@@ -146,7 +146,6 @@ struct T3ModelAndEffortTrigger: View {
           T3HarnessMark(runtime: agent.runtime, size: 14)
           Text(modelName)
             .lineLimit(1).truncationMode(.tail)
-            .frame(maxWidth: 196, alignment: .leading)
         }
         .font(Theme.Typography.meta)
         .foregroundStyle(Theme.Palette.textSecondary)
@@ -245,7 +244,6 @@ struct T3EffortQuickButton: View {
       }
       .padding(.horizontal, 4).padding(.bottom, 6)
       .frame(width: 184)
-      .popoverPlate(radius: 12, shadow: 12, lift: 8)
     }
   }
 
@@ -611,9 +609,6 @@ struct T3HarnessModelPopover: View {
     let chosen = selection.model == item.id.id && selection.effort == effort
     return Button { commit(item, effort: effort) } label: {
       HStack(spacing: 8) {
-        Image(systemName: chosen ? "circle.inset.filled" : "circle")
-          .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(chosen ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
         T3EffortBars(effort: effort)
         Text(t3EffortLabel(effort))
           .foregroundStyle(Theme.Palette.textPrimary)
@@ -626,6 +621,9 @@ struct T3HarnessModelPopover: View {
       }
       .padding(.horizontal, 8)
       .frame(height: 32)
+      .background(
+        Theme.Palette.menuSelection.opacity(chosen ? 0.8 : 0),
+        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       .contentShape(Rectangle())
     }
     .buttonStyle(QuietHoverStyle(radius: 7))

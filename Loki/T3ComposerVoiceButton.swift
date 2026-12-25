@@ -303,7 +303,11 @@ struct T3ComposerVoiceButton: View {
     }
     .padding(.horizontal, 6)
     .frame(height: 30)
-    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: Capsule())
+    .background {
+      Capsule()
+        .fill(Theme.Palette.composer)
+        .glassEffect(.regular.tint(Theme.Palette.glassTint), in: Capsule())
+    }
     .gHairlineBorder(999, color: Theme.Palette.composerRestingBorder)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("正在听写")
