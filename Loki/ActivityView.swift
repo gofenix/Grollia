@@ -217,7 +217,7 @@ struct PendingReplyStatus: View {
     HStack(spacing: 6) {
       BreathingDot(size: 6)
       GPUShimmerLabel(
-        text: label,
+        text: label == RunStage.thinking.label ? "正在思考" : label,
         fontSize: 12,
         color: NSColor(Theme.Palette.textSecondary),
         lineLimit: 1,

@@ -525,6 +525,7 @@ struct ConversationView: View {
               .padding(.vertical, 4)
             }
             let rowView = EquatableMessageRow(
+              workspaceRoot: thread.workingDirectory,
               message: message,
               agentName: byline(for: message),
               showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
@@ -943,7 +944,7 @@ private struct ConversationTurnRail: View {
 
   var body: some View {
     let ticks = sampled
-    let activeID = highlightedMessageID ?? ticks[min(activeIndex, ticks.count - 1)].id
+    let activeID = highlightedMessageID ?? ticks[max(0, min(activeIndex, ticks.count - 1))].id
     VStack(alignment: .leading, spacing: 0) {
       ForEach(ticks) { turn in
         let active = turn.id == activeID || hoveredID == turn.id
@@ -993,6 +994,7 @@ private struct TranscriptScroll<Row: View>: View {
       .frame(maxWidth: .infinity, alignment: .top)
       .background(TranscriptSelectionProbe(onChange: onSelectionChange))
     }
+    .clipped()
     .contentMargins(.top, 14, for: .scrollContent)
     .defaultScrollAnchor(.bottom)
     .defaultScrollAnchor(.top, for: .alignment)
@@ -2042,6 +2044,7 @@ struct ImageLightboxItem: Identifiable, Equatable {
   let id = UUID()
   let url: URL
   let title: String
+  var workspaceRoot: String? = nil
 }
 
 struct ImageLightboxSheet: View {
@@ -2077,7 +2080,16 @@ struct ImageLightboxSheet: View {
     }
     .padding(20)
     .frame(minWidth: 520, idealWidth: 800, minHeight: 400, idealHeight: 600)
-    .onAppear { image = NSImage(contentsOf: item.url) }
+    .task(id: item.id) {
+      if let root = item.workspaceRoot {
+        let data = await Task.detached(priority: .userInitiated) { [url = item.url] in
+          LocalReplyLink.read(url, root: root, limit: 64 * 1024 * 1024)
+        }.value
+        if !Task.isCancelled, let data { image = NSImage(data: data) }
+      } else {
+        image = NSImage(contentsOf: item.url)
+      }
+    }
   }
 }
 
@@ -2136,6 +2148,7 @@ private struct AttachmentCard: View {
 }
 
 private struct EquatableMessageRow: View, Equatable {
+  let workspaceRoot: String
   let message: WorkspaceMessage
   let agentName: String
   let showSpeakerIdentity: Bool
@@ -2152,7 +2165,8 @@ private struct EquatableMessageRow: View, Equatable {
   let react: (String) -> Void
 
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.message == rhs.message
+    lhs.workspaceRoot == rhs.workspaceRoot
+      && lhs.message == rhs.message
       && lhs.agentName == rhs.agentName
       && lhs.showSpeakerIdentity == rhs.showSpeakerIdentity
       && lhs.avatar == rhs.avatar
@@ -2164,6 +2178,7 @@ private struct EquatableMessageRow: View, Equatable {
 
   var body: some View {
     MessageView(
+      workspaceRoot: workspaceRoot,
       message: message,
       agentName: agentName,
       showSpeakerIdentity: showSpeakerIdentity,
@@ -2180,7 +2195,22 @@ private struct EquatableMessageRow: View, Equatable {
   }
 }
 
+struct LocalFilePreviewItem: Identifiable, Equatable {
+  let id = UUID()
+  let target: ReplyMarkdown.LocalFileTarget
+}
+
 private struct MessageView: View {
+  let workspaceRoot: String
+  @State private var previewedFile: LocalFilePreviewItem?
+
+  private func replyBody(_ source: String, streaming: Bool) -> some View {
+    ReplyMarkdownView(
+      source: source, isStreaming: streaming, workspaceRoot: workspaceRoot,
+      onOpenImage: { imagePreview = ImageLightboxItem(url: $0, title: $1, workspaceRoot: workspaceRoot) },
+      onOpenFile: { previewedFile = LocalFilePreviewItem(target: $0) })
+  }
+
   let message: WorkspaceMessage
   let agentName: String
   let showSpeakerIdentity: Bool
@@ -2286,7 +2316,7 @@ private struct MessageView: View {
           if message.isWorkerTask {
             let text = message.run?.status == .completed ? cleanWorkerReplyText : message.text
             if text.contains(where: { !$0.isWhitespace }) {
-              ReplyMarkdownView(source: text, isStreaming: false)
+              replyBody(text, streaming: false)
             }
           } else {
             if !turns.isEmpty {
@@ -2298,18 +2328,18 @@ private struct MessageView: View {
                       rows: bubble.rows,
                       isRunning: running && bubble.id == turns.last?.id,
                       stage: stage,
-                      showsThinkingPreview: true)
+                      showsThinkingPreview: true, runDuration: message.run?.duration)
                   }
                   if spoken {
                     let streaming = running && bubble.id == lastSpokenID
-                    ReplyMarkdownView(source: bubble.text, isStreaming: streaming)
+                    replyBody(bubble.text, streaming: streaming)
                   } else if running && !hasSpoken && bubble.id == turns.last?.id {
-                    PendingReplyStatus()
+                    PendingReplyStatus(startedAt: activity?.startedAt, label: activity?.stage.label ?? "正在思考")
                   }
                 }
               }
             } else if running {
-              PendingReplyStatus()
+              PendingReplyStatus(startedAt: activity?.startedAt, label: activity?.stage.label ?? "正在思考")
             }
           }
           if hasSpoken && showSpeakerIdentity {
@@ -2371,6 +2401,9 @@ private struct MessageView: View {
     }
     // Include the transcript gutter in the hover and hit-test region.
     .padding(.horizontal, Theme.Metrics.gutter)
+    .sheet(item: $previewedFile) { item in
+      LocalFilePreviewSheet(target: item.target, workspaceRoot: workspaceRoot)
+    }
     .sheet(item: $imagePreview) { ImageLightboxSheet(item: $0) }
     .gAnimation(Theme.Motion.ease(isHighlighted ? 0.20 : 0.45), value: isHighlighted)
     .contentShape(Rectangle())

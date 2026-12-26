@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import LokiCore
 import Markdown
 import MarkdownView
@@ -9,12 +10,22 @@ import SwiftUI
 struct ReplyMarkdownView: View {
   let source: String
   let isStreaming: Bool
+  var workspaceRoot: String = ""
+  var onOpenImage: ((URL, String) -> Void)? = nil
+  var onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)? = nil
   @State private var displayed: String
   @State private var pending: String
   @State private var hasPipe: Bool
   @State private var refreshTask: Task<Void, Never>?
 
-  init(source: String, isStreaming: Bool) {
+  init(
+    source: String, isStreaming: Bool, workspaceRoot: String = "",
+    onOpenImage: ((URL, String) -> Void)? = nil,
+    onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)? = nil
+  ) {
+    self.workspaceRoot = workspaceRoot
+    self.onOpenImage = onOpenImage
+    self.onOpenFile = onOpenFile
     self.source = source
     self.isStreaming = isStreaming
     _displayed = State(initialValue: source)
@@ -23,7 +34,8 @@ struct ReplyMarkdownView: View {
   }
 
   var body: some View {
-    MarkdownView(source: isStreaming ? displayed : source, cachesWidth: !isStreaming)
+    MarkdownView(source: isStreaming ? displayed : source, cachesWidth: !isStreaming,
+      workspaceRoot: workspaceRoot, onOpenImage: onOpenImage, onOpenFile: onOpenFile)
       .equatable()
       .onAppear {
         displayed = source
@@ -65,10 +77,17 @@ struct ReplyMarkdownView: View {
 struct MarkdownView: View, Equatable {
   let source: String
   let cachesWidth: Bool
+  var workspaceRoot: String = ""
+  var onOpenImage: ((URL, String) -> Void)? = nil
+  var onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)? = nil
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.source == rhs.source && lhs.cachesWidth == rhs.cachesWidth && lhs.workspaceRoot == rhs.workspaceRoot
+  }
 
   private var segments: [ReplySegment] {
-    // Avoid splitting the common case with no table.
-    guard source.contains("|") else { return [.markdown(source)] }
+    // Plain prose needs no table or image segmentation.
+    guard source.contains("|") || source.contains("![") else { return [.markdown(source)] }
     return cachesWidth ? ReplySegmentsCache.split(source) : ReplySegments.split(source)
   }
 
@@ -76,13 +95,16 @@ struct MarkdownView: View, Equatable {
     let segments = segments
     let hasWideBlock = ReplyBlockWidth.isWide(source, segments: segments)
     let cap = hasWideBlock
-      ? Theme.Metrics.structuredReplyMax - 24
+      ? Theme.Metrics.structuredReplyMax
       : ReplyWidth.cap(for: source, cachesWidth: cachesWidth)
     VStack(alignment: .leading, spacing: 14) {
       ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
         switch segment {
         case .markdown(let text): prose(text).frame(maxWidth: .infinity, alignment: .leading)
         case .table(let table): ReplyTableView(table: table)
+        case .localImage(let alt, let destination):
+          LocalReplyImage(alt: alt, destination: destination, workspaceRoot: workspaceRoot, open: onOpenImage)
+            .id([workspaceRoot, destination])
         }
       }
     }
@@ -90,28 +112,53 @@ struct MarkdownView: View, Equatable {
   }
 
   private func prose(_ text: String) -> some View {
-    MarkdownReader(text) { parsed in
-      MarkdownText(ReplyMarkupPolicy.applying(to: parsed))
-        .markdownFontGroup(ReplyFontGroup())
-        .lineSpacing(Theme.Typography.bodyLineSpacing)
-        .markdownComponentSpacing(14)
-        .markdownListIndent(18)
-        .markdownCodeBlockStyle(ReplyCodeBlockStyle())
-        .markdownBlockQuoteStyle(ReplyBlockQuoteStyle())
-        .markdownTableStyle(ReplyTableStyle())
-        .tint(Theme.Palette.inlineCodeText, for: .inlineCodeBlock)
-        .tint(Theme.Palette.link, for: .link)
-    }
+    Self.styledProse
+      .environment(\.replyProseText, text)
+      .environment(\.replyWorkspaceRoot, workspaceRoot)
+      .markdownElementRenderer(.link(LocalFileLinkRenderer(
+        workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage), urlScheme: "loki-file"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "http"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "mailto"))
   }
 }
 
+// MarkdownView erases the font group when its modifier is constructed. Keep that
+// modifier stable while the reader receives streaming text through the environment.
+private extension MarkdownView {
+  static let styledProse: some View = ReplyProse().markdownFontGroup(ReplyFontGroup.shared)
+}
+
+private extension EnvironmentValues {
+  @Entry var replyProseText = ""
+  @Entry var replyWorkspaceRoot = ""
+}
+
+private struct ReplyProse: View {
+  @Environment(\.replyProseText) private var text
+  @Environment(\.replyWorkspaceRoot) private var workspaceRoot
+
+  var body: some View {
+    MarkdownReader(text) { parsed in
+      MarkdownText(ReplyMarkupPolicy.applying(to: parsed, workspaceRoot: workspaceRoot))
+        .lineSpacing(Theme.Typography.bodyLineSpacing)
+        .markdownComponentSpacing(14)
+        .markdownListIndent(18)
+        .markdownCodeBlockStyle(ReplyCodeBlockStyle.shared)
+        .markdownBlockQuoteStyle(ReplyBlockQuoteStyle.shared)
+        .markdownTableStyle(ReplyTableStyle.shared)
+        .tint(Theme.Palette.inlineCodeText, for: .inlineCodeBlock)
+        .tint(Theme.Palette.link, for: .link)
+    }
+  }
+}
+
 // Apply the reply link policy before MarkdownView receives the parsed document.
 private struct ReplyMarkupPolicy: MarkupRewriter {
-  static func applying(to parsed: MarkdownParseResult) -> MarkdownParseResult {
-    var rewriter = Self()
+  let workspaceRoot: String
+
+  static func applying(to parsed: MarkdownParseResult, workspaceRoot: String) -> MarkdownParseResult {
+    var rewriter = Self(workspaceRoot: workspaceRoot)
     var safe = parsed
     safe.document = rewriter.visit(parsed.document) as? Markdown.Document
       ?? Markdown.Document([Paragraph(Markdown.Text(parsed.sourceSnapshot.text))])
@@ -143,7 +190,8 @@ private struct ReplyMarkupPolicy: MarkupRewriter {
       return defaultVisit(link)
     }
     var label = link
-    label.destination = nil
+    label.destination = ReplyMarkdown.localFileTarget(destination, workspaceRoot: workspaceRoot)
+      .flatMap(LocalReplyLink.encode)
     return defaultVisit(label)
   }
 }
@@ -151,9 +199,14 @@ private struct ReplyMarkupPolicy: MarkupRewriter {
 enum ReplyBlockWidth {
   static func isWide(_ source: String, segments: [ReplySegment]? = nil) -> Bool {
     if source.contains("```") || source.contains("~~~") { return true }
-    guard source.contains("|") else { return false }
+    guard source.contains("|") || source.contains("![") else { return false }
     let parts = segments ?? ReplySegments.split(source)
-    return parts.contains { if case .table = $0 { return true }; return false }
+    return parts.contains {
+      switch $0 {
+      case .table, .localImage: true
+      case .markdown: false
+      }
+    }
   }
 }
 
@@ -186,7 +239,7 @@ enum ReplyBlockWidth {
   }()
 
   static func cap(for source: String, cachesWidth: Bool) -> CGFloat {
-    let limit = Theme.Metrics.replyMax - 24
+    let limit = Theme.Metrics.replyMax
     guard cachesWidth else {
       return source.utf8.count > 120 ? limit : measure(source, limit: limit)
     }
@@ -267,17 +320,21 @@ enum ReplyBlockWidth {
 // MARK: - Type
 
 private struct ReplyFontGroup: MarkdownFontGroup {
-  var body: any CustomCTFontConvertible { NSFont.systemFont(ofSize: Theme.Typography.bodySize) }
-  var h1: (any CustomCTFontConvertible)? { NSFont.systemFont(ofSize: 20, weight: .semibold) }
-  var h2: (any CustomCTFontConvertible)? { NSFont.systemFont(ofSize: 16, weight: .semibold) }
-  var h3: (any CustomCTFontConvertible)? { NSFont.systemFont(ofSize: 14.5, weight: .semibold) }
-  var codeBlock: (any CustomCTFontConvertible)? { NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular) }
+  static let shared = Self()
+
+  let body: any CustomCTFontConvertible = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
+  let h1: (any CustomCTFontConvertible)? = NSFont.systemFont(ofSize: 20, weight: .semibold)
+  let h2: (any CustomCTFontConvertible)? = NSFont.systemFont(ofSize: 16, weight: .semibold)
+  let h3: (any CustomCTFontConvertible)? = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
+  let codeBlock: (any CustomCTFontConvertible)? = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
   var blockQuote: (any CustomCTFontConvertible)? { body }
 }
 
 // MARK: - Blocks
 
 private struct ReplyCodeBlockStyle: MarkdownCodeBlockStyle {
+  static let shared = Self()
+
   func makeBody(configuration: Configuration) -> some View {
     ReplyCodeBlockView(code: configuration.code, language: configuration.language)
   }
@@ -288,6 +345,7 @@ private struct ReplyCodeBlockView: View {
   let language: String?
   @Environment(\.colorScheme) private var appearance
   @State private var canScrollRight = false
+  @State private var wrapLines = false
   @State private var copied = false
   @State private var copyRevision = 0
 
@@ -298,6 +356,14 @@ private struct ReplyCodeBlockView: View {
         Text(descriptor.label).font(Theme.Typography.monoSmall)
           .foregroundStyle(Theme.Palette.textTertiary)
         Spacer()
+        Button { wrapLines.toggle() } label: {
+          Label("换行", systemImage: "arrow.turn.down.left")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(wrapLines ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+            .padding(.horizontal, 6).frame(height: 22)
+            .background(wrapLines ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(QuietHoverStyle())
         Button {
           NSPasteboard.general.clearContents()
           NSPasteboard.general.setString(code, forType: .string)
@@ -321,18 +387,23 @@ private struct ReplyCodeBlockView: View {
       .padding(.horizontal, 10).frame(height: 28)
       .background(Theme.Palette.surface.opacity(0.65))
       Hairline()
-      ScrollView(.horizontal, showsIndicators: false) {
-        Text(CodeSyntaxHighlighter.highlight(code, language: descriptor.id, isDark: appearance == .dark))
-          .font(.system(size: Theme.Typography.codeSize, design: .monospaced))
-          .lineSpacing(3).fixedSize(horizontal: true, vertical: false)
-          .textSelection(.enabled)
-          .padding(.horizontal, 12).padding(.vertical, 10)
-      }
-      .onScrollGeometryChange(for: Bool.self, of: {
-        $0.contentSize.width - $0.visibleRect.maxX > 1
-      }) { _, overflow in canScrollRight = overflow }
-      .overlay(alignment: .trailing) {
-        if canScrollRight { ReplyOverflowFade(surface: Theme.Palette.codeSurface) }
+      let highlighted = Text(CodeSyntaxHighlighter.highlight(code, language: descriptor.id, isDark: appearance == .dark))
+        .font(.system(size: Theme.Typography.codeSize, design: .monospaced))
+        .lineSpacing(3).textSelection(.enabled)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+      if wrapLines {
+        highlighted.fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      } else {
+        ScrollView(.horizontal, showsIndicators: false) {
+          highlighted.fixedSize(horizontal: true, vertical: false)
+        }
+        .onScrollGeometryChange(for: Bool.self, of: {
+          $0.contentSize.width - $0.visibleRect.maxX > 1
+        }) { _, overflow in canScrollRight = overflow }
+        .overlay(alignment: .trailing) {
+          if canScrollRight { ReplyOverflowFade(surface: Theme.Palette.codeSurface) }
+        }
       }
     }
     .background(Theme.Palette.codeSurface)
@@ -456,6 +527,8 @@ private struct ReplyCodeBlockView: View {
 }
 
 private struct ReplyBlockQuoteStyle: MarkdownBlockQuoteStyle {
+  static let shared = Self()
+
   func makeBody(configuration: Configuration) -> some View {
     configuration.content
       .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
@@ -666,6 +739,8 @@ private final class PreferVerticalOuterScrollView: NSScrollView {
 }
 
 private struct ReplyTableStyle: MarkdownTableStyle {
+  static let shared = Self()
+
   func makeBody(configuration: Configuration) -> some View {
     Grid(horizontalSpacing: 0, verticalSpacing: 0) {
       configuration.table.header
@@ -718,5 +793,193 @@ private struct ReplyLinkView<Label: View>: View {
     .buttonStyle(QuietHoverStyle(radius: 4, fill: Theme.Palette.link.opacity(0.08)))
     .pointerStyle(.link)
     .help(url.host ?? url.scheme ?? "")
+  }
+}
+
+// MARK: - Workspace files
+
+enum LocalReplyLink {
+  typealias Target = ReplyMarkdown.LocalFileTarget
+
+  static func encode(_ target: Target) -> String? {
+    var parts = URLComponents()
+    parts.scheme = "loki-file"
+    parts.host = "open"
+    var items = [URLQueryItem(name: "path", value: target.url.path)]
+    if let line = target.line { items.append(.init(name: "line", value: String(line))) }
+    if let end = target.endLine { items.append(.init(name: "endLine", value: String(end))) }
+    parts.queryItems = items
+    return parts.string
+  }
+
+  static func resolve(_ url: URL, root: String) -> Target? {
+    guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      parts.scheme == "loki-file", parts.host == "open", let items = parts.queryItems,
+      let path = items.first?.value, path.hasPrefix("/") else { return nil }
+    let line = items.first { $0.name == "line" }?.value
+    let end = items.first { $0.name == "endLine" }?.value
+    let destination = path + (line.map { ":" + $0 } ?? "") + (end.map { "-" + $0 } ?? "")
+    guard let target = ReplyMarkdown.localFileTarget(destination, workspaceRoot: root),
+      encode(target) == url.absoluteString else { return nil }
+    return target
+  }
+
+  // Open the canonical path without following a replacement symlink in any component.
+  nonisolated static func read(_ url: URL, root: String, limit: Int) -> Data? {
+    guard ReplyMarkdown.localFileTarget(url.path, workspaceRoot: root)?.url == url else { return nil }
+    let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? file.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit else { return nil }
+    if info.st_size == 0 { return Data() }
+    guard let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
+    return data
+  }
+}
+
+private struct LocalFileLinkRenderer: MarkdownLinkRenderer {
+  let workspaceRoot: String
+  let onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)?
+  let onOpenImage: ((URL, String) -> Void)?
+
+  @ViewBuilder func makeBody(configuration: MarkdownLinkRendererConfiguration) -> some View {
+    let url = configuration.url
+    if let target = LocalReplyLink.resolve(url, root: workspaceRoot) {
+      Button {
+        guard LocalReplyLink.resolve(url, root: workspaceRoot) == target else { return }
+        if target.isImage, let onOpenImage {
+          onOpenImage(target.url, target.displayLabel)
+        } else {
+          onOpenFile?(target)
+        }
+      } label: {
+        HStack(spacing: 3) {
+          Image(systemName: target.isImage ? "photo" : "doc.text").font(.system(size: 9.5))
+          configuration.label
+        }
+        .foregroundStyle(Theme.Palette.link)
+      }
+      .buttonStyle(QuietHoverStyle(radius: 4, fill: Theme.Palette.link.opacity(0.08)))
+      .pointerStyle(.link).help(target.url.path)
+    } else {
+      configuration.label
+    }
+  }
+}
+
+private struct LocalReplyImage: View {
+  let alt: String
+  let destination: String
+  let workspaceRoot: String
+  let open: ((URL, String) -> Void)?
+  @State private var thumbnail: CGImage?
+  private static let cache: NSCache<NSURL, CGImage> = {
+    let cache = NSCache<NSURL, CGImage>()
+    cache.totalCostLimit = 32 * 1024 * 1024
+    return cache
+  }()
+
+  var body: some View {
+    let target = ReplyMarkdown.localFileTarget(destination, workspaceRoot: workspaceRoot)
+    VStack(alignment: .leading, spacing: 6) {
+      if let target, target.isImage, let thumbnail {
+        let title = alt.isEmpty ? target.url.lastPathComponent : alt
+        Button {
+          guard ReplyMarkdown.localFileTarget(destination, workspaceRoot: workspaceRoot) == target else { return }
+          open?(target.url, title)
+        } label: {
+          Image(decorative: thumbnail, scale: 2).resizable().scaledToFit()
+            .frame(maxWidth: min(440, CGFloat(thumbnail.width)), maxHeight: min(280, CGFloat(thumbnail.height)))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .gHairlineBorder(10)
+        }
+        .buttonStyle(.plain).accessibilityLabel(title)
+        if !alt.isEmpty { SwiftUI.Text(alt) }
+      } else {
+        SwiftUI.Text(alt.isEmpty ? "图片不可用" : alt)
+      }
+    }
+    .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+    .task(id: target?.url) {
+      guard let target, target.isImage else { return }
+      let url = target.url
+      if let hit = Self.cache.object(forKey: url as NSURL) { thumbnail = hit; return }
+      let image = await Task.detached(priority: .utility) { [workspaceRoot] () -> CGImage? in
+        guard let data = LocalReplyLink.read(url, root: workspaceRoot, limit: 64 * 1024 * 1024),
+          let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceShouldCacheImmediately: true,
+          kCGImageSourceThumbnailMaxPixelSize: 880,
+        ] as CFDictionary)
+      }.value
+      guard !Task.isCancelled, let image else { return }
+      Self.cache.setObject(image, forKey: url as NSURL, cost: image.bytesPerRow * image.height)
+      thumbnail = image
+    }
+  }
+}
+
+struct LocalFilePreviewSheet: View {
+  let target: ReplyMarkdown.LocalFileTarget
+  var workspaceRoot: String = ""
+  @Environment(\.dismiss) private var dismiss
+  @State private var lines: [String]?
+  @State private var loading = true
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        SwiftUI.Text(target.displayLabel).font(Theme.Typography.h3).lineLimit(1)
+        Spacer()
+        Button("复制路径") {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(target.url.path, forType: .string)
+        }
+        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([target.url]) }
+        Button("关闭") { dismiss() }
+      }
+      SwiftUI.Text(target.url.path).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+      Hairline()
+      if let lines {
+        ScrollViewReader { proxy in
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+              ForEach(lines.indices, id: \.self) { index in
+                let number = index + 1
+                let marked = target.line.map { ($0...(target.endLine ?? $0)).contains(number) } ?? false
+                HStack(alignment: .top, spacing: 14) {
+                  SwiftUI.Text(String(number)).foregroundStyle(Theme.Palette.textTertiary).frame(width: 52, alignment: .trailing)
+                  SwiftUI.Text(verbatim: lines[index]).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 3)
+                .background(marked ? Theme.Palette.selection : .clear)
+                .id(number)
+              }
+            }
+            .font(.system(size: 12.5, design: .monospaced))
+          }
+          .onAppear { if let line = target.line { proxy.scrollTo(line, anchor: .center) } }
+        }
+      } else if loading {
+        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        ContentUnavailableView("无法预览此文件", systemImage: "doc",
+          description: SwiftUI.Text("仅支持不超过 512 KiB 的 UTF-8 文本文件。"))
+      }
+    }
+    .padding(20).frame(minWidth: 600, minHeight: 460)
+    .task {
+      lines = await Task.detached(priority: .userInitiated) { [target, workspaceRoot] () -> [String]? in
+        guard let data = LocalReplyLink.read(target.url, root: workspaceRoot, limit: 512 * 1024),
+          !data.contains(0), let text = String(data: data, encoding: .utf8) else { return nil }
+        return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+      }.value
+      loading = false
+    }
   }
 }
