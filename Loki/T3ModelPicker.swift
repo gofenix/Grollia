@@ -140,7 +140,7 @@ struct T3ModelAndEffortTrigger: View {
     let block = harnessSwitchBlock(thread.id, store: store)
     let source = agent.model.isEmpty ? "跟随 CLI 默认" : agent.model
     let details = "\(agent.runtime.chooserLabel) · \(modelName)（\(source)）"
-    HStack(spacing: 4) {
+    HStack(spacing: 0) {
       Button { modelPresented.wrappedValue = true } label: {
         HStack(spacing: 6) {
           T3HarnessMark(runtime: agent.runtime, size: 14)
@@ -273,6 +273,10 @@ struct T3HarnessModelPopover: View {
   @State private var inspectors: [RuntimeKind: RuntimeInspector]
   @State private var ownedInspectors: Set<RuntimeKind>
   @State private var focus: T3ModelKey?
+  @State private var hovered: T3ModelKey?
+  @State private var keyboardModel: T3ModelKey?
+  // nil routes keys to models. The empty string is the CLI default effort.
+  @State private var focusedEffort: String?
   @State private var failure: String?
   @FocusState private var searchFocused: Bool
   private let sharedInspector: RuntimeInspector
@@ -380,7 +384,9 @@ struct T3HarnessModelPopover: View {
       prefetchAll()
       searchFocused = true
     }
-    .onChange(of: search) { _, _ in focus = nil }
+    .onChange(of: search) { _, _ in resetNavigation() }
+    .onChange(of: current?.id) { _, _ in focusedEffort = nil }
+    .onChange(of: current?.efforts) { _, _ in focusedEffort = nil }
     .onExitCommand { dismiss() }
     .onDisappear {
       for runtime in ownedInspectors where inspectors[runtime] !== sharedInspector {
@@ -392,11 +398,12 @@ struct T3HarnessModelPopover: View {
   private var rail: some View {
     VStack(spacing: 4) {
       railButton(nil)
+      Rectangle().fill(Theme.Palette.hairline).frame(width: 28, height: 1)
       ForEach(RuntimeKind.chooserOrder, id: \.self) { railButton($0) }
       Spacer(minLength: 0)
     }
     .padding(.vertical, 8)
-    .frame(width: 46)
+    .frame(width: 44)
     .frame(maxHeight: .infinity)
     .background(Theme.Palette.surface.opacity(0.65))
   }
@@ -406,7 +413,14 @@ struct T3HarnessModelPopover: View {
       SearchField(spacing: 7) {
         TextField("搜索模型或 Harness…", text: $search)
           .focused($searchFocused)
-          .onSubmit { if let target = highlightedRow(in: rows) { commit(target) } }
+          .onSubmit {
+            if let target = highlightedRow(in: rows) { commit(target, effort: focusedEffort) }
+          }
+          .onKeyPress(.tab) { toggleColumn() }
+          .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+          }
           .onKeyPress(.downArrow) { move(1) }
           .onKeyPress(.upArrow) { move(-1) }
           .onKeyPress(.leftArrow) { changeProvider(-1) }
@@ -486,6 +500,8 @@ struct T3HarnessModelPopover: View {
     let title = option?.chooserLabel ?? "收藏"
     let selected = searching ? false : option == provider
     return Button {
+      resetNavigation()
+      searchFocused = true
       provider = option
       search = ""
       if let option { refresh(option, force: false) }
@@ -500,8 +516,13 @@ struct T3HarnessModelPopover: View {
       }
       .frame(width: 34, height: 30)
       .overlay(alignment: .trailing) {
-        if option == agent.runtime {
-          Circle().fill(Theme.Palette.textPrimary).frame(width: 4, height: 4).padding(.trailing, 3)
+        if selected {
+          Capsule().fill(Theme.Palette.textPrimary)
+            .frame(width: 3, height: 20)
+            .offset(x: 5)
+            .transition(.scale(scale: 0.6).combined(with: .opacity))
+        } else if option == agent.runtime {
+          Circle().fill(Theme.Palette.textTertiary).frame(width: 4, height: 4).padding(.trailing, 3)
         }
       }
       .background(
@@ -509,6 +530,7 @@ struct T3HarnessModelPopover: View {
         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
     .buttonStyle(QuietHoverStyle(radius: 8, fill: Theme.Palette.rowHover))
+    .gAnimation(Theme.Motion.snappy, value: selected)
     .help(title).accessibilityLabel(title)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
@@ -550,7 +572,8 @@ struct T3HarnessModelPopover: View {
       } label: {
         Image(systemName: starred ? "star.fill" : "star")
           .font(.system(size: 11))
-          .foregroundStyle(starred ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+          .foregroundStyle(starred ? Theme.Palette.warning : Theme.Palette.textTertiary)
+          .opacity(starred || hovered == item.id || keyboardModel == item.id ? 1 : 0)
           .frame(width: 28, height: 34)
           .contentShape(Rectangle())
       }
@@ -560,7 +583,15 @@ struct T3HarnessModelPopover: View {
     .background(
       Theme.Palette.menuSelection.opacity(highlighted ? 1 : 0),
       in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-    .onHover { if $0 { focus = item.id } }
+    .onHover { inside in
+      if inside {
+        hovered = item.id
+        keyboardModel = nil
+        focus = item.id
+      } else if hovered == item.id {
+        hovered = nil
+      }
+    }
   }
 
   private func effortColumn(_ item: Row?) -> some View {
@@ -582,13 +613,18 @@ struct T3HarnessModelPopover: View {
       .frame(height: 38)
       Hairline()
       if let item, !efforts.isEmpty {
-        ScrollView {
-          VStack(spacing: 0) {
-            ForEach([""] + efforts, id: \.self) { effort in
-              effortRow(item, effort: effort)
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(spacing: 0) {
+              ForEach([""] + efforts, id: \.self) { effort in
+                effortRow(item, effort: effort)
+              }
             }
+            .padding(.horizontal, 6).padding(.vertical, 6)
           }
-          .padding(.horizontal, 6).padding(.vertical, 6)
+          .onChange(of: focusedEffort) { _, effort in
+            if let effort { proxy.scrollTo(effort) }
+          }
         }
       } else {
         Text("此模型不支持调节思考深度")
@@ -599,7 +635,7 @@ struct T3HarnessModelPopover: View {
           .padding(.horizontal, 12).padding(.top, 12)
       }
     }
-    .frame(width: 186)
+    .frame(width: 188)
     .frame(maxHeight: .infinity)
     .background(Theme.Palette.surface.opacity(0.55))
   }
@@ -622,7 +658,7 @@ struct T3HarnessModelPopover: View {
       .padding(.horizontal, 8)
       .frame(height: 32)
       .background(
-        Theme.Palette.menuSelection.opacity(chosen ? 0.8 : 0),
+        Theme.Palette.menuSelection.opacity(focusedEffort == effort ? 1 : (chosen ? 0.5 : 0)),
         in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       .contentShape(Rectangle())
     }
@@ -630,13 +666,39 @@ struct T3HarnessModelPopover: View {
     .accessibilityAddTraits(chosen ? .isSelected : [])
   }
 
+  private func resetNavigation() {
+    focus = nil
+    hovered = nil
+    keyboardModel = nil
+    focusedEffort = nil
+  }
+
+  private func toggleColumn() -> KeyPress.Result {
+    guard let item = highlightedRow(in: rows), !item.efforts.isEmpty else { return .ignored }
+    if focusedEffort == nil {
+      keyboardModel = nil
+      focusedEffort = retainedEffort(for: item)
+    } else {
+      focusedEffort = nil
+      keyboardModel = item.id
+    }
+    return .handled
+  }
+
   private func move(_ delta: Int) -> KeyPress.Result {
     let list = rows
     let current = highlightedRow(in: list)
+    if let focusedEffort, let current {
+      let efforts = [""] + current.efforts
+      let index = efforts.firstIndex(of: focusedEffort) ?? 0
+      self.focusedEffort = efforts[(index + delta + efforts.count) % efforts.count]
+      return .handled
+    }
     let options = list.filter(\.available)
     guard !options.isEmpty else { return .handled }
     let index = options.firstIndex { $0.id == current?.id } ?? (delta > 0 ? -1 : 0)
     focus = options[(index + delta + options.count) % options.count].id
+    keyboardModel = focus
     return .handled
   }
 
@@ -646,7 +708,7 @@ struct T3HarnessModelPopover: View {
     let index = options.firstIndex(of: provider) ?? 0
     provider = options[(index + delta + options.count) % options.count]
     if let provider { refresh(provider, force: false) }
-    focus = nil
+    resetNavigation()
     return .handled
   }
 
@@ -672,12 +734,15 @@ struct T3HarnessModelPopover: View {
       directory: thread.workingDirectory, force: force)
   }
 
+  private func retainedEffort(for item: Row) -> String {
+    let previous = agent.modelSelection(for: item.id.runtime)
+    return previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
+  }
+
   private func commit(_ item: Row, effort: String? = nil) {
     guard item.available, harnessSwitchBlock(threadID, store: store) == nil else { return }
-    let previous = agent.modelSelection(for: item.id.runtime)
-    let retained = previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
     let result = workspace.apply(.selectHarness(
-      threadID: threadID, runtime: item.id.runtime, model: item.id.id, effort: effort ?? retained))
+      threadID: threadID, runtime: item.id.runtime, model: item.id.id, effort: effort ?? retainedEffort(for: item)))
     if result.succeeded {
       dismiss()
     } else {

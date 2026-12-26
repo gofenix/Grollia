@@ -25,6 +25,7 @@ struct T3TriggerOption: Identifiable, Equatable {
   var avatarStyle: AvatarStyle?
   var groupMembers: [WorkspaceMember]?
   var payload: String
+  var section: String? = nil
 }
 
 struct T3ComposerFooterContext: Equatable {
@@ -92,45 +93,49 @@ struct T3QueuedMessagesDock: View {
   }
 
   private func queuedCard(_ item: T3QueuedMessageItem, index: Int) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
     let editing = editingID == item.id
-    return VStack(alignment: .leading, spacing: 6) {
-      if !item.imagePaths.isEmpty {
-        HStack(spacing: 6) {
-          ForEach(item.imagePaths, id: \.self) { url in
-            AttachmentThumbnail(id: Self.stableID(for: url), source: .file(url), size: 36, radius: 8) {
-              RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Theme.Palette.surfaceRaised)
-                .frame(width: 36, height: 36)
+    return VStack(alignment: .trailing, spacing: 4) {
+      VStack(alignment: .leading, spacing: 6) {
+        if !item.imagePaths.isEmpty {
+          HStack(spacing: 6) {
+            ForEach(item.imagePaths, id: \.self) { url in
+              AttachmentThumbnail(id: Self.stableID(for: url), source: .file(url), size: 36, radius: 8) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                  .fill(Theme.Palette.surfaceRaised)
+                  .frame(width: 36, height: 36)
+              }
             }
           }
         }
+        if !item.text.isEmpty {
+          Text(item.text)
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .lineLimit(4)
+            .multilineTextAlignment(.leading)
+        }
+        if !item.attachmentNames.isEmpty {
+          Text(item.attachmentNames.joined(separator: " · "))
+            .font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textTertiary)
+            .lineLimit(1)
+        }
       }
-      Text(item.text.isEmpty ? (item.attachmentNames.first ?? "排队消息") : item.text)
-        .font(Theme.Typography.body)
-        .foregroundStyle(Theme.Palette.textPrimary)
-        .lineLimit(4)
-        .multilineTextAlignment(.leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      if !item.attachmentNames.isEmpty {
-        Text(item.attachmentNames.joined(separator: " · "))
-          .font(Theme.Typography.micro)
-          .foregroundStyle(Theme.Palette.textTertiary)
-          .lineLimit(1)
+      .padding(.horizontal, 12).padding(.vertical, 9)
+      .frame(maxWidth: 460, alignment: .leading)
+      .background(Theme.Palette.surface.opacity(0.75), in: shape)
+      .overlay {
+        shape.strokeBorder(
+          editing ? Theme.Palette.textPrimary.opacity(0.45) : Theme.Palette.hairlineStrong,
+          style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+        )
+        .allowsHitTesting(false)
       }
+      .opacity(editing ? 0.85 : 1)
       actionBar(item, index: index, editing: editing)
+        .frame(height: 24)
     }
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .frame(maxWidth: 460, alignment: .leading)
-    .background(Theme.Palette.surface.opacity(0.75), in: shape)
-    .overlay {
-      shape.strokeBorder(
-        editing ? Theme.Palette.textPrimary.opacity(0.45) : Theme.Palette.hairlineStrong,
-        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-      )
-      .allowsHitTesting(false)
-    }
-    .opacity(editing ? 0.85 : 1)
     .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
   }
 
@@ -141,7 +146,6 @@ struct T3QueuedMessagesDock: View {
         Text("正在输入框编辑")
           .font(Theme.Typography.meta)
           .foregroundStyle(Theme.Palette.textSecondary)
-        Spacer(minLength: 0)
         Button("取消", action: onCancelEdit)
           .buttonStyle(QuietHoverStyle(radius: 7))
           .font(Theme.Typography.metaMedium)
@@ -171,8 +175,6 @@ struct T3QueuedMessagesDock: View {
           iconButton("arrow.down", help: "下移") { onMove(item.id, 1) }
             .disabled(index == items.count - 1)
         }
-
-        Spacer(minLength: 0)
 
         iconButton("pencil", help: "编辑") { onEdit(item.id) }
           .disabled(!item.canEdit)
@@ -220,12 +222,29 @@ struct T3ComposerTriggerPopover: View {
   var onHover: (Int) -> Void
   var onPick: (T3TriggerOption) -> Void
 
+  private var rowHeight: CGFloat { 36 }
+  private var sectionHeight: CGFloat { 22 }
+  private var headerHeight: CGFloat { 28 }
+  private var maxPopoverHeight: CGFloat { 268 }
+
+  private func sectionTitle(at index: Int) -> String? {
+    let title = options[index].section
+    return index == 0 || options[index - 1].section != title ? title : nil
+  }
+
+  private var scrollHeight: CGFloat {
+    let sections = options.indices.count { sectionTitle(at: $0) != nil }
+    let content = CGFloat(options.count) * rowHeight + CGFloat(sections) * sectionHeight + 4
+    return min(maxPopoverHeight - headerHeight, content)
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       Text(header)
         .font(Theme.Typography.micro)
         .foregroundStyle(Theme.Palette.textTertiary)
         .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 4)
+        .frame(height: headerHeight)
         .accessibilityAddTraits(.isHeader)
 
       if isLoading {
@@ -246,6 +265,15 @@ struct T3ComposerTriggerPopover: View {
           ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) {
               ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                if let title = sectionTitle(at: index) {
+                  Text(title)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.Palette.textTertiary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
+                    .frame(height: sectionHeight)
+                    .accessibilityAddTraits(.isHeader)
+                }
                 row(option, index: index)
                   .id(option.id)
               }
@@ -253,7 +281,7 @@ struct T3ComposerTriggerPopover: View {
             .padding(.horizontal, 4)
             .padding(.bottom, 4)
           }
-          .frame(height: min(232, CGFloat(options.count) * 34 + 4))
+          .frame(height: scrollHeight)
           .onChange(of: selectedIndex) { _, index in
             guard options.indices.contains(index) else { return }
             proxy.scrollTo(options[index].id, anchor: .center)
@@ -261,9 +289,9 @@ struct T3ComposerTriggerPopover: View {
         }
       }
     }
-    .fixedSize(horizontal: false, vertical: true)
     .frame(width: 320, alignment: .leading)
-    .frame(maxHeight: 260, alignment: .top)
+    .frame(maxHeight: maxPopoverHeight, alignment: .top)
+    .fixedSize(horizontal: false, vertical: true)
     .popoverPlate(radius: 12)
   }
 
@@ -298,7 +326,7 @@ struct T3ComposerTriggerPopover: View {
         }
       }
       .padding(.horizontal, 8)
-      .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34, alignment: .leading)
+      .frame(maxWidth: .infinity, minHeight: rowHeight, maxHeight: rowHeight, alignment: .leading)
       .background(selected ? Theme.Palette.menuSelection : Color.clear, in: shape)
       .contentShape(shape)
     }
@@ -428,7 +456,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   }
 
   private var composerCard: some View {
-    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
     let targeted = isDropTargeted || dropping
     return VStack(alignment: .leading, spacing: 8) {
       if editingQueuedID != nil {
@@ -589,16 +617,12 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(Theme.Palette.textPrimary)
         .frame(width: 30, height: 30)
-        .contentShape(Circle())
+        .contentShape(Rectangle())
     }
-    .buttonStyle(QuietHoverStyle(radius: 999))
-    .background(Theme.Palette.composerControl, in: Circle())
+    .buttonStyle(QuietHoverStyle(radius: 7))
     .help("添加附件")
     .accessibilityLabel("添加附件")
     .disabled(!isEditable)
-    .onChange(of: showActions) { _, open in
-      if open { canPasteImages = checkCanPasteImages() }
-    }
     .popover(isPresented: $showActions, arrowEdge: .top) {
       VStack(alignment: .leading, spacing: 3) {
         Text("添加到消息")
@@ -827,6 +851,7 @@ private struct T3ComposerSendGlyph: View {
       .frame(width: 30, height: 30)
       .background(canSend ? Theme.Palette.actionFill : Theme.Palette.composerControl, in: Circle())
       .contentShape(Circle())
+      .opacity(canSend ? 1 : 0.35)
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
   }
 }

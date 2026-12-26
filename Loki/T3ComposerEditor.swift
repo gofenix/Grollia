@@ -95,7 +95,6 @@ struct T3ComposerTextView: NSViewRepresentable {
     textView.maxHeight = maxHeight
     textView.isEditable = isEditable
     textView.applyPlaceholder(placeholder)
-    textView.applyThemeColors()
     if textView.string != text, !textView.hasMarkedText() {
       context.coordinator.isUpdatingFromSwiftUI = true
       defer { context.coordinator.isUpdatingFromSwiftUI = false }
@@ -192,7 +191,64 @@ private final class T3ComposerScrollView: NSScrollView {
   }
 }
 
+private final class T3TokenLayoutManager: NSLayoutManager {
+  override func fillBackgroundRectArray(
+    _ rectArray: UnsafePointer<NSRect>, count rectCount: Int,
+    forCharacterRange charRange: NSRange, color: NSColor
+  ) {
+    guard color == NSColor(Theme.Palette.unreadSoft) || color == NSColor(Theme.Palette.selection) else {
+      super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+      return
+    }
+    color.setFill()
+    for rect in UnsafeBufferPointer(start: rectArray, count: rectCount) {
+      NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+    }
+  }
+}
+
 final class T3NSTextView: NSTextView {
+  // Match the whole document so a caret inside a path never makes its prefix atomic.
+  private static let tokenPattern = try! NSRegularExpression(
+    pattern: #"(?<!\S)(@\S+|\$[\p{L}\p{N}_-]+)"#)
+
+  private func tokens(in storage: NSTextStorage) -> [NSTextCheckingResult] {
+    Self.tokenPattern.matches(in: storage.string, range: NSRange(location: 0, length: storage.length))
+  }
+
+  private func styleTokens() {
+    guard !hasMarkedText(), let storage = textStorage, storage.length > 0 else { return }
+    let full = NSRange(location: 0, length: storage.length)
+    let text = storage.string as NSString
+    let ink = NSColor(Theme.Palette.textPrimary)
+    storage.beginEditing()
+    defer { storage.endEditing() }
+    storage.removeAttribute(.backgroundColor, range: full)
+    storage.addAttribute(.foregroundColor, value: ink, range: full)
+    for match in tokens(in: storage) {
+      let mention = text.character(at: match.range.location) == 0x40
+      storage.addAttributes([
+        .foregroundColor: mention ? NSColor(Theme.Palette.link) : ink,
+        .backgroundColor: NSColor(mention ? Theme.Palette.unreadSoft : Theme.Palette.selection),
+      ], range: match.range)
+    }
+  }
+
+  private func deletePreviousToken() -> Bool {
+    let selection = selectedRange()
+    guard isEditable, selectedRanges.count == 1, selection.length == 0,
+      let storage = textStorage, selection.location > 0, selection.location <= storage.length
+    else { return false }
+    let caret = selection.location
+    let space = (storage.string as NSString).character(at: caret - 1) == 0x20
+    let end = space ? caret - 1 : caret
+    guard let token = tokens(in: storage).first(where: { NSMaxRange($0.range) == end }) else {
+      return false
+    }
+    replaceUTF16Range(NSRange(location: token.range.location, length: caret - token.range.location), with: "")
+    return true
+  }
+
   var placeholder = ""
   var minHeight: CGFloat = 48
   var maxHeight: CGFloat = 208
@@ -217,7 +273,7 @@ final class T3NSTextView: NSTextView {
 
   convenience init() {
     let storage = NSTextStorage()
-    let layoutManager = NSLayoutManager()
+    let layoutManager = T3TokenLayoutManager()
     let container = NSTextContainer(size: NSSize(width: 316, height: CGFloat.greatestFiniteMagnitude))
     container.widthTracksTextView = true
     container.heightTracksTextView = false
@@ -274,7 +330,8 @@ final class T3NSTextView: NSTextView {
     }
   }
 
-  func applyThemeColors() {
+  private func applyThemeColors() {
+    guard !hasMarkedText() else { return }
     let ink = NSColor(Theme.Palette.textPrimary)
     if textColor != ink { textColor = ink }
     insertionPointColor = ink
@@ -282,6 +339,7 @@ final class T3NSTextView: NSTextView {
   }
 
   func applyTypingStyle() {
+    guard !hasMarkedText() else { return }
     let style = NSMutableParagraphStyle()
     style.lineSpacing = 4
     let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
@@ -296,6 +354,7 @@ final class T3NSTextView: NSTextView {
     typingAttributes = attrs
     if let storage = textStorage, storage.length > 0 {
       storage.addAttributes(attrs, range: NSRange(location: 0, length: storage.length))
+      styleTokens()
     }
   }
 
@@ -341,6 +400,8 @@ final class T3NSTextView: NSTextView {
       .subtracting([.numericPad, .function, .capsLock])
     let noMods = flags.isEmpty
     switch event.keyCode {
+    case 51:
+      if noMods, deletePreviousToken() { return }
     case 36, 76:
       if flags == .shift {
         insertNewlineIgnoringFieldEditor(nil)
@@ -400,6 +461,7 @@ final class T3NSTextView: NSTextView {
 
   override func didChangeText() {
     super.didChangeText()
+    styleTokens()
     needsDisplay = true
     syncMeasuredHeight()
   }
