@@ -210,15 +210,21 @@ final class ShimmerTextField: NSTextField {
 }
 
 struct PendingReplyStatus: View {
+  var startedAt: Date? = nil
+  var label: String = "正在思考"
+
   var body: some View {
     HStack(spacing: 6) {
-      BreathingDot()
+      BreathingDot(size: 6)
       GPUShimmerLabel(
-        text: "思考中",
-        fontSize: 11.5,
+        text: label,
+        fontSize: 12,
         color: NSColor(Theme.Palette.textSecondary),
         lineLimit: 1,
         isRunning: true)
+      if let startedAt {
+        ElapsedLabel(startedAt: startedAt, size: 11, prefix: "· ", minimumSeconds: 4)
+      }
     }
   }
 }

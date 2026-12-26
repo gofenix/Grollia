@@ -8,15 +8,16 @@ struct TimelineView: View {
   var stage: RunStage?
   var showsDisclosure = true
   var showsThinkingPreview = true
+  var runDuration: Double? = nil
   @State private var expanded = false
   @State private var needsBottomCollapse = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
       if showsDisclosure {
-        let count = toolCount
-        if count > 0 {
-          toolHeader(count: count)
+        let group = ToolGroup(rows)
+        if !group.counts.isEmpty {
+          toolHeader(group)
           if expanded { expandedDetails { toolBody } }
         } else if expanded {
           expandedDetails { expandedThinking }
@@ -33,31 +34,53 @@ struct TimelineView: View {
   }
 
   private var collapsedThinking: some View {
-    let preview = showsThinkingPreview ? thinkingPreview : isRunning ? (stage?.label ?? "在想") : "在想"
+    let preview = showsThinkingPreview ? thinkingPreview : nil
+    let title = preview ?? (isRunning ? stage?.label : nil) ?? "在想"
+    let seconds = runDuration ?? 0
+    let elapsed = !isRunning && seconds >= 1 ? formatElapsed(seconds) : nil
     return Button {
       expanded = true
     } label: {
-      HStack(alignment: .top, spacing: 5) {
-        DisclosureChevron(expanded: false).padding(.top, 2)
+      HStack(spacing: 5) {
+        headerIcon("brain")
+        DisclosureChevron(expanded: false)
         if isRunning {
           GPUShimmerLabel(
-            text: preview,
+            text: title,
             fontSize: 11.5,
-            italic: true,
+            italic: preview != nil,
             color: NSColor(Theme.Palette.textTertiary),
             lineLimit: 1,
             isRunning: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-          Text(preview).font(Theme.Typography.meta.italic()).foregroundStyle(Theme.Palette.textTertiary)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
+          Text(title).font(Theme.Typography.meta).italic(preview != nil)
+            .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+          settledMetadata(elapsed: elapsed)
         }
+        Spacer(minLength: 0)
       }
       .padding(.horizontal, 4).padding(.vertical, 2)
     }
     .buttonStyle(QuietHoverStyle()).accessibilityLabel("展开思考")
-    .accessibilityValue(preview)
+    .accessibilityValue([title, elapsed].compactMap { $0 }.joined(separator: "，"))
+  }
+
+  private func headerIcon(_ symbol: String) -> some View {
+    Image(systemName: symbol).font(.system(size: 10.5))
+      .foregroundStyle(Theme.Palette.textTertiary).frame(width: 14).accessibilityHidden(true)
+  }
+
+  private func settledMetadata(elapsed: String?, failed: Bool = false) -> some View {
+    HStack(spacing: 5) {
+      if let elapsed {
+        Text(elapsed).font(Theme.Typography.micro.monospacedDigit())
+          .foregroundStyle(Theme.Palette.textTertiary)
+      }
+      Image(systemName: failed ? "exclamationmark.circle.fill" : "checkmark")
+        .font(.system(size: 9.5, weight: .semibold))
+        .foregroundStyle(failed ? Theme.Palette.danger : Theme.Palette.textTertiary.opacity(0.75))
+    }
+    .fixedSize()
   }
 
   private var expandedThinking: some View {
@@ -87,26 +110,19 @@ struct TimelineView: View {
     needsBottomCollapse = false
   }
 
-  private func toolHeader(count: Int) -> some View {
-    let summary = isRunning ? (stage?.label ?? "进行中") : "\(count) 个工具"
-    return disclosure(summary, label: expanded ? "收起工具详情" : "展开工具详情",
-      open: expanded, loading: isRunning
-    ) {
+  private func toolHeader(_ group: ToolGroup) -> some View {
+    let title = isRunning
+      ? ((stage == .waitingForApproval ? stage?.label : group.active?.runningLabel) ?? stage?.label ?? "进行中") : group.settledSummary
+    let seconds = group.duration > 0 ? group.duration : (runDuration ?? 0)
+    let elapsed = !isRunning && seconds >= 0.5 ? formatElapsed(seconds) : nil
+    let failed = !isRunning && group.hasFailure
+    return Button {
       if expanded { collapse() } else { expanded = true }
-    }
-  }
-
-  private var collapseTail: some View {
-    disclosure("收起", label: toolCount > 0 ? "收起工具详情" : "收起思考", open: true, action: collapse)
-  }
-
-  private func disclosure(_ title: String, label: String, open: Bool, loading: Bool = false,
-    action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
+    } label: {
       HStack(spacing: 5) {
-        DisclosureChevron(expanded: open)
-        if loading && !open {
+        headerIcon(group.symbol)
+        DisclosureChevron(expanded: expanded)
+        if isRunning {
           GPUShimmerLabel(
             text: title,
             fontSize: 11.5,
@@ -114,12 +130,28 @@ struct TimelineView: View {
             lineLimit: 1,
             isRunning: true)
         } else {
-          Text(title).font(Theme.Typography.meta)
+          Text(title).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
+            .lineLimit(1)
+          settledMetadata(elapsed: elapsed, failed: failed)
         }
+      }
+      .padding(.vertical, 2).padding(.horizontal, 4)
+    }
+    .buttonStyle(QuietHoverStyle()).accessibilityLabel(expanded ? "收起工具详情" : "展开工具详情")
+    .accessibilityValue(
+      [title, elapsed, failed ? "有工具失败" : nil].compactMap { $0 }.joined(separator: "，"))
+  }
+
+  private var collapseTail: some View {
+    Button(action: collapse) {
+      HStack(spacing: 5) {
+        DisclosureChevron(expanded: true)
+        Text("收起").font(Theme.Typography.meta)
       }
       .foregroundStyle(Theme.Palette.textTertiary).padding(.vertical, 2).padding(.horizontal, 4)
     }
-    .buttonStyle(QuietHoverStyle()).accessibilityLabel(label).accessibilityValue(title)
+    .buttonStyle(QuietHoverStyle()).accessibilityLabel(toolCount > 0 ? "收起工具详情" : "收起思考")
+    .accessibilityValue("收起")
   }
 
   private var toolBody: some View {
@@ -146,14 +178,9 @@ struct TimelineView: View {
     }.joined(separator: "\n\n")
   }
 
-  private var thinkingPreview: String {
-    if !isRunning, !expanded {
-      let total = rows.reduce(into: 0) { count, row in
-        if case .thinking(_, let text, _) = row { count += text.utf16.count }
-      }
-      if total > 2_000 { return "思考过程" }
-    }
-    let limit = 160
+  /// Opening sentence of the first non-empty thought; reads only a bounded prefix of long traces.
+  private var thinkingPreview: String? {
+    let limit = 120
     for row in rows {
       guard case .thinking(_, let text, _) = row else { continue }
       let first = text.drop(while: \.isWhitespace).prefix(limit + 1).prefix(while: { !$0.isNewline })
@@ -166,9 +193,10 @@ struct TimelineView: View {
         stop = true
       }
       let preview = sentence.isEmpty ? bounded : sentence
-      return preview.count > limit ? String(preview.prefix(limit)) + "…" : preview
+      let trimmed = preview.prefix(limit).trimmingCharacters(in: .whitespaces)
+      return preview.count > limit ? trimmed + "…" : trimmed
     }
-    return stage?.label ?? "在想"
+    return nil
   }
 
   private var traceRows: some View { railedRows(rows) }
@@ -189,6 +217,102 @@ struct TimelineView: View {
   }
 }
 
+private enum ToolCategory {
+  case command, read, edit, search, web, mcp, other
+
+  init(toolName: String) {
+    let full = toolName.lowercased()
+    let name = full.components(separatedBy: "__").last ?? full
+    let parts = name.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    let compact = parts.joined()
+    func matches(_ words: Set<String>) -> Bool {
+      words.contains(compact) || parts.contains { words.contains($0) }
+    }
+    // Web precedes search so `web_search` counts as a page lookup.
+    if matches(["commandexecution", "execcommand", "bash", "shell", "command", "exec", "terminal"]) {
+      self = .command
+    } else if matches(["web", "fetch", "browse", "browser", "websearch", "webfetch"]) {
+      self = .web
+    } else if matches(["grep", "glob", "search", "find", "list", "ls"]) {
+      self = .search
+    } else if matches(["read", "readfile", "cat", "view"]) {
+      self = .read
+    } else if matches(["filechange", "applypatch", "edit", "write", "patch", "update", "replace"]) {
+      self = .edit
+    } else if full.contains("__") || full.contains("mcp") {
+      self = .mcp
+    } else {
+      self = .other
+    }
+  }
+
+  var symbol: String {
+    switch self {
+    case .command: "terminal"
+    case .read: "doc.text"
+    case .edit: "pencil.line"
+    case .search: "magnifyingglass"
+    case .web: "globe"
+    case .mcp: "hammer"
+    case .other: "wrench.and.screwdriver"
+    }
+  }
+
+  var runningLabel: String {
+    switch self {
+    case .command: "正在运行命令…"
+    case .read: "正在读取文件…"
+    case .edit: "正在编辑文件…"
+    case .search: "正在搜索…"
+    case .web: "正在查阅网页…"
+    case .mcp: "正在调用工具…"
+    case .other: "正在使用工具…"
+    }
+  }
+
+  func settledLabel(_ count: Int) -> String {
+    switch self {
+    case .command: "已运行 \(count) 条命令"
+    case .read: "已读取 \(count) 个文件"
+    case .edit: "已编辑 \(count) 个文件"
+    case .search: "已搜索 \(count) 次"
+    case .web: "已查阅 \(count) 个网页"
+    case .mcp: "已使用 \(count) 次集成工具"
+    case .other: "已使用 \(count) 个工具"
+    }
+  }
+}
+
+private struct ToolGroup {
+  /// Per-category totals in order of first appearance.
+  private(set) var counts: [(category: ToolCategory, count: Int)] = []
+  private(set) var duration = 0.0
+  private(set) var hasFailure = false
+  /// Category of the last tool that is still running.
+  private(set) var active: ToolCategory?
+
+  init(_ rows: [TraceRow]) {
+    for row in rows {
+      guard case .tool(_, _, let name, _, let outcome, let seconds, _, _, _) = row else { continue }
+      let category = ToolCategory(toolName: name)
+      if let index = counts.firstIndex(where: { $0.category == category }) {
+        counts[index].count += 1
+      } else {
+        counts.append((category, 1))
+      }
+      duration += max(0, seconds)
+      if outcome == .failure { hasFailure = true }
+      if outcome == .running { active = category }
+    }
+  }
+
+  var symbol: String { counts.count == 1 ? counts[0].category.symbol : "hammer" }
+
+  var settledSummary: String {
+    counts.prefix(3).map { $0.category.settledLabel($0.count) }.joined(separator: " 和 ")
+  }
+}
+
 private struct DisclosureChevron: View {
   let expanded: Bool
 
@@ -205,20 +329,6 @@ private struct TraceRowView: View {
   let isRunning: Bool
   let isActive: Bool
   @State private var expanded = false
-
-  private func toolSymbol(_ name: String) -> String {
-    let name = (name.components(separatedBy: "__").last ?? name).lowercased()
-    let parts = name.split { !$0.isLetter && !$0.isNumber }
-    func includes(_ words: String...) -> Bool { parts.contains { words.contains(String($0)) } }
-    if name == "commandexecution" || name == "execcommand"
-      || includes("bash", "shell", "command", "exec", "terminal") { return "terminal" }
-    if includes("web", "fetch", "browse", "browser", "websearch", "webfetch") { return "globe" }
-    if includes("grep", "glob", "search", "find", "list", "ls") { return "magnifyingglass" }
-    if includes("read", "readfile", "cat", "view") { return "doc.text" }
-    if name == "filechange" || name == "applypatch"
-      || includes("edit", "write", "patch", "update", "replace") { return "pencil.line" }
-    return "wrench.and.screwdriver"
-  }
 
   @ViewBuilder private func outcomeMark(_ outcome: ToolOutcome) -> some View {
     switch outcome {
@@ -307,7 +417,7 @@ private struct TraceRowView: View {
       }
     case .tool(_, _, let name, let summary, let outcome, let duration, _, _, let callID):
       HStack(spacing: 7) {
-        marker(toolSymbol(name))
+        marker(ToolCategory(toolName: name).symbol)
         Text(ToolSummary.displayName(name))
           .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
         let line = ToolSummary.line(summary, limit: 90)
