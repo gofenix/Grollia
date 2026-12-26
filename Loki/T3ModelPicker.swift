@@ -306,7 +306,7 @@ struct T3ModelAndEffortTrigger: View {
         runtime: agent.runtime, override: thread.binaryPath,
         directory: thread.workingDirectory, force: false)
     }
-    .onDisappear { inspector.cancel() }
+    .onDisappear { inspector.detach() }
   }
 }
 
@@ -537,7 +537,7 @@ struct T3HarnessModelPopover: View {
     .onExitCommand { dismiss() }
     .onDisappear {
       for runtime in ownedInspectors where inspectors[runtime] !== sharedInspector {
-        inspectors[runtime]?.cancel()
+        inspectors[runtime]?.detach()
       }
     }
   }
@@ -608,6 +608,7 @@ struct T3HarnessModelPopover: View {
                 .padding(.horizontal, 8).padding(.vertical, 8)
             }
           }
+          .padding(.top, (searching || provider == nil) ? 0 : 6)
           .padding(.horizontal, 6).padding(.bottom, 6)
         }
         .onChange(of: current?.id, initial: true) { _, id in
@@ -690,7 +691,7 @@ struct T3HarnessModelPopover: View {
     let selected = active == item.id
     return HStack(spacing: 0) {
       Button { commit(item) } label: {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
           T3HarnessMark(runtime: item.id.runtime, size: 15)
           Text(item.name.title).lineLimit(1).truncationMode(.tail)
             .foregroundStyle(Theme.Palette.textPrimary)
@@ -966,6 +967,6 @@ struct T3ModelSettingsRow: View {
         runtime: agent.runtime, override: thread.binaryPath,
         directory: thread.workingDirectory, force: false)
     }
-    .onDisappear { inspector.cancel() }
+    .onDisappear { inspector.detach() }
   }
 }

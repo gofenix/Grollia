@@ -128,6 +128,10 @@ private struct LokiRootView<Content: View>: View {
   private func startAutomation() {
     guard case .success(let workspace) = workspace else { return }
     let store = workspace.store
+    let defaultDirectory = store.workspaceClient.catalog.threads.first {
+      !$0.archived && !$0.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }?.workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+    RuntimeInspector.warmInstalledCatalogs(directory: defaultDirectory)
     store.onNotice = { notice in
       let center = UNUserNotificationCenter.current()
       center.getNotificationSettings { settings in
