@@ -6,7 +6,7 @@ enum Theme {
   enum Palette {
     static let canvas = adaptive(light: 0xFCFCFC, dark: 0x111111)
     static let sidebar = adaptive(light: 0xF5F5F5, dark: 0x171717)
-    static let inspector = adaptive(light: 0xF9F9F9, dark: 0x151515)
+    static let inspector = adaptive(light: 0xFAFAFA, dark: 0x161616)
     static let surface = adaptive(light: 0xF4F4F4, dark: 0x1B1B1B)
     static let surfaceRaised = adaptive(light: 0xFFFFFF, dark: 0x222222)
     static let codeSurface = adaptive(light: 0xF6F6F7, dark: 0x151617)
@@ -22,7 +22,7 @@ enum Theme {
     static let glassTint = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.72, 0.04))
     static let bubbleAssistant = adaptive(light: 0xEFEFEF, dark: 0x232323)
     static let bubbleUser = adaptive(light: 0x1C1C1C, dark: 0x383838)
-    static let composer = adaptive(light: 0xFFFFFF, dark: 0x222222)
+    static let composer = adaptive(light: 0xFFFFFF, dark: 0x1B1B1B)
     static let composerControl = adaptive(light: 0xEFEFEF, dark: 0x353535)
     static let composerShadow = Color.black.opacity(0.08)
     static let composerRestingBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.08, 0.10))
@@ -115,7 +115,7 @@ enum Theme {
     static let radiusReply: CGFloat = 16
     static let radiusInlineCode: CGFloat = 4
     static let radiusCode: CGFloat = 8
-    static let radiusComposer: CGFloat = 16
+    static let radiusComposer: CGFloat = 18
 
     static let turnSpacing: CGFloat = 14
     static let sameSenderSpacing: CGFloat = 4

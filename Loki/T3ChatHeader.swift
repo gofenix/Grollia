@@ -3,6 +3,7 @@ import SwiftUI
 
 struct T3ChatHeader: View {
   let title: String
+  var botName: String? = nil
   let avatar: AvatarStyle?
   var groupMembers: [WorkspaceMember] = []
   var agents: [WorkspaceAgent] = []
@@ -21,8 +22,14 @@ struct T3ChatHeader: View {
       } else {
         RoomMark(members: groupMembers, agents: agents, size: 20)
       }
-      Text(title).font(Theme.Typography.headerTitle).foregroundStyle(Theme.Palette.textPrimary)
-        .lineLimit(1).help(title)
+      HStack(spacing: 6) {
+        if let botName, !botName.isEmpty, botName != title {
+          Text(botName).foregroundStyle(Theme.Palette.textSecondary)
+          Text("/").foregroundStyle(Theme.Palette.textTertiary)
+        }
+        Text(title).foregroundStyle(Theme.Palette.textPrimary).help(title)
+      }
+      .font(Theme.Typography.headerTitle).lineLimit(1)
       if let runtimeLabel, !runtimeLabel.isEmpty {
         ViewThatFits(in: .horizontal) {
           pill(runtimeLabel, color: Theme.Palette.textSecondary)
@@ -45,7 +52,7 @@ struct T3ChatHeader: View {
     }
     .monospacedDigit()
     .padding(.leading, 12 + leadingClearance).padding(.trailing, 12)
-    .frame(maxWidth: .infinity).frame(height: 48)
+    .frame(maxWidth: .infinity).frame(height: 44)
     .background(Theme.Palette.canvas)
     .overlay(alignment: .bottom) { Hairline() }
   }

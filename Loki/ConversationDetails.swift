@@ -128,7 +128,7 @@ struct ConversationDetails: View {
   }
 
   var body: some View {
-    VStack(spacing: embedded ? 10 : 14) {
+    VStack(spacing: embedded ? 8 : 14) {
       if !embedded {
         HStack {
           if tab == .library {
@@ -190,7 +190,7 @@ struct ConversationDetails: View {
             .background(Theme.Palette.surfaceRaised, in: Capsule())
             .gHairlineBorder(999)
           }
-          .padding(.horizontal, 12).padding(.top, 10)
+          .padding(.horizontal, 12).padding(.top, 8)
         }
         libraryFilters
       }
@@ -216,7 +216,7 @@ struct ConversationDetails: View {
             if embedded {
               identityHeader
                 .frame(maxWidth: .infinity)
-                .padding(.top, 6)
+                .padding(.top, 8)
             }
             activity
           case .library: library

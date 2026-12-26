@@ -123,46 +123,52 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
   @State private var showFiles = false
   @State private var showHistory = false
 
+  @State private var overviewHeight: CGFloat?
+
   var body: some View {
+    let card = RoundedRectangle(cornerRadius: 16, style: .continuous)
     VStack(spacing: 0) {
-      tabBar
-      Group {
-        switch tab {
-        case .overview: overview
-        case .library: libraryContent()
-        case .settings: settingsContent()
-        }
-      }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      if tab == .overview {
+        overview
+      } else {
+        sectionHeader
+        Group {
+          if tab == .library { libraryContent() } else { settingsContent() }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      }
     }
-    .background(Theme.Palette.inspector)
-    .overlay(alignment: .leading) { Hairline(vertical: true) }
+    .clipShape(card)
+    .background {
+      card.fill(Theme.Palette.inspector)
+        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+    }
+    .overlay { card.strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 0.5).allowsHitTesting(false) }
+    .padding(.top, 8).padding([.trailing, .bottom], 12)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    .background(Theme.Palette.canvas)
   }
 
-  private var tabBar: some View {
+  private var sectionHeader: some View {
     HStack(spacing: 6) {
-      HStack(spacing: 0) {
-        ForEach(T3InspectorTab.allCases) { item in
-          Button { tab = item } label: {
-            Text(item.rawValue).font(Theme.Typography.metaMedium)
-              .foregroundStyle(tab == item ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-              .padding(.horizontal, 8).frame(height: 24)
-              .background(tab == item ? Theme.Palette.selection : .clear, in: Capsule())
-          }
-          .buttonStyle(QuietHoverStyle(radius: 12))
-          .accessibilityAddTraits(tab == item ? .isSelected : [])
-        }
-      }
-      .padding(2).background(Theme.Palette.rowHover, in: Capsule())
+      Button { tab = .overview } label: {
+        Label("详情", systemImage: "chevron.left")
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+          .padding(.horizontal, 6).frame(height: 28)
+      }.buttonStyle(QuietHoverStyle(radius: 7))
       Spacer(minLength: 0)
       InspectorButton("xmark", "关闭详情栏", action: onClose)
     }
-    .padding(.horizontal, 12).frame(height: 48)
+    .overlay {
+      Text(tab == .library ? "资料库" : "Bot 设置")
+        .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textPrimary)
+    }
+    .padding(.horizontal, 8).frame(height: 36)
     .overlay(alignment: .bottom) { Hairline() }
   }
 
   private var overview: some View {
     ScrollView {
-      LazyVStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 0) {
         environment
         if gitInfo.isGitRepo {
           divider
@@ -172,16 +178,18 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
         relationships
         divider
         harness
-        if let machineLoad {
-          divider
-          MachineMetrics(load: machineLoad)
-        }
+        metrics
       }
       .padding(.horizontal, 12).padding(.vertical, 8)
       .font(.system(size: 12.5)).monospacedDigit().lineLimit(1)
       .foregroundStyle(Theme.Palette.textPrimary)
       .buttonStyle(QuietHoverStyle(radius: 7))
     }
+    .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+      overviewHeight = height
+    }
+    .frame(maxHeight: overviewHeight)
+    .scrollBounceBehavior(.basedOnSize)
   }
 
   private var divider: some View { Hairline().padding(.vertical, 8) }
@@ -231,7 +239,7 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
 
     let base = gitInfo.upstream.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
     Button { showFiles.toggle() } label: {
-      InspectorRow(showFiles ? "chevron.down" : "chevron.right", "更改") {
+      InspectorRow("plus.forwardslash.minus", "更改") {
         ViewThatFits(in: .horizontal) {
           Text("对比 \(base)")
           Text(base)
@@ -278,8 +286,11 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
     }
     if !pastWorkers.isEmpty {
       Button { showHistory.toggle() } label: {
-        InspectorRow(showHistory ? "chevron.down" : "chevron.right", "之前的后台任务") {
+        InspectorRow("clock.arrow.circlepath", "之前的后台任务") {
           Text("\(pastWorkers.count)").inspectorDetail()
+          Image(systemName: "chevron.right").font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textTertiary)
+            .rotationEffect(.degrees(showHistory ? 90 : 0))
         }
       }
       if showHistory {
@@ -311,12 +322,29 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
           .foregroundStyle(Theme.Palette.textTertiary)
       }.inspectorRow()
     }.help("\(modelSummary) · \(harnessStatusLabel)")
-    if let contextUsage {
-      Grid(horizontalSpacing: 6) {
+  }
+
+  private var metrics: some View {
+    Grid(horizontalSpacing: 6, verticalSpacing: 0) {
+      if let contextUsage {
         MetricRow(label: "上下文", fraction: contextUsage.fraction, value: contextUsage.summaryText,
-          dangerAt: 0.90)
-      }.padding(.horizontal, 6).help(contextUsage.tooltip)
-    }
+          dangerAt: 0.90).help(contextUsage.tooltip)
+      }
+      if let load = machineLoad {
+        divider.gridCellUnsizedAxes(.horizontal)
+        let cpu = load.cpuPercent
+        MetricRow(label: "CPU", fraction: cpu / 100,
+          value: cpu.isFinite ? String(format: "%.0f%%", cpu) : "—")
+        storage("内存", used: load.memoryUsedBytes, total: load.memoryTotalBytes, unit: 1_073_741_824, digits: 1)
+        storage("磁盘", used: load.diskUsedBytes, total: load.diskTotalBytes, unit: 1_000_000_000, digits: 0)
+      }
+    }.padding(.horizontal, 6)
+  }
+
+  private func storage(_ label: String, used: UInt64, total: UInt64, unit: Double, digits: Int) -> some View {
+    let fraction = total > 0 ? Double(used) / Double(total) : nil
+    let value = String(format: "%.*f GB / %.*f GB", digits, Double(used) / unit, digits, Double(total) / unit)
+    return MetricRow(label: label, fraction: fraction, value: total > 0 ? value : "—")
   }
 }
 
@@ -375,31 +403,42 @@ private struct InspectorButton: View {
 
 private struct MenuIndicator: View {
   var body: some View {
-    Image(systemName: "chevron.up.chevron.down").font(Theme.Typography.micro)
+    Image(systemName: "chevron.down").font(Theme.Typography.micro)
       .foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
   }
 }
 
 private struct WorkspaceOpenMenu: View {
   let callbacks: T3InspectorCallbacks
+  private static let finderIcon = NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
   private static let apps = [
     ("终端", "com.apple.Terminal"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
     ("Visual Studio Code", "com.microsoft.VSCode"), ("Xcode", "com.apple.dt.Xcode"),
   ]
 
   var body: some View {
-    Menu {
-      Button("在 Finder 中打开", systemImage: "folder", action: callbacks.onOpenInFinder)
-      ForEach(Self.apps, id: \.1) { name, identifier in
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
-          Button("在 \(name) 中打开") { callbacks.onOpenInApp(url) }
-        }
+    HStack(spacing: 0) {
+      Button(action: callbacks.onOpenInFinder) {
+        HStack(spacing: 8) {
+          Image(nsImage: Self.finderIcon).resizable().frame(width: 16, height: 16)
+            .accessibilityHidden(true)
+          Text("在 Finder 中打开")
+        }.inspectorRow()
       }
-      Divider()
-      Button("复制路径", systemImage: "doc.on.doc", action: callbacks.onCopyPath)
-    } label: {
-      InspectorRow("arrow.up.right.square", "在 Finder 中打开") { MenuIndicator() }
-    }.menuStyle(.button).menuIndicator(.hidden)
+      Menu {
+        Button("在 Finder 中打开", systemImage: "folder", action: callbacks.onOpenInFinder)
+        ForEach(Self.apps, id: \.1) { name, identifier in
+          let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
+          Button("在 \(name) 中打开") {
+            if let url { callbacks.onOpenInApp(url) }
+          }.disabled(url == nil)
+        }
+        Divider()
+        Button("复制路径", systemImage: "doc.on.doc", action: callbacks.onCopyPath)
+      } label: {
+        MenuIndicator().frame(width: 28, height: 28).contentShape(Rectangle())
+      }.menuStyle(.button).menuIndicator(.hidden).accessibilityLabel("打开方式").help("打开方式")
+    }
   }
 }
 
@@ -453,6 +492,13 @@ private struct RoutineRow: View {
 }
 
 private struct WorkerRow: View {
+  private func elapsed(_ interval: TimeInterval) -> String {
+    let seconds = max(0, Int(interval))
+    if seconds < 60 { return "\(seconds) 秒" }
+    if seconds < 3600 { return "\(seconds / 60) 分钟" }
+    return "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分"
+  }
+
   let worker: T3InspectorWorkerItem
   let callbacks: T3InspectorCallbacks
   @State private var hovered = false
@@ -463,8 +509,7 @@ private struct WorkerRow: View {
         InspectorRow(worker.isRunning ? "gearshape.2" : "clock", worker.title) {
           if worker.isRunning, let start = worker.startedAt {
             SwiftUI.TimelineView(.periodic(from: start, by: 1)) { context in
-              Text(Duration.seconds(max(0, context.date.timeIntervalSince(start)))
-                .formatted(.time(pattern: .minuteSecond))).monospacedDigit().inspectorDetail()
+              Text(elapsed(context.date.timeIntervalSince(start))).monospacedDigit().inspectorDetail()
             }
           } else {
             Text(worker.statusLabel).inspectorDetail()
@@ -512,26 +557,6 @@ private extension T3InspectorContextUsage {
   }
 }
 
-private struct MachineMetrics: View {
-  let load: T3InspectorMachineLoad
-
-  var body: some View {
-    Grid(horizontalSpacing: 6, verticalSpacing: 0) {
-      let cpu = load.cpuPercent
-      MetricRow(label: "CPU", fraction: cpu / 100,
-        value: cpu.isFinite ? String(format: "%.0f%%", cpu) : "—")
-      storage("内存", used: load.memoryUsedBytes, total: load.memoryTotalBytes, unit: 1_073_741_824, digits: 1)
-      storage("磁盘", used: load.diskUsedBytes, total: load.diskTotalBytes, unit: 1_000_000_000, digits: 0)
-    }.padding(.horizontal, 6)
-  }
-
-  private func storage(_ label: String, used: UInt64, total: UInt64, unit: Double, digits: Int) -> some View {
-    let fraction = total > 0 ? Double(used) / Double(total) : nil
-    let value = String(format: "%.*f GB / %.*f GB", digits, Double(used) / unit, digits, Double(total) / unit)
-    return MetricRow(label: label, fraction: fraction, value: total > 0 ? value : "—")
-  }
-}
-
 private struct MetricRow: View {
   let label: String
   let fraction: Double?
@@ -546,19 +571,19 @@ private struct MetricRow: View {
   private var tint: Color {
     if progress >= dangerAt { return Theme.Palette.danger }
     if progress >= 0.8 { return Theme.Palette.warning }
-    return Theme.Palette.textSecondary.opacity(0.85)
+    return Theme.Palette.inspectorBarFill
   }
 
   var body: some View {
     GridRow {
-      Text(label).inspectorDetail().frame(width: 44, height: 28, alignment: .leading)
+      Text(label).inspectorDetail().frame(width: 46, height: 28, alignment: .leading)
       GeometryReader { geometry in
-        Capsule().fill(Theme.Palette.hairlineStrong.opacity(0.65))
+        Capsule().fill(Theme.Palette.inspectorBarTrack)
           .overlay(alignment: .leading) {
             Capsule().fill(tint).frame(width: geometry.size.width * progress)
           }
       }.frame(minWidth: 22).frame(height: 3)
-      Text(value).monospacedDigit().inspectorDetail().minimumScaleFactor(0.8).layoutPriority(1)
+      Text(value).inspectorDetail().monospaced().minimumScaleFactor(0.8).layoutPriority(1)
         .gridColumnAlignment(.trailing)
     }
     .accessibilityElement(children: .combine)

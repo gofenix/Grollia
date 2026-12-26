@@ -404,10 +404,16 @@ struct ConversationView: View {
     }
   }
 
+  private func toggleInspector(_ tab: T3InspectorTab) {
+    showDetails = !showDetails || inspectorTab != tab
+    inspectorTab = tab
+  }
+
   private var chatColumn: some View {
     VStack(spacing: 0) {
       T3ChatHeader(
         title: thread.title,
+        botName: bot?.name,
         avatar: bot?.avatarStyle,
         groupMembers: thread.members,
         agents: agents,
@@ -416,15 +422,8 @@ struct ConversationView: View {
         isInspectorOpen: showDetails,
         activeInspectorTab: inspectorTab,
         leadingClearance: leadingClearance,
-        onSelectTab: { tab in
-          if showDetails && inspectorTab == tab {
-            showDetails = false
-          } else {
-            inspectorTab = tab
-            showDetails = true
-          }
-        },
-        onToggleInspector: { showDetails.toggle() })
+        onSelectTab: toggleInspector,
+        onToggleInspector: { toggleInspector(.overview) })
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
         PermissionRequestCard(
           request: request, stopLabel: thread.kind == .group ? "停止这轮回复" : "停止这次回复",
@@ -822,8 +821,8 @@ private struct InspectorResizeHandle: View {
     let active = hovered || dragging
     Rectangle().fill(.clear).frame(width: 8)
       .overlay {
-        Rectangle().fill(active ? Theme.Palette.hairlineStrong : Theme.Palette.hairline)
-          .frame(width: active ? 2 : 1).allowsHitTesting(false)
+        Capsule().fill(Theme.Palette.hairlineStrong)
+          .frame(width: 2, height: 44).opacity(active ? 1 : 0).allowsHitTesting(false)
       }
       .contentShape(Rectangle())
       .pointerStyle(.frameResize(position: .leading))
