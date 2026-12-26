@@ -90,20 +90,17 @@ import Testing
     #expect(recorder.prompts.allSatisfy { $0.contains("> Use this as context.") && $0.contains("notes.txt") })
   }
 
-  @Test func roomRejectsImagesForAnIncompatibleRecipientBeforeSaving() throws {
-    let (container, store, recorder, room, alpha, _) = try setup()
+  @Test func roomAcceptsImagesForAllVerifiedRuntimes() throws {
+    let (container, store, _, room, alpha, _) = try setup()
     defer { withExtendedLifetime(container) {} }
-    // A room can outlive its Bot's configuration. Codex is no longer the
-    // incompatible recipient, but an existing member can still switch to agy.
-    alpha.runtime = .agy
-    room.draft = "Keep this draft."
     let image = AttachmentStore.Pending(
       filename: "photo.png", mimeType: "image/png", data: Data([137, 80]))
-    #expect(!store.send(room.draft, in: room, attachments: [image]))
-    #expect(room.messages.isEmpty)
-    #expect(room.draft == "Keep this draft.")
-    #expect(recorder.prompts.isEmpty)
-    #expect(store.errorMessage?.contains("暂不支持接收图片") == true)
+    for runtime in [RuntimeKind.codex, .claude, .pi, .opencode, .agy] {
+      #expect(RuntimeCapabilities.acceptsImages(runtime))
+    }
+    alpha.runtime = .agy
+    #expect(store.send("Describe this image.", in: room, attachments: [image]))
+    #expect(room.messages.count == 1)
   }
 
   @Test func aPiRoomMemberReceivesItsSettingsAndTheSelectedImage() async throws {
@@ -509,10 +506,7 @@ import Testing
     let (container, store, recorder, room, alpha, beta) = try setup()
     defer { withExtendedLifetime(container) {} }
     let original = room.members.sorted { $0.position < $1.position }.map(\.id)
-    // Claude and Pi are welcome in a room now; agy is still unverified.
-    let unverified = Agent(name: "Agy", runtime: .agy)
-    container.mainContext.insert(unverified)
-    for invalid in [[alpha], [alpha, alpha], [alpha, unverified]] {
+    for invalid in [[alpha], [alpha, alpha]] {
       #expect(!store.updateRoomMembers(room, agents: invalid, expectedMemberIDs: original))
       #expect(room.members.sorted { $0.position < $1.position }.map(\.id) == original)
     }
@@ -533,6 +527,14 @@ import Testing
     #expect(store.updateRoomMembers(room, agents: [beta, alpha], expectedMemberIDs: original))
     #expect(!store.updateRoomMembers(room, agents: [alpha, beta], expectedMemberIDs: original))
     #expect(store.errorMessage?.contains("成员变了") == true)
+    let opencodeBot = Agent(name: "OpenCode", runtime: .opencode)
+    let agyBot = Agent(name: "Agy", runtime: .agy)
+    container.mainContext.insert(opencodeBot)
+    container.mainContext.insert(agyBot)
+    let current = room.members.sorted { $0.position < $1.position }.map(\.id)
+    #expect(store.updateRoomMembers(room, agents: [alpha, opencodeBot, agyBot], expectedMemberIDs: current))
+    #expect(room.members.sorted { $0.position < $1.position }.compactMap { $0.agent?.id }
+      == [alpha.id, opencodeBot.id, agyBot.id])
     let direct = try #require(store.createThread(agent: alpha))
     #expect(!store.updateRoomMembers(direct, agents: [alpha, beta], expectedMemberIDs: []))
     #expect(direct.kind == .direct && direct.members.isEmpty)

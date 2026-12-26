@@ -187,7 +187,7 @@ import SwiftData
       touchStore()
     } onChange: { [weak self] in
       Task { @MainActor in
-        guard let self, self.observationGeneration == gen else { return }
+        guard let self, self.observationGeneration == gen, !self.store.shuttingDown else { return }
         self.store.refreshWorkspaceAfterExternalChange()
         self.pull()
         self.observeOnce()
@@ -284,6 +284,9 @@ import SwiftData
     let created = WorkspaceClient(store: store)
     clients[key] = Entry(store: store, client: created)
     return created
+  }
+  static func remove(for store: SessionStore) {
+    clients.removeValue(forKey: ObjectIdentifier(store))
   }
 }
 

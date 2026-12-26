@@ -57,8 +57,12 @@ import SwiftData
   public var notificationsDenied = false
   private var postedNoticeKeys: Set<String> = []
   private let makeCodex: (String) -> any RuntimeConnection
+  private let makeAntigravity: (String) -> any RuntimeConnection
+  private let makeOpenCode: (String) -> any RuntimeConnection
   public init(context: ModelContext, artifacts: ArtifactStore? = nil,
-    makeCodex: @escaping (String) -> any RuntimeConnection = { CodexAdapter(instructions: $0) }) {
+    makeCodex: @escaping (String) -> any RuntimeConnection = { CodexAdapter(instructions: $0) },
+    makeAntigravity: @escaping (String) -> any RuntimeConnection = { AntigravityAdapter(instructions: $0) },
+    makeOpenCode: @escaping (String) -> any RuntimeConnection = { OpenCodeAdapter(instructions: $0) }) {
     self.context = context
     let configuration = context.container.configurations.first
     self.artifactStore = artifacts ?? configuration.flatMap {
@@ -66,6 +70,8 @@ import SwiftData
         .appending(path: "Artifacts", directoryHint: .isDirectory))
     }
     self.makeCodex = makeCodex
+    self.makeAntigravity = makeAntigravity
+    self.makeOpenCode = makeOpenCode
     self.noticePreferences = BotNoticePreferences.load()
   }
   public var active: [UUID: any RuntimeConnection] = [:]
@@ -83,7 +89,11 @@ import SwiftData
   @ObservationIgnored var publishing: [String: ManagedPublicationEngine] = [:]
   @ObservationIgnored var shuttingDown = false {
     didSet {
-      if shuttingDown { for engine in publishing.values { engine.stopWriting() } }
+      if shuttingDown {
+        for engine in publishing.values { engine.stopWriting() }
+        OpenCodeServerManager.shared.shutdown()
+        WorkspaceClientRegistry.remove(for: self)
+      }
     }
   }
   @ObservationIgnored var usesDelegationClock = false
@@ -1014,6 +1024,12 @@ import SwiftData
       } else if let codex = adapter as? CodexAdapter {
         codex.model = binding.launchModel ?? agent.model
         codex.effort = binding.launchEffort ?? agent.effort
+      } else if let antigravity = adapter as? AntigravityAdapter {
+        antigravity.model = binding.launchModel ?? agent.model
+        antigravity.effort = binding.launchEffort ?? agent.effort
+      } else if let opencode = adapter as? OpenCodeAdapter {
+        opencode.model = binding.launchModel ?? agent.model
+        opencode.effort = binding.launchEffort ?? agent.effort
       }
     }
     if let stream = adapter as? StreamAdapter {
@@ -1033,9 +1049,13 @@ import SwiftData
       }
     }
     if ephemeral {
+      let id = reply.id
       if let codex = adapter as? CodexAdapter {
-        let id = reply.id
         codex.onProcessExit = { [weak self] in self?.releaseWorker(id) }
+      } else if let antigravity = adapter as? AntigravityAdapter {
+        antigravity.onProcessExit = { [weak self] in self?.releaseWorker(id) }
+      } else if let opencode = adapter as? OpenCodeAdapter {
+        opencode.onProcessExit = { [weak self] in self?.releaseWorker(id) }
       }
       workerAdapters[reply.id] = adapter
       workerStarted[reply.id] = .now
@@ -1077,6 +1097,26 @@ import SwiftData
         codex.effort = agent.effort
         if !room { codex.readOnly = side }
         codex.permissionMode = agent.permissionMode
+      }
+      return adapter
+    }
+    if runtime == .agy {
+      let adapter = makeAntigravity(instructions)
+      if let antigravity = adapter as? AntigravityAdapter {
+        antigravity.model = agent.model
+        antigravity.effort = agent.effort
+        if !room { antigravity.readOnly = side }
+        antigravity.permissionMode = agent.permissionMode
+      }
+      return adapter
+    }
+    if runtime == .opencode {
+      let adapter = makeOpenCode(instructions)
+      if let opencode = adapter as? OpenCodeAdapter {
+        opencode.model = agent.model
+        opencode.effort = agent.effort
+        if !room { opencode.readOnly = side }
+        opencode.permissionMode = agent.permissionMode
       }
       return adapter
     }
@@ -2440,7 +2480,6 @@ import SwiftData
   }
   // Validate the exact pre-upgrade fingerprint before dropping model/effort from it.
   private func migrateSessionKeys(_ thread: ChatThread, agent: Agent, runtime: RuntimeKind) {
-    guard runtime != .agy else { return }
     let selection = agent.modelSelection(for: runtime)
     guard selection != .init() else { return }
     let binary = thread.binaryPath(for: runtime)

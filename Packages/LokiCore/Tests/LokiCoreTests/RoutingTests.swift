@@ -18,12 +18,17 @@ import Testing
     #expect(RuntimeCapabilities.supportsWorker(.codex))
     #expect(RuntimeCapabilities.supportsWorker(.claude))
     #expect(RuntimeCapabilities.supportsWorker(.pi))
-    #expect(!RuntimeCapabilities.supportsWorker(.agy))
+    #expect(RuntimeCapabilities.supportsWorker(.opencode))
+    #expect(RuntimeCapabilities.supportsWorker(.agy))
     #expect(RuntimeCapabilities.canDisableExecutionTools(.claude))
     #expect(RuntimeCapabilities.canDisableExecutionTools(.pi))
     #expect(!RuntimeCapabilities.canDisableExecutionTools(.codex))
+    #expect(!RuntimeCapabilities.canDisableExecutionTools(.opencode))
+    #expect(!RuntimeCapabilities.canDisableExecutionTools(.agy))
     #expect(RuntimeCapabilities.keepsProcessAlive(.claude))
     #expect(!RuntimeCapabilities.keepsProcessAlive(.codex))
+    #expect(!RuntimeCapabilities.keepsProcessAlive(.opencode))
+    #expect(!RuntimeCapabilities.keepsProcessAlive(.agy))
     #expect(RuntimeCapabilities.supportsPersonalAgent(.claude))
   }
 

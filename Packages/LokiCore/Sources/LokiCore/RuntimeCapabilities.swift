@@ -82,7 +82,7 @@ public struct RouterQualification: Equatable, Sendable {
 public enum RuntimeCapabilities {
   /// Compatibility with legacy session keys, never sufficient to authorize actions.
   public static func supportsPersonalAgent(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
-  public static func isVerified(_ runtime: RuntimeKind) -> Bool { runtime != .agy }
+  public static func isVerified(_ runtime: RuntimeKind) -> Bool { true }
   /// Worker execution is independent of routing and process residency.
   public static func supportsWorker(_ runtime: RuntimeKind) -> Bool { isVerified(runtime) }
   /// Only these CLIs advertise a hard tool-disable switch. Eligibility still
@@ -92,7 +92,7 @@ public enum RuntimeCapabilities {
   }
   // Claude and Pi accept another turn on their existing stdin.
   public static func keepsProcessAlive(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
-  public static func acceptsImages(_ runtime: RuntimeKind) -> Bool { runtime != .agy }
+  public static func acceptsImages(_ runtime: RuntimeKind) -> Bool { true }
   public static let noQualifiedRouterNotice =
     "当前运行时不能作为无工具路由。自然语言分派不可用，请使用显式后台命令接单、查询或取消。"
   public static let routerProtocolVersion = 2
@@ -126,9 +126,6 @@ public enum RuntimeCapabilities {
     let version = CLIVersion.parse(evidence.versionText)
     func reject(_ reason: String) -> RouterQualification {
       RouterQualification(eligible: false, runtime: evidence.runtime, version: version, reason: reason)
-    }
-    if evidence.runtime == .agy {
-      return reject("agy 适配器未验证，不能充当 Router。")
     }
     if evidence.runtime == .codex || evidence.readOnlySandboxExecutedCommand {
       return reject("只读沙箱仍可执行命令，不具备无工具 Router 资格。")
@@ -183,8 +180,8 @@ public enum RuntimeCapabilities {
     case .codex: "Codex · 文本/续聊与群聊历史已验证"
     case .claude: "Claude · 文本/续聊与工具调用已验证；工具运行无需额外批准提示"
     case .pi: "Pi/omp · RPC 模式已验证：常驻回合、中途补充、图片、思考级别"
-    case .opencode: "OpenCode · 适配器接入中"
-    case .agy: "agy · 适配器未验证；打印权限契约尚未解决"
+    case .opencode: "OpenCode · v2 HTTP/SSE 模式已验证：续聊、模型/思考强度切换、中途补充、图片与工具调用"
+    case .agy: "Antigravity · ACP 模式已验证：续聊、模型/思考深度切换、图片与工具调用"
     }
   }
   public static func controlReason(_ runtime: RuntimeKind, available: Bool) -> String {
@@ -192,8 +189,8 @@ public enum RuntimeCapabilities {
     switch runtime {
     case .codex: return "刷新会读取此 CLI 的公开模型目录。目录选项仅为宣传项，未经实机模型/强度验证。"
     case .claude: return "刷新会读取 Claude Code 的 --help 和本地模型配置。"
-    case .opencode: return "刷新会读取本地 OpenCode v2 服务的模型列表。"
-    case .agy: return "CLI 帮助支持 --model/--effort；在权限互通验证完成前，适配器控件仍不可用。"
+    case .opencode: return "刷新会连接本地 OpenCode v2 服务，读取模型列表与思考强度（variant）。"
+    case .agy: return "刷新会通过 Antigravity ACP 读取可用模型与思考深度（thought_level）。"
     case .pi: return "模型与思考级别会传给 CLI；`pi --list-models` 会报告哪些模型支持思考与图片。"
     }
   }
@@ -508,8 +505,30 @@ public enum RuntimeCapabilities {
         case .failure(let error): inspector.status = error.localizedDescription
         }
       }
-    case .opencode: status = "已找到可执行文件。等待 OpenCode v2 适配器接入。"
-    case .agy: status = "已找到可执行文件。未检查登录；请在 CLI 中管理登录。"
+    case .opencode:
+      let current = OpenCodeCatalogProbe()
+      inspect("正在读取 OpenCode 模型目录…", launchError: "无法连接本地 OpenCode v2 服务。", cancel: current.cancel,
+        start: { try current.start(binary: binary, directory: directory, completion: $0) }) { inspector, result in
+        switch result {
+        case .success(let (models, status)):
+          inspector.models = models
+          inspector.status = status
+          remember(inspector)
+        case .failure(let error): inspector.status = error.localizedDescription
+        }
+      }
+    case .agy:
+      let current = AntigravityCatalogProbe()
+      inspect("正在读取 Antigravity 模型目录…", launchError: "无法启动 Antigravity ACP 目录探测。", cancel: current.cancel,
+        start: { try current.start(binary: binary, directory: directory, completion: $0) }) { inspector, result in
+        switch result {
+        case .success(let (models, status)):
+          inspector.models = models
+          inspector.status = status
+          remember(inspector)
+        case .failure(let error): inspector.status = error.localizedDescription
+        }
+      }
     }
   }
 

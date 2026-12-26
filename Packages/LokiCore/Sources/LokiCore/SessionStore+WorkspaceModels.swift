@@ -442,7 +442,7 @@ extension NewBotDefaults {
     for thread in recent where thread.id != selected?.id {
       if let value = defaults(for: thread) { return value }
     }
-    let installed = [RuntimeKind.claude, .codex, .pi, .agy].first { binary($0) != nil }
+    let installed = [RuntimeKind.claude, .codex, .opencode, .agy, .pi].first { binary($0) != nil }
     return Self(runtime: installed ?? .claude, selection: .init())
   }
 }

@@ -291,7 +291,17 @@ func openCodeCount(_ value: Any?) -> Int? {
         async let defaults = try? endpoint.data(endpoint.request("GET", "model/default", directory: directory), using: session)
         let payload = try await (models, providers, defaults)
         try Task.checkCancellation()
-        let catalog = try Self.parseCatalog(modelsData: payload.0, providersData: payload.1, defaultData: payload.2)
+        var catalog = try Self.parseCatalog(modelsData: payload.0, providersData: payload.1, defaultData: payload.2)
+        // OpenCode v2 lazily warms a brand-new location directory; retry once if empty.
+        if catalog.models.isEmpty {
+          try await Task.sleep(for: .milliseconds(400))
+          try Task.checkCancellation()
+          let retryModels = try await endpoint.data(endpoint.request("GET", "model", directory: directory), using: session)
+          let retryProviders = try? await endpoint.data(endpoint.request("GET", "provider", directory: directory), using: session)
+          let retryDefaults = try? await endpoint.data(endpoint.request("GET", "model/default", directory: directory), using: session)
+          try Task.checkCancellation()
+          catalog = try Self.parseCatalog(modelsData: retryModels, providersData: retryProviders, defaultData: retryDefaults)
+        }
         let status = catalog.models.isEmpty
           ? "OpenCode v\(endpoint.version) 已连接，但未返回可用模型。"
           : "OpenCode v\(endpoint.version) · \(catalog.providerCount) 个上游已连接，共 \(catalog.models.count) 个模型。"

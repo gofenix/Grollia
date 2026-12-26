@@ -51,6 +51,8 @@ import Testing
   }
 
   @Test func installedRuntimeFallbackHasNoOverrides() {
+    let opencode = NewBotDefaults.resolve(selected: nil, recent: []) { $0 == .opencode ? "/bin/sh" : nil }
+    #expect(opencode.runtime == .opencode)
     let value = NewBotDefaults.resolve(selected: nil, recent: []) { $0 == .agy ? "/bin/sh" : nil }
     #expect(value.runtime == .agy)
     #expect(value.selection == HarnessModelSelection())

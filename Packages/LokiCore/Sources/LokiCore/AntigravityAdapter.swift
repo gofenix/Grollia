@@ -269,6 +269,7 @@ private func serverError(_ error: JSONObject) -> String {
   private var completion: ((Result<([RuntimeModel], String), Error>) -> Void)?
   private var deadline: Task<Void, Never>?
   private var expectedID = 1
+  private var retriedEmptyCatalog = false
   private var version = ""
   private var directory = ""
 
@@ -328,7 +329,19 @@ private func serverError(_ error: JSONObject) -> String {
     }
     let models = ACP.parseCatalog(sessionResult: result)
     if let id = result["sessionId"] as? String {
-      try? process.sendACP(["id": 3, "method": "session/close", "params": ["sessionId": id]])
+      try? process.sendACP(["id": retriedEmptyCatalog ? 5 : 3,
+        "method": "session/close", "params": ["sessionId": id]])
+    }
+    if models.isEmpty, !retriedEmptyCatalog {
+      retriedEmptyCatalog = true
+      expectedID = 4
+      Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(500))
+        guard let self, self.completion != nil, self.process.isRunning else { return }
+        try? self.process.sendACP(["id": 4, "method": "session/new",
+          "params": ["cwd": self.directory, "mcpServers": []] as JSONObject])
+      }
+      return
     }
     finish(.success((models, "Antigravity \(version) · \(models.count) 个模型可用（登录由 agy 管理）。")))
   }

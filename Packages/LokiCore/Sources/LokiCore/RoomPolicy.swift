@@ -113,7 +113,7 @@ public enum SessionContext {
     legacySelection: HarnessModelSelection? = nil) -> String {
     let runtime = runtime ?? agent.runtime
     // A model change can require a new process without changing the native conversation.
-    let selection = legacySelection ?? (runtime == .agy ? agent.modelSelection(for: runtime) : .init())
+    let selection = legacySelection ?? .init()
     var values = [
       agent.id.uuidString, agent.name, runtime.rawValue, agent.instructions,
       agent.domain, selection.model, selection.effort, agent.permissionMode, directory, binary,
@@ -133,7 +133,7 @@ public enum SessionContext {
   public static func continuityKey(_ agent: Agent, directory: String, binary: String,
     runtime: RuntimeKind? = nil, legacySelection: HarnessModelSelection? = nil) -> String {
     let runtime = runtime ?? agent.runtime
-    let selection = legacySelection ?? (runtime == .agy ? agent.modelSelection(for: runtime) : .init())
+    let selection = legacySelection ?? .init()
     let values = [
       agent.id.uuidString, agent.name, agent.instructions, agent.domain, selection.model,
       selection.effort, agent.permissionMode, directory, binary,

@@ -17,7 +17,10 @@ import Testing
       #expect(RuntimeCapabilities.controlReason(runtime, available: false).contains("未找到本地 CLI"))
     }
     #expect(RuntimeCapabilities.controlReason(.claude, available: true).contains("--help"))
-    #expect(RuntimeCapabilities.verification(.agy).contains("未验证"))
+    #expect(RuntimeCapabilities.verification(.opencode).contains("OpenCode"))
+    #expect(RuntimeCapabilities.verification(.agy).contains("Antigravity"))
+    #expect(RuntimeCapabilities.controlReason(.opencode, available: true).contains("variant"))
+    #expect(RuntimeCapabilities.controlReason(.agy, available: true).contains("thought_level"))
     #expect(RuntimeCapabilities.models([:]).isEmpty)
     #expect(RuntimeCapabilities.loginSummary(["requiresOpenaiAuth": true, "account": NSNull()]).contains("需要登录"))
   }
@@ -28,7 +31,7 @@ import Testing
     #expect(inspector.binary == nil && inspector.models.isEmpty && !inspector.checking)
     #expect(inspector.status.contains("未找到 CLI"))
     #expect(RuntimeDiscovery.find(.codex, override: FileManager.default.temporaryDirectory.path) == nil)
-    for runtime in [RuntimeKind.pi, .agy, .claude] {
+    for runtime in [RuntimeKind.pi, .opencode, .agy, .claude] {
       inspector.refresh(runtime: runtime, override: "/nonexistent/grollia-fixture", directory: "/")
       #expect(inspector.models.isEmpty && inspector.binary == nil)
     }

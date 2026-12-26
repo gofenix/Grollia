@@ -33,10 +33,11 @@ import Testing
   @Test func onlyVerifiedRuntimesMayJoinARoom() {
     #expect(RuntimeCapabilities.isVerified(.claude))
     #expect(RuntimeCapabilities.isVerified(.codex))
+    #expect(RuntimeCapabilities.isVerified(.opencode))
+    #expect(RuntimeCapabilities.isVerified(.agy))
     // Pi runs through RPC mode: resident turns, steering, images and thinking
     // levels were each exercised against the real CLI.
     #expect(RuntimeCapabilities.isVerified(.pi))
-    #expect(!RuntimeCapabilities.isVerified(.agy))
   }
 
   @Test func aMentionInADraftReadsAsTheNameNotTheID() {
@@ -95,6 +96,7 @@ import Testing
     #expect(RuntimeCapabilities.keepsProcessAlive(.pi))
     // One process per turn: keeping a connection for these would only leak it.
     #expect(!RuntimeCapabilities.keepsProcessAlive(.codex))
+    #expect(!RuntimeCapabilities.keepsProcessAlive(.opencode))
     #expect(!RuntimeCapabilities.keepsProcessAlive(.agy))
   }
 
@@ -102,7 +104,8 @@ import Testing
     #expect(RuntimeCapabilities.acceptsImages(.claude))
     #expect(RuntimeCapabilities.acceptsImages(.pi))
     #expect(RuntimeCapabilities.acceptsImages(.codex))
-    #expect(!RuntimeCapabilities.acceptsImages(.agy))
+    #expect(RuntimeCapabilities.acceptsImages(.opencode))
+    #expect(RuntimeCapabilities.acceptsImages(.agy))
   }
 
   /// Pi is launched in RPC mode, given the session to create, and handed the
