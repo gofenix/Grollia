@@ -10,6 +10,8 @@ import SwiftData
   public private(set) var lastGapRecovery = false
   @ObservationIgnored private var observing = false
   @ObservationIgnored private var watchedThreads: Set<UUID> = []
+  @ObservationIgnored private var observationGeneration: UInt64 = 0
+  @ObservationIgnored private var pendingWatchSync = false
 
   public init(store: SessionStore) {
     self.store = store
@@ -36,11 +38,12 @@ import SwiftData
   }
 
   public func conversation(_ id: UUID) -> WorkspaceConversation? {
-    watchedThreads.insert(id)
-    if let cached = conversations[id], cached.cursor == cursor { return cached }
-    guard let loaded = store.workspaceConversation(id) else { return nil }
-    conversations[id] = loaded
-    return loaded
+    _ = cursor
+    let cached = conversations[id]
+    if watchedThreads.insert(id).inserted || cached?.cursor != cursor {
+      scheduleWatchedSync()
+    }
+    return cached ?? store.workspaceConversation(id)
   }
 
   public func messages(in threadID: UUID) -> [WorkspaceMessage] {
@@ -148,18 +151,43 @@ import SwiftData
     cursor = store.workspaceCursor
   }
 
+  private func scheduleWatchedSync() {
+    guard !pendingWatchSync else { return }
+    pendingWatchSync = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.pendingWatchSync = false
+      self.syncWatchedThreads()
+    }
+  }
+
+  private func syncWatchedThreads() {
+    for id in watchedThreads {
+      if let conversation = store.workspaceConversation(id) {
+        conversations[id] = conversation
+      }
+    }
+    rearmObservation()
+  }
+
   private func startObserving() {
     guard !observing else { return }
     observing = true
     observeOnce()
   }
 
+  private func rearmObservation() {
+    observeOnce()
+  }
+
   private func observeOnce() {
+    observationGeneration &+= 1
+    let gen = observationGeneration
     withObservationTracking {
       touchStore()
     } onChange: { [weak self] in
       Task { @MainActor in
-        guard let self else { return }
+        guard let self, self.observationGeneration == gen else { return }
         self.store.refreshWorkspaceAfterExternalChange()
         self.pull()
         self.observeOnce()
@@ -168,6 +196,8 @@ import SwiftData
   }
 
   private func touchStore() {
+    _ = store.workspaceLiveTick
+    _ = store.contextUsageByThread
     _ = store.errorMessage
     _ = store.notificationsDenied
     _ = store.active.count
@@ -210,12 +240,27 @@ import SwiftData
           _ = message.hidden
           _ = message.reaction
           _ = message.sequence
+          _ = message.delivery
+          _ = message.artifacts
+          _ = message.dispatchedTask
+          _ = message.sourceMessageIDs
+          _ = message.kind
           _ = message.run?.status
           _ = message.run?.duration
           _ = message.run?.errorMessage
           if let run = message.run {
-            for segment in run.segments { _ = segment.text }
-            for step in run.steps { _ = step.outcome; _ = step.summary }
+            for segment in run.segments {
+              _ = segment.text
+              _ = segment.kind
+              _ = segment.sequence
+            }
+            for step in run.steps {
+              _ = step.name
+              _ = step.outcome
+              _ = step.summary
+              _ = step.result
+              _ = step.duration
+            }
           }
         }
         _ = store.activity(for: thread)

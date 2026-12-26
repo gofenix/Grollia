@@ -20,6 +20,7 @@ struct ConversationView: View {
   }
   private var agents: [WorkspaceAgent] { workspace.catalog.agents }
   private var messages: [WorkspaceMessage] { workspace.messages(in: threadID) }
+  private var orderedMessages: [WorkspaceMessage] { messages.sorted { $0.sequence < $1.sequence } }
   @State private var showMembers = false
   @AppStorage("loki.rightInspectorOpen") private var showDetails = true
   @AppStorage("loki.rightInspectorWidth") private var savedDetailsWidth = 288.0
@@ -27,7 +28,6 @@ struct ConversationView: View {
   @State private var inspectorTab = T3InspectorTab.overview
   @State private var previewedArtifact: ConversationArtifact?
   @State private var follow = true
-  @State private var transcriptOrder: [WorkspaceMessage] = []
   @State private var seenFinishedWorkerIDs: Set<UUID> = []
   @State private var readReplySequence = -1
   @State private var unreadDividerSequence: Int?
@@ -140,10 +140,6 @@ struct ConversationView: View {
       }
     }
     .background(Theme.Palette.canvas)
-    // Reorder on structural edits, not while a reply streams or a row is hovered.
-    .onChange(of: messageOrderKey, initial: true) { _, _ in
-      transcriptOrder = messages.sorted { $0.sequence < $1.sequence }
-    }
     .onChange(of: searchJump, initial: true) { _, request in
       guard let request else { return }
       if store.workspaceActiveWorkerIDs(in: threadID).contains(request.messageID) {
@@ -239,7 +235,7 @@ struct ConversationView: View {
         isRunning: worker.run?.status == .running,
         canStop: store.workspaceCanStopWorker(worker.id))
     }
-    let pastWorkers = transcriptOrder.reversed()
+    let pastWorkers = orderedMessages.reversed()
       .filter { $0.isWorkerTask && !workerIDs.contains($0.id) && ($0.run?.status == .completed || $0.run?.status == .failed || $0.run?.status == .cancelled) }
       .prefix(12)
       .map { worker in
@@ -436,8 +432,8 @@ struct ConversationView: View {
       }
       let activeWorkers = messages.filter { store.workspaceActiveWorkerIDs(in: threadID).contains($0.id) }
       let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
-      let queuedMessages = transcriptOrder.filter { queuedIDs.contains($0.id) }
-      let visible = transcriptOrder.filter {
+      let queuedMessages = orderedMessages.filter { queuedIDs.contains($0.id) }
+      let visible = orderedMessages.filter {
         !$0.hidden && !$0.isInFlightWorker && !queuedIDs.contains($0.id)
       }
       if thread.kind == .group, !visible.isEmpty {
@@ -543,7 +539,7 @@ struct ConversationView: View {
         }
         .onChange(of: thread.firstUnreadReplySequence) { _, first in
           guard let first else { return }
-          if follow { _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply)) }
+          if follow { _ = workspace.apply(.markRepliesRead(threadID: threadID, through: max(latestReply, first))) }
           else if (unreadDividerSequence ?? -1) <= readReplySequence { unreadDividerSequence = first }
         }
         .onChange(of: finishedWorkerIDs, initial: true) { _, ids in
@@ -567,7 +563,7 @@ struct ConversationView: View {
           }
         }
         .overlay {
-          if visible.isEmpty && (messages.isEmpty || !transcriptOrder.isEmpty) {
+          if visible.isEmpty {
             ViewThatFits(in: .vertical) {
               welcomeHero.fixedSize(horizontal: false, vertical: true)
               ScrollView { welcomeHero.frame(maxWidth: .infinity) }
@@ -666,7 +662,7 @@ struct ConversationView: View {
           onSwitchBranch: switchGitBranch,
           onRefreshGit: { gitRefreshNonce &+= 1 },
           onError: { actionError = $0 },
-          onFollowLatest: { follow = true }) {
+          onFollowLatest: { follow = true; unreadDividerSequence = nil }) {
           if !activeWorkers.isEmpty {
             LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
               requestedWorkerID: requestedWorkerID)
@@ -680,10 +676,6 @@ struct ConversationView: View {
 
   private var unreadRule: some View {
     Rectangle().fill(Theme.Palette.unread.opacity(0.28)).frame(height: 0.5)
-  }
-
-  private var messageOrderKey: [UUID: Int] {
-    messages.reduce(into: [:]) { $0[$1.id] = $1.sequence }
   }
 
   private var welcomeHero: some View {
@@ -1249,7 +1241,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
               symbol: "person.fill",
               avatarStyle: agent.avatarStyle,
               groupMembers: nil,
-              payload: store.workspaceReadableMention(agentID: agent.id, inThread: threadID)))
+              payload: store.workspaceReadableMention(agentID: agent.id, inThread: threadID),
+              section: "成员"))
           }
         }
       } else {
@@ -1264,7 +1257,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
             symbol: "person.fill",
             avatarStyle: agent.avatarStyle,
             groupMembers: nil,
-            payload: store.workspaceReadableMention(agentID: agent.id, inThread: threadID)))
+            payload: store.workspaceReadableMention(agentID: agent.id, inThread: threadID),
+            section: "Bot"))
         }
         for room in roster.groups where query.isEmpty || room.title.lowercased().contains(query) {
           options.append(T3TriggerOption(
@@ -1276,7 +1270,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
             symbol: "person.3",
             avatarStyle: nil,
             groupMembers: room.members,
-            payload: store.workspaceReadableGroupMention(threadID: room.id)))
+            payload: store.workspaceReadableGroupMention(threadID: room.id),
+            section: "群聊"))
         }
       }
       for entry in indexedFiles {
@@ -1289,7 +1284,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
           symbol: entry.isDirectory ? "folder" : "doc.text",
           avatarStyle: nil,
           groupMembers: nil,
-          payload: "@\(entry.relativePath)"))
+          payload: "@\(entry.relativePath)",
+          section: "文件与目录"))
       }
       return options
 

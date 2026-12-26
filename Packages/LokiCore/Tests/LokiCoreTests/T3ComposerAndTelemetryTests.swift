@@ -434,4 +434,47 @@ struct T3ComposerAndTelemetryTests {
     #expect(!name.isEmpty)
     #expect(elapsed < .seconds(1))
   }
+
+  @Test func liveStreamingUpdatesWatchedWorkspaceConversationWithoutSwitchingThreads() async throws {
+    let id = thread.id
+    let client = store.workspaceClient
+    _ = client.conversation(id)
+    // Allow scheduled watch registration & observation arming to complete.
+    for _ in 0..<4 { await Task.yield() }
+
+    #expect(client.apply(.send(threadID: id, prompt: "你好", attachments: [], replyTo: nil,
+      preservingDraft: false)).succeeded)
+    let assistantID = try #require(client.messages(in: id).first { $0.role == .assistant }?.id)
+
+    func settle() async {
+      try? await Task.sleep(for: .milliseconds(25))
+    }
+
+    runtime.emit?(.thinkingStarted)
+    runtime.emit?(.thinking("正在分析"))
+    await settle()
+    #expect(client.messages(in: id).first { $0.id == assistantID }?.thinking.contains("正在分析") == true)
+
+    runtime.emit?(.text("第一句"))
+    await settle()
+    #expect(client.messages(in: id).first { $0.id == assistantID }?.text == "第一句")
+
+    runtime.emit?(.text("第二句"))
+    await settle()
+    #expect(client.messages(in: id).first { $0.id == assistantID }?.text == "第一句第二句")
+
+    runtime.emit?(.toolUse(callID: "call-1", name: "Read", summary: "README.md"))
+    await settle()
+    #expect(client.messages(in: id).first { $0.id == assistantID }?.run?.steps.first?.callID == "call-1")
+
+    runtime.emit?(.toolResult(callID: "call-1", summary: "ok", outcome: .success, duration: 0.2))
+    await settle()
+    #expect(client.messages(in: id).first { $0.id == assistantID }?.run?.steps.first?.outcome == .success)
+
+    runtime.emit?(.done)
+    await settle()
+    let finished = try #require(client.messages(in: id).first { $0.id == assistantID })
+    #expect(finished.run?.status == .completed)
+    #expect(finished.text == "第一句第二句")
+  }
 }

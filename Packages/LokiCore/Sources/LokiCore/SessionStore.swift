@@ -50,6 +50,8 @@ import SwiftData
   public let artifactStore: ArtifactStore?
   public var errorMessage: String?
   public private(set) var contextUsageByThread: [UUID: ContextWindowUsage] = [:]
+  var workspaceLiveTick: UInt64 = 0
+  func bumpWorkspaceLiveTick() { workspaceLiveTick &+= 1 }
   public var onNotice: ((BotNotice) -> Void)?
   public var noticePreferences: BotNoticePreferences
   public var notificationsDenied = false
@@ -1237,6 +1239,7 @@ import SwiftData
     switch event {
     case .usage(let usage):
       contextUsageByThread[thread.id] = usage
+      bumpWorkspaceLiveTick()
       return
     case .thinking: break
     default: flushStreamUI()
@@ -1420,9 +1423,11 @@ import SwiftData
     }
     guard persists else {
       checkpoint(turn, reply: reply, in: thread)
+      bumpWorkspaceLiveTick()
       return
     }
     flushStreamUI()
+    bumpWorkspaceLiveTick()
     guard save() else {
       artifactStore?.discard(publishedArtifacts)
       if isWorker || reply.isGuestReply { stopWorkerProcess(replyID) }
@@ -2387,6 +2392,7 @@ import SwiftData
         entry.run.duration = max(0, now.timeIntervalSince(clock(for: entry.reply, in: thread)))
       }
     }
+    bumpWorkspaceLiveTick()
   }
 
   /// Remove a reasoning placeholder if the completed run never filled it.
