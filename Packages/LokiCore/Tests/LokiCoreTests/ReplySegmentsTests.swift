@@ -7,6 +7,49 @@ import Testing
 /// tests pin the shapes a model actually emits, including the ones that used to
 /// be read as a table when they were not.
 @MainActor struct ReplySegmentsTests {
+  @Test func standaloneImagesSeparateProseAndTables() {
+    let source = """
+      Before.
+        ![alt](/tmp/a.png)
+      | A | B |
+      | - | - |
+      | x | y |
+      ![shot](<file:///tmp/my shot.png>)
+      ![](/tmp/a(1).png)
+      After.
+      """
+    #expect(ReplySegments.split(source) == [
+      .markdown("Before."),
+      .localImage(alt: "alt", destination: "/tmp/a.png"),
+      .table(.init(headers: ["A", "B"], alignments: [.leading, .leading], rows: [["x", "y"]])),
+      .localImage(alt: "shot", destination: "file:///tmp/my shot.png"),
+      .localImage(alt: "", destination: "/tmp/a(1).png"),
+      .markdown("After."),
+    ])
+  }
+
+  @Test func fencedInlineAndRemoteImagesStayMarkdown() {
+    let source = """
+      ```swift
+      ~~~
+      ![example](/tmp/a.png)
+      ```
+      ~~~~
+      ```
+      ~~~
+      ![example](file:///tmp/b.png)
+      | A | B |
+      | - | - |
+      ~~~~
+      ![remote](https://example.org/image.png)
+      Inline ![example](/tmp/c.png)
+      ![a](/tmp/a.png) ![b](/tmp/b.png)
+      """
+    #expect(ReplySegments.split(source + "\n![](/tmp/end.png)") == [
+      .markdown(source), .localImage(alt: "", destination: "/tmp/end.png"),
+    ])
+  }
+
   @Test func aTableBetweenParagraphsBecomesItsOwnSegment() {
     let source = """
       Before.

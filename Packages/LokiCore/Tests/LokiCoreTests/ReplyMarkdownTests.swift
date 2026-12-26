@@ -6,6 +6,60 @@ import Testing
 /// Markdown itself is rendered by `MarkdownView`; what stays ours is which
 /// links a reply may open.
 @MainActor struct ReplyMarkdownTests {
+  @Test func localFilesStayWithinCanonicalRoots() throws {
+    let fm = FileManager.default
+    // A temporary directory would itself be an allowed root, masking sibling escapes.
+    let base = fm.homeDirectoryForCurrentUser.appendingPathComponent(".loki-test-\(UUID())")
+    try fm.createDirectory(at: base, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: base) }
+    let root = base.appendingPathComponent("workspace")
+    let sibling = base.appendingPathComponent("workspace2/foo")
+    let file = root.appendingPathComponent("My File.swift")
+    let binary = root.appendingPathComponent("tool")
+    let bundle = root.appendingPathComponent("Demo.app/Contents/data.txt")
+    let key = root.appendingPathComponent(".ssh/id")
+    for item in [file, sibling, binary, bundle, key] {
+      try fm.createDirectory(at: item.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data().write(to: item)
+    }
+    for item in [binary, file] {
+      try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: item.path)
+    }
+    let escape = root.appendingPathComponent("escape")
+    try fm.createSymbolicLink(at: escape, withDestinationURL: sibling)
+    func target(_ value: String) -> ReplyMarkdown.LocalFileTarget? {
+      ReplyMarkdown.localFileTarget(value, workspaceRoot: root.path)
+    }
+    for (suffix, start, end) in [(":42", 42, nil), (":42-58", 42, 58), ("#L10", 10, nil), ("#L10-L20", 10, 20)] {
+      let result = try #require(target(file.path + suffix))
+      #expect(result.line == start)
+      #expect(result.endLine == end)
+      #expect(result.displayLabel == "My File.swift:\(start)" + (end.map { "-\($0)" } ?? ""))
+      #expect(!result.isImage)
+    }
+    #expect(target(file.absoluteString)?.displayLabel == "My File.swift")
+    #expect(target("file://localhost" + file.path + "#L3")?.line == 3)
+    #expect(ReplyMarkdown.localFileTarget(sibling.path, workspaceRoot: "",
+      allowedExtraRoots: [sibling.deletingLastPathComponent().path]) != nil)
+    for invalid in [
+      "", "/etc/passwd", "~/.ssh/id", key.path, sibling.path, escape.path, bundle.path, binary.path,
+      root.path, file.path + "\0", file.absoluteString + "%00", file.path + ":0", file.path + "#L5-L4",
+      "https://example.org/image.png", "file://remote" + file.path, root.path + "/missing",
+    ] {
+      #expect(target(invalid) == nil, "\(invalid)")
+    }
+  }
+
+  @Test func temporaryImagesNeedNoWorkspace() throws {
+    let image = URL(fileURLWithPath: "/tmp/\(UUID()) shot.PNG")
+    try Data().write(to: image)
+    defer { try? FileManager.default.removeItem(at: image) }
+    let result = try #require(ReplyMarkdown.localFileTarget(image.absoluteString, workspaceRoot: ""))
+    #expect(result.isImage)
+    #expect(result.url.path == "/private/tmp/" + image.lastPathComponent)
+    #expect(result.displayLabel == image.lastPathComponent)
+  }
+
   @Test func ordinaryWebAndMailLinksAreAllowed() throws {
     #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "https://example.com"))))
     #expect(ReplyMarkdown.isAllowedLink(try #require(URL(string: "http://example.com/a/b"))))

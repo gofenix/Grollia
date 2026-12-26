@@ -18,6 +18,7 @@ public struct ReplyTable: Equatable, Sendable {
 public enum ReplySegment: Equatable, Sendable {
   case markdown(String)
   case table(ReplyTable)
+  case localImage(alt: String, destination: String)
 }
 
 public enum ReplySegments {
@@ -25,7 +26,7 @@ public enum ReplySegments {
     let lines = source.components(separatedBy: "\n")
     var segments: [ReplySegment] = []
     var buffer: [String] = []
-    var inFence = false
+    var fence: (marker: Character, length: Int)?
     var index = 0
     func flush() {
       let text = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -34,13 +35,18 @@ public enum ReplySegments {
     }
     while index < lines.count {
       let line = lines[index]
-      if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-        inFence.toggle()
-        buffer.append(line)
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let active = fence {
+        let run = trimmed.prefix { $0 == active.marker }
+        if run.count >= active.length && run.count == trimmed.count { fence = nil }
+      } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~"), let marker = trimmed.first {
+        fence = (marker, trimmed.prefix { $0 == marker }.count)
+      } else if let image = localImage(trimmed) {
+        flush()
+        segments.append(image)
         index += 1
         continue
-      }
-      if !inFence, let found = table(at: index, in: lines) {
+      } else if let found = table(at: index, in: lines) {
         flush()
         segments.append(.table(found.table))
         index = found.end
@@ -51,6 +57,14 @@ public enum ReplySegments {
     }
     flush()
     return segments
+  }
+
+  private static func localImage(_ line: String) -> ReplySegment? {
+    guard line.hasPrefix("!["),
+      let match = line.wholeMatch(of: /!\[([^\]]*)\]\((?:<([^<>]+)>|((?:[^<>()]|\([^()]*\))+))\)/),
+      let destination = match.2 ?? match.3,
+      destination.hasPrefix("/") || destination.hasPrefix("file://") else { return nil }
+    return .localImage(alt: String(match.1), destination: String(destination))
   }
 
   private static func table(at index: Int, in lines: [String]) -> (table: ReplyTable, end: Int)? {
@@ -65,7 +79,8 @@ public enum ReplySegments {
     while cursor < lines.count {
       let line = lines[cursor]
       let trimmed = line.trimmingCharacters(in: .whitespaces)
-      guard !trimmed.isEmpty, trimmed.contains("|"), !trimmed.hasPrefix("```") else { break }
+      guard !trimmed.isEmpty, trimmed.contains("|"), !trimmed.hasPrefix("```"),
+        !trimmed.hasPrefix("~~~"), localImage(trimmed) == nil else { break }
       // A delimiter can begin a new table after a blank separator.
       var row = cells(line)
       // Match ragged rows to the header width.

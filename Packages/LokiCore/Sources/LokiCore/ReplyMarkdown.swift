@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 public enum ReplyMarkdown {
@@ -6,6 +7,80 @@ public enum ReplyMarkdown {
     guard let scheme = url.scheme?.lowercased(), ["https", "http", "mailto"].contains(scheme) else { return false }
     return scheme == "mailto" || url.host?.isEmpty == false
   }
+
+  public struct LocalFileTarget: Equatable, Sendable {
+    public let url: URL
+    public let line: Int?
+    public let endLine: Int?
+    public let isImage: Bool
+
+    public var displayLabel: String {
+      guard let line else { return url.lastPathComponent }
+      return "\(url.lastPathComponent):\(line)" + (endLine.map { "-\($0)" } ?? "")
+    }
+  }
+
+  public static func localFileTarget(
+    _ destination: String,
+    workspaceRoot: String,
+    allowedExtraRoots: [String] = []
+  ) -> LocalFileTarget? {
+    var path = destination
+    var line: Int?
+    var endLine: Int?
+    if let suffix = path.firstMatch(of: /(?::([0-9]+)(?:-([0-9]+))?|#L([0-9]+)(?:-L([0-9]+))?)\z/) {
+      guard let start = suffix.1 ?? suffix.3, let number = Int(start), number > 0 else { return nil }
+      line = number
+      if let end = suffix.2 ?? suffix.4 {
+        guard let last = Int(end), last >= number else { return nil }
+        endLine = last
+      }
+      path.removeSubrange(suffix.range)
+    }
+    if path.lowercased().hasPrefix("file://") {
+      guard let parts = URLComponents(string: path),
+        let host = parts.host, host.isEmpty || host.lowercased() == "localhost",
+        parts.user == nil, parts.password == nil, parts.port == nil,
+        parts.query == nil, parts.fragment == nil,
+        let decoded = parts.percentEncodedPath.removingPercentEncoding else { return nil }
+      path = decoded
+    }
+
+    func canonical(_ value: String) -> String? {
+      guard value.hasPrefix("/"), !value.utf8.contains(0),
+        let pointer = realpath(value, nil) else { return nil }
+      defer { free(pointer) }
+      return String(validatingCString: pointer)
+    }
+    func forbidden(_ value: String) -> Bool {
+      value.split(separator: "/").contains {
+        let name = $0.lowercased()
+        return name == ".ssh" || name.hasSuffix(".app")
+      }
+    }
+
+    let roots = [workspaceRoot, "/tmp", "/private/tmp", FileManager.default.temporaryDirectory.path]
+      + allowedExtraRoots
+    guard !forbidden(path), let resolved = canonical(path), !forbidden(resolved),
+      resolved != canonical("/etc/passwd"),
+      roots.contains(where: { root in
+        guard let directory = canonical(root) else { return false }
+        return resolved.utf8.starts(with: (directory == "/" ? "/" : directory + "/").utf8)
+      }) else { return nil }
+    var info = stat()
+    guard lstat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+    let url = URL(fileURLWithPath: resolved, isDirectory: false)
+    let ext = url.pathExtension.lowercased()
+    let isImage = ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "bmp"].contains(ext)
+    if !isImage && access(resolved, X_OK) == 0 {
+      guard [
+        "sh", "zsh", "bash", "py", "rb", "swift", "ts", "js", "md", "txt", "json", "yaml",
+        "yml", "toml", "css", "html", "xml", "sql", "rs", "go", "c", "h", "cpp", "java", "kt",
+      ].contains(ext) else { return nil }
+    }
+    return LocalFileTarget(url: url, line: line, endLine: endLine, isImage: isImage)
+  }
+
   public struct LibraryLink: Equatable, Sendable {
     public let title: String
     public let url: URL
