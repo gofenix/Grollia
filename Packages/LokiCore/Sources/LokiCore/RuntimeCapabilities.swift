@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-public struct RuntimeModel: Equatable, Sendable, Identifiable {
+public struct RuntimeModel: Codable, Equatable, Sendable, Identifiable {
   public let id: String
   public let name: String
   public let efforts: [String]
@@ -9,7 +9,18 @@ public struct RuntimeModel: Equatable, Sendable, Identifiable {
   var piSelection: PiSelection?
 }
 
-struct PiSelection: Decodable, Equatable, Sendable {
+extension RuntimeModel {
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(String.self, forKey: .id)
+    name = try values.decode(String.self, forKey: .name)
+    efforts = try values.decode([String].self, forKey: .efforts)
+    isDefault = try values.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    piSelection = try values.decodeIfPresent(PiSelection.self, forKey: .piSelection)
+  }
+}
+
+struct PiSelection: Codable, Equatable, Sendable {
   let defaultProvider: String
   let defaultModel: String
 
@@ -420,8 +431,15 @@ public enum RuntimeCapabilities {
   public private(set) var status = "尚未检查。刷新以发现本地 CLI。"
   public private(set) var checking = false
   @ObservationIgnored private var cancelProbe: (() -> Void)?
-  @ObservationIgnored private var probeID: UUID?
-  public init() {}
+  @ObservationIgnored private var subscriptionToken: UUID?
+  @ObservationIgnored private var subscriptionKey: CacheKey?
+  @ObservationIgnored private var lastRuntime: RuntimeKind?
+  @ObservationIgnored private var lastBinary: String?
+  @ObservationIgnored private var lastDirectory: String?
+  private let coordinator: CatalogProbeCoordinator
+
+  public init() { coordinator = .shared }
+  init(coordinator: CatalogProbeCoordinator) { self.coordinator = coordinator }
   public var modelChoices: [RuntimeModel] { claude?.choices ?? models }
   private var piSelection: PiSelection?
   public var configuredDefault: RuntimeModel? {
@@ -429,42 +447,34 @@ public enum RuntimeCapabilities {
     if let piSelection { return models.first { $0.piSelection == piSelection } }
     return models.first(where: \.isDefault)
   }
-  private struct CacheKey: Hashable {
-    let runtime: RuntimeKind
-    let binary: String
-    let directory: String
+
+  public static func warmInstalledCatalogs(directory: String, overrides: [RuntimeKind: String] = [:]) {
+    Task.detached(priority: .utility) {
+      RuntimeCatalogCache.shared.load()
+      for runtime in [RuntimeKind.codex, .claude, .opencode, .agy, .pi] where runtime != .claude {
+        guard let binary = RuntimeDiscovery.find(runtime, override: overrides[runtime] ?? "") else { continue }
+        let key = CacheKey(runtime: runtime, binary: binary, directory: directory)
+        try? await Task.sleep(for: .milliseconds(150))
+        await CatalogProbeCoordinator.shared.warm(key, directory: directory)
+      }
+    }
   }
-  private struct Catalog {
-    let identity: ExecutableIdentity?
-    let models: [RuntimeModel]
-    let status: String
-    let expires: ContinuousClock.Instant
-  }
-  private static var cache: [CacheKey: Catalog] = [:]
+
   public func refresh(runtime: RuntimeKind, override: String, directory: String, force: Bool = true) {
-    cancel()
+    detach()
     binary = RuntimeDiscovery.find(runtime, override: override, refresh: force)
-    models = []
-    claude = nil
-    piSelection = nil
+    if binary == nil || runtime != lastRuntime || binary != lastBinary
+      || (runtime == .codex && directory != lastDirectory) {
+      models = []
+      claude = nil
+      piSelection = nil
+    }
+    lastRuntime = runtime
+    lastBinary = binary
+    lastDirectory = directory
     guard let binary else { status = "未找到 CLI。请在「电脑」设置中指定可执行文件绝对路径，或自行安装/登录 CLI。"; return }
     if runtime == .pi { piSelection = PiSelection.read(binary: binary) }
-    let key = CacheKey(runtime: runtime, binary: binary, directory: directory)
-    let identity = ExecutableIdentity(binary)
-    if !force, let result = Self.cache[key], result.expires > .now,
-      let identity, result.identity == identity {
-      models = result.models
-      status = result.status
-      return
-    }
-    if force { Self.cache.removeValue(forKey: key) }
-    func remember(_ inspector: RuntimeInspector) {
-      if Self.cache.count >= 64 { Self.cache.removeAll(keepingCapacity: true) }
-      Self.cache[key] = Catalog(identity: identity, models: inspector.models,
-        status: inspector.status, expires: .now.advanced(by: .seconds(600)))
-    }
-    switch runtime {
-    case .claude:
+    if runtime == .claude {
       let current = ClaudeHelpProbe()
       inspect("正在读取公开 Claude 帮助；登录由 CLI 管理，此处不检查。", launchError: "无法启动公开 Claude 帮助。", cancel: current.cancel,
         start: { try current.start(binary: binary, directory: directory, refresh: force, completion: $0) }
@@ -479,55 +489,39 @@ public enum RuntimeCapabilities {
           inspector.status = "无法获取 Claude 帮助。已提供常用别名；也可使用 CLI 默认。"
         }
       }
-    case .pi:
-      let current = PiCatalogProbe()
-      inspect("正在读取 CLI 自带模型目录…", launchError: "无法启动 Pi 模型目录。", cancel: current.cancel,
-        start: { try current.start(binary: binary, directory: directory, completion: $0) }) { inspector, result in
-        switch result {
-        case .success(let catalog):
-          inspector.models = catalog
-          inspector.status = catalog.isEmpty
-            ? "No models advertised. Only Runtime default is supported."
-            : "\(catalog.count) models advertised by the CLI. Login is CLI-owned and not checked."
-          remember(inspector)
-        case .failure: inspector.status = "无法获取模型目录。仅支持运行时默认项。"
-        }
+      return
+    }
+
+    let key = CacheKey(runtime: runtime, binary: binary, directory: directory)
+    if !force, let hit = coordinator.cache.lookup(key) {
+      models = hit.entry.models
+      status = hit.entry.status
+      if hit.fresh { return }
+    } else {
+      if !force { models = [] }
+      status = switch runtime {
+      case .pi: "正在读取 CLI 自带模型目录…"
+      case .codex: "正在读取 CLI 登录状态与公开模型目录…"
+      case .opencode: "正在读取 OpenCode 模型目录…"
+      case .agy: "正在读取 Antigravity 模型目录…"
+      case .claude: "正在读取公开 Claude 帮助…"
       }
-    case .codex:
-      let current = CodexCatalogProbe()
-      inspect("正在读取 CLI 登录状态与公开模型目录…", launchError: "无法开始 CLI 元数据探测。请检查可执行文件/工作目录。", cancel: current.cancel,
-        start: { try current.start(binary: binary, directory: directory, completion: $0) }) { inspector, result in
-        switch result {
-        case .success(let (models, login)):
-          inspector.models = models
-          inspector.status = login
-          remember(inspector)
-        case .failure(let error): inspector.status = error.localizedDescription
-        }
-      }
-    case .opencode:
-      let current = OpenCodeCatalogProbe()
-      inspect("正在读取 OpenCode 模型目录…", launchError: "无法连接本地 OpenCode v2 服务。", cancel: current.cancel,
-        start: { try current.start(binary: binary, directory: directory, completion: $0) }) { inspector, result in
-        switch result {
-        case .success(let (models, status)):
-          inspector.models = models
-          inspector.status = status
-          remember(inspector)
-        case .failure(let error): inspector.status = error.localizedDescription
-        }
-      }
-    case .agy:
-      let current = AntigravityCatalogProbe()
-      inspect("正在读取 Antigravity 模型目录…", launchError: "无法启动 Antigravity ACP 目录探测。", cancel: current.cancel,
-        start: { try current.start(binary: binary, directory: directory, completion: $0) }) { inspector, result in
-        switch result {
-        case .success(let (models, status)):
-          inspector.models = models
-          inspector.status = status
-          remember(inspector)
-        case .failure(let error): inspector.status = error.localizedDescription
-        }
+    }
+    let token = UUID()
+    subscriptionKey = key
+    subscriptionToken = token
+    checking = true
+    coordinator.subscribe(key, directory: directory, token: token) { [weak self] result in
+      guard let self, subscriptionToken == token, subscriptionKey == key else { return }
+      subscriptionToken = nil
+      subscriptionKey = nil
+      checking = false
+      switch result {
+      case .success(let (catalog, message)):
+        if !catalog.isEmpty || models.isEmpty { models = catalog }
+        status = message
+      case .failure(let error):
+        status = error.localizedDescription
       }
     }
   }
@@ -536,14 +530,14 @@ public enum RuntimeCapabilities {
     start: (@escaping (Result<Value, Error>) -> Void) throws -> Void,
     receive: @escaping (RuntimeInspector, Result<Value, Error>) -> Void) {
     let id = UUID()
-    probeID = id
+    subscriptionToken = id
     cancelProbe = cancel
     checking = true
     status = progress
     do {
       try start { [weak self] result in
-        guard let self, probeID == id else { return }
-        probeID = nil
+        guard let self, subscriptionToken == id else { return }
+        subscriptionToken = nil
         cancelProbe = nil
         checking = false
         receive(self, result)
@@ -555,13 +549,38 @@ public enum RuntimeCapabilities {
     }
   }
 
+  public func detach() { unsubscribe(cancel: false) }
+
   public func cancel() {
     if checking { status = "已取消目录检查。" }
-    checking = false
-    probeID = nil
-    let cancel = cancelProbe
-    cancelProbe = nil
-    cancel?()
+    unsubscribe(cancel: true)
   }
-  public func reset() { cancel(); binary = nil; models = []; claude = nil; piSelection = nil; status = "设置已更改。请刷新以发现能力。" }
+
+  private func unsubscribe(cancel: Bool) {
+    let token = subscriptionToken
+    let stop = cancelProbe
+    subscriptionToken = nil
+    subscriptionKey = nil
+    cancelProbe = nil
+    checking = false
+    if let stop {
+      // Claude help is private to this inspector and has no shared catalog to populate.
+      stop()
+    } else if let token {
+      if cancel { coordinator.cancel(token: token) }
+      else { coordinator.detach(token: token) }
+    }
+  }
+
+  public func reset() {
+    cancel()
+    lastRuntime = nil
+    lastBinary = nil
+    lastDirectory = nil
+    binary = nil
+    models = []
+    claude = nil
+    piSelection = nil
+    status = "设置已更改。请刷新以发现能力。"
+  }
 }
