@@ -299,7 +299,8 @@ public enum RuntimeDiscovery {
     case .codex: names = ["codex"]
     case .claude: names = ["claude"]
     case .pi: names = ["pi", "omp"]
-    case .agy: names = ["agy"]
+    case .opencode: names = ["opencode"]
+    case .agy: names = ["agy", "antigravity"]
     }
     let directories =
       path.split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }

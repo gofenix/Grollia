@@ -13,6 +13,7 @@ struct T3HarnessMark: View {
       case .codex: Image(systemName: "terminal")
       case .claude: Image(systemName: "sun.max")
       case .pi: Text("π").font(.system(size: size * 0.92, weight: .semibold))
+      case .opencode: Image(systemName: "square.dashed")
       case .agy: Image(systemName: "sparkles")
       }
     }

@@ -794,6 +794,7 @@ extension RuntimeKind {
     case .pi: "Pi"
     case .claude: "Claude Code"
     case .codex: "Codex"
+    case .opencode: "OpenCode"
     case .agy: "agy · 未验证"
     }
   }
@@ -807,6 +808,7 @@ private struct HarnessIcon: View {
       case .pi: Text("π").fontWeight(.semibold)
       case .claude: Image(systemName: "sun.max")
       case .codex: Image(systemName: "terminal")
+      case .opencode: Image(systemName: "square.dashed")
       case .agy: Image(systemName: "sparkles")
       }
     }.accessibilityHidden(true)

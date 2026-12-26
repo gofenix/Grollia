@@ -107,7 +107,7 @@ public enum RuntimeCapabilities {
       ]
     case .pi:
       ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]
-    case .codex, .agy:
+    case .codex, .opencode, .agy:
       []
     }
   }
@@ -116,7 +116,7 @@ public enum RuntimeCapabilities {
     switch runtime {
     case .claude: return advertisesFlag(help, "--tools")
     case .pi: return advertisesFlag(help, "--no-tools")
-    case .codex, .agy: return false
+    case .codex, .opencode, .agy: return false
     }
   }
 
@@ -183,6 +183,7 @@ public enum RuntimeCapabilities {
     case .codex: "Codex · 文本/续聊与群聊历史已验证"
     case .claude: "Claude · 文本/续聊与工具调用已验证；工具运行无需额外批准提示"
     case .pi: "Pi/omp · RPC 模式已验证：常驻回合、中途补充、图片、思考级别"
+    case .opencode: "OpenCode · 适配器接入中"
     case .agy: "agy · 适配器未验证；打印权限契约尚未解决"
     }
   }
@@ -191,6 +192,7 @@ public enum RuntimeCapabilities {
     switch runtime {
     case .codex: return "刷新会读取此 CLI 的公开模型目录。目录选项仅为宣传项，未经实机模型/强度验证。"
     case .claude: return "刷新会读取 Claude Code 的 --help 和本地模型配置。"
+    case .opencode: return "刷新会读取本地 OpenCode v2 服务的模型列表。"
     case .agy: return "CLI 帮助支持 --model/--effort；在权限互通验证完成前，适配器控件仍不可用。"
     case .pi: return "模型与思考级别会传给 CLI；`pi --list-models` 会报告哪些模型支持思考与图片。"
     }
@@ -506,6 +508,7 @@ public enum RuntimeCapabilities {
         case .failure(let error): inspector.status = error.localizedDescription
         }
       }
+    case .opencode: status = "已找到可执行文件。等待 OpenCode v2 适配器接入。"
     case .agy: status = "已找到可执行文件。未检查登录；请在 CLI 中管理登录。"
     }
   }

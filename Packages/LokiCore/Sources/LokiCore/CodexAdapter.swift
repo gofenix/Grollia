@@ -35,6 +35,8 @@ public struct PermissionRequest: Identifiable {
   public var canApprove: Bool {
     method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval"
       || method == "can_use_tool"
+      || method == "session/request_permission"
+      || method == "opencode/permission"
   }
 }
 

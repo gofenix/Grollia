@@ -370,7 +370,7 @@ public enum StreamProtocol {
       switch runtime {
       case .claude, .pi:
         arguments += RuntimeCapabilities.zeroToolArguments(runtime)
-      case .codex, .agy:
+      case .codex, .opencode, .agy:
         if isRouter { throw RuntimeFailure("This runtime does not support Personal Agent routing.") }
       }
     }

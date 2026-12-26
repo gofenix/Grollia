@@ -14,7 +14,7 @@ enum StoredJSON {
 
 
 public enum RuntimeKind: String, Codable, CaseIterable, Sendable {
-  case codex, claude, pi, agy
+  case codex, claude, pi, opencode, agy
 }
 
 public struct HarnessModelSelection: Codable, Equatable, Sendable {

@@ -537,6 +537,7 @@ private struct InspectorHarnessIcon: View {
       case .pi: Text("π").fontWeight(.semibold)
       case .claude: Image(systemName: "sun.max")
       case .codex: Image(systemName: "terminal")
+      case .opencode: Image(systemName: "square.dashed")
       case .agy: Image(systemName: "sparkles")
       case nil: Image(systemName: "cpu")
       }
