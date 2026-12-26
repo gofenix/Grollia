@@ -37,6 +37,7 @@ struct ConversationView: View {
   @State private var inspectorTab = T3InspectorTab.overview
   @State private var previewedArtifact: ConversationArtifact?
   @State private var follow = true
+  @State private var scrollToBottomNonce = 0
   @State private var seenFinishedWorkerIDs: Set<UUID> = []
   @State private var readReplySequence = -1
   @State private var unreadDividerSequence: Int?
@@ -79,6 +80,11 @@ struct ConversationView: View {
     guard thread.kind == .group else { return sender }
     guard let runtime = message.senderRuntime, !runtime.isEmpty else { return sender }
     return "\(sender) · \(runtime)"
+  }
+
+  private func scrollToBottom() {
+    follow = true
+    scrollToBottomNonce &+= 1
   }
 
   private func jumpTo(_ messageID: UUID) {
@@ -477,6 +483,9 @@ struct ConversationView: View {
       ZStack(alignment: .bottom) {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
+          scrollToBottomNonce: scrollToBottomNonce,
+          userTurns: visible.filter { $0.role == .user }, highlightedMessageID: highlightedMessageID,
+          composerDockHeight: composerDockHeight, jumpTo: jumpTo,
           bottomClearance: max(80, composerDockHeight + 16),
           onSelectionChange: { quote = $0 }
         ) { index, message in
@@ -496,6 +505,24 @@ struct ConversationView: View {
               }
               .padding(.horizontal, Theme.Metrics.gutter)
               .accessibilityElement(children: .combine)
+            }
+            if message.role == .assistant,
+              let current = message.senderRuntime, let to = RuntimeKind(rawValue: current),
+              let previous = visible[..<index].last(where: { $0.role == .assistant })?.senderRuntime,
+              let from = RuntimeKind(rawValue: previous), from != to {
+              HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right").font(.system(size: 10, weight: .medium))
+                Text("上下文交接")
+                T3HarnessMark(runtime: from, size: 13)
+                Text(from.chooserLabel)
+                Image(systemName: "arrow.right").font(.system(size: 9, weight: .medium))
+                T3HarnessMark(runtime: to, size: 13)
+                Text(to.chooserLabel)
+              }
+              .font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textTertiary)
+              .padding(.horizontal, Theme.Metrics.gutter)
+              .padding(.vertical, 4)
             }
             let rowView = EquatableMessageRow(
               message: message,
@@ -539,7 +566,7 @@ struct ConversationView: View {
           }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LokiScrollToLatest"))) { note in
-          if note.object as? UUID == thread.id { follow = true }
+          if note.object as? UUID == thread.id { scrollToBottom() }
         }
         .onDisappear { highlightTask?.cancel() }
         .onChange(of: latestReply, initial: true) { _, latest in
@@ -612,7 +639,7 @@ struct ConversationView: View {
               }
               if !follow && !visible.isEmpty {
                 Button {
-                  follow = true
+                  scrollToBottom()
                 } label: {
                   if newReplies > 0 {
                     HStack(spacing: 6) {
@@ -676,7 +703,7 @@ struct ConversationView: View {
           onSwitchBranch: switchGitBranch,
           onRefreshGit: { gitRefreshNonce &+= 1 },
           onError: { actionError = $0 },
-          onFollowLatest: { follow = true; unreadDividerSequence = nil }) {
+          onFollowLatest: { scrollToBottom(); unreadDividerSequence = nil }) {
           if !activeWorkers.isEmpty {
             LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
               requestedWorkerID: requestedWorkerID)
@@ -902,15 +929,54 @@ private struct TranscriptJump: Equatable {
   private let requestID = UUID()
 }
 
+private struct ConversationTurnRail: View {
+  let turns: [WorkspaceMessage]
+  let highlightedMessageID: UUID?
+  let activeIndex: Int
+  let jumpTo: (UUID) -> Void
+  @State private var hoveredID: UUID?
+
+  private var sampled: [WorkspaceMessage] {
+    guard turns.count > 28 else { return turns }
+    return (0..<28).map { turns[($0 * (turns.count - 1) + 13) / 27] }
+  }
+
+  var body: some View {
+    let ticks = sampled
+    let activeID = highlightedMessageID ?? ticks[min(activeIndex, ticks.count - 1)].id
+    VStack(alignment: .leading, spacing: 0) {
+      ForEach(ticks) { turn in
+        let active = turn.id == activeID || hoveredID == turn.id
+        let preview = String((turn.text.isEmpty ? turn.orderedAttachments.first?.filename ?? "附件" : turn.text).prefix(60))
+        Button { jumpTo(turn.id) } label: {
+          Capsule()
+            .fill(active ? Theme.Palette.textPrimary.opacity(0.85) : Theme.Palette.textTertiary.opacity(0.32))
+            .frame(width: active ? 14 : 8, height: 2)
+            .frame(width: 24, height: 10, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveredID = $0 ? turn.id : nil }
+        .help(preview).accessibilityLabel(preview)
+      }
+    }
+  }
+}
+
 private struct TranscriptScroll<Row: View>: View {
   let messages: [WorkspaceMessage]
   let jump: TranscriptJump?
   @Binding var follow: Bool
   @Binding var scrolled: Bool
+  let scrollToBottomNonce: Int
+  let userTurns: [WorkspaceMessage]
+  let highlightedMessageID: UUID?
+  let composerDockHeight: CGFloat
+  let jumpTo: (UUID) -> Void
   let bottomClearance: CGFloat
   let onSelectionChange: (QuoteSelection?) -> Void
   @ViewBuilder let row: (Int, WorkspaceMessage) -> Row
 
+  @State private var activeTick = 0
   @State private var position = ScrollPosition()
   private enum Target: Hashable { case bottom }
   @State private var phase = ScrollPhase.idle
@@ -923,7 +989,6 @@ private struct TranscriptScroll<Row: View>: View {
         }
         Color.clear.frame(height: bottomClearance).accessibilityHidden(true).id(Target.bottom)
       }
-      // Message rows include both action gutters in their hit area.
       .scrollTargetLayout().frame(maxWidth: Theme.Metrics.readingWidth + 2 * Theme.Metrics.gutter)
       .frame(maxWidth: .infinity, alignment: .top)
       .background(TranscriptSelectionProbe(onChange: onSelectionChange))
@@ -941,6 +1006,15 @@ private struct TranscriptScroll<Row: View>: View {
         if follow != edges.atBottom { follow = edges.atBottom }
       }
     }
+    .onScrollGeometryChange(for: Int.self) { geometry in
+      guard geometry.containerSize.width >= 720, userTurns.count >= 4 else { return 0 }
+      let range = max(1, geometry.contentSize.height + geometry.contentInsets.top
+        + geometry.contentInsets.bottom - geometry.containerSize.height)
+      let fraction = (geometry.contentOffset.y + geometry.contentInsets.top) / range
+      return Int((min(1, max(0, fraction)) * CGFloat(min(28, userTurns.count) - 1)).rounded())
+    } action: { _, tick in
+      activeTick = tick
+    }
     .onScrollPhaseChange { _, next, context in
       if isUserScroll && next == .idle {
         follow = ScrollEdges(context.geometry).atBottom
@@ -949,6 +1023,22 @@ private struct TranscriptScroll<Row: View>: View {
     }
     .onChange(of: follow) { _, following in
       if following && !isUserScroll { position.scrollTo(id: Target.bottom, anchor: .bottom) }
+    }
+    .onChange(of: scrollToBottomNonce) { _, _ in
+      position.scrollTo(id: Target.bottom, anchor: .bottom)
+    }
+    .overlay(alignment: .leading) {
+      if userTurns.count >= 4 {
+        GeometryReader { geometry in
+          if geometry.size.width >= 720 {
+            ConversationTurnRail(turns: userTurns, highlightedMessageID: highlightedMessageID,
+              activeIndex: follow ? 27 : activeTick, jumpTo: jumpTo)
+              .padding(.leading, 6)
+              .frame(maxHeight: .infinity)
+              .padding(.bottom, composerDockHeight)
+          }
+        }
+      }
     }
     .onChange(of: resolvedJump, initial: true) { _, request in
       if let request { position.scrollTo(id: request.messageID, anchor: .top) }
@@ -1948,19 +2038,69 @@ struct QuotedMessageBlock: View {
   }
 }
 
+struct ImageLightboxItem: Identifiable, Equatable {
+  let id = UUID()
+  let url: URL
+  let title: String
+}
+
+struct ImageLightboxSheet: View {
+  let item: ImageLightboxItem
+  @Environment(\.dismiss) private var dismiss
+  @State private var image: NSImage?
+
+  var body: some View {
+    VStack(spacing: 12) {
+      HStack {
+        Text(item.title).font(Theme.Typography.h3).lineLimit(1).truncationMode(.middle)
+        Spacer()
+        Button("关闭") { dismiss() }
+      }
+      ZStack {
+        if let image {
+          Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+            .accessibilityLabel(item.title)
+        } else {
+          ContentUnavailableView("无法打开图片", systemImage: "photo")
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      HStack {
+        Spacer()
+        Button("复制图片") {
+          guard let image else { return }
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.writeObjects([image])
+        }.disabled(image == nil)
+        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+      }
+    }
+    .padding(20)
+    .frame(minWidth: 520, idealWidth: 800, minHeight: 400, idealHeight: 600)
+    .onAppear { image = NSImage(contentsOf: item.url) }
+  }
+}
+
 struct AttachmentStrip: View {
   let attachments: [WorkspaceAttachment]
   var trailing = false
+  var onOpenImage: ((URL, String) -> Void)? = nil
 
   var body: some View {
     HStack(spacing: 8) {
       if trailing { Spacer(minLength: 0) }
       ForEach(attachments) { attachment in
         if attachment.isImage {
-          AttachmentThumbnail(id: attachment.id, source: .file(attachment.url), size: 108, radius: 10) {
+          let thumbnail = AttachmentThumbnail(id: attachment.id, source: .file(attachment.url), size: 108, radius: 10) {
             AttachmentCard(attachment: attachment)
           }
           .help(attachment.filename)
+          if let onOpenImage {
+            Button { onOpenImage(attachment.url, attachment.filename) } label: { thumbnail }
+              .buttonStyle(.plain).accessibilityLabel(attachment.filename)
+          } else {
+            thumbnail
+          }
         } else {
           AttachmentCard(attachment: attachment)
         }
@@ -2040,15 +2180,6 @@ private struct EquatableMessageRow: View, Equatable {
   }
 }
 
-private final class BubbleWidthTracker {
-  private var widths: [String: CGFloat] = [:]
-
-  func update(key: String, width: CGFloat) -> CGFloat {
-    widths[key] = width
-    return widths.values.max() ?? width
-  }
-}
-
 private struct MessageView: View {
   let message: WorkspaceMessage
   let agentName: String
@@ -2065,16 +2196,7 @@ private struct MessageView: View {
   let react: (String) -> Void
 
   @State private var hovering = false
-  @State private var showingActions = false
-  @State private var bubbleWidth: CGFloat = 0
-  @State private var bubbleWidths = BubbleWidthTracker()
-
-  private func recordBubbleWidth(_ key: String, _ width: CGFloat) {
-    let next = bubbleWidths.update(key: key, width: width)
-    if abs(bubbleWidth - next) > 1 {
-      bubbleWidth = next
-    }
-  }
+  @State private var imagePreview: ImageLightboxItem?
 
   private var isUser: Bool { message.role == .user }
   private var stage: RunStage? { activity?.stage }
@@ -2101,7 +2223,9 @@ private struct MessageView: View {
         VStack(alignment: .trailing, spacing: 4) {
           if let quoted = message.quotedMessage { quoteJump(quoted) }
           if !message.attachments.isEmpty {
-            AttachmentStrip(attachments: message.orderedAttachments, trailing: true)
+            AttachmentStrip(attachments: message.orderedAttachments, trailing: true) { url, title in
+              imagePreview = ImageLightboxItem(url: url, title: title)
+            }
           }
           if !message.text.isEmpty {
             let parts = QuotedText.splitLeadingQuote(message.text)
@@ -2125,9 +2249,8 @@ private struct MessageView: View {
                   .textSelection(.enabled)
               }
             }
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(Theme.Palette.bubbleUser, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble))
-            .measureBubble { recordBubbleWidth("user", $0) }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(Theme.Palette.bubbleUser, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
           }
           if showSpeakerIdentity { announcedTimestamp }
@@ -2154,22 +2277,18 @@ private struct MessageView: View {
               .help("\(agentName) 自己找话开口的，不是你点的。")
           }
           if message.isWorkerTask, let quoted = message.quotedMessage { quoteJump(quoted) }
+          if let error = message.run?.errorMessage, !message.isWorkerTask || message.run?.status == .failed {
+            Text(error).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger)
+              .textSelection(.enabled).padding(.horizontal, 12).padding(.vertical, 9)
+              .background(Theme.Palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+              .gHairlineBorder(10, color: Theme.Palette.danger.opacity(0.25))
+          }
           if message.isWorkerTask {
-            if message.run?.status == .failed, let error = message.run?.errorMessage {
-              Text(error).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-                .textSelection(.enabled).padding(.horizontal, 12).padding(.vertical, 9)
-                .gSurface(Theme.Metrics.radiusBlock).gHairlineBorder(Theme.Metrics.radiusBlock)
-            }
             let text = message.run?.status == .completed ? cleanWorkerReplyText : message.text
             if text.contains(where: { !$0.isWhitespace }) {
               ReplyMarkdownView(source: text, isStreaming: false)
-                .assistantBubble { recordBubbleWidth("worker", $0) }
             }
           } else {
-            if let error = message.run?.errorMessage {
-              Text(error).font(Theme.Typography.meta)
-                .foregroundStyle(Theme.Palette.textSecondary).textSelection(.enabled)
-            }
             if !turns.isEmpty {
               VStack(alignment: .leading, spacing: Theme.Metrics.bubbleSpacing) {
                 ForEach(turns) { bubble in
@@ -2179,21 +2298,18 @@ private struct MessageView: View {
                       rows: bubble.rows,
                       isRunning: running && bubble.id == turns.last?.id,
                       stage: stage,
-                      showsThinkingPreview: false)
+                      showsThinkingPreview: true)
                   }
                   if spoken {
                     let streaming = running && bubble.id == lastSpokenID
                     ReplyMarkdownView(source: bubble.text, isStreaming: streaming)
-                      .assistantBubble { recordBubbleWidth(bubble.id.uuidString, $0) }
                   } else if running && !hasSpoken && bubble.id == turns.last?.id {
                     PendingReplyStatus()
-                      .assistantBubble { recordBubbleWidth("pending", $0) }
                   }
                 }
               }
             } else if running {
               PendingReplyStatus()
-                .assistantBubble { recordBubbleWidth("pending", $0) }
             }
           }
           if hasSpoken && showSpeakerIdentity {
@@ -2217,14 +2333,10 @@ private struct MessageView: View {
             }
           }
           if (message.isWorkerTask || (message.run != nil && message.run?.status != .completed))
-            && (!running || !hasSpoken || !showSpeakerIdentity) {
+            && (!running || !hasSpoken || !showSpeakerIdentity)
+            && !(running && !hasSpoken && !separateWorkerBody) {
             HStack(spacing: 8) {
-              if running, !hasSpoken, !separateWorkerBody, let activity,
-                activity.stage == .starting || activity.stage == .thinking {
-                ElapsedLabel(startedAt: activity.startedAt, size: 10.5, minimumSeconds: 4)
-              } else {
-                statusCaption
-              }
+              statusCaption
               if message.isWorkerTask, message.run?.status == .failed, let retry {
                 Button("重试", action: retry).buttonStyle(.borderless).font(Theme.Typography.meta)
               }
@@ -2238,7 +2350,11 @@ private struct MessageView: View {
         Button(reaction) { react(reaction) }
           .buttonStyle(QuietChipStyle()).help("移除回应").accessibilityLabel("移除 \(reaction) 回应")
       }
-      if voiceOver { actions }
+      actions
+        .frame(height: 26)
+        .opacity(hovering || voiceOver ? 1 : 0)
+        .allowsHitTesting(hovering || voiceOver)
+        .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .overlay {
@@ -2255,9 +2371,7 @@ private struct MessageView: View {
     }
     // Include the transcript gutter in the hover and hit-test region.
     .padding(.horizontal, Theme.Metrics.gutter)
-    .overlay {
-      if !voiceOver && (hovering || showingActions) { hoverActions }
-    }
+    .sheet(item: $imagePreview) { ImageLightboxSheet(item: $0) }
     .gAnimation(Theme.Motion.ease(isHighlighted ? 0.20 : 0.45), value: isHighlighted)
     .contentShape(Rectangle())
     .onHover { hovering = $0 }
@@ -2318,32 +2432,6 @@ private struct MessageView: View {
     )
   }
 
-  private var hoverActions: some View {
-    GeometryReader { proxy in
-      let alignment: Alignment = isUser ? .bottomLeading : .bottomTrailing
-      let gutter = Theme.Metrics.gutter
-      let remaining = proxy.size.width - 2 * gutter - bubbleWidth - 4
-      let hasFooter = message.isWorkerTask || message.reaction != nil || !message.attachments.isEmpty
-        || message.run?.status == .failed || message.run?.status == .unavailable
-      let space = showingActions || hasFooter || bubbleWidth == 0 ? 0 : max(0, remaining)
-      ViewThatFits(in: .horizontal) {
-        actions.fixedSize().padding(isUser ? .leading : .trailing, gutter)
-        Button {
-          showingActions = true
-        } label: {
-          Image(systemName: "ellipsis").font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Theme.Palette.textSecondary)
-            .frame(width: gutter, height: 28).contentShape(Rectangle())
-        }
-        .buttonStyle(QuietHoverStyle(radius: 6))
-        .accessibilityLabel("消息操作").help("消息操作")
-        .popover(isPresented: $showingActions) { actions.padding(4) }
-      }
-      .frame(width: gutter + space, alignment: alignment)
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-    }
-  }
-
   private func caption(prefix: String) -> String {
     guard let run = message.run else { return prefix }
     return run.duration < 0.5 ? prefix : "\(prefix) · \(formatElapsed(run.duration))"
@@ -2393,18 +2481,6 @@ private struct MessageView: View {
           .contentTransition(.opacity)
       }
     }
-  }
-}
-
-private extension View {
-  func measureBubble(onWidth: @escaping (CGFloat) -> Void) -> some View {
-    onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
-      onWidth(width)
-    }
-  }
-
-  func assistantBubble(onWidth: @escaping (CGFloat) -> Void) -> some View {
-    replyBubble().measureBubble(onWidth: onWidth)
   }
 }
 

@@ -95,8 +95,8 @@ enum Theme {
     static let gutter: CGFloat = 16
     static let readingWidth: CGFloat = 760
     static let composerWidth = readingWidth
-    static let bubbleMax: CGFloat = 520
-    static let replyMax: CGFloat = 560
+    static let bubbleMax: CGFloat = 540
+    static let replyMax = readingWidth
     static let structuredReplyMax = readingWidth
     static let avatar: CGFloat = 26
     static let rosterAvatar: CGFloat = 34
@@ -117,7 +117,7 @@ enum Theme {
     static let radiusCode: CGFloat = 8
     static let radiusComposer: CGFloat = 18
 
-    static let turnSpacing: CGFloat = 14
+    static let turnSpacing: CGFloat = 18
     static let sameSenderSpacing: CGFloat = 4
     static let consecutiveReplySpacing: CGFloat = 4
     static let bubbleSpacing: CGFloat = 4
@@ -133,7 +133,7 @@ enum Theme {
     static let press: Double = 0.08
 
     static let hoverIntent: Double = 0.10
-    static let hoverReveal: Double = 0.10
+    static let hoverReveal: Double = 0.12
     static let collapse: Double = 0.12
     static let composerIn: Double = 0.16
     static let composerScale: CGFloat = 0.96
@@ -221,14 +221,6 @@ extension View {
 
   func gEntrance(isNew: Bool) -> some View {
     modifier(Entrance(isNew: isNew))
-  }
-
-  func replyBubble() -> some View {
-    let radius = Theme.Metrics.radiusReply
-    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-    return padding(.horizontal, 12).padding(.vertical, 7)
-      .background(Theme.Palette.bubbleAssistant, in: shape)
-      .clipShape(shape)
   }
 }
 

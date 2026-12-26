@@ -14,13 +14,8 @@ struct MessageActions: View {
   @State private var copyRevision = 0
 
   var body: some View {
-    HStack(spacing: 1) {
-      if showTime {
-        Text(message.createdAt.formatted(date: .omitted, time: .shortened))
-          .font(Theme.Typography.micro).monospacedDigit().foregroundStyle(Theme.Palette.textSecondary)
-          .fixedSize().padding(.horizontal, 5)
-          .accessibilityLabel("发送于 \(message.createdAt.formatted(date: .abbreviated, time: .shortened))")
-      }
+    HStack(spacing: 2) {
+      if showTime && message.role != .user { timestamp }
       if let reply {
         icon("arrowshape.turn.up.left", "回复这条消息") { reply() }
       }
@@ -44,15 +39,21 @@ struct MessageActions: View {
         .help("添加回应").accessibilityLabel("添加回应")
       }
       more
+      if showTime && message.role == .user { timestamp }
     }
-    .padding(3)
-    .glassEffect(.regular.tint(Theme.Palette.glassTint), in: .capsule)
     .accessibilityElement(children: .contain)
     .task(id: copyRevision) {
       guard copied else { return }
       do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
       copied = false
     }
+  }
+
+  private var timestamp: some View {
+    Text(message.createdAt.formatted(date: .omitted, time: .shortened))
+      .font(Theme.Typography.micro).monospacedDigit().foregroundStyle(Theme.Palette.textTertiary)
+      .fixedSize().padding(.horizontal, 5)
+      .accessibilityLabel("发送于 \(message.createdAt.formatted(date: .abbreviated, time: .shortened))")
   }
 
   private var more: some View {
@@ -72,7 +73,7 @@ struct MessageActions: View {
       MessageActionGlyph(symbol: "ellipsis")
     }
     .menuStyle(.borderlessButton)
-    .menuIndicator(.hidden).fixedSize().foregroundStyle(Theme.Palette.textSecondary).help("更多消息操作")
+    .menuIndicator(.hidden).fixedSize().help("更多消息操作")
     .accessibilityLabel("更多消息操作")
   }
 
@@ -80,7 +81,7 @@ struct MessageActions: View {
     _ symbol: String, _ title: String, highlighted: Bool = false, _ action: @escaping () -> Void
   ) -> some View {
     Button(action: action) { MessageActionGlyph(symbol: symbol, highlighted: highlighted) }
-    .buttonStyle(.plain).help(title).accessibilityLabel(title)
+    .buttonStyle(QuietHoverStyle()).help(title).accessibilityLabel(title)
   }
 
   private func copy(_ text: String) {
@@ -100,12 +101,11 @@ private struct MessageActionGlyph: View {
   @State private var hovering = false
 
   var body: some View {
-    Image(systemName: symbol).font(.system(size: 10.5, weight: .medium))
-      .foregroundStyle(highlighted ? Theme.Palette.textPrimary
-        : hovering ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+    Image(systemName: symbol).font(.system(size: 11, weight: .medium))
+      .foregroundStyle(highlighted || hovering ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
       .contentTransition(.symbolEffect(.replace))
       .frame(width: 24, height: 24)
-      .background(hovering ? Theme.Palette.rowHover : .clear, in: Circle()).contentShape(Circle())
+      .contentShape(Rectangle())
       .onHover { hovering = $0 }
       .gAnimation(Theme.Motion.ease(0.1), value: hovering)
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: highlighted)
