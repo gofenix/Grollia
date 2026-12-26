@@ -30,6 +30,66 @@ struct AntigravityMarkShape: Shape {
   }
 }
 
+struct ClaudeMarkShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let radius = min(rect.width, rect.height) / 2
+    let spokes: [(angle: CGFloat, length: CGFloat)] = [
+      (3, 1), (31, 0.93), (58, 1), (88, 0.89), (119, 0.98), (152, 0.94),
+      (182, 1), (214, 0.99), (243, 0.93), (272, 1), (301, 0.92), (330, 0.98),
+    ]
+    var path = Path()
+    for (index, spoke) in spokes.enumerated() {
+      let angle = spoke.angle * .pi / 180
+      func point(_ distance: CGFloat, _ offset: CGFloat) -> CGPoint {
+        CGPoint(x: rect.midX + radius * (distance * cos(angle) - offset * sin(angle)),
+                y: rect.midY + radius * (distance * sin(angle) + offset * cos(angle)))
+      }
+      let base = point(0.21, -0.056)
+      if index == 0 { path.move(to: base) } else { path.addLine(to: base) }
+      path.addLine(to: point(spoke.length - 0.035, -0.09))
+      path.addLine(to: point(spoke.length, 0.048))
+      path.addLine(to: point(spoke.length - 0.04, 0.09))
+    }
+    path.closeSubpath()
+    return path
+  }
+}
+
+struct CodexMarkShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    // Rotate one outer arc and its interlocking cutout around a 24-unit blossom.
+    let scale = min(rect.width, rect.height) / 24
+    var outline = Path()
+    var holes = Path()
+    var center = Path()
+    for index in 0..<6 {
+      let angle = CGFloat(index) * .pi / 3
+      func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: rect.midX + scale * (x * cos(angle) - y * sin(angle)),
+                y: rect.midY + scale * (x * sin(angle) + y * cos(angle)))
+      }
+      if index == 0 { outline.move(to: point(7.03, 7.79)) }
+      outline.addCurve(to: point(1.26, 12), control1: point(6.22, 10.3), control2: point(3.9, 12))
+      outline.addCurve(to: point(-3.23, 9.98), control1: point(-0.46, 12), control2: point(-2.1, 11.27))
+      holes.move(to: point(5.75, 5.93))
+      holes.addCurve(to: point(1.26, 10.43), control1: point(5.75, 8.42), control2: point(3.74, 10.43))
+      holes.addCurve(to: point(-1.62, 9.39), control1: point(0.21, 10.43), control2: point(-0.81, 10.06))
+      holes.addLine(to: point(3.3, 6.55))
+      holes.addQuadCurve(to: point(3.7, 5.87), control: point(3.7, 6.32))
+      holes.addLine(to: point(3.7, -0.87))
+      holes.addLine(to: point(5.75, 0.33))
+      holes.closeSubpath()
+      if index == 0 { center.move(to: point(0, -3)) }
+      else { center.addLine(to: point(0, -3)) }
+    }
+    outline.closeSubpath()
+    center.closeSubpath()
+    outline.addPath(holes)
+    outline.addPath(center)
+    return outline
+  }
+}
+
 struct T3HarnessMark: View {
   let runtime: RuntimeKind
   var size: CGFloat = 14
@@ -37,11 +97,20 @@ struct T3HarnessMark: View {
   var body: some View {
     Group {
       switch runtime {
-      case .codex: Image(systemName: "terminal")
-      case .claude: Image(systemName: "sun.max")
+      case .codex: CodexMarkShape().fill(Theme.Palette.textPrimary, style: FillStyle(eoFill: true))
+      case .claude: ClaudeMarkShape().fill(Color(red: 0.851, green: 0.467, blue: 0.341))
       case .pi: Text("π").font(.system(size: size * 0.92, weight: .semibold))
       case .opencode: OpenCodeMarkShape().frame(width: size, height: size)
-      case .agy: AntigravityMarkShape().frame(width: size, height: size)
+      case .agy:
+        AntigravityMarkShape().fill(LinearGradient(
+          stops: [
+            .init(color: Color(red: 0.259, green: 0.522, blue: 0.957), location: 0.0),
+            .init(color: Color(red: 0.918, green: 0.263, blue: 0.208), location: 0.28),
+            .init(color: Color(red: 0.984, green: 0.737, blue: 0.020), location: 0.50),
+            .init(color: Color(red: 0.204, green: 0.659, blue: 0.325), location: 0.72),
+            .init(color: Color(red: 0.259, green: 0.522, blue: 0.957), location: 1.0),
+          ],
+          startPoint: .leading, endPoint: .trailing))
       }
     }
     .font(.system(size: size * 0.86, weight: .medium))
@@ -369,10 +438,15 @@ struct T3HarnessModelPopover: View {
   }
 
   private var favorites: [T3ModelKey] { (try? JSONDecoder().decode([T3ModelKey].self, from: saved)) ?? [] }
-  private var active: T3ModelKey { T3ModelKey(runtime: agent.runtime, id: agent.model) }
+  private func selectedKey(for runtime: RuntimeKind) -> T3ModelKey {
+    let model = agent.modelSelection(for: runtime).model
+    let id = model.isEmpty ? inspectors[runtime]?.configuredDefault?.id ?? "" : model
+    return T3ModelKey(runtime: runtime, id: id)
+  }
+
+  private var active: T3ModelKey { selectedKey(for: agent.runtime) }
   private var filter: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var searching: Bool { !filter.isEmpty }
-  private var showsHarnessIcon: Bool { searching || provider == nil }
   private var listedRuntimes: [RuntimeKind] {
     if searching { return RuntimeKind.chooserOrder }
     if let provider { return [provider] }
@@ -394,9 +468,14 @@ struct T3HarnessModelPopover: View {
     for runtime in listedRuntimes {
       let inspector = inspectors[runtime]
       let cli = T3ModelKey(runtime: runtime, id: "")
-      catalog[cli] = inspector?.configuredDefault
-      if provider != nil || searching { keys.append(cli) }
-      for model in inspector?.modelChoices ?? [] where !model.id.isEmpty {
+      let choices = inspector?.modelChoices ?? []
+      if choices.isEmpty {
+        catalog[cli] = inspector?.configuredDefault
+        if provider != nil || searching { keys.append(cli) }
+      } else {
+        keys.removeAll { $0 == cli }
+      }
+      for model in choices where !model.id.isEmpty {
         let key = T3ModelKey(runtime: runtime, id: model.id)
         if (provider != nil || searching) && catalog[key] == nil { keys.append(key) }
         catalog[key] = model
@@ -404,7 +483,7 @@ struct T3HarnessModelPopover: View {
       let savedModel = agent.modelSelection(for: runtime).model
       let key = T3ModelKey(runtime: runtime, id: savedModel)
       if (provider != nil || searching) && !savedModel.isEmpty && catalog[key] == nil {
-        keys.insert(key, at: min(1, keys.count))
+        keys.insert(key, at: choices.isEmpty ? min(1, keys.count) : 0)
       }
     }
     let query = filter
@@ -479,7 +558,7 @@ struct T3HarnessModelPopover: View {
   private func modelColumn(list: [Row], current: Row?) -> some View {
     VStack(spacing: 0) {
       SearchField(spacing: 7) {
-        TextField("搜索模型或 Harness…", text: $search)
+        TextField("搜索模型…", text: $search)
           .focused($searchFocused)
           .onSubmit {
             if let target = highlightedRow(in: rows) { commit(target, effort: focusedEffort) }
@@ -505,13 +584,17 @@ struct T3HarnessModelPopover: View {
       }
       .padding(.horizontal, 12)
       .frame(height: 38)
-      Hairline()
-      Text(headingTitle)
-        .font(Theme.Typography.micro)
-        .foregroundStyle(Theme.Palette.textTertiary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .frame(height: 28)
+      Rectangle()
+        .fill(searchFocused ? Theme.Palette.textPrimary.opacity(0.45) : Theme.Palette.hairline)
+        .frame(height: 1)
+      if searching || provider == nil {
+        Text(searching ? "搜索结果" : "收藏")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textTertiary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 12)
+          .frame(height: 24)
+      }
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(spacing: 0) {
@@ -532,27 +615,28 @@ struct T3HarnessModelPopover: View {
         }
       }
       .frame(maxHeight: .infinity)
-      Hairline()
-      Text(harnessSwitchBlock(threadID, store: store) ?? failure ?? " ")
-        .font(Theme.Typography.micro)
-        .foregroundStyle(Theme.Palette.textSecondary)
-        .lineLimit(2)
-        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
-        .padding(.horizontal, 10)
-        .opacity((harnessSwitchBlock(threadID, store: store) ?? failure) == nil ? 0 : 1)
+      if let message = harnessSwitchBlock(threadID, store: store) ?? failure {
+        Hairline()
+        Text(message)
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .lineLimit(2)
+          .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+          .padding(.horizontal, 10)
+      }
     }
     .frame(width: 314)
     .frame(maxHeight: .infinity)
   }
 
-  private var headingTitle: String {
-    if searching { return "搜索结果" }
-    return provider?.chooserLabel ?? "收藏"
-  }
-
   private func notice(_ list: [Row]) -> String? {
-    if !searching && provider == nil && favorites.isEmpty { return "点击模型旁的星标即可收藏。" }
-    if checking { return nil }
+    if !searching && provider == nil && list.isEmpty { return "点击模型旁的星标即可收藏。" }
+    if checking {
+      if !searching, let provider, inspectors[provider]?.modelChoices.isEmpty == true {
+        return "正在读取模型列表…"
+      }
+      return nil
+    }
     if searching {
       return list.isEmpty ? "没有匹配的模型。" : nil
     }
@@ -573,9 +657,9 @@ struct T3HarnessModelPopover: View {
       if let option { refresh(option, force: false) }
     } label: {
       Group {
-        if let option { T3HarnessMark(runtime: option, size: 15) }
+        if let option { T3HarnessMark(runtime: option, size: 16) }
         else {
-          Image(systemName: "star")
+          Image(systemName: selected ? "star.fill" : "star")
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(Theme.Palette.textPrimary)
         }
@@ -584,7 +668,7 @@ struct T3HarnessModelPopover: View {
       .overlay(alignment: .trailing) {
         if selected {
           Capsule().fill(Theme.Palette.textPrimary)
-            .frame(width: 3, height: 20)
+            .frame(width: 2.5, height: 20)
             .offset(x: 5)
             .transition(.scale(scale: 0.6).combined(with: .opacity))
         } else if option == agent.runtime {
@@ -607,7 +691,7 @@ struct T3HarnessModelPopover: View {
     return HStack(spacing: 0) {
       Button { commit(item) } label: {
         HStack(spacing: 6) {
-          if showsHarnessIcon { T3HarnessMark(runtime: item.id.runtime, size: 13) }
+          T3HarnessMark(runtime: item.id.runtime, size: 15)
           Text(item.name.title).lineLimit(1).truncationMode(.tail)
             .foregroundStyle(Theme.Palette.textPrimary)
           Spacer(minLength: 2)
@@ -693,7 +777,8 @@ struct T3HarnessModelPopover: View {
           }
         }
       } else {
-        Text("此模型不支持调节思考深度")
+        Text(checking && (item == nil || item?.id.id.isEmpty == true)
+          ? "正在读取模型列表…" : "没有可选的思考深度")
           .font(Theme.Typography.meta)
           .foregroundStyle(Theme.Palette.textTertiary)
           .multilineTextAlignment(.leading)
@@ -708,7 +793,7 @@ struct T3HarnessModelPopover: View {
 
   private func effortRow(_ item: Row, effort: String) -> some View {
     let selection = agent.modelSelection(for: item.id.runtime)
-    let chosen = selection.model == item.id.id && pickerEffort(selection.effort) == effort
+    let chosen = selectedKey(for: item.id.runtime) == item.id && pickerEffort(selection.effort) == effort
     return Button { commit(item, effort: effort) } label: {
       HStack(spacing: 8) {
         T3EffortBars(effort: effort)
@@ -814,7 +899,8 @@ struct T3HarnessModelPopover: View {
 
   private func retainedEffort(for item: Row) -> String {
     let previous = agent.modelSelection(for: item.id.runtime)
-    return previous.model == item.id.id && item.efforts.contains(previous.effort) ? pickerEffort(previous.effort) : ""
+    return selectedKey(for: item.id.runtime) == item.id && item.efforts.contains(previous.effort)
+      ? pickerEffort(previous.effort) : ""
   }
 
   private func commit(_ item: Row, effort: String? = nil) {

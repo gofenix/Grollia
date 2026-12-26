@@ -803,15 +803,7 @@ extension RuntimeKind {
 private struct HarnessIcon: View {
   let runtime: RuntimeKind
   var body: some View {
-    Group {
-      switch runtime {
-      case .pi: Text("π").fontWeight(.semibold)
-      case .claude: Image(systemName: "sun.max")
-      case .codex: Image(systemName: "terminal")
-      case .opencode: OpenCodeMarkShape().frame(width: 15, height: 15)
-      case .agy: AntigravityMarkShape().frame(width: 15, height: 15)
-      }
-    }.accessibilityHidden(true)
+    T3HarnessMark(runtime: runtime, size: 15)
   }
 }
 

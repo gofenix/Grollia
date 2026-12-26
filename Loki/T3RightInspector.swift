@@ -51,7 +51,6 @@ struct T3InspectorContextUsage: Equatable {
 }
 
 struct T3InspectorMachineLoad: Equatable {
-  let hostName: String
   let cpuPercent: Double
   let memoryUsedBytes: UInt64
   let memoryTotalBytes: UInt64
@@ -201,7 +200,7 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
   }
 
   @ViewBuilder private var environment: some View {
-    let host = machineLoad?.hostName ?? MachineLoadSampler.localComputerName
+    let host = MachineLoadSampler.localComputerName
     Button(action: callbacks.onOpenComputerSettings) {
       InspectorRow("laptopcomputer", host) {
         Circle().fill(statusTone.color)
@@ -531,16 +530,11 @@ private struct InspectorHarnessIcon: View {
   let runtime: RuntimeKind?
 
   var body: some View {
-    Group {
-      switch runtime {
-      case .pi: Text("π").fontWeight(.semibold)
-      case .claude: Image(systemName: "sun.max")
-      case .codex: Image(systemName: "terminal")
-      case .opencode: OpenCodeMarkShape().frame(width: 14, height: 14)
-      case .agy: AntigravityMarkShape().frame(width: 14, height: 14)
-      case nil: Image(systemName: "cpu")
-      }
-    }.foregroundStyle(Theme.Palette.textSecondary).accessibilityHidden(true)
+    if let runtime {
+      T3HarnessMark(runtime: runtime, size: 14)
+    } else {
+      Image(systemName: "cpu").foregroundStyle(Theme.Palette.textSecondary).accessibilityHidden(true)
+    }
   }
 }
 
@@ -577,7 +571,6 @@ private struct T3InspectorMachineMetricsView: View {
         let sample = await sampler.sample(diskPath: diskPath)
         guard !Task.isCancelled else { return }
         let next = T3InspectorMachineLoad(
-          hostName: sample.hostName,
           cpuPercent: sample.cpuPercent,
           memoryUsedBytes: sample.memoryUsedBytes,
           memoryTotalBytes: sample.memoryTotalBytes,
