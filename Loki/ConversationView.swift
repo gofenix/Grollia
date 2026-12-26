@@ -649,33 +649,31 @@ struct ConversationView: View {
             .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: scrolled)
         }
 
-        GlassEffectContainer(spacing: 0) {
-          T3ConversationComposer(
-            threadID: threadID,
-            store: store,
-            draft: composerDraft,
-            queuedMessages: queuedMessages,
-            gitSnapshot: gitSnapshot,
-            fileIndex: fileIndex,
-            editorController: editorController,
-            voiceController: voiceController,
-            isFocused: $composerFocused,
-            openModelPicker: $openModelPicker,
-            openEffortPicker: $openEffortPicker,
-            onTeachRoutine: { teachingRoutine = true },
-            onOpenPersonalAgent: { tab in if bot != nil { personalAgentTab = tab } },
-            onChooseWorkdir: chooseWorkingDirectory,
-            onSwitchBranch: switchGitBranch,
-            onRefreshGit: { gitRefreshNonce &+= 1 },
-            onError: { actionError = $0 },
-            onFollowLatest: { follow = true }) {
-            if !activeWorkers.isEmpty {
-              LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
-                requestedWorkerID: requestedWorkerID)
-            }
+        T3ConversationComposer(
+          threadID: threadID,
+          store: store,
+          draft: composerDraft,
+          queuedMessages: queuedMessages,
+          gitSnapshot: gitSnapshot,
+          fileIndex: fileIndex,
+          editorController: editorController,
+          voiceController: voiceController,
+          isFocused: $composerFocused,
+          openModelPicker: $openModelPicker,
+          openEffortPicker: $openEffortPicker,
+          onTeachRoutine: { teachingRoutine = true },
+          onOpenPersonalAgent: { tab in if bot != nil { personalAgentTab = tab } },
+          onChooseWorkdir: chooseWorkingDirectory,
+          onSwitchBranch: switchGitBranch,
+          onRefreshGit: { gitRefreshNonce &+= 1 },
+          onError: { actionError = $0 },
+          onFollowLatest: { follow = true }) {
+          if !activeWorkers.isEmpty {
+            LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
+              requestedWorkerID: requestedWorkerID)
           }
-          .padding(.bottom, 8)
         }
+        .padding(.bottom, 8)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { composerDockHeight = $0 }
       }
     }
@@ -1426,7 +1424,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
       agents: workspace.catalog.agents,
       voice: voiceController,
       editorController: editorController,
-      canPasteImages: pasteboardHasImage(),
+      checkCanPasteImages: pasteboardHasImage,
       canTeach: thread.kind == .direct && bot != nil,
       canSteer: canSteer,
       onSubmit: submitOrSave,

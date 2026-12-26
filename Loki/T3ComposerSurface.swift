@@ -350,7 +350,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var agents: [WorkspaceAgent] = []
   var voice: T3VoiceDictationController
   var editorController: T3ComposerEditorController? = nil
-  var canPasteImages: Bool = false
+  var checkCanPasteImages: () -> Bool = { false }
   var canTeach: Bool = false
   var canSteer: Bool = false
 
@@ -383,6 +383,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   @ViewBuilder var accessory: () -> Accessory
 
   @State private var showActions = false
+  @State private var canPasteImages = false
   @State private var dropping = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -541,11 +542,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       }
     }
     .padding(10)
-    .background {
-      shape
-        .fill(Theme.Palette.composer)
-        .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
-    }
+    .background(Theme.Palette.composer, in: shape)
     .overlay {
       shape.strokeBorder(
         isFocused ? Theme.Palette.hairlineStrong : Theme.Palette.composerRestingBorder,
@@ -585,6 +582,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
 
   private var paperclipButton: some View {
     Button {
+      if !showActions { canPasteImages = checkCanPasteImages() }
       showActions.toggle()
     } label: {
       Image(systemName: "paperclip")
@@ -598,6 +596,9 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
     .help("添加附件")
     .accessibilityLabel("添加附件")
     .disabled(!isEditable)
+    .onChange(of: showActions) { _, open in
+      if open { canPasteImages = checkCanPasteImages() }
+    }
     .popover(isPresented: $showActions, arrowEdge: .top) {
       VStack(alignment: .leading, spacing: 3) {
         Text("添加到消息")

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SystemConfiguration
 
 public struct GitChangedFile: Identifiable, Equatable, Sendable {
   public let id: String
@@ -163,6 +164,18 @@ public struct MachineLoadSample: Equatable, Sendable {
 }
 
 public actor MachineLoadSampler {
+  public static let localComputerName: String = {
+    if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, !name.isEmpty {
+      return name
+    }
+    var buffer = [CChar](repeating: 0, count: 256)
+    if gethostname(&buffer, buffer.count) == 0 {
+      let raw = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+      if !raw.isEmpty { return raw }
+    }
+    return "这台 Mac"
+  }()
+
   private var previous: host_cpu_load_info?
   public init() {}
 
@@ -178,7 +191,7 @@ public actor MachineLoadSampler {
     let free = min(total, UInt64(clamping: available))
     return MachineLoadSample(cpuPercent: cpuPercent(host), memoryUsedBytes: min(memoryUsed(host), memory),
       memoryTotalBytes: memory, diskUsedBytes: total - free, diskTotalBytes: total, diskFreeBytes: free,
-      hostName: Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
+      hostName: Self.localComputerName)
   }
 
   private func cpuPercent(_ host: host_t) -> Double {

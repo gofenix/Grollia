@@ -75,7 +75,13 @@ struct T3ComposerTextView: NSViewRepresentable {
     context.coordinator.bind(textView)
     controller?.textView = textView
     scroll.documentView = textView
-    textView.frame = NSRect(origin: .zero, size: scroll.contentSize)
+    let initialWidth = max(200, scroll.contentSize.width)
+    textView.frame = NSRect(x: 0, y: 0, width: initialWidth, height: minHeight)
+    textView.minSize = NSSize(width: initialWidth, height: minHeight)
+    textView.maxSize = NSSize(width: initialWidth, height: CGFloat.greatestFiniteMagnitude)
+    textView.textContainer?.containerSize = NSSize(
+      width: max(1, initialWidth - textView.textContainerInset.width * 2),
+      height: CGFloat.greatestFiniteMagnitude)
     return scroll
   }
 
@@ -91,6 +97,8 @@ struct T3ComposerTextView: NSViewRepresentable {
     textView.applyPlaceholder(placeholder)
     textView.applyThemeColors()
     if textView.string != text, !textView.hasMarkedText() {
+      context.coordinator.isUpdatingFromSwiftUI = true
+      defer { context.coordinator.isUpdatingFromSwiftUI = false }
       let selected = min(cursorUTF16, text.utf16.count)
       textView.string = text
       textView.applyTypingStyle()
@@ -104,6 +112,7 @@ struct T3ComposerTextView: NSViewRepresentable {
   final class Coordinator: NSObject, NSTextViewDelegate {
     var parent: T3ComposerTextView
     weak var textView: T3NSTextView?
+    var isUpdatingFromSwiftUI = false
 
     init(parent: T3ComposerTextView) {
       self.parent = parent
@@ -131,23 +140,33 @@ struct T3ComposerTextView: NSViewRepresentable {
     }
 
     func textDidChange(_ notification: Notification) {
-      guard let textView = notification.object as? T3NSTextView else { return }
-      parent.text = textView.string
-      parent.cursorUTF16 = textView.selectedRange().location
+      guard !isUpdatingFromSwiftUI, let textView = notification.object as? T3NSTextView else { return }
+      if parent.text != textView.string {
+        parent.text = textView.string
+      }
+      let loc = textView.selectedRange().location
+      if parent.cursorUTF16 != loc {
+        parent.cursorUTF16 = loc
+      }
       textView.needsDisplay = true
       textView.syncMeasuredHeight()
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-      guard let textView = notification.object as? T3NSTextView else { return }
-      parent.cursorUTF16 = textView.selectedRange().location
+      guard !isUpdatingFromSwiftUI, let textView = notification.object as? T3NSTextView else { return }
+      let loc = textView.selectedRange().location
+      if parent.cursorUTF16 != loc {
+        parent.cursorUTF16 = loc
+      }
     }
 
     func textDidBeginEditing(_ notification: Notification) {
+      guard !isUpdatingFromSwiftUI else { return }
       parent.isFocused = true
     }
 
     func textDidEndEditing(_ notification: Notification) {
+      guard !isUpdatingFromSwiftUI else { return }
       parent.isFocused = false
     }
   }
@@ -155,6 +174,22 @@ struct T3ComposerTextView: NSViewRepresentable {
 
 private final class T3ComposerScrollView: NSScrollView {
   override var acceptsFirstResponder: Bool { false }
+
+  override func layout() {
+    super.layout()
+    let width = contentSize.width
+    guard width > 1, let textView = documentView as? T3NSTextView else { return }
+    if abs(textView.frame.size.width - width) > 0.5 {
+      textView.frame.size.width = width
+    }
+    textView.minSize = NSSize(width: width, height: textView.minHeight)
+    textView.maxSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+    let containerWidth = max(1, width - textView.textContainerInset.width * 2)
+    if let container = textView.textContainer, abs(container.containerSize.width - containerWidth) > 0.5 {
+      container.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
+    }
+    textView.syncMeasuredHeight()
+  }
 }
 
 final class T3NSTextView: NSTextView {
@@ -181,7 +216,14 @@ final class T3NSTextView: NSTextView {
   }
 
   convenience init() {
-    self.init(frame: .zero, textContainer: nil)
+    let storage = NSTextStorage()
+    let layoutManager = NSLayoutManager()
+    let container = NSTextContainer(size: NSSize(width: 316, height: CGFloat.greatestFiniteMagnitude))
+    container.widthTracksTextView = true
+    container.heightTracksTextView = false
+    layoutManager.addTextContainer(container)
+    storage.addLayoutManager(layoutManager)
+    self.init(frame: NSRect(x: 0, y: 0, width: 320, height: 48), textContainer: container)
   }
 
   required init?(coder: NSCoder) {
@@ -214,9 +256,12 @@ final class T3NSTextView: NSTextView {
     textContainer?.widthTracksTextView = true
     textContainer?.heightTracksTextView = false
     textContainer?.lineFragmentPadding = 2
-    textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+    let initialWidth = max(200, frame.width - textContainerInset.width * 2)
+    textContainer?.containerSize = NSSize(width: initialWidth, height: CGFloat.greatestFiniteMagnitude)
     isAutomaticLinkDetectionEnabled = false
     usesFindBar = false
+    setAccessibilityLabel("消息")
+    setAccessibilityRole(.textArea)
     registerForDraggedTypes([.fileURL])
     applyTypingStyle()
   }
@@ -224,6 +269,7 @@ final class T3NSTextView: NSTextView {
   func applyPlaceholder(_ value: String) {
     if placeholder != value {
       placeholder = value
+      setAccessibilityPlaceholderValue(value)
       needsDisplay = true
     }
   }
@@ -239,13 +285,18 @@ final class T3NSTextView: NSTextView {
     let style = NSMutableParagraphStyle()
     style.lineSpacing = 4
     let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
-    self.font = font
-    defaultParagraphStyle = style
-    typingAttributes = [
+    let ink = NSColor(Theme.Palette.textPrimary)
+    let attrs: [NSAttributedString.Key: Any] = [
       .font: font,
-      .foregroundColor: NSColor(Theme.Palette.textPrimary),
+      .foregroundColor: ink,
       .paragraphStyle: style,
     ]
+    self.font = font
+    defaultParagraphStyle = style
+    typingAttributes = attrs
+    if let storage = textStorage, storage.length > 0 {
+      storage.addAttributes(attrs, range: NSRange(location: 0, length: storage.length))
+    }
   }
 
   override func viewDidChangeEffectiveAppearance() {

@@ -426,4 +426,12 @@ struct T3ComposerAndTelemetryTests {
     #expect(thread.orderedMessages.map(\.id) == messages)
     #expect(thread.orderedMessages.map(\.text) == ["question", "answer"])
   }
+
+  @Test func localComputerNameIsNonEmptyAndDoesNotBlock() {
+    let start = ContinuousClock.now
+    let name = MachineLoadSampler.localComputerName
+    let elapsed = ContinuousClock.now - start
+    #expect(!name.isEmpty)
+    #expect(elapsed < .seconds(1))
+  }
 }

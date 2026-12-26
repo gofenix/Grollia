@@ -191,7 +191,7 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
   }
 
   @ViewBuilder private var environment: some View {
-    let host = machineLoad?.hostName ?? ProcessInfo.processInfo.hostName
+    let host = machineLoad?.hostName ?? MachineLoadSampler.localComputerName
     Button(action: callbacks.onOpenComputerSettings) {
       InspectorRow("laptopcomputer", host) {
         Circle().fill(statusTone.color)
