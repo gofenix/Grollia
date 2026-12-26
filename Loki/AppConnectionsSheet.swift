@@ -68,7 +68,11 @@ struct AppConnectionsSheet: View {
       return "这些连接器写入本机 Claude Code 的用户级 MCP 配置，当前 Claude Bot 下一次对话即可使用。若服务需要登录，请在 Claude 首次调用时完成授权。"
     case .pi, .none:
       return "这些连接器由这台 Mac 上的 Pi Bot 共用，可在 Pi 后台任务中使用。"
-    default:
+    case .opencode:
+      return "OpenCode 的 MCP 连接请通过 opencode mcp 管理。切换到 Claude Code 或 Pi 后可在此管理。"
+    case .agy:
+      return "Antigravity 的 MCP 连接请通过 agy mcp 管理。切换到 Claude Code 或 Pi 后可在此管理。"
+    case .codex:
       return "当前运行时不使用这些连接器。切换到 Claude Code 或 Pi 后可在此管理。"
     }
   }
@@ -267,9 +271,9 @@ struct AppConnectionsSheet: View {
       HStack {
         Spacer()
         Button("取消") { adding = false; error = nil }
-          .buttonStyle(QuietChipStyle()).keyboardShortcut(.cancelAction)
+          .buttonStyle(QuietChipStyle())
         Button("连接", action: addCustomConnector)
-          .buttonStyle(PrimaryButtonStyle(compact: true)).keyboardShortcut(.defaultAction)
+          .buttonStyle(PrimaryButtonStyle(compact: true))
           .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || endpoint.isEmpty)
       }
     }

@@ -3,6 +3,33 @@ import SwiftUI
 
 // MARK: - Marks & labels
 
+struct OpenCodeMarkShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let unit = min(rect.width, rect.height) / 14
+    let border = rect.insetBy(dx: unit, dy: unit)
+    var path = Path(border).strokedPath(StrokeStyle(lineWidth: 2 * unit))
+    path.addRect(CGRect(x: rect.minX + 5 * unit, y: rect.minY + 5 * unit,
+                        width: 6 * unit, height: 6 * unit))
+    return path
+  }
+}
+
+struct AntigravityMarkShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+      CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+    }
+    var path = Path()
+    path.move(to: point(0.02, 0.9))
+    path.addCurve(to: point(0.5, 0.1), control1: point(0.31, 0.73), control2: point(0.26, 0.1))
+    path.addCurve(to: point(0.98, 0.9), control1: point(0.74, 0.1), control2: point(0.69, 0.73))
+    path.addCurve(to: point(0.5, 0.4), control1: point(0.67, 0.88), control2: point(0.6, 0.4))
+    path.addCurve(to: point(0.02, 0.9), control1: point(0.4, 0.4), control2: point(0.33, 0.88))
+    path.closeSubpath()
+    return path
+  }
+}
+
 struct T3HarnessMark: View {
   let runtime: RuntimeKind
   var size: CGFloat = 14
@@ -13,8 +40,8 @@ struct T3HarnessMark: View {
       case .codex: Image(systemName: "terminal")
       case .claude: Image(systemName: "sun.max")
       case .pi: Text("π").font(.system(size: size * 0.92, weight: .semibold))
-      case .opencode: Image(systemName: "square.dashed")
-      case .agy: Image(systemName: "sparkles")
+      case .opencode: OpenCodeMarkShape().frame(width: size, height: size)
+      case .agy: AntigravityMarkShape().frame(width: size, height: size)
       }
     }
     .font(.system(size: size * 0.86, weight: .medium))
@@ -24,10 +51,28 @@ struct T3HarnessMark: View {
   }
 }
 
+func pickerEffort(_ value: String) -> String {
+  value == "default" || value == "t3:default" ? "" : value
+}
+
+func pickerEffortOptions(_ efforts: [String]) -> [String] {
+  [""] + efforts.filter { !pickerEffort($0).isEmpty }
+}
+
+@MainActor
+func pickerModelNotice(_ inspector: RuntimeInspector) -> String? {
+  if inspector.modelChoices.isEmpty,
+     ["尚未登录", "需要登录", "升级", "无法", "超时"].contains(where: { inspector.status.contains($0) }) {
+    return inspector.status
+  }
+  if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
+  return inspector.modelChoices.isEmpty ? "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" : nil
+}
+
 func t3EffortLabel(_ effort: String) -> String {
-  switch effort {
+  switch pickerEffort(effort) {
   case "": "CLI 默认"
-  case "off": "关闭"
+  case "off", "none": "关闭"
   case "minimal": "最低"
   case "low": "低"
   case "medium": "中"
@@ -44,8 +89,8 @@ struct T3EffortBars: View {
   let effort: String
 
   private var filled: Int {
-    switch effort {
-    case "off": 0
+    switch pickerEffort(effort) {
+    case "off", "none": 0
     case "minimal", "low": 1
     case "", "medium": 2
     case "high": 3
@@ -67,23 +112,37 @@ struct T3EffortBars: View {
   }
 }
 
-private struct T3PickerModelName {
+struct T3PickerModelName {
   let title: String
   let alias: String?
+  let compact: String
+
+  static func defaultLabel(_ model: RuntimeModel?, runtime: RuntimeKind) -> String {
+    guard let model else { return "CLI 默认" }
+    let label = runtime == .opencode ? Self(model.name, id: model.id, runtime: runtime).compact : model.name
+    return "CLI 默认 · " + label
+  }
 
   init(_ name: String, id: String, runtime: RuntimeKind) {
+    if runtime == .opencode, name == id, let slash = id.firstIndex(of: "/"),
+       slash != id.startIndex, id.index(after: slash) != id.endIndex {
+      title = String(id[id.index(after: slash)...])
+      alias = String(id[..<slash])
+      compact = title + " · " + id[..<slash]
+      return
+    }
     guard runtime == .claude, ClaudeCapabilities.fallbackModels.contains(id),
       name.caseInsensitiveCompare(id) != .orderedSame else {
       title = name
+      compact = name
       alias = nil
       return
     }
     let suffix = " (\(id.capitalized))"
     title = name.lowercased().hasSuffix(suffix.lowercased()) ? String(name.dropLast(suffix.count)) : name
     alias = id.capitalized
+    compact = id.capitalized + " · " + title
   }
-
-  var compact: String { alias.map { $0 + " · " + title } ?? title }
 }
 
 private struct T3ModelKey: Hashable, Codable {
@@ -98,7 +157,7 @@ private func t3ModelDisplayName(
   let model = agent.model.isEmpty ? inspector.configuredDefault
     : inspector.modelChoices.first { $0.id == agent.model }
   return model.map { T3PickerModelName($0.name, id: $0.id, runtime: agent.runtime).compact }
-    ?? (agent.model.isEmpty ? "CLI 默认" : agent.model)
+    ?? (agent.model.isEmpty ? "CLI 默认" : T3PickerModelName(agent.model, id: agent.model, runtime: agent.runtime).compact)
 }
 
 @MainActor
@@ -191,8 +250,8 @@ struct T3EffortQuickButton: View {
   @State private var failure: String?
 
   private var workspace: WorkspaceClient { store.workspaceClient }
-  private var shortLabel: String { agent.effort.isEmpty ? "默认" : t3EffortLabel(agent.effort) }
-  private var options: [String] { [""] + efforts }
+  private var shortLabel: String { t3EffortLabel(agent.effort) }
+  private var options: [String] { pickerEffortOptions(efforts) }
 
   var body: some View {
     let block = harnessSwitchBlock(thread.id, store: store)
@@ -218,7 +277,7 @@ struct T3EffortQuickButton: View {
           .foregroundStyle(Theme.Palette.textTertiary)
           .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 4)
         ForEach(options, id: \.self) { effort in
-          let chosen = agent.effort == effort
+          let chosen = pickerEffort(agent.effort) == effort
           Button { commit(effort) } label: {
             HStack(spacing: 8) {
               T3EffortBars(effort: effort)
@@ -351,7 +410,8 @@ struct T3HarnessModelPopover: View {
     return keys.compactMap { key in
       let inspector = inspectors[key.runtime]
       let model = catalog[key]
-      let name = key.id.isEmpty ? "CLI 默认" + (model.map { " · " + $0.name } ?? "") : model?.name ?? key.id
+      let name = key.id.isEmpty ? T3PickerModelName.defaultLabel(model, runtime: key.runtime)
+        : model?.name ?? key.id
       let item = Row(
         id: key, name: T3PickerModelName(name, id: key.id, runtime: key.runtime),
         efforts: model?.efforts ?? (key.id.isEmpty ? inspector?.claude?.efforts ?? [] : []),
@@ -490,9 +550,7 @@ struct T3HarnessModelPopover: View {
       return list.isEmpty ? "没有匹配的模型。" : nil
     }
     if let provider, let inspector = inspectors[provider] {
-      if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
-      if provider == .agy { return "此运行时不提供模型选择。" }
-      if inspector.modelChoices.isEmpty { return "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" }
+      if let notice = pickerModelNotice(inspector) { return notice }
     }
     return list.isEmpty ? "没有匹配的模型。" : nil
   }
@@ -617,7 +675,7 @@ struct T3HarnessModelPopover: View {
         ScrollViewReader { proxy in
           ScrollView {
             VStack(spacing: 0) {
-              ForEach([""] + efforts, id: \.self) { effort in
+              ForEach(pickerEffortOptions(efforts), id: \.self) { effort in
                 effortRow(item, effort: effort)
               }
             }
@@ -643,7 +701,7 @@ struct T3HarnessModelPopover: View {
 
   private func effortRow(_ item: Row, effort: String) -> some View {
     let selection = agent.modelSelection(for: item.id.runtime)
-    let chosen = selection.model == item.id.id && selection.effort == effort
+    let chosen = selection.model == item.id.id && pickerEffort(selection.effort) == effort
     return Button { commit(item, effort: effort) } label: {
       HStack(spacing: 8) {
         T3EffortBars(effort: effort)
@@ -690,7 +748,7 @@ struct T3HarnessModelPopover: View {
     let list = rows
     let current = highlightedRow(in: list)
     if let focusedEffort, let current {
-      let efforts = [""] + current.efforts
+      let efforts = pickerEffortOptions(current.efforts)
       let index = efforts.firstIndex(of: focusedEffort) ?? 0
       self.focusedEffort = efforts[(index + delta + efforts.count) % efforts.count]
       return .handled
@@ -737,7 +795,7 @@ struct T3HarnessModelPopover: View {
 
   private func retainedEffort(for item: Row) -> String {
     let previous = agent.modelSelection(for: item.id.runtime)
-    return previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
+    return previous.model == item.id.id && item.efforts.contains(previous.effort) ? pickerEffort(previous.effort) : ""
   }
 
   private func commit(_ item: Row, effort: String? = nil) {

@@ -787,7 +787,7 @@ private struct EditableBotAvatar: View {
 }
 
 extension RuntimeKind {
-  static let chooserOrder: [Self] = [.pi, .claude, .codex, .agy]
+  static let chooserOrder: [Self] = [.codex, .claude, .opencode, .agy, .pi]
 
   var chooserLabel: String {
     switch self {
@@ -795,7 +795,7 @@ extension RuntimeKind {
     case .claude: "Claude Code"
     case .codex: "Codex"
     case .opencode: "OpenCode"
-    case .agy: "agy · 未验证"
+    case .agy: "Antigravity"
     }
   }
 }
@@ -808,46 +808,18 @@ private struct HarnessIcon: View {
       case .pi: Text("π").fontWeight(.semibold)
       case .claude: Image(systemName: "sun.max")
       case .codex: Image(systemName: "terminal")
-      case .opencode: Image(systemName: "square.dashed")
-      case .agy: Image(systemName: "sparkles")
+      case .opencode: OpenCodeMarkShape().frame(width: 15, height: 15)
+      case .agy: AntigravityMarkShape().frame(width: 15, height: 15)
       }
     }.accessibilityHidden(true)
   }
 }
 
 private func effortLabel(_ effort: String) -> String {
-  switch effort {
-  case "": "CLI 默认"
-  case "off": "关闭"
-  case "minimal": "最低"
-  case "low": "低"
-  case "medium": "中"
-  case "high": "高"
-  case "xhigh": "超高"
-  case "max": "最高"
-  case "ultra": "极限"
-  default: effort
-  }
+  t3EffortLabel(effort)
 }
 
-private struct PickerModelName {
-  let title: String
-  let alias: String?
-
-  init(_ name: String, id: String, runtime: RuntimeKind) {
-    guard runtime == .claude, ClaudeCapabilities.fallbackModels.contains(id),
-      name.caseInsensitiveCompare(id) != .orderedSame else {
-      title = name
-      alias = nil
-      return
-    }
-    let suffix = " (\(id.capitalized))"
-    title = name.lowercased().hasSuffix(suffix.lowercased()) ? String(name.dropLast(suffix.count)) : name
-    alias = id.capitalized
-  }
-
-  var compact: String { alias.map { $0 + " · " + title } ?? title }
-}
+private typealias PickerModelName = T3PickerModelName
 
 struct HarnessPickerButton: View {
   let agent: WorkspaceAgent
@@ -862,7 +834,7 @@ struct HarnessPickerButton: View {
     let model = agent.model.isEmpty ? inspector.configuredDefault
       : inspector.modelChoices.first { $0.id == agent.model }
     let name = model.map { PickerModelName($0.name, id: $0.id, runtime: agent.runtime).compact }
-      ?? (agent.model.isEmpty ? "CLI 默认" : agent.model)
+      ?? (agent.model.isEmpty ? "CLI 默认" : T3PickerModelName(agent.model, id: agent.model, runtime: agent.runtime).compact)
     return agent.effort.isEmpty ? name : name + " · " + effortLabel(agent.effort)
   }
 
@@ -982,7 +954,8 @@ private struct HarnessModelChooser: View {
     return keys.compactMap { key in
       let inspector = inspectors[key.runtime]
       let model = catalog[key]
-      let name = key.id.isEmpty ? "CLI 默认" + (model.map { " · " + $0.name } ?? "") : model?.name ?? key.id
+      let name = key.id.isEmpty ? T3PickerModelName.defaultLabel(model, runtime: key.runtime)
+        : model?.name ?? key.id
       let item = Row(id: key, name: PickerModelName(name, id: key.id, runtime: key.runtime),
         efforts: model?.efforts ?? (key.id.isEmpty ? inspector?.claude?.efforts ?? [] : []),
         available: inspector?.binary != nil && inspector?.checking == false && (key.id.isEmpty || model != nil))
@@ -1070,9 +1043,7 @@ private struct HarnessModelChooser: View {
     if provider == nil && favorites.isEmpty { return "点击模型旁的星标即可收藏。" }
     if checking { return nil }
     if let provider, let inspector = inspectors[provider] {
-      if inspector.binary == nil { return "未找到 CLI。可在「电脑」设置中指定路径。" }
-      if provider == .agy { return "此运行时不提供模型选择。" }
-      if inspector.modelChoices.isEmpty { return "未读到模型列表。可使用 CLI 默认模型，或刷新重试。" }
+      if let notice = pickerModelNotice(inspector) { return notice }
     }
     return list.isEmpty ? "没有匹配的模型。" : nil
   }
@@ -1134,8 +1105,8 @@ private struct HarnessModelChooser: View {
       }
       ScrollView {
         VStack(spacing: 0) {
-          ForEach(item.efforts.isEmpty ? [] : [""] + item.efforts, id: \.self) { effort in
-            let chosen = selection.model == item.id.id && selection.effort == effort
+          ForEach(item.efforts.isEmpty ? [] : pickerEffortOptions(item.efforts), id: \.self) { effort in
+            let chosen = selection.model == item.id.id && pickerEffort(selection.effort) == effort
             Button { commit(item, effort: effort) } label: {
               HStack {
                 Text(effortLabel(effort))
@@ -1185,7 +1156,7 @@ private struct HarnessModelChooser: View {
   private func commit(_ item: Row, effort: String? = nil) {
     guard item.available, harnessSwitchBlock(threadID, store: store) == nil else { return }
     let previous = agent.modelSelection(for: item.id.runtime)
-    let retained = previous.model == item.id.id && item.efforts.contains(previous.effort) ? previous.effort : ""
+    let retained = previous.model == item.id.id && item.efforts.contains(previous.effort) ? pickerEffort(previous.effort) : ""
     let result = workspace.apply(.selectHarness(
       threadID: threadID, runtime: item.id.runtime, model: item.id.id, effort: effort ?? retained))
     if result.succeeded {
