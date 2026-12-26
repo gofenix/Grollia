@@ -49,6 +49,36 @@ import Testing
     Issue.record("Fixture probe timed out")
   }
 
+  @Test func emptyFirstSaveDoesNotCreateEntryOrFile() throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let cache = RuntimeCatalogCache(fileURL: f.file)
+    cache.save(f.key, models: [], status: "empty")
+    #expect(cache.lookup(f.key) == nil)
+    RuntimeCatalogCache(fileURL: f.file).load()
+    #expect(!FileManager.default.fileExists(atPath: f.file.path))
+  }
+
+  @Test func loadSkipsLegacyEmptyCatalog() throws {
+    struct Snapshot: Encodable {
+      let version = 1
+      let entries: [CacheKey: RuntimeCatalogCache.Entry]
+    }
+    let f = try Fixture()
+    defer { f.clean() }
+    let identity = try #require(RuntimeCatalogCache.Fingerprint(f.binary.path))
+    let valid = CacheKey(runtime: .agy, binary: f.binary.path, directory: "")
+    let snapshot = Snapshot(entries: [
+      f.key: .init(identity: identity, models: [], status: "empty", savedAt: Date()),
+      valid: .init(identity: identity, models: old, status: "ok", savedAt: Date())
+    ])
+    try FileManager.default.createDirectory(at: f.file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try JSONEncoder().encode(snapshot).write(to: f.file)
+    let cache = RuntimeCatalogCache(fileURL: f.file)
+    #expect(cache.lookup(f.key) == nil)
+    #expect(cache.lookup(valid)?.entry.models == old)
+  }
+
   @Test func restartAndLegacyDecoding() throws {
     let f = try Fixture()
     defer { f.clean() }

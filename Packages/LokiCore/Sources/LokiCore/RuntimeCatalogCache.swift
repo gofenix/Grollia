@@ -67,6 +67,14 @@ final class RuntimeCatalogCache: Sendable {
     if let path = environment["LOKI_CATALOG_CACHE_PATH"], !path.isEmpty {
       return URL(filePath: (path as NSString).expandingTildeInPath)
     }
+    let info = ProcessInfo.processInfo
+    let executable = info.arguments.first ?? ""
+    if environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+      || environment["SWIFT_TESTING_ENABLED"] != nil || info.processName.hasSuffix("PackageTests")
+      || executable.contains(".xctest") || executable.contains("swiftpm-testing-helper") {
+      return FileManager.default.temporaryDirectory
+        .appending(path: "loki-test-catalog-cache-\(info.processIdentifier).json")
+    }
     #if DEBUG
     if let store = environment["LOKI_STORE_PATH"], !store.isEmpty {
       return URL(filePath: (store as NSString).expandingTildeInPath)
@@ -86,7 +94,9 @@ final class RuntimeCatalogCache: Sendable {
           let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
           snapshot.version == 1 else { return [:] }
         let cutoff = now().addingTimeInterval(-Self.staleTTL)
-        return snapshot.entries.filter { $0.key.runtime != .claude && $0.value.savedAt >= cutoff }
+        return snapshot.entries.filter {
+          $0.key.runtime != .claude && !$0.value.models.isEmpty && $0.value.savedAt >= cutoff
+        }
       }
     }
   }
@@ -106,12 +116,11 @@ final class RuntimeCatalogCache: Sendable {
   }
 
   func save(_ key: CacheKey, models: [RuntimeModel], status: String) {
+    guard !models.isEmpty else { return }
     guard key.runtime != .claude, let identity = Fingerprint(key.binary) else { return }
     load()
     entries.withLock { state in
       let date = now()
-      if models.isEmpty, let old = state?[key], !old.models.isEmpty,
-        old.identity == identity, date.timeIntervalSince(old.savedAt) <= Self.staleTTL { return }
       state?[key] = Entry(identity: identity, models: models, status: status, savedAt: date)
       if let count = state?.count, count > 64,
         let oldest = state?.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {

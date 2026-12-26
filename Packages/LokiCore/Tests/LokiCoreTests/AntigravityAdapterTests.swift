@@ -313,6 +313,42 @@ import Testing
     #expect(results.count == 1)
   }
 
+  @Test(arguments: [true, false])
+  func catalogRespawnsOnceAfterTwoEmptySessions(recovers: Bool) async throws {
+    let fixture = try Fixture(#"""
+      initialize(probe=True)
+      fresh = os.path.exists('retried')
+      with open('starts', 'a') as log:
+          log.write('start\n')
+      session()
+      assert last == 2
+      if fresh and \#(recovers ? "True" : "False"):
+          result(sessionId='ready', models=dict(availableModels=[dict(modelId='a-low',name='A')]))
+      else:
+          result(sessionId='empty')
+          assert request('session/close') == dict(sessionId='empty') and last == 3
+          session()
+          assert last == 4
+          open('retried', 'w').close()
+          result(sessionId='empty-again')
+      sys.stdin.read()
+      """#)
+    let probe = AntigravityCatalogProbe()
+    var results: [Result<([RuntimeModel], String), Error>] = []
+    try probe.start(binary: fixture.binary, directory: fixture.root.path) { results.append($0) }
+    try await waitFor { !results.isEmpty }
+    let starts = try String(contentsOf: fixture.root.appending(path: "starts"), encoding: .utf8)
+    #expect(starts == "start\nstart\n")
+    if recovers {
+      let (models, _) = try results[0].get()
+      #expect(models.map(\.id) == ["a"])
+    } else {
+      guard case .failure(let error) = results[0] else { Issue.record("Expected failure"); return }
+      #expect(error.localizedDescription == "Antigravity 暂未返回可用模型列表，请稍后点击刷新重试。")
+    }
+    #expect(results.count == 1)
+  }
+
   @Test func catalogAuthAndCancellation() async throws {
     for cancel in [false, true] {
       let scenario = cancel ? "verify()\ntime.sleep(10)" : "error(-32000,'CSRF token=private')"

@@ -264,10 +264,13 @@ private func serverError(_ error: JSONObject) -> String {
 
 @MainActor public final class AntigravityCatalogProbe {
   public var environment = ProcessInfo.processInfo.environment
-  private let process = OwnedProcess()
-  private let buffer = NDJSONBuffer(limit: 4 * 1024 * 1024)
+  private var process = OwnedProcess()
+  private var buffer = NDJSONBuffer(limit: 4 * 1024 * 1024)
   private var completion: ((Result<([RuntimeModel], String), Error>) -> Void)?
   private var deadline: Task<Void, Never>?
+  private var binary = ""
+  private var generation = 0
+  private var respawned = false
   private var expectedID = 1
   private var retriedEmptyCatalog = false
   private var version = ""
@@ -279,11 +282,26 @@ private func serverError(_ error: JSONObject) -> String {
     completion: @escaping (Result<([RuntimeModel], String), Error>) -> Void) throws {
     guard deadline == nil else { throw RuntimeFailure("模型目录探测已启动。") }
     self.directory = directory
+    self.binary = binary
+    try startProcess()
+    self.completion = completion
+    deadline = Task {
+      do { try await Task.sleep(for: .seconds(35)) } catch { return }
+      fail("读取 Antigravity 模型目录超时。")
+    }
+  }
+
+  private func startProcess() throws {
+    let currentGeneration = generation
     try process.start(binary: binary, arguments: ["acp", "--stdio"], directory: directory,
-      environment: ACP.cleanEnvironment(environment), receive: { [weak self] data in self?.receive(data) },
+      environment: ACP.cleanEnvironment(environment), receive: { [weak self] data in
+        guard let self, self.generation == currentGeneration else { return }
+        self.receive(data)
+      },
       exited: { [weak self] _ in
-        self?.process.didExit()
-        self?.fail("Antigravity 在返回模型目录前退出。")
+        guard let self, self.generation == currentGeneration else { return }
+        self.process.didExit()
+        self.fail("Antigravity 在返回模型目录前退出。")
       })
     do {
       try process.sendACP(["id": 1, "method": "initialize", "params": initialization(readFiles: false)])
@@ -291,17 +309,13 @@ private func serverError(_ error: JSONObject) -> String {
       process.stop()
       throw error
     }
-    self.completion = completion
-    deadline = Task {
-      do { try await Task.sleep(for: .seconds(20)) } catch { return }
-      fail("读取 Antigravity 模型目录超时。")
-    }
   }
 
   public func cancel() { fail("已取消读取模型目录。") }
 
   private func receive(_ data: Data) {
-    buffer.receive(data, while: { completion != nil },
+    let currentGeneration = generation
+    buffer.receive(data, while: { completion != nil && generation == currentGeneration },
       overflow: { fail("Antigravity 模型目录响应过大。") },
       invalid: { _ in fail("Antigravity 模型目录响应无效。") }, handle: handle)
   }
@@ -340,6 +354,27 @@ private func serverError(_ error: JSONObject) -> String {
         guard let self, self.completion != nil, self.process.isRunning else { return }
         try? self.process.sendACP(["id": 4, "method": "session/new",
           "params": ["cwd": self.directory, "mcpServers": []] as JSONObject])
+      }
+      return
+    }
+    if models.isEmpty {
+      guard !respawned else {
+        fail("Antigravity 暂未返回可用模型列表，请稍后点击刷新重试。")
+        return
+      }
+      respawned = true
+      retriedEmptyCatalog = false
+      expectedID = 1
+      version = ""
+      generation += 1
+      let old = process
+      old.stop()
+      process = OwnedProcess()
+      buffer = NDJSONBuffer(limit: 4 * 1024 * 1024)
+      Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(300))
+        guard let self, self.completion != nil else { return }
+        do { try self.startProcess() } catch { self.finish(.failure(error)) }
       }
       return
     }
