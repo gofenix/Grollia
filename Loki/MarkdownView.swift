@@ -11,6 +11,7 @@ struct ReplyMarkdownView: View {
   let isStreaming: Bool
   @State private var displayed: String
   @State private var pending: String
+  @State private var hasPipe: Bool
   @State private var refreshTask: Task<Void, Never>?
 
   init(source: String, isStreaming: Bool) {
@@ -18,18 +19,28 @@ struct ReplyMarkdownView: View {
     self.isStreaming = isStreaming
     _displayed = State(initialValue: source)
     _pending = State(initialValue: source)
+    _hasPipe = State(initialValue: source.contains("|"))
   }
 
   var body: some View {
     MarkdownView(source: isStreaming ? displayed : source, cachesWidth: !isStreaming)
       .equatable()
-      .onAppear { displayed = source }
+      .onAppear {
+        displayed = source
+        pending = source
+        hasPipe = source.contains("|")
+      }
       .onChange(of: source) { _, text in
         guard isStreaming else { return }
+        if text.hasPrefix(pending) {
+          if !hasPipe, text.dropFirst(pending.count).contains("|") { hasPipe = true }
+        } else {
+          hasPipe = text.contains("|")
+        }
         pending = text
         guard refreshTask == nil else { return }
+        let delay = hasPipe ? 80 : 40
         refreshTask = Task { @MainActor in
-          let delay = pending.contains("|") ? 80 : 40
           try? await Task.sleep(for: .milliseconds(delay))
           guard !Task.isCancelled else { return }
           displayed = pending
@@ -41,6 +52,7 @@ struct ReplyMarkdownView: View {
         refreshTask = nil
         displayed = source
         pending = source
+        hasPipe = source.contains("|")
       }
       .onDisappear {
         refreshTask?.cancel()
@@ -56,7 +68,8 @@ struct MarkdownView: View, Equatable {
 
   private var segments: [ReplySegment] {
     // Avoid splitting the common case with no table.
-    source.contains("|") ? ReplySegments.split(source) : [.markdown(source)]
+    guard source.contains("|") else { return [.markdown(source)] }
+    return cachesWidth ? ReplySegmentsCache.split(source) : ReplySegments.split(source)
   }
 
   var body: some View {
@@ -144,6 +157,26 @@ enum ReplyBlockWidth {
   }
 }
 
+@MainActor private enum ReplySegmentsCache {
+  private final class Entry {
+    let segments: [ReplySegment]
+    init(_ segments: [ReplySegment]) { self.segments = segments }
+  }
+  private static let cache: NSCache<NSString, Entry> = {
+    let cache = NSCache<NSString, Entry>()
+    cache.countLimit = 512
+    cache.totalCostLimit = 4 * 1024 * 1024
+    return cache
+  }()
+  static func split(_ source: String) -> [ReplySegment] {
+    let key = source as NSString
+    if let hit = cache.object(forKey: key) { return hit.segments }
+    let segments = ReplySegments.split(source)
+    cache.setObject(Entry(segments), forKey: key, cost: key.length * 2)
+    return segments
+  }
+}
+
 @MainActor private enum ReplyWidth {
   private static let entries: NSCache<NSString, NSNumber> = {
     let cache = NSCache<NSString, NSNumber>()
@@ -154,7 +187,9 @@ enum ReplyBlockWidth {
 
   static func cap(for source: String, cachesWidth: Bool) -> CGFloat {
     let limit = Theme.Metrics.replyMax - 24
-    guard cachesWidth else { return measure(source, limit: limit) }
+    guard cachesWidth else {
+      return source.utf8.count > 120 ? limit : measure(source, limit: limit)
+    }
     let key = source as NSString
     if let hit = entries.object(forKey: key) { return CGFloat(hit.doubleValue) }
     let width = measure(source, limit: limit)

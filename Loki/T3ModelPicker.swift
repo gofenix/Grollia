@@ -338,6 +338,7 @@ struct T3HarnessModelPopover: View {
   // nil routes keys to models. The empty string is the CLI default effort.
   @State private var focusedEffort: String?
   @State private var failure: String?
+  @State private var didPrefetchForSearch = false
   @FocusState private var searchFocused: Bool
   private let sharedInspector: RuntimeInspector
 
@@ -442,10 +443,16 @@ struct T3HarnessModelPopover: View {
     .background(Theme.Palette.surfaceRaised)
     .clipped()
     .onAppear {
-      prefetchAll()
+      refreshVisible(force: false)
       searchFocused = true
     }
-    .onChange(of: search) { _, _ in resetNavigation() }
+    .onChange(of: search) { _, _ in
+      resetNavigation()
+      if searching && !didPrefetchForSearch {
+        didPrefetchForSearch = true
+        prefetchAll(force: false)
+      }
+    }
     .onChange(of: current?.id) { _, _ in focusedEffort = nil }
     .onChange(of: current?.efforts) { _, _ in focusedEffort = nil }
     .onExitCommand { dismiss() }
@@ -771,8 +778,20 @@ struct T3HarnessModelPopover: View {
     return .handled
   }
 
+  private func refreshVisible(force: Bool) {
+    failure = nil
+    let targets: [RuntimeKind]
+    if let provider {
+      targets = [provider]
+    } else {
+      targets = RuntimeKind.chooserOrder.filter { runtime in favorites.contains { $0.runtime == runtime } }
+    }
+    for runtime in targets { refresh(runtime, force: force) }
+  }
+
   private func prefetchAll(force: Bool = false) {
     failure = nil
+    if force { didPrefetchForSearch = true }
     for runtime in RuntimeKind.chooserOrder { refresh(runtime, force: force) }
     searchFocused = true
   }

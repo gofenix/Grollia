@@ -38,12 +38,19 @@ import SwiftData
   }
 
   public func conversation(_ id: UUID) -> WorkspaceConversation? {
-    _ = cursor
     let cached = conversations[id]
-    if watchedThreads.insert(id).inserted || cached?.cursor != cursor {
+    if watchedThreads.insert(id).inserted {
+      store.workspaceRuntime.watchedThreadIDs = watchedThreads
+      scheduleWatchedSync()
+    } else if cached == nil {
       scheduleWatchedSync()
     }
     return cached ?? store.workspaceConversation(id)
+  }
+
+  public func unwatch(_ id: UUID) {
+    guard watchedThreads.remove(id) != nil else { return }
+    store.workspaceRuntime.watchedThreadIDs = watchedThreads
   }
 
   public func messages(in threadID: UUID) -> [WorkspaceMessage] {
@@ -65,8 +72,10 @@ import SwiftData
     return result
   }
 
-  public func persistDraft(in threadID: UUID, pendingCommandID: UUID? = nil) {
-    store.persistWorkspaceDraft(in: threadID, pendingCommandID: pendingCommandID)
+  public func persistDraft(
+    in threadID: UUID, pendingCommandID: UUID? = nil, debounced: Bool = false
+  ) {
+    store.persistWorkspaceDraft(in: threadID, pendingCommandID: pendingCommandID, debounced: debounced)
   }
 
   public func composerDraft(in threadID: UUID) -> ComposerDraftContent {
@@ -92,7 +101,6 @@ import SwiftData
   public func pull(from remote: WorkspaceCursor? = nil) -> Bool {
     let target = remote ?? store.workspaceCursor
     if target == cursor, catalog.cursor == cursor {
-      refreshWatchedConversations()
       return true
     }
     let batch = store.workspaceDeltas(since: cursor)
@@ -113,42 +121,49 @@ import SwiftData
   }
 
   private func reloadSnapshot() {
-    catalog = store.workspaceCatalog()
-    cursor = store.workspaceCursor
+    let nextCatalog = store.workspaceCatalog()
+    if catalog != nextCatalog { catalog = nextCatalog }
+    let nextCursor = store.workspaceCursor
+    if cursor != nextCursor { cursor = nextCursor }
     var next: [UUID: WorkspaceConversation] = [:]
     for id in watchedThreads {
       if let conversation = store.workspaceConversation(id) { next[id] = conversation }
     }
-    conversations = next
+    if conversations != next { conversations = next }
   }
 
   private func apply(_ batch: WorkspaceDeltaBatch) {
+    var nextCatalog = catalog
+    var catalogChanged = false
     for delta in batch.deltas {
       switch delta {
-      case .catalog(let catalog):
-        self.catalog = catalog
+      case .catalog(let incoming):
+        nextCatalog = incoming
+        catalogChanged = true
       case .conversation(let conversation):
-        conversations[conversation.thread.id] = conversation
-        if let index = catalog.threads.firstIndex(where: { $0.id == conversation.thread.id }) {
-          catalog.threads[index] = conversation.thread
+        let id = conversation.thread.id
+        if conversations[id] != conversation {
+          conversations[id] = conversation
+        }
+        if let index = nextCatalog.threads.firstIndex(where: { $0.id == id }),
+          nextCatalog.threads[index] != conversation.thread {
+          nextCatalog.threads[index] = conversation.thread
+          catalogChanged = true
         }
       case .draft:
         break
       }
     }
-    cursor = batch.to
-    catalog.cursor = batch.to
-    refreshWatchedConversations()
-  }
-
-  private func refreshWatchedConversations() {
-    for id in watchedThreads {
+    nextCatalog.cursor = batch.to
+    if (catalogChanged || catalog.cursor != batch.to), catalog != nextCatalog {
+      catalog = nextCatalog
+    }
+    if cursor != batch.to { cursor = batch.to }
+    for id in watchedThreads where conversations[id] == nil {
       if let conversation = store.workspaceConversation(id) {
         conversations[id] = conversation
       }
     }
-    catalog = store.workspaceCatalog()
-    cursor = store.workspaceCursor
   }
 
   private func scheduleWatchedSync() {
@@ -163,20 +178,15 @@ import SwiftData
 
   private func syncWatchedThreads() {
     for id in watchedThreads {
-      if let conversation = store.workspaceConversation(id) {
+      if let conversation = store.workspaceConversation(id), conversations[id] != conversation {
         conversations[id] = conversation
       }
     }
-    rearmObservation()
   }
 
   private func startObserving() {
     guard !observing else { return }
     observing = true
-    observeOnce()
-  }
-
-  private func rearmObservation() {
     observeOnce()
   }
 
@@ -188,7 +198,7 @@ import SwiftData
     } onChange: { [weak self] in
       Task { @MainActor in
         guard let self, self.observationGeneration == gen, !self.store.shuttingDown else { return }
-        self.store.refreshWorkspaceAfterExternalChange()
+        self.store.publishWorkspaceSnapshotIfDirty()
         self.pull()
         self.observeOnce()
       }
@@ -196,6 +206,7 @@ import SwiftData
   }
 
   private func touchStore() {
+    _ = store.workspaceMutationToken
     _ = store.workspaceLiveTick
     _ = store.contextUsageByThread
     _ = store.errorMessage
@@ -203,72 +214,6 @@ import SwiftData
     _ = store.active.count
     _ = store.groupTasks.count
     _ = store.nextRoomResponder
-    let agents = (try? store.context.fetch(FetchDescriptor<Agent>())) ?? []
-    for agent in agents {
-      _ = agent.name
-      _ = agent.runtime
-      _ = agent.enabled
-      _ = agent.avatarShape
-      _ = agent.avatarColor
-      _ = agent.about
-      _ = agent.defaultWorkdir
-      _ = agent.proactiveMinutes
-      _ = agent.permissionMode
-      _ = agent.model
-      _ = agent.effort
-      _ = agent.botThreadID
-    }
-    let threads = (try? store.context.fetch(FetchDescriptor<ChatThread>())) ?? []
-    for thread in threads {
-      _ = thread.title
-      _ = thread.updatedAt
-      _ = thread.archived
-      _ = thread.draft
-      _ = thread.preview
-      _ = thread.hasUnreadTaskUpdate
-      _ = thread.hasUnreadTaskFailure
-      _ = thread.firstUnreadReplySequence
-      _ = thread.workingDirectory
-      _ = thread.binaryPath
-      _ = thread.savedTasks
-      _ = thread.agent?.id
-      for member in thread.members { _ = member.position; _ = member.agent?.id }
-      if watchedThreads.contains(thread.id) {
-        for message in thread.messages {
-          _ = message.text
-          _ = message.thinking
-          _ = message.hidden
-          _ = message.reaction
-          _ = message.sequence
-          _ = message.delivery
-          _ = message.artifacts
-          _ = message.dispatchedTask
-          _ = message.sourceMessageIDs
-          _ = message.kind
-          _ = message.run?.status
-          _ = message.run?.duration
-          _ = message.run?.errorMessage
-          if let run = message.run {
-            for segment in run.segments {
-              _ = segment.text
-              _ = segment.kind
-              _ = segment.sequence
-            }
-            for step in run.steps {
-              _ = step.name
-              _ = step.outcome
-              _ = step.summary
-              _ = step.result
-              _ = step.duration
-            }
-          }
-        }
-        _ = store.activity(for: thread)
-        for worker in store.activeWorkers(in: thread) {
-          _ = store.activity(for: worker)
-        }
-      }
-    }
   }
 }
 

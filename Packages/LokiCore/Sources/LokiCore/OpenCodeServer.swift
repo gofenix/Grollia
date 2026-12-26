@@ -14,12 +14,18 @@ public struct OpenCodeEndpoint: Equatable, Sendable {
   }
 
   func request(_ method: String, _ path: String, directory: String? = nil,
+    queryItems: [URLQueryItem] = [],
     body: [String: Any]? = nil, timeout: TimeInterval = 30) throws -> URLRequest {
     var url = baseURL.appending(path: "api/" + path)
+    var items = queryItems
     if let directory {
-      url.append(queryItems: [URLQueryItem(name: "location[directory]", value: directory)])
+      items.insert(URLQueryItem(name: "location[directory]", value: directory), at: 0)
+    }
+    if !items.isEmpty {
+      url.append(queryItems: items)
       // URLSearchParams on the server interprets a literal plus as a space.
-      if directory.contains("+"), var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+      if items.contains(where: { ($0.value ?? "").contains("+") }),
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
         parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         url = parts.url ?? url
       }

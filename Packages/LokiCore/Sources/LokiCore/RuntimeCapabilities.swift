@@ -461,7 +461,7 @@ public enum RuntimeCapabilities {
     func remember(_ inspector: RuntimeInspector) {
       if Self.cache.count >= 64 { Self.cache.removeAll(keepingCapacity: true) }
       Self.cache[key] = Catalog(identity: identity, models: inspector.models,
-        status: inspector.status, expires: .now.advanced(by: .seconds(60)))
+        status: inspector.status, expires: .now.advanced(by: .seconds(600)))
     }
     switch runtime {
     case .claude:

@@ -1,3 +1,4 @@
+import AppKit
 import LokiCore
 import SwiftUI
 
@@ -38,9 +39,20 @@ struct TimelineView: View {
     } label: {
       HStack(alignment: .top, spacing: 5) {
         DisclosureChevron(expanded: false).padding(.top, 2)
-        Text(preview).font(Theme.Typography.meta.italic()).foregroundStyle(Theme.Palette.textTertiary)
-          .lineLimit(1).modifier(ShimmerText(isRunning: isRunning))
-          .frame(maxWidth: .infinity, alignment: .leading)
+        if isRunning {
+          GPUShimmerLabel(
+            text: preview,
+            fontSize: 11.5,
+            italic: true,
+            color: NSColor(Theme.Palette.textTertiary),
+            lineLimit: 1,
+            isRunning: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+          Text(preview).font(Theme.Typography.meta.italic()).foregroundStyle(Theme.Palette.textTertiary)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
       .padding(.horizontal, 4).padding(.vertical, 2)
     }
@@ -94,8 +106,16 @@ struct TimelineView: View {
     Button(action: action) {
       HStack(spacing: 5) {
         DisclosureChevron(expanded: open)
-        Text(title).font(Theme.Typography.meta)
-          .modifier(ShimmerText(isRunning: loading && !open))
+        if loading && !open {
+          GPUShimmerLabel(
+            text: title,
+            fontSize: 11.5,
+            color: NSColor(Theme.Palette.textTertiary),
+            lineLimit: 1,
+            isRunning: true)
+        } else {
+          Text(title).font(Theme.Typography.meta)
+        }
       }
       .foregroundStyle(Theme.Palette.textTertiary).padding(.vertical, 2).padding(.horizontal, 4)
     }
@@ -268,9 +288,18 @@ private struct TraceRowView: View {
     case .thinking(_, let text, let isLegacy):
       HStack(spacing: 6) {
         marker("brain")
-        Text(isLegacy ? "先前的思考" : "思考")
-          .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
-          .modifier(ShimmerText(isRunning: isActive))
+        if isActive {
+          GPUShimmerLabel(
+            text: isLegacy ? "先前的思考" : "思考",
+            fontSize: 11.5,
+            weight: .medium,
+            color: NSColor(Theme.Palette.textSecondary),
+            lineLimit: 1,
+            isRunning: true)
+        } else {
+          Text(isLegacy ? "先前的思考" : "思考")
+            .font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.textSecondary)
+        }
         if !text.isEmpty {
           Text(flattened(text)).font(Theme.Typography.meta).italic()
             .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)

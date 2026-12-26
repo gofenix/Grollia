@@ -2,6 +2,29 @@ import Foundation
 import Observation
 
 public enum OpenCodeProtocol {
+  public static let unsupportedFormMessage =
+    "Interactive form dialogs are not supported in this chat UI. Ask the user directly in plain text in your reply."
+
+  public static func formCreatedID(_ object: [String: Any], expectedSessionID: String) -> String? {
+    guard object["type"] as? String == "form.created",
+      let data = object["data"] as? [String: Any],
+      let form = data["form"] as? [String: Any],
+      form["sessionID"] as? String == expectedSessionID,
+      let id = form["id"] as? String, !id.isEmpty
+    else { return nil }
+    return id
+  }
+
+  public static func pendingFormIDs(from data: Data) -> [String] {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let rows = object["data"] as? [[String: Any]]
+    else { return [] }
+    return rows.compactMap { row in
+      guard let id = row["id"] as? String, !id.isEmpty else { return nil }
+      return id
+    }
+  }
+
   public enum ExecutionEnd: Equatable, Sendable {
     case succeeded, interrupted, failed(String)
   }
@@ -190,6 +213,7 @@ public enum OpenCodeProtocol {
   @ObservationIgnored private var requests: [UUID: Task<Void, Never>] = [:]
   @ObservationIgnored private var toolStartTimes: [String: ContinuousClock.Instant] = [:]
   @ObservationIgnored private var toolNames: [String: String] = [:]
+  @ObservationIgnored private var cancelledFormIDs: Set<String> = []
   @ObservationIgnored private var receivedText = false
   @ObservationIgnored private var contextWindow: Int?
 
@@ -268,6 +292,15 @@ public enum OpenCodeProtocol {
       guard Self.validID(id) else { throw RuntimeFailure("OpenCode 会话 ID 无效。") }
       let path = "session/\(id)"
       _ = try await endpoint.data(endpoint.request("GET", path), using: urlSession)
+      let formData = try await endpoint.data(
+        endpoint.request("GET", path + "/form"), using: urlSession, ignoring: [404, 405])
+      for formID in OpenCodeProtocol.pendingFormIDs(from: formData) where Self.validID(formID) {
+        cancelledFormIDs.insert(formID)
+        let cancelReq = try endpoint.request(
+          "DELETE", path + "/form/\(formID)",
+          queryItems: [URLQueryItem(name: "message", value: OpenCodeProtocol.unsupportedFormMessage)])
+        _ = try await endpoint.data(cancelReq, using: urlSession, ignoring: [404, 405, 409])
+      }
       _ = try await endpoint.data(endpoint.request("PATCH", path, body: ["permissions": rules]), using: urlSession)
       if let selection {
         _ = try await endpoint.data(endpoint.request("POST", path + "/model", body: ["model": selection]), using: urlSession)
@@ -289,6 +322,10 @@ public enum OpenCodeProtocol {
 
   private func receive(_ object: [String: Any]) {
     guard !terminal, running, let id = activeSessionID else { return }
+    if let formID = OpenCodeProtocol.formCreatedID(object, expectedSessionID: id), Self.validID(formID) {
+      cancelForm(formID, sessionID: id)
+      return
+    }
     let result = OpenCodeProtocol.parseEvent(object, expectedSessionID: id, contextWindow: contextWindow,
       toolStartTimes: &toolStartTimes, toolNames: &toolNames, receivedText: &receivedText)
     for event in result.events {
@@ -334,6 +371,24 @@ public enum OpenCodeProtocol {
       return
     }
     post("session/\(id)/permission/\(key)/reply", body: ["decision": approve ? "once" : "reject"])
+  }
+
+  private func cancelForm(_ formID: String, sessionID: String) {
+    guard let endpoint, !terminal, cancelledFormIDs.insert(formID).inserted else { return }
+    let token = UUID()
+    requests[token] = Task {
+      defer { requests[token] = nil }
+      do {
+        try Task.checkCancellation()
+        let request = try endpoint.request(
+          "DELETE", "session/\(sessionID)/form/\(formID)",
+          queryItems: [URLQueryItem(name: "message", value: OpenCodeProtocol.unsupportedFormMessage)])
+        _ = try await endpoint.data(request, using: urlSession, ignoring: [404, 405, 409])
+      } catch {
+        // Ignore cancellation/teardown errors for best-effort form dismissal.
+        if !(error is CancellationError) && !terminal { fail(error) }
+      }
+    }
   }
 
   private func post(_ path: String, body: [String: Any]) {

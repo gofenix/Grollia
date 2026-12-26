@@ -51,7 +51,24 @@ import SwiftData
   public var errorMessage: String?
   public private(set) var contextUsageByThread: [UUID: ContextWindowUsage] = [:]
   var workspaceLiveTick: UInt64 = 0
+  var workspaceMutationToken: UInt64 = 0
   func bumpWorkspaceLiveTick() { workspaceLiveTick &+= 1 }
+  func markWorkspaceDirty(catalog: Bool = false, threadID: UUID? = nil, messageID: UUID? = nil) {
+    if let runtime = WorkspaceRuntimeRegistry.existing(for: self) {
+      if catalog { runtime.catalogDirty = true }
+      if let threadID {
+        runtime.dirtyThreads.insert(threadID)
+        if catalog {
+          runtime.fullRebuildThreads.insert(threadID)
+          runtime.dirtyMessagesByThread.removeValue(forKey: threadID)
+        } else if let messageID {
+          runtime.dirtyMessagesByThread[threadID, default: []].insert(messageID)
+        }
+      }
+      if let messageID { runtime.messageSnapshotCache.removeValue(forKey: messageID) }
+    }
+    workspaceMutationToken &+= 1
+  }
   public var onNotice: ((BotNotice) -> Void)?
   public var noticePreferences: BotNoticePreferences
   public var notificationsDenied = false
@@ -77,7 +94,7 @@ import SwiftData
   public var active: [UUID: any RuntimeConnection] = [:]
   public var groupTasks: [UUID: Task<Void, Never>] = [:]
   public private(set) var nextRoomResponder: [UUID: String] = [:]
-  private var groupInputIDs: [UUID: UUID] = [:]
+  var groupInputIDs: [UUID: UUID] = [:]
   @ObservationIgnored var streamEnvironment = ProcessInfo.processInfo.environment
   var resident: [UUID: StreamAdapter] = [:]
   let workerLimit = 4
@@ -91,6 +108,7 @@ import SwiftData
     didSet {
       if shuttingDown {
         for engine in publishing.values { engine.stopWriting() }
+        WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded()
         OpenCodeServerManager.shared.shutdown()
         WorkspaceClientRegistry.remove(for: self)
       }
@@ -145,7 +163,7 @@ import SwiftData
   @MainActor @Observable fileprivate final class ReplyStage {
     var value: RunStage = .starting
   }
-  @MainActor @Observable fileprivate final class ThreadLiveState {
+  @MainActor @Observable final class ThreadLiveState {
     var foreground: [Message] = []
     var workers: [Message] = []
     var runningWorkers: [Message] = []
@@ -159,7 +177,8 @@ import SwiftData
     }
   }
   @ObservationIgnored private var stages: [UUID: ReplyStage] = [:]
-  @ObservationIgnored private var liveByThread: [UUID: ThreadLiveState] = [:]
+  @ObservationIgnored var liveByThread: [UUID: ThreadLiveState] = [:]
+  @ObservationIgnored var activeReplyByID: [UUID: Message] = [:]
   @ObservationIgnored private var hasBootstrappedLiveIndex = false
   /// Batch stream deltas to avoid invalidating the transcript on every token.
   private struct BufferedDelta {
@@ -175,7 +194,7 @@ import SwiftData
   @ObservationIgnored private var streamUIFlushScheduled = false
   private let streamUIInterval: TimeInterval = 0.12
   private let flushInterval: TimeInterval = 2
-  @ObservationIgnored private var composerDrafts: [UUID: ComposerDraftContent] = [:]
+  @ObservationIgnored var composerDrafts: [UUID: ComposerDraftContent] = [:]
   /// An empty in-memory draft is authoritative and must not resurrect the saved draft.
   public func composerDraft(in thread: ChatThread) -> ComposerDraftContent {
     if let draft = composerDrafts[thread.id] { return draft }
@@ -1279,6 +1298,7 @@ import SwiftData
     switch event {
     case .usage(let usage):
       contextUsageByThread[thread.id] = usage
+      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: nil)
       bumpWorkspaceLiveTick()
       return
     case .thinking: break
@@ -1304,11 +1324,15 @@ import SwiftData
             && "grollia_silent".hasPrefix(trimmed.lowercased()))
           turn.routerPhase = marker != nil ? .marker : (withheld ? .prefix : .prose)
           let visible = withheld ? "" : prose
-          if reply.text != visible { reconcileText(reply.text, with: visible, reply: reply, run: run) }
+          if reply.text != visible {
+            reconcileText(reply.text, with: visible, reply: reply, run: run)
+            markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: replyID)
+          }
         }
         return
       }
       reconcileText(partial, with: final, reply: reply, run: run)
+      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: replyID)
     case .thinking(let delta):
       if isWrapUp { return }
       enqueue(delta, thinking: true, reply: reply, turn: turn)
@@ -1463,10 +1487,12 @@ import SwiftData
     }
     guard persists else {
       checkpoint(turn, reply: reply, in: thread)
+      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: replyID)
       bumpWorkspaceLiveTick()
       return
     }
     flushStreamUI()
+    markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: replyID)
     bumpWorkspaceLiveTick()
     guard save() else {
       artifactStore?.discard(publishedArtifacts)
@@ -1676,6 +1702,7 @@ import SwiftData
   }
   public func cancelAll() {
     flushStreamUI()
+    WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded()
     shuttingDown = true
     for task in groupTasks.values { task.cancel() }
     for adapter in active.values { adapter.cancel() }
@@ -1691,6 +1718,7 @@ import SwiftData
     resident.removeAll()
     for stage in stages.values { stage.value = .starting }
     stages.removeAll()
+    activeReplyByID.removeAll()
     pendingStream.removeAll()
     streamUIFlushScheduled = false
     streamTurns.removeAll()
@@ -1972,20 +2000,23 @@ import SwiftData
     return state
   }
   /// Index only active and queued replies.
-  private func liveState(for thread: ChatThread) -> ThreadLiveState {
-    if !hasBootstrappedLiveIndex {
-      hasBootstrappedLiveIndex = true
-      for run in (try? runningRuns()) ?? [] {
-        if let reply = run.message, let thread = reply.thread { indexLiveReply(reply, in: thread) }
-      }
-      let workerKind = MessageKind.workerTask.rawValue
-      let queued = FetchDescriptor<Message>(predicate: #Predicate {
-        ($0.dispatchedTask != nil || $0.kindRaw == workerKind) && $0.run == nil && !$0.hidden
-      })
-      for reply in (try? context.fetch(queued)) ?? [] {
-        if let thread = reply.thread { indexLiveReply(reply, in: thread) }
-      }
+  func ensureLiveIndexBootstrapped() {
+    guard !hasBootstrappedLiveIndex else { return }
+    hasBootstrappedLiveIndex = true
+    for run in (try? runningRuns()) ?? [] {
+      if let reply = run.message, let thread = reply.thread { indexLiveReply(reply, in: thread) }
     }
+    let workerKind = MessageKind.workerTask.rawValue
+    let queued = FetchDescriptor<Message>(predicate: #Predicate {
+      ($0.dispatchedTask != nil || $0.kindRaw == workerKind) && $0.run == nil && !$0.hidden
+    })
+    for reply in (try? context.fetch(queued)) ?? [] {
+      if let thread = reply.thread { indexLiveReply(reply, in: thread) }
+    }
+  }
+
+  func liveState(for thread: ChatThread) -> ThreadLiveState {
+    ensureLiveIndexBootstrapped()
     return state(for: thread.id)
   }
 
@@ -1993,6 +2024,12 @@ import SwiftData
     guard reply.scheduleRaw.isEmpty else { return }
     let state = state(for: thread.id)
     let running = reply.run?.status == .running
+    let isActiveEntry = running || (reply.isWorkerTask && reply.isInFlightWorker && !reply.hidden)
+    if isActiveEntry {
+      activeReplyByID[reply.id] = reply
+    } else {
+      activeReplyByID.removeValue(forKey: reply.id)
+    }
     func changing(_ entries: [Message], include: Bool) -> [Message]? {
       let index = entries.firstIndex { $0.id == reply.id }
       if include, index == nil {
@@ -2031,7 +2068,12 @@ import SwiftData
       ? workerAdapters[reply.id] : reply.thread.flatMap { active[$0.id] }
     return withPermissionStatus(base, adapter: adapter)
   }
-  private func baseActivity(for reply: Message) -> LiveActivity? {
+  func withPermissionStatus(_ activity: LiveActivity, adapter: (any RuntimeConnection)?)
+    -> LiveActivity {
+    guard adapter?.permissions.first != nil else { return activity }
+    return LiveActivity(stage: .waitingForApproval, startedAt: activity.startedAt, sender: activity.sender)
+  }
+  func baseActivity(for reply: Message) -> LiveActivity? {
     guard let run = reply.run, run.status == .running else { return nil }
     var stage = stageState(for: reply.id).value
     if stage == .starting {
@@ -2047,12 +2089,6 @@ import SwiftData
     }
     return LiveActivity(stage: stage, startedAt: workerStarted[reply.id] ?? reply.createdAt,
       sender: reply.senderName)
-  }
-
-  private func withPermissionStatus(_ activity: LiveActivity, adapter: (any RuntimeConnection)?)
-    -> LiveActivity {
-    guard adapter?.permissions.first != nil else { return activity }
-    return LiveActivity(stage: .waitingForApproval, startedAt: activity.startedAt, sender: activity.sender)
   }
   private func stageState(for id: UUID) -> ReplyStage {
     if let stage = stages[id] { return stage }
@@ -2430,6 +2466,9 @@ import SwiftData
       if !thinking.isEmpty { entry.reply.thinking += thinking }
       if let thread = entry.reply.thread {
         entry.run.duration = max(0, now.timeIntervalSince(clock(for: entry.reply, in: thread)))
+        markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: entry.reply.id)
+      } else {
+        markWorkspaceDirty(catalog: true, threadID: nil, messageID: entry.reply.id)
       }
     }
     bumpWorkspaceLiveTick()
@@ -2552,14 +2591,97 @@ import SwiftData
   }
   @discardableResult public func save() -> Bool {
     do {
-      let changesRoster = context.insertedModelsArray.contains { $0 is Agent || $0 is ChatThread }
-        || context.deletedModelsArray.contains { $0 is Agent || $0 is ChatThread }
-      if context.hasChanges { try context.save() }
+      WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded()
+      let hasContextChanges = context.hasChanges
+      var changesRoster = false
+      var catalogDirty = false
+      var dirtyThreads: Set<UUID> = []
+      var dirtyMessages: Set<UUID> = []
+      var unknownThreadChange = false
+      if hasContextChanges {
+        let inserted = context.insertedModelsArray
+        let changed = context.changedModelsArray
+        let deleted = context.deletedModelsArray
+        changesRoster = inserted.contains { $0 is Agent || $0 is ChatThread }
+          || deleted.contains { $0 is Agent || $0 is ChatThread }
+        if WorkspaceRuntimeRegistry.existing(for: self) != nil {
+          func inspect(_ model: any PersistentModel, isMessageMutation: Bool) {
+            if model is Agent {
+              catalogDirty = true
+            } else if let thread = model as? ChatThread {
+              catalogDirty = true
+              dirtyThreads.insert(thread.id)
+            } else if let member = model as? RoomMember {
+              catalogDirty = true
+              if let id = member.room?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
+            } else if let message = model as? Message {
+              dirtyMessages.insert(message.id)
+              if isMessageMutation { catalogDirty = true }
+              if let id = message.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
+            } else if let run = model as? Run {
+              if isMessageMutation { catalogDirty = true }
+              if let msg = run.message {
+                dirtyMessages.insert(msg.id)
+                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
+              } else {
+                unknownThreadChange = true
+              }
+            } else if let segment = model as? TraceSegment {
+              if let msg = segment.run?.message {
+                dirtyMessages.insert(msg.id)
+                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
+              } else {
+                unknownThreadChange = true
+              }
+            } else if let step = model as? ToolStep {
+              if let msg = step.run?.message {
+                dirtyMessages.insert(msg.id)
+                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
+              } else {
+                unknownThreadChange = true
+              }
+            } else if let attachment = model as? Attachment {
+              if let msg = attachment.message {
+                dirtyMessages.insert(msg.id)
+                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
+              } else {
+                unknownThreadChange = true
+              }
+            }
+          }
+          for model in inserted { inspect(model, isMessageMutation: true) }
+          for model in deleted { inspect(model, isMessageMutation: true) }
+          for model in changed { inspect(model, isMessageMutation: true) }
+        }
+        try context.save()
+        if let runtime = WorkspaceRuntimeRegistry.existing(for: self),
+          catalogDirty || !dirtyThreads.isEmpty || !dirtyMessages.isEmpty || unknownThreadChange {
+          if catalogDirty { runtime.catalogDirty = true }
+          runtime.dirtyThreads.formUnion(dirtyThreads)
+          if unknownThreadChange {
+            runtime.dirtyThreads.formUnion(runtime.watchedThreadIDs)
+            runtime.dirtyThreads.formUnion(runtime.lastConversations.keys)
+            runtime.fullRebuildThreads.formUnion(runtime.dirtyThreads)
+            runtime.dirtyMessagesByThread.removeAll(keepingCapacity: true)
+            runtime.messageSnapshotCache.removeAll(keepingCapacity: true)
+            runtime.estimatedUsageCache.removeAll(keepingCapacity: true)
+          } else {
+            runtime.fullRebuildThreads.formUnion(dirtyThreads)
+            for id in dirtyThreads {
+              runtime.dirtyMessagesByThread.removeValue(forKey: id)
+              runtime.estimatedUsageCache.removeValue(forKey: id)
+            }
+            for id in dirtyMessages { runtime.messageSnapshotCache.removeValue(forKey: id) }
+          }
+          workspaceMutationToken &+= 1
+        }
+      }
       if changesRoster { mentionRoster.invalidate() }
       return true
     } catch {
       context.rollback()
       streamTurns.removeAll()
+      activeReplyByID.removeAll()
       mentionRoster.invalidate()
       for state in liveByThread.values {
         state.foreground = []
@@ -2567,6 +2689,16 @@ import SwiftData
         state.runningWorkers = []
       }
       hasBootstrappedLiveIndex = false
+      if let runtime = WorkspaceRuntimeRegistry.existing(for: self) {
+        runtime.catalogDirty = true
+        runtime.dirtyThreads.formUnion(runtime.watchedThreadIDs)
+        runtime.dirtyThreads.formUnion(runtime.lastConversations.keys)
+        runtime.fullRebuildThreads.formUnion(runtime.dirtyThreads)
+        runtime.dirtyMessagesByThread.removeAll(keepingCapacity: true)
+        runtime.messageSnapshotCache.removeAll(keepingCapacity: true)
+        runtime.estimatedUsageCache.removeAll(keepingCapacity: true)
+        workspaceMutationToken &+= 1
+      }
       errorMessage = "无法保存更改：\(error.localizedDescription)"
       return false
     }

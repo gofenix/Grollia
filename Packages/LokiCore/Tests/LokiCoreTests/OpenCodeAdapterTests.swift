@@ -296,8 +296,8 @@ import Testing
     server.openStream()
     try await eventually { server.prompt != nil }
     #expect(resumed == "s")
-    #expect(server.requests.suffix(4).map(\.route) == ["GET /api/session/s", "PATCH /api/session/s",
-      "POST /api/session/s/model", "POST /api/session/s/prompt"])
+    #expect(server.requests.suffix(5).map(\.route) == ["GET /api/session/s", "GET /api/session/s/form",
+      "PATCH /api/session/s", "POST /api/session/s/model", "POST /api/session/s/prompt"])
     let patch = server.body("PATCH /api/session/s")
     #expect(patch?["permissions"] as? [[String: String]]
       == Wire.permissionRules(permissionMode: adapter.permissionMode, readOnly: adapter.readOnly))
@@ -398,6 +398,7 @@ import Testing
     let route: String
     let path: String
     let directory: String?
+    let queryItems: [URLQueryItem]
     let authenticated: Bool
     let body: [String: Any]
   }
@@ -410,6 +411,7 @@ import Testing
   var prompt: NWConnection?
   var legacy = false
   var infoPID = 12345
+  var pendingForms: [String] = []
   private var clients: [NWConnection] = []
 
   private init() throws {
@@ -472,6 +474,7 @@ import Testing
         guard body.count >= (Int(headers["content-length"] ?? "") ?? 0) else { self.read(connection, bytes); return }
         let request = Request(route: "\(parts[0]) \(url.path)", path: url.path,
           directory: url.queryItems?.first { $0.name == "location[directory]" }?.value,
+          queryItems: url.queryItems ?? [],
           authenticated: headers["authorization"] == Self.auth,
           body: (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:])
         self.requests.append(request)
@@ -492,6 +495,10 @@ import Testing
     case "GET /api/event": stream = connection
     case "POST /api/session": respond(connection, legacy ? #"{"id":"s"}"# : #"{"data":{"id":"s"}}"#)
     case "GET /api/session/s": respond(connection, #"{"id":"s"}"#)
+    case "GET /api/session/s/form":
+      let payload: [String: Any] = ["data": pendingForms.map { ["id": $0, "sessionID": "s"] }]
+      let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(#"{"data":[]}"#.utf8)
+      respond(connection, String(decoding: data, as: UTF8.self))
     case "GET /api/session/missing": respond(connection, Self.secret, 404)
     case "PUT /api/experimental/session/s/instructions/entries/loki": respond(connection, "{}", legacy ? 405 : 200)
     case "POST /api/session/s/prompt" where request.body["delivery"] == nil: prompt = connection
@@ -515,14 +522,63 @@ import Testing
     stream?.send(content: Data(header.utf8), completion: .idempotent)
   }
 
-  func event(_ type: String, _ fields: [String: Any] = [:]) {
-    let object: [String: Any] = ["type": type, "data": fields.merging(["sessionID": "s"]) { old, _ in old }]
+  func rawEvent(_ object: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: object) else { Issue.record("Invalid event"); return }
     stream?.send(content: Data("data: ".utf8) + data + Data("\r\n\r\n".utf8), completion: .idempotent)
+  }
+
+  func event(_ type: String, _ fields: [String: Any] = [:]) {
+    rawEvent(["type": type, "data": fields.merging(["sessionID": "s"]) { old, _ in old }])
   }
 }
 
 extension OpenCodeAdapterTests {
+  @Test func cancelsInteractiveFormDuringTurnAndOnResume() async throws {
+    let server = try await Loopback.start()
+    defer { server.stop() }
+    server.pendingForms = ["frm_stale"]
+    let adapter = OpenCodeAdapter(serverManager: server.manager, urlSession: server.session)
+    defer { adapter.cancel() }
+    var text = ""
+    var done = 0
+    var exits = 0
+    adapter.onProcessExit = { exits += 1 }
+    try adapter.start(binary: "/not-installed", directory: "/tmp", sessionID: "s", prompt: "continue",
+      images: [], session: { _ in }) { event in
+        switch event {
+        case .text(let delta): text += delta
+        case .done: done += 1
+        case .error(let message): Issue.record("Unexpected error: \(message)")
+        default: break
+        }
+      }
+    try await eventually { server.stream != nil }
+    server.openStream()
+    try await eventually { server.prompt != nil }
+
+    let staleDelete = try #require(server.requests.first { $0.route == "DELETE /api/session/s/form/frm_stale" })
+    #expect(staleDelete.queryItems.first { $0.name == "message" }?.value == Wire.unsupportedFormMessage)
+    let deleteIdx = try #require(server.requests.firstIndex { $0.route == "DELETE /api/session/s/form/frm_stale" })
+    let promptIdx = try #require(server.requests.firstIndex { $0.route == "POST /api/session/s/prompt" })
+    #expect(deleteIdx < promptIdx)
+
+    // Live form.created event (including duplicate) cancels once and never blocks completion.
+    server.rawEvent(["type": "form.created", "data": ["form": ["id": "frm_other", "sessionID": "other"]]])
+    server.rawEvent(["type": "form.created", "data": ["form": ["id": "frm_live", "sessionID": "s"]]])
+    server.rawEvent(["type": "form.created", "data": ["form": ["id": "frm_live", "sessionID": "s"]]])
+    try await eventually { server.requests.contains { $0.route == "DELETE /api/session/s/form/frm_live" } }
+    #expect(!server.requests.contains { $0.route == "DELETE /api/session/s/form/frm_other" })
+    #expect(server.requests.filter { $0.route == "DELETE /api/session/s/form/frm_live" }.count == 1)
+    let liveDelete = try #require(server.requests.first { $0.route == "DELETE /api/session/s/form/frm_live" })
+    #expect(liveDelete.queryItems.first { $0.name == "message" }?.value == Wire.unsupportedFormMessage)
+
+    server.event("session.text.delta", ["delta": "Plain text question"])
+    server.event("session.execution.succeeded")
+    try await eventually { exits == 1 }
+    server.completePrompt()
+    #expect(text == "Plain text question" && done == 1)
+  }
+
   @Test func managedChildReuseAndShutdown() async throws {
     let server = try await Loopback.start()
     defer { server.stop() }

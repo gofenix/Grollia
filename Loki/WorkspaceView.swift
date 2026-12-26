@@ -37,6 +37,11 @@ private struct RosterOrganization: Codable, Equatable {
   var manualUnread: Set<UUID> = []
 }
 
+private final class RosterOrganizationCache {
+  var data: Data?
+  var value = RosterOrganization()
+}
+
 private struct RosterGroupEdit: Identifiable {
   let id = UUID()
   var groupID: UUID?
@@ -54,6 +59,7 @@ struct WorkspaceView: View {
   @State private var messageJump: (threadID: UUID, jump: SearchMessageJump)?
   @AppStorage("mainBotID") private var mainBotID = ""
   @AppStorage("rosterOrganization") private var rosterOrganizationData = Data()
+  @State private var rosterOrganizationCache = RosterOrganizationCache()
   @State private var groupEdit: RosterGroupEdit?
   @State private var groupName = ""
   @FocusState private var namingGroup: Bool
@@ -116,7 +122,13 @@ struct WorkspaceView: View {
   }
 
   private var rosterOrganization: RosterOrganization {
-    (try? JSONDecoder().decode(RosterOrganization.self, from: rosterOrganizationData)) ?? .init()
+    if rosterOrganizationCache.data == rosterOrganizationData {
+      return rosterOrganizationCache.value
+    }
+    let decoded = (try? JSONDecoder().decode(RosterOrganization.self, from: rosterOrganizationData)) ?? .init()
+    rosterOrganizationCache.data = rosterOrganizationData
+    rosterOrganizationCache.value = decoded
+    return decoded
   }
 
   private func updateRoster(_ change: (inout RosterOrganization) -> Void) {
@@ -1262,13 +1274,25 @@ private struct SidebarToggleRemover: NSViewRepresentable {
     guard let view = view as? SidebarToggleHostingView else { return }
     view.clearance = trafficLightClearance
     view.topInset = chromeTopInset
-    DispatchQueue.main.async { view.updateTitlebar() }
+    if view.needsTitlebarConfiguration {
+      DispatchQueue.main.async { view.updateTitlebar() }
+    }
   }
 }
 
 private final class SidebarToggleHostingView: NSView {
   var clearance: Binding<CGFloat>?
   var topInset: Binding<CGFloat>?
+  private var lastConfiguredWindowID: ObjectIdentifier?
+  private var lastWindowSize: CGSize = .zero
+  private var lastStyleMaskRaw: UInt = 0
+
+  var needsTitlebarConfiguration: Bool {
+    guard let window else { return false }
+    return lastConfiguredWindowID != ObjectIdentifier(window)
+      || lastWindowSize != window.frame.size
+      || lastStyleMaskRaw != window.styleMask.rawValue
+  }
 
   init(frame: NSRect, clearance: Binding<CGFloat>?, topInset: Binding<CGFloat>?) {
     self.clearance = clearance
@@ -1281,21 +1305,32 @@ private final class SidebarToggleHostingView: NSView {
 
   override func layout() {
     super.layout()
-    updateTitlebar()
+    if needsTitlebarConfiguration { updateTitlebar() }
   }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    lastConfiguredWindowID = nil
     updateTitlebar()
   }
 
   func updateTitlebar() {
     guard let window else { return }
-    window.styleMask.insert(.fullSizeContentView)
-    window.titlebarAppearsTransparent = true
-    window.titleVisibility = .hidden
-    window.titlebarSeparatorStyle = .none
+    let windowID = ObjectIdentifier(window)
+    let size = window.frame.size
+    let styleRaw = window.styleMask.rawValue
+    guard lastConfiguredWindowID != windowID || lastWindowSize != size || lastStyleMaskRaw != styleRaw
+    else { return }
+    if !window.styleMask.contains(.fullSizeContentView) {
+      window.styleMask.insert(.fullSizeContentView)
+    }
+    if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
+    if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
+    if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
     if window.toolbar != nil { window.toolbar = nil }
+    lastConfiguredWindowID = windowID
+    lastWindowSize = window.frame.size
+    lastStyleMaskRaw = window.styleMask.rawValue
     guard let clearance else { return }
     let next = trafficLightClearance(of: window)
     let inset: CGFloat
@@ -1304,9 +1339,11 @@ private final class SidebarToggleHostingView: NSView {
     } else {
       inset = 5
     }
-    DispatchQueue.main.async { [topInset] in
-      if abs(clearance.wrappedValue - next) > 0.5 { clearance.wrappedValue = next }
-      if let topInset, abs(topInset.wrappedValue - inset) > 0.5 { topInset.wrappedValue = inset }
+    if abs(clearance.wrappedValue - next) > 0.5 || (topInset.map { abs($0.wrappedValue - inset) > 0.5 } ?? false) {
+      DispatchQueue.main.async { [topInset] in
+        if abs(clearance.wrappedValue - next) > 0.5 { clearance.wrappedValue = next }
+        if let topInset, abs(topInset.wrappedValue - inset) > 0.5 { topInset.wrappedValue = inset }
+      }
     }
   }
 

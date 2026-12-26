@@ -285,4 +285,90 @@ private let environment = ProcessInfo.processInfo.environment
         && $0.supportsAppendSystemPrompt
     })
   }
+
+  @Test func workspaceSnapshotDuringStreaming() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    store.coalescesStreamUI = true
+    let threads = (0..<8).map { addThread($0, messages: 200, in: container.mainContext) }
+    let activeThread = threads[0]
+    let reply = Message(role: .assistant, text: "", sequence: 200)
+    reply.run = Run(status: .running)
+    activeThread.messages.append(reply)
+    try container.mainContext.save()
+
+    let client = store.workspaceClient
+    _ = client.conversation(activeThread.id)
+    store.refreshWorkspaceAfterExternalChange()
+    _ = client.pull()
+
+    let start = ContinuousClock.now
+    for index in 0..<50 {
+      store.apply(.text("token-\(index) "), reply: reply, thread: activeThread)
+      store.flushStreamUI()
+      store.publishWorkspaceSnapshotIfDirty()
+      _ = client.pull()
+    }
+    Self.report("workspace_stream_50flushes_8x200_ms", ContinuousClock.now - start)
+    #expect(client.messages(in: activeThread.id).last?.text.contains("token-49") == true)
+  }
+
+  @Test func composerKeystrokeHotPath() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let thread = addThread(0, messages: 200, in: container.mainContext)
+    try container.mainContext.save()
+
+    let client = store.workspaceClient
+    let messages = client.messages(in: thread.id)
+    let draft = client.composerDraft(in: thread.id)
+    var busyCount = 0
+    var activeCount = 0
+    var steerCount = 0
+    var usageTotal = 0
+    var activityCount = 0
+    let start = ContinuousClock.now
+    for index in 0..<200 {
+      draft.text = "hello \(index)"
+      client.persistDraft(in: thread.id, debounced: true)
+      if store.workspaceIsBusy(thread.id) { busyCount += 1 }
+      activeCount += store.workspaceActiveWorkerIDs(in: thread.id).count
+      if store.workspaceCanSteer(thread.id) { steerCount += 1 }
+      usageTotal += store.workspaceContextUsage(for: thread.id)?.usedTokens ?? 0
+      for message in messages.prefix(100) {
+        if store.workspaceActivity(forMessage: message.id) != nil { activityCount += 1 }
+      }
+    }
+    Self.report("composer_200keystrokes_ms", ContinuousClock.now - start)
+    #expect(busyCount == 0 && activeCount == 0 && steerCount == 0 && activityCount == 0)
+    #expect(usageTotal > 0)
+  }
+
+  @Test func composerSkillCatalogCached() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "LokiSkillPerf-\(UUID())")
+    let skillDir = root.appending(path: ".claude/skills/perf-skill")
+    try FileManager.default.createDirectory(at: skillDir, withIntermediateDirectories: true)
+    defer {
+      ComposerSkillCatalog.invalidateCache()
+      try? FileManager.default.removeItem(at: root)
+    }
+    try "---\nname: perf-skill\ndescription: benchmark skill\n---\nBody".write(
+      to: skillDir.appending(path: "SKILL.md"), atomically: true, encoding: .utf8)
+    ComposerSkillCatalog.invalidateCache()
+
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "SkillBot", runtime: .claude, workdir: root.path))
+
+    // Warm once so the loop measures the cached keystroke path separately from initial FS scan.
+    let coldStart = ContinuousClock.now
+    var count = store.workspaceComposerSkills(agentID: bot.id, workingDirectory: root.path).count
+    Self.report("composer_skills_cold_ms", ContinuousClock.now - coldStart, detail: true)
+    let start = ContinuousClock.now
+    for _ in 0..<50 {
+      count += store.workspaceComposerSkills(agentID: bot.id, workingDirectory: root.path).count
+    }
+    Self.report("composer_skills_50x_ms", ContinuousClock.now - start)
+    #expect(count >= 51)
+  }
 }

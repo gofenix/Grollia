@@ -20,7 +20,16 @@ struct ConversationView: View {
   }
   private var agents: [WorkspaceAgent] { workspace.catalog.agents }
   private var messages: [WorkspaceMessage] { workspace.messages(in: threadID) }
-  private var orderedMessages: [WorkspaceMessage] { messages.sorted { $0.sequence < $1.sequence } }
+  private var orderedMessages: [WorkspaceMessage] {
+    let list = messages
+    guard list.count > 1 else { return list }
+    var previous = list[0].sequence
+    for message in list.dropFirst() {
+      if message.sequence < previous { return list.sorted { $0.sequence < $1.sequence } }
+      previous = message.sequence
+    }
+    return list
+  }
   @State private var showMembers = false
   @AppStorage("loki.rightInspectorOpen") private var showDetails = true
   @AppStorage("loki.rightInspectorWidth") private var savedDetailsWidth = 288.0
@@ -43,12 +52,12 @@ struct ConversationView: View {
   @State private var openModelPicker = false
   @State private var openEffortPicker = false
   @State private var teachingRoutine = false
+  @State private var routineInitialPrompt = ""
   @State private var configuringComputer = false
   @State private var personalAgentTab: PersonalAgentSettingsTab?
   @State private var gitSnapshot = GitWorkspaceSnapshot.nonRepo(directory: "")
   @State private var gitRefreshNonce = 0
-  @State private var machineLoad: T3InspectorMachineLoad?
-  @State private var machineSampler = MachineLoadSampler()
+  @State private var computerCheckStatus: (label: String, tone: StatusTone) = ("就绪", .ready)
   @State private var fileIndex = WorkspaceFileIndex()
   @State private var editorController = T3ComposerEditorController()
   @State private var voiceController = T3VoiceDictationController()
@@ -90,7 +99,8 @@ struct ConversationView: View {
   ) -> (() -> Void)? {
     guard message.role == .assistant, !thread.archived else { return nil }
     if message.isWorkerTask {
-      guard store.workspaceCanRetryWorker(message.id) else { return nil }
+      guard message.run != nil, message.run?.status != .running,
+        store.workspaceCanRetryWorker(message.id) else { return nil }
       return { follow = true; _ = workspace.apply(.retryWorker(messageID: message.id)) }
     }
     guard !busy, index > 0 else { return nil }
@@ -159,25 +169,31 @@ struct ConversationView: View {
       guard !Task.isCancelled else { return }
       gitSnapshot = snapshot
     }
-    .task(id: machineLoadPollKey) {
-      guard showDetails && inspectorTab == .overview else { return }
-      let diskPath = thread.workingDirectory.isEmpty ? "/" : thread.workingDirectory
-      while !Task.isCancelled {
-        let sample = await machineSampler.sample(diskPath: diskPath)
-        guard !Task.isCancelled else { return }
-        machineLoad = T3InspectorMachineLoad(
-          hostName: sample.hostName,
-          cpuPercent: sample.cpuPercent,
-          memoryUsedBytes: sample.memoryUsedBytes,
-          memoryTotalBytes: sample.memoryTotalBytes,
-          diskUsedBytes: sample.diskUsedBytes,
-          diskTotalBytes: sample.diskTotalBytes)
-        try? await Task.sleep(for: .seconds(3))
-      }
+    .task(id: inspectorStatusKey) {
+      let key = inspectorStatusKey
+      let result = await Task.detached(priority: .utility) { () -> (String, StatusTone) in
+        var isDirectory: ObjCBool = false
+        if !key.directory.hasPrefix("/")
+          || !FileManager.default.fileExists(atPath: key.directory, isDirectory: &isDirectory)
+          || !isDirectory.boolValue
+        {
+          return ("目录不可用", .danger)
+        }
+        if key.runtimes.isEmpty { return ("无成员", .danger) }
+        if Set(key.runtimes).contains(where: { RuntimeDiscovery.find($0, override: key.binary) == nil }) {
+          return ("缺少 CLI", .danger)
+        }
+        if key.runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
+          return ("未验证", .warning)
+        }
+        return ("就绪", .ready)
+      }.value
+      guard !Task.isCancelled else { return }
+      computerCheckStatus = result
     }
     .sheet(isPresented: $showMembers) { RoomMembersEditor(threadID: threadID, store: store) }
     .sheet(isPresented: $teachingRoutine) {
-      RoutineEditorSheet(threadID: threadID, store: store, initialPrompt: composerDraft.text)
+      RoutineEditorSheet(threadID: threadID, store: store, initialPrompt: routineInitialPrompt)
     }
     .sheet(isPresented: $configuringComputer, onDismiss: { gitRefreshNonce &+= 1 }) {
       ConversationAdvancedSettings(thread: thread, store: store)
@@ -199,27 +215,27 @@ struct ConversationView: View {
     } message: {
       Text(actionError ?? "")
     }
-    .onChange(of: composerDraft.text) { _, _ in
-      workspace.persistDraft(in: threadID)
-    }
-    .onChange(of: composerDraft.attachments.map(\.id)) { _, _ in
-      workspace.persistDraft(in: threadID)
-    }
-    .onChange(of: composerDraft.replyToID) { _, _ in
-      workspace.persistDraft(in: threadID)
-    }
     .onDisappear {
       voiceController.cancel()
       workspace.syncDraft(in: threadID)
+      workspace.unwatch(threadID)
     }
+  }
+
+  private struct InspectorStatusKey: Equatable {
+    let directory: String
+    let binary: String
+    let runtimes: [RuntimeKind]
+  }
+
+  private var inspectorStatusKey: InspectorStatusKey {
+    let runtimes = bot.map { [$0.runtime] }
+      ?? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agentID.flatMap { workspace.agent($0)?.runtime } }
+    return InspectorStatusKey(directory: thread.workingDirectory, binary: thread.binaryPath, runtimes: runtimes)
   }
 
   private var gitPollKey: String {
     "\(threadID.uuidString)|\(thread.workingDirectory)|\(messages.count)|\(gitRefreshNonce)"
-  }
-
-  private var machineLoadPollKey: String {
-    "\(showDetails)|\(inspectorTab.rawValue)|\(thread.workingDirectory)"
   }
 
   private var rightInspector: some View {
@@ -297,7 +313,7 @@ struct ConversationView: View {
       pastWorkers: pastWorkers,
       groupMembers: members,
       contextUsage: usage,
-      machineLoad: machineLoad,
+      machineLoad: nil,
       callbacks: inspectorCallbacks,
       onClose: { showDetails = false },
       libraryContent: {
@@ -329,7 +345,10 @@ struct ConversationView: View {
         pb.clearContents()
         pb.setString(thread.workingDirectory, forType: .string)
       },
-      onAddRoutine: { teachingRoutine = true },
+      onAddRoutine: {
+        routineInitialPrompt = composerDraft.text
+        teachingRoutine = true
+      },
       onRunRoutine: { taskID in _ = workspace.apply(.runTask(threadID: threadID, taskID: taskID)) },
       onToggleRoutinePause: { taskID, paused in
         _ = workspace.apply(.pauseTask(threadID: threadID, taskID: taskID, paused: paused))
@@ -346,22 +365,7 @@ struct ConversationView: View {
   private func inspectorStatus(working: Bool) -> (label: String, tone: StatusTone) {
     if thread.archived { return ("已归档", .idle) }
     if working { return ("工作中", .warning) }
-    var isDirectory: ObjCBool = false
-    let runtimes = bot.map { [$0.runtime] }
-      ?? thread.members.sorted { $0.position < $1.position }.compactMap { $0.agentID.flatMap { workspace.agent($0)?.runtime } }
-    if !thread.workingDirectory.hasPrefix("/")
-      || !FileManager.default.fileExists(atPath: thread.workingDirectory, isDirectory: &isDirectory)
-      || !isDirectory.boolValue {
-      return ("目录不可用", .danger)
-    }
-    if runtimes.isEmpty { return ("无成员", .danger) }
-    if Set(runtimes).contains(where: { RuntimeDiscovery.find($0, override: thread.binaryPath) == nil }) {
-      return ("缺少 CLI", .danger)
-    }
-    if runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
-      return ("未验证", .warning)
-    }
-    return ("就绪", .ready)
+    return computerCheckStatus
   }
 
   private func chooseWorkingDirectory() {
@@ -430,7 +434,8 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
       }
-      let activeWorkers = messages.filter { store.workspaceActiveWorkerIDs(in: threadID).contains($0.id) }
+      let activeWorkerIDSet = Set(store.workspaceActiveWorkerIDs(in: threadID))
+      let activeWorkers = messages.filter { activeWorkerIDSet.contains($0.id) }
       let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
       let queuedMessages = orderedMessages.filter { queuedIDs.contains($0.id) }
       let visible = orderedMessages.filter {
@@ -492,7 +497,7 @@ struct ConversationView: View {
               .padding(.horizontal, Theme.Metrics.gutter)
               .accessibilityElement(children: .combine)
             }
-            MessageView(
+            let rowView = EquatableMessageRow(
               message: message,
               agentName: byline(for: message),
               showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
@@ -500,9 +505,11 @@ struct ConversationView: View {
                 || (message.senderAgentID != nil
                   && message.senderAgentID != thread.agentID),
               avatar: message.role == .user ? nil : avatar(for: message),
-              activity: store.workspaceActivity(forMessage: message.id),
+              activity: message.run?.status == .running ? store.workspaceActivity(forMessage: message.id) : nil,
+              canRetry: retry != nil,
               retry: retry,
               isHighlighted: highlightedMessageID == message.id,
+              canReply: !thread.archived,
               jumpTo: jumpTo,
               reply: thread.archived ? nil : {
                 composerDraft.replyToID = message.id
@@ -514,8 +521,12 @@ struct ConversationView: View {
               react: { emoji in
                 _ = workspace.apply(.setReaction(messageID: message.id, reaction: message.reaction == emoji ? nil : emoji))
               }
-            )
-            .gEntrance(isNew: Date.now.timeIntervalSince(message.createdAt) < 2)
+            ).equatable()
+            if message.id == newest && Date.now.timeIntervalSince(message.createdAt) < 2 {
+              rowView.gEntrance(isNew: true)
+            } else {
+              rowView
+            }
           }
           .padding(.bottom, spacingAfter(index: index, in: visible))
         }
@@ -656,7 +667,10 @@ struct ConversationView: View {
           isFocused: $composerFocused,
           openModelPicker: $openModelPicker,
           openEffortPicker: $openEffortPicker,
-          onTeachRoutine: { teachingRoutine = true },
+          onTeachRoutine: {
+            routineInitialPrompt = composerDraft.text
+            teachingRoutine = true
+          },
           onOpenPersonalAgent: { tab in if bot != nil { personalAgentTab = tab } },
           onChooseWorkdir: chooseWorkingDirectory,
           onSwitchBranch: switchGitBranch,
@@ -669,7 +683,9 @@ struct ConversationView: View {
           }
         }
         .padding(.bottom, 8)
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { composerDockHeight = $0 }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+          if abs(composerDockHeight - height) > 0.5 { composerDockHeight = height }
+        }
       }
     }
   }
@@ -1499,6 +1515,13 @@ private struct T3ConversationComposer<Accessory: View>: View {
       if let dismissed = dismissedTrigger, dismissed.text != newValue {
         dismissedTrigger = nil
       }
+      workspace.persistDraft(in: threadID, debounced: true)
+    }
+    .onChange(of: draft.attachments.map(\.id)) { _, _ in
+      workspace.persistDraft(in: threadID, debounced: true)
+    }
+    .onChange(of: draft.replyToID) { _, _ in
+      workspace.persistDraft(in: threadID, debounced: true)
     }
   }
 
@@ -1972,6 +1995,60 @@ private struct AttachmentCard: View {
   }
 }
 
+private struct EquatableMessageRow: View, Equatable {
+  let message: WorkspaceMessage
+  let agentName: String
+  let showSpeakerIdentity: Bool
+  let avatar: AvatarStyle?
+  let activity: LiveActivity?
+  let canRetry: Bool
+  let retry: (() -> Void)?
+  let isHighlighted: Bool
+  let canReply: Bool
+  let jumpTo: (UUID) -> Void
+  let reply: (() -> Void)?
+  let recallQueued: (() -> Void)?
+  let openArtifact: (ConversationArtifact) -> Void
+  let react: (String) -> Void
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.message == rhs.message
+      && lhs.agentName == rhs.agentName
+      && lhs.showSpeakerIdentity == rhs.showSpeakerIdentity
+      && lhs.avatar == rhs.avatar
+      && lhs.activity == rhs.activity
+      && lhs.canRetry == rhs.canRetry
+      && lhs.isHighlighted == rhs.isHighlighted
+      && lhs.canReply == rhs.canReply
+  }
+
+  var body: some View {
+    MessageView(
+      message: message,
+      agentName: agentName,
+      showSpeakerIdentity: showSpeakerIdentity,
+      avatar: avatar,
+      activity: activity,
+      retry: retry,
+      isHighlighted: isHighlighted,
+      jumpTo: jumpTo,
+      reply: reply,
+      recallQueued: recallQueued,
+      openArtifact: openArtifact,
+      react: react
+    )
+  }
+}
+
+private final class BubbleWidthTracker {
+  private var widths: [String: CGFloat] = [:]
+
+  func update(key: String, width: CGFloat) -> CGFloat {
+    widths[key] = width
+    return widths.values.max() ?? width
+  }
+}
+
 private struct MessageView: View {
   let message: WorkspaceMessage
   let agentName: String
@@ -1990,6 +2067,14 @@ private struct MessageView: View {
   @State private var hovering = false
   @State private var showingActions = false
   @State private var bubbleWidth: CGFloat = 0
+  @State private var bubbleWidths = BubbleWidthTracker()
+
+  private func recordBubbleWidth(_ key: String, _ width: CGFloat) {
+    let next = bubbleWidths.update(key: key, width: width)
+    if abs(bubbleWidth - next) > 1 {
+      bubbleWidth = next
+    }
+  }
 
   private var isUser: Bool { message.role == .user }
   private var stage: RunStage? { activity?.stage }
@@ -2042,7 +2127,7 @@ private struct MessageView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
             .background(Theme.Palette.bubbleUser, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble))
-            .measureBubble()
+            .measureBubble { recordBubbleWidth("user", $0) }
             .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
           }
           if showSpeakerIdentity { announcedTimestamp }
@@ -2077,7 +2162,8 @@ private struct MessageView: View {
             }
             let text = message.run?.status == .completed ? cleanWorkerReplyText : message.text
             if text.contains(where: { !$0.isWhitespace }) {
-              ReplyMarkdownView(source: text, isStreaming: false).assistantBubble()
+              ReplyMarkdownView(source: text, isStreaming: false)
+                .assistantBubble { recordBubbleWidth("worker", $0) }
             }
           } else {
             if let error = message.run?.errorMessage {
@@ -2098,16 +2184,16 @@ private struct MessageView: View {
                   if spoken {
                     let streaming = running && bubble.id == lastSpokenID
                     ReplyMarkdownView(source: bubble.text, isStreaming: streaming)
-                      .assistantBubble()
+                      .assistantBubble { recordBubbleWidth(bubble.id.uuidString, $0) }
                   } else if running && !hasSpoken && bubble.id == turns.last?.id {
                     PendingReplyStatus()
-                      .assistantBubble()
+                      .assistantBubble { recordBubbleWidth("pending", $0) }
                   }
                 }
               }
             } else if running {
               PendingReplyStatus()
-                .assistantBubble()
+                .assistantBubble { recordBubbleWidth("pending", $0) }
             }
           }
           if hasSpoken && showSpeakerIdentity {
@@ -2167,7 +2253,6 @@ private struct MessageView: View {
           .transition(.opacity)
       }
     }
-    .onPreferenceChange(BubbleWidth.self) { bubbleWidth = $0 }
     // Include the transcript gutter in the hover and hit-test region.
     .padding(.horizontal, Theme.Metrics.gutter)
     .overlay {
@@ -2311,24 +2396,15 @@ private struct MessageView: View {
   }
 }
 
-private struct BubbleWidth: PreferenceKey {
-  static let defaultValue: CGFloat = 0
-  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-    value = max(value, nextValue())
-  }
-}
-
 private extension View {
-  func measureBubble() -> some View {
-    background {
-      GeometryReader { proxy in
-        Color.clear.preference(key: BubbleWidth.self, value: proxy.size.width)
-      }
+  func measureBubble(onWidth: @escaping (CGFloat) -> Void) -> some View {
+    onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
+      onWidth(width)
     }
   }
 
-  func assistantBubble() -> some View {
-    replyBubble().measureBubble()
+  func assistantBubble(onWidth: @escaping (CGFloat) -> Void) -> some View {
+    replyBubble().measureBubble(onWidth: onWidth)
   }
 }
 

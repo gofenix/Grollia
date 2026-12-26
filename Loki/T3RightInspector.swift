@@ -186,7 +186,9 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
       .buttonStyle(QuietHoverStyle(radius: 7))
     }
     .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
-      overviewHeight = height
+      if height > 0, abs((overviewHeight ?? -1) - height) > 0.5 {
+        overviewHeight = height
+      }
     }
     .frame(maxHeight: overviewHeight)
     .scrollBounceBehavior(.basedOnSize)
@@ -325,26 +327,22 @@ struct T3RightInspector<LibraryContent: View, SettingsContent: View>: View {
   }
 
   private var metrics: some View {
-    Grid(horizontalSpacing: 6, verticalSpacing: 0) {
+    VStack(spacing: 0) {
       if let contextUsage {
-        MetricRow(label: "上下文", fraction: contextUsage.fraction, value: contextUsage.summaryText,
-          dangerAt: 0.90).help(contextUsage.tooltip)
+        Grid(horizontalSpacing: 6, verticalSpacing: 0) {
+          MetricRow(label: "上下文", fraction: contextUsage.fraction, value: contextUsage.summaryText,
+            dangerAt: 0.90).help(contextUsage.tooltip)
+        }.padding(.horizontal, 6)
       }
       if let load = machineLoad {
-        divider.gridCellUnsizedAxes(.horizontal)
-        let cpu = load.cpuPercent
-        MetricRow(label: "CPU", fraction: cpu / 100,
-          value: cpu.isFinite ? String(format: "%.0f%%", cpu) : "—")
-        storage("内存", used: load.memoryUsedBytes, total: load.memoryTotalBytes, unit: 1_073_741_824, digits: 1)
-        storage("磁盘", used: load.diskUsedBytes, total: load.diskTotalBytes, unit: 1_000_000_000, digits: 0)
+        divider
+        Grid(horizontalSpacing: 6, verticalSpacing: 0) {
+          MachineMetricRows(load: load)
+        }.padding(.horizontal, 6)
+      } else {
+        T3InspectorMachineMetricsView(workingDirectory: workingDirectory)
       }
-    }.padding(.horizontal, 6)
-  }
-
-  private func storage(_ label: String, used: UInt64, total: UInt64, unit: Double, digits: Int) -> some View {
-    let fraction = total > 0 ? Double(used) / Double(total) : nil
-    let value = String(format: "%.*f GB / %.*f GB", digits, Double(used) / unit, digits, Double(total) / unit)
-    return MetricRow(label: label, fraction: fraction, value: total > 0 ? value : "—")
+    }
   }
 }
 
@@ -411,10 +409,12 @@ private struct MenuIndicator: View {
 private struct WorkspaceOpenMenu: View {
   let callbacks: T3InspectorCallbacks
   private static let finderIcon = NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
-  private static let apps = [
+  private static let resolvedApps: [(name: String, identifier: String, url: URL?)] = [
     ("终端", "com.apple.Terminal"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
     ("Visual Studio Code", "com.microsoft.VSCode"), ("Xcode", "com.apple.dt.Xcode"),
-  ]
+  ].map { name, identifier in
+    (name, identifier, NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier))
+  }
 
   var body: some View {
     HStack(spacing: 0) {
@@ -427,11 +427,10 @@ private struct WorkspaceOpenMenu: View {
       }
       Menu {
         Button("在 Finder 中打开", systemImage: "folder", action: callbacks.onOpenInFinder)
-        ForEach(Self.apps, id: \.1) { name, identifier in
-          let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
-          Button("在 \(name) 中打开") {
-            if let url { callbacks.onOpenInApp(url) }
-          }.disabled(url == nil)
+        ForEach(Self.resolvedApps, id: \.identifier) { app in
+          Button("在 \(app.name) 中打开") {
+            if let url = app.url { callbacks.onOpenInApp(url) }
+          }.disabled(app.url == nil)
         }
         Divider()
         Button("复制路径", systemImage: "doc.on.doc", action: callbacks.onCopyPath)
@@ -555,6 +554,57 @@ private extension T3InspectorContextUsage {
       "Cached  \(cachedInputTokens?.formatted() ?? "—")",
       "Output  \(outputTokens?.formatted() ?? "—")",
     ].joined(separator: "\n")
+  }
+}
+
+private struct T3InspectorMachineMetricsView: View {
+  let workingDirectory: String
+  @State private var load: T3InspectorMachineLoad?
+  @State private var sampler = MachineLoadSampler()
+
+  var body: some View {
+    Group {
+      if let load {
+        Hairline().padding(.vertical, 8)
+        Grid(horizontalSpacing: 6, verticalSpacing: 0) {
+          MachineMetricRows(load: load)
+        }.padding(.horizontal, 6)
+      }
+    }
+    .task(id: workingDirectory) {
+      let diskPath = workingDirectory.isEmpty ? "/" : workingDirectory
+      while !Task.isCancelled {
+        let sample = await sampler.sample(diskPath: diskPath)
+        guard !Task.isCancelled else { return }
+        let next = T3InspectorMachineLoad(
+          hostName: sample.hostName,
+          cpuPercent: sample.cpuPercent,
+          memoryUsedBytes: sample.memoryUsedBytes,
+          memoryTotalBytes: sample.memoryTotalBytes,
+          diskUsedBytes: sample.diskUsedBytes,
+          diskTotalBytes: sample.diskTotalBytes)
+        if load != next { load = next }
+        try? await Task.sleep(for: .seconds(3))
+      }
+    }
+  }
+}
+
+private struct MachineMetricRows: View {
+  let load: T3InspectorMachineLoad
+
+  var body: some View {
+    let cpu = load.cpuPercent
+    MetricRow(label: "CPU", fraction: cpu / 100,
+      value: cpu.isFinite ? String(format: "%.0f%%", cpu) : "—")
+    storage("内存", used: load.memoryUsedBytes, total: load.memoryTotalBytes, unit: 1_073_741_824, digits: 1)
+    storage("磁盘", used: load.diskUsedBytes, total: load.diskTotalBytes, unit: 1_000_000_000, digits: 0)
+  }
+
+  private func storage(_ label: String, used: UInt64, total: UInt64, unit: Double, digits: Int) -> some View {
+    let fraction = total > 0 ? Double(used) / Double(total) : nil
+    let value = String(format: "%.*f GB / %.*f GB", digits, Double(used) / unit, digits, Double(total) / unit)
+    return MetricRow(label: label, fraction: fraction, value: total > 0 ? value : "—")
   }
 }
 

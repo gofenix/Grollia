@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public struct WorkspaceFileEntry: Identifiable, Equatable, Sendable, Hashable {
   public let id: String
@@ -133,8 +134,28 @@ public struct ComposerSkillItem: Identifiable, Equatable, Sendable {
 }
 
 public enum ComposerSkillCatalog {
+  private struct CacheKey: Hashable, Sendable {
+    let workingDirectory: String
+    let homeDirectory: String
+  }
+  private struct CacheEntry: Sendable {
+    let expires: ContinuousClock.Instant
+    let items: [ComposerSkillItem]
+  }
+  private static let cacheTTL: Duration = .seconds(15)
+  private static let cache = Mutex<[CacheKey: CacheEntry]>([:])
+
+  public static func invalidateCache() {
+    cache.withLock { $0.removeAll() }
+  }
+
   public static func localSkills(workingDirectory: String,
     homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path) -> [ComposerSkillItem] {
+    let key = CacheKey(workingDirectory: workingDirectory, homeDirectory: homeDirectory)
+    let now = ContinuousClock.now
+    if let hit = cache.withLock({ $0[key] }), hit.expires > now {
+      return hit.items
+    }
     let locations = [
       (workingDirectory, ".claude", "workspace"), (workingDirectory, ".agents", "workspace"),
       (homeDirectory, ".claude", "claude"), (homeDirectory, ".codex", "codex"),
@@ -163,7 +184,12 @@ public enum ComposerSkillCatalog {
         level = next
       }
     }
-    return merged(local: local, knowledge: [])
+    let result = merged(local: local, knowledge: [])
+    cache.withLock {
+      if $0.count >= 32 { $0.removeAll(keepingCapacity: true) }
+      $0[key] = CacheEntry(expires: now.advanced(by: cacheTTL), items: result)
+    }
+    return result
   }
 
   public static func merged(local: [ComposerSkillItem], knowledge: [ComposerSkillItem]) -> [ComposerSkillItem] {

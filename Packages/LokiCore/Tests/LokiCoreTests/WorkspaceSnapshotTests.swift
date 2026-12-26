@@ -136,4 +136,58 @@ import Testing
       .init(body: .updateBot(agentID: bot.id, settings: .init(about: "盯发布")))).succeeded)
     #expect(store.workspaceAgent(bot.id)?.about == "盯发布")
   }
+
+  @Test func debouncedDraftFlushesOnSaveAndSurvivesRestart() throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appending(path: "loki-debounced-draft-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "store.db")
+
+    let threadID: UUID
+    do {
+      let container = try Persistence.makeContainer(at: url)
+      let store = SessionStore(context: container.mainContext)
+      let bot = try #require(store.createBot(name: "Ada", runtime: .claude, workdir: "/tmp"))
+      threadID = try #require(bot.botThreadID)
+      let client = store.workspaceClient
+      let draft = client.composerDraft(in: threadID)
+      draft.text = "防抖草稿"
+      client.persistDraft(in: threadID, debounced: true)
+      #expect(store.workspaceDraft(threadID)?.text == "防抖草稿")
+      client.syncAllDrafts()
+    }
+
+    do {
+      let container = try Persistence.makeContainer(at: url)
+      let store = SessionStore(context: container.mainContext)
+      #expect(store.workspaceComposerDraft(in: threadID).text == "防抖草稿")
+    }
+  }
+
+  @Test func unwatchAndMessageCacheInvalidationStayConsistent() async throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    defer { withExtendedLifetime(container) {} }
+    let store = SessionStore(context: container.mainContext)
+    let bot = try #require(store.createBot(name: "Ada", runtime: .claude, workdir: "/tmp"))
+    let threadID = try #require(bot.botThreadID)
+    let client = store.workspaceClient
+    _ = client.conversation(threadID)
+    #expect(client.apply(.send(
+      threadID: threadID, prompt: "原始消息", attachments: [], replyTo: nil,
+      preservingDraft: false)).succeeded)
+    let msgID = try #require(client.messages(in: threadID).first { $0.role == .user }?.id)
+    #expect(client.apply(.setReaction(messageID: msgID, reaction: "🔥")).succeeded)
+    #expect(client.messages(in: threadID).first { $0.id == msgID }?.reaction == "🔥")
+
+    client.unwatch(threadID)
+    let model = try #require(store.fetchMessage(msgID))
+    model.reaction = "🎉"
+    #expect(store.save())
+    store.publishWorkspaceSnapshotIfDirty()
+    _ = client.pull()
+
+    let reloaded = try #require(client.conversation(threadID))
+    #expect(reloaded.messages.first { $0.id == msgID }?.reaction == "🎉")
+  }
 }

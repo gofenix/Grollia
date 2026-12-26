@@ -1,4 +1,6 @@
+import AppKit
 import LokiCore
+import QuartzCore
 import SwiftUI
 
 struct BreathingDot: View {
@@ -15,54 +17,195 @@ struct BreathingDot: View {
   }
 }
 
-private struct BreathingHalo: View {
+private struct BreathingHalo: NSViewRepresentable {
   let size: CGFloat
-  @State private var expanded = false
 
-  var body: some View {
-    Circle().strokeBorder(Theme.Palette.textPrimary.opacity(0.26), lineWidth: 1)
-      .frame(width: size + 6, height: size + 6)
-      .scaleEffect(expanded ? 1 : 0.58)
-      .opacity(expanded ? 0.18 : 0.56)
-      .onAppear {
-        withAnimation(.easeInOut(duration: Theme.Motion.dot / 2).repeatForever()) {
-          expanded = true
-        }
-      }
+  func makeNSView(context: Context) -> GPUBreathingHaloView {
+    GPUBreathingHaloView(ringSize: size + 6)
+  }
+
+  func updateNSView(_ view: GPUBreathingHaloView, context: Context) {
+    view.updateRingSize(size + 6)
+    view.ensureAnimating()
+  }
+}
+
+private final class GPUBreathingHaloView: NSView {
+  private let ringLayer = CAShapeLayer()
+  private var ringSize: CGFloat
+  private static let animKey = "loki.breathingHalo"
+
+  init(ringSize: CGFloat) {
+    self.ringSize = ringSize
+    super.init(frame: NSRect(x: 0, y: 0, width: ringSize, height: ringSize))
+    wantsLayer = true
+    layerContentsRedrawPolicy = .never
+    ringLayer.fillColor = nil
+    ringLayer.lineWidth = 1
+    ringLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+    layer?.addSublayer(ringLayer)
+    updatePath()
+    updateColor()
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { nil }
+
+  override var intrinsicContentSize: NSSize { NSSize(width: ringSize, height: ringSize) }
+
+  func updateRingSize(_ next: CGFloat) {
+    guard abs(ringSize - next) > 0.25 else { return }
+    ringSize = next
+    invalidateIntrinsicContentSize()
+    updatePath()
+  }
+
+  override func layout() {
+    super.layout()
+    updatePath()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateColor()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil {
+      ensureAnimating()
+    } else {
+      ringLayer.removeAnimation(forKey: Self.animKey)
+    }
+  }
+
+  private func updatePath() {
+    let diameter = max(1, ringSize - 1)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    ringLayer.bounds = CGRect(x: 0, y: 0, width: ringSize, height: ringSize)
+    ringLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+    ringLayer.path = CGPath(ellipseIn: CGRect(x: 0.5, y: 0.5, width: diameter, height: diameter), transform: nil)
+    CATransaction.commit()
+  }
+
+  private func updateColor() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      ringLayer.strokeColor = NSColor(Theme.Palette.textPrimary.opacity(0.26)).cgColor
+    }
+  }
+
+  func ensureAnimating() {
+    guard window != nil, ringLayer.animation(forKey: Self.animKey) == nil else { return }
+    let scale = CABasicAnimation(keyPath: "transform.scale")
+    scale.fromValue = 0.58
+    scale.toValue = 1.0
+    let opacity = CABasicAnimation(keyPath: "opacity")
+    opacity.fromValue = 0.56
+    opacity.toValue = 0.18
+    let group = CAAnimationGroup()
+    group.animations = [scale, opacity]
+    group.duration = Theme.Motion.dot / 2
+    group.autoreverses = true
+    group.repeatCount = .infinity
+    group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    group.isRemovedOnCompletion = false
+    ringLayer.add(group, forKey: Self.animKey)
   }
 }
 
 struct ShimmerText: ViewModifier {
   let isRunning: Bool
+  func body(content: Content) -> some View { content }
+}
+
+/// GPU-composited label pulse for running status lines (zero SwiftUI layout ticks).
+struct GPUShimmerLabel: NSViewRepresentable {
+  let text: String
+  var fontSize: CGFloat = 11.5
+  var weight: NSFont.Weight = .regular
+  var italic: Bool = false
+  var color: NSColor = NSColor(Theme.Palette.textSecondary)
+  var lineLimit: Int? = 1
+  var isRunning: Bool = true
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  func body(content: Content) -> some View {
-    content.overlay {
-      // No animated view, schedule, or clock is mounted for settled rows.
-      if isRunning && !reduceMotion {
-        ShimmerSweep().mask { content }
-          .allowsHitTesting(false).accessibilityHidden(true)
-      }
+  func makeNSView(context: Context) -> ShimmerTextField {
+    let field = ShimmerTextField(labelWithString: text)
+    field.wantsLayer = true
+    field.layerContentsRedrawPolicy = .onSetNeedsDisplay
+    field.drawsBackground = false
+    field.isBezeled = false
+    field.isEditable = false
+    field.isSelectable = false
+    field.setContentHuggingPriority(.required, for: .vertical)
+    field.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    apply(to: field)
+    return field
+  }
+
+  func updateNSView(_ field: ShimmerTextField, context: Context) {
+    apply(to: field)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: ShimmerTextField, context: Context) -> CGSize? {
+    let natural = nsView.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)) ?? nsView.intrinsicContentSize
+    if let limit = lineLimit, limit == 1 {
+      let width = proposal.width.map { min(ceil(natural.width), max(0, $0)) } ?? ceil(natural.width)
+      return CGSize(width: width, height: ceil(natural.height))
     }
+    if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+      let wrapped = nsView.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: proposedWidth, height: CGFloat.greatestFiniteMagnitude)) ?? natural
+      return CGSize(width: min(ceil(wrapped.width), proposedWidth), height: ceil(wrapped.height))
+    }
+    return CGSize(width: ceil(natural.width), height: ceil(natural.height))
+  }
+
+  private func apply(to field: ShimmerTextField) {
+    let base = NSFont.systemFont(ofSize: fontSize, weight: weight)
+    let resolvedFont: NSFont = italic
+      ? (NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask))
+      : base
+    if field.stringValue != text { field.stringValue = text }
+    if field.font != resolvedFont { field.font = resolvedFont }
+    if field.textColor != color { field.textColor = color }
+    let singleLine = lineLimit == 1
+    if field.usesSingleLineMode != singleLine { field.usesSingleLineMode = singleLine }
+    field.maximumNumberOfLines = lineLimit ?? 0
+    field.lineBreakMode = singleLine ? .byTruncatingTail : .byWordWrapping
+    field.setShimmering(isRunning && !reduceMotion)
   }
 }
 
-private struct ShimmerSweep: View {
-  @State private var sweeping = false
+final class ShimmerTextField: NSTextField {
+  private var shouldShimmer = false
+  private static let animKey = "loki.shimmerOpacity"
 
-  var body: some View {
-    GeometryReader { geometry in
-      let width = geometry.size.width
-      LinearGradient(colors: [.clear, Theme.Palette.textPrimary.opacity(0.55), .clear],
-        startPoint: .bottomLeading, endPoint: .topTrailing)
-        .frame(width: width * 0.65)
-        .offset(x: sweeping ? width * 1.25 : -width)
-    }
-    .onAppear {
-      withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) {
-        sweeping = true
+  func setShimmering(_ active: Bool) {
+    shouldShimmer = active
+    guard let layer else { return }
+    if active && window != nil {
+      if layer.animation(forKey: Self.animKey) == nil {
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1.0
+        pulse.toValue = 0.42
+        pulse.duration = 0.95
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        pulse.isRemovedOnCompletion = false
+        layer.add(pulse, forKey: Self.animKey)
       }
+    } else {
+      layer.removeAnimation(forKey: Self.animKey)
+      layer.opacity = 1.0
     }
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    setShimmering(shouldShimmer)
   }
 }
 
@@ -70,9 +213,12 @@ struct PendingReplyStatus: View {
   var body: some View {
     HStack(spacing: 6) {
       BreathingDot()
-      Text("思考中").font(Theme.Typography.meta)
-        .foregroundStyle(Theme.Palette.textSecondary)
-        .modifier(ShimmerText(isRunning: true))
+      GPUShimmerLabel(
+        text: "思考中",
+        fontSize: 11.5,
+        color: NSColor(Theme.Palette.textSecondary),
+        lineLimit: 1,
+        isRunning: true)
     }
   }
 }
@@ -85,17 +231,21 @@ struct LiveStatusLine: View {
     HStack(spacing: compact ? 5 : 6) {
       if activity.stage == .waitingForApproval {
         Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.Palette.warning)
+        Text(activity.stage.label).foregroundStyle(Theme.Palette.textSecondary)
+          .lineLimit(compact ? 1 : nil)
       } else {
         BreathingDot(size: compact ? 5 : 6)
+        GPUShimmerLabel(
+          text: activity.stage.label,
+          fontSize: 11.5,
+          color: NSColor(Theme.Palette.textSecondary),
+          lineLimit: compact ? 1 : nil,
+          isRunning: true)
       }
-      Text(activity.stage.label).foregroundStyle(Theme.Palette.textSecondary)
-        .lineLimit(compact ? 1 : nil).contentTransition(.opacity)
-        .modifier(ShimmerText(isRunning: activity.stage != .waitingForApproval))
       ElapsedLabel(startedAt: activity.startedAt, size: compact ? 10.5 : 11.5,
         prefix: compact ? "" : "· ", minimumSeconds: 4)
     }
     .font(Theme.Typography.meta)
-    .gAnimation(Theme.Motion.settle(Theme.Motion.collapse), value: activity.stage)
     .accessibilityElement(children: .combine)
   }
 }
@@ -107,13 +257,12 @@ struct ElapsedLabel: View {
   var minimumSeconds: TimeInterval = 0
 
   var body: some View {
-    SwiftUI.TimelineView(.periodic(from: .now, by: 1)) { context in
+    let start = startedAt.addingTimeInterval(minimumSeconds)
+    SwiftUI.TimelineView(.periodic(from: start, by: 1)) { context in
       let elapsed = max(0, context.date.timeIntervalSince(startedAt))
       if elapsed >= minimumSeconds {
         Text(prefix + formatElapsed(elapsed)).font(.system(size: size)).monospacedDigit()
           .foregroundStyle(Theme.Palette.textTertiary)
-          .contentTransition(.numericText())
-          .gAnimation(Theme.Motion.settle(0.22), value: Int(elapsed))
       }
     }
   }

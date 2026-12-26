@@ -89,12 +89,13 @@ struct T3ComposerTextView: NSViewRepresentable {
     context.coordinator.parent = self
     guard let textView = scroll.documentView as? T3NSTextView else { return }
     context.coordinator.textView = textView
-    context.coordinator.bind(textView)
     controller?.textView = textView
+    let boundsChanged = textView.minHeight != minHeight || textView.maxHeight != maxHeight
     textView.minHeight = minHeight
     textView.maxHeight = maxHeight
-    textView.isEditable = isEditable
+    if textView.isEditable != isEditable { textView.isEditable = isEditable }
     textView.applyPlaceholder(placeholder)
+    var textChanged = false
     if textView.string != text, !textView.hasMarkedText() {
       context.coordinator.isUpdatingFromSwiftUI = true
       defer { context.coordinator.isUpdatingFromSwiftUI = false }
@@ -103,8 +104,11 @@ struct T3ComposerTextView: NSViewRepresentable {
       textView.applyTypingStyle()
       textView.setSelectedRange(NSRange(location: selected, length: 0))
       textView.needsDisplay = true
+      textChanged = true
     }
-    textView.syncMeasuredHeight()
+    if textChanged || boundsChanged {
+      textView.syncMeasuredHeight()
+    }
   }
 
   @MainActor
@@ -138,25 +142,29 @@ struct T3ComposerTextView: NSViewRepresentable {
       }
     }
 
+    private func syncCursorIfNeeded(in textView: T3NSTextView) {
+      let text = textView.string
+      let hasTriggerChar = text.contains("@") || text.contains("$") || text.contains("/")
+      guard hasTriggerChar || parent.isMenuOpen() || parent.cursorUTF16 != 0 else { return }
+      let loc = textView.selectedRange().location
+      if parent.cursorUTF16 != loc {
+        parent.cursorUTF16 = loc
+      }
+    }
+
     func textDidChange(_ notification: Notification) {
       guard !isUpdatingFromSwiftUI, let textView = notification.object as? T3NSTextView else { return }
       if parent.text != textView.string {
         parent.text = textView.string
       }
-      let loc = textView.selectedRange().location
-      if parent.cursorUTF16 != loc {
-        parent.cursorUTF16 = loc
-      }
+      syncCursorIfNeeded(in: textView)
       textView.needsDisplay = true
       textView.syncMeasuredHeight()
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
       guard !isUpdatingFromSwiftUI, let textView = notification.object as? T3NSTextView else { return }
-      let loc = textView.selectedRange().location
-      if parent.cursorUTF16 != loc {
-        parent.cursorUTF16 = loc
-      }
+      syncCursorIfNeeded(in: textView)
     }
 
     func textDidBeginEditing(_ notification: Notification) {
@@ -211,6 +219,8 @@ final class T3NSTextView: NSTextView {
   // Match the whole document so a caret inside a path never makes its prefix atomic.
   private static let tokenPattern = try! NSRegularExpression(
     pattern: #"(?<!\S)(@\S+|\$[\p{L}\p{N}_-]+)"#)
+  private var hasStyledTokens = false
+  private var cachedPlaceholderAttrs: [NSAttributedString.Key: Any]?
 
   private func tokens(in storage: NSTextStorage) -> [NSTextCheckingResult] {
     Self.tokenPattern.matches(in: storage.string, range: NSRange(location: 0, length: storage.length))
@@ -218,14 +228,20 @@ final class T3NSTextView: NSTextView {
 
   private func styleTokens() {
     guard !hasMarkedText(), let storage = textStorage, storage.length > 0 else { return }
+    let raw = storage.string
+    if !hasStyledTokens && !raw.contains("@") && !raw.contains("$") {
+      return
+    }
     let full = NSRange(location: 0, length: storage.length)
-    let text = storage.string as NSString
+    let text = raw as NSString
     let ink = NSColor(Theme.Palette.textPrimary)
+    let matches = tokens(in: storage)
+    hasStyledTokens = !matches.isEmpty
     storage.beginEditing()
     defer { storage.endEditing() }
     storage.removeAttribute(.backgroundColor, range: full)
     storage.addAttribute(.foregroundColor, value: ink, range: full)
-    for match in tokens(in: storage) {
+    for match in matches {
       let mention = text.character(at: match.range.location) == 0x40
       storage.addAttributes([
         .foregroundColor: mention ? NSColor(Theme.Palette.link) : ink,
@@ -360,6 +376,7 @@ final class T3NSTextView: NSTextView {
 
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
+    cachedPlaceholderAttrs = nil
     applyThemeColors()
     needsDisplay = true
   }
@@ -379,13 +396,20 @@ final class T3NSTextView: NSTextView {
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
     guard string.isEmpty, !hasMarkedText(), !placeholder.isEmpty else { return }
-    let style = NSMutableParagraphStyle()
-    style.lineSpacing = 4
-    let attrs: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: Theme.Typography.bodySize),
-      .foregroundColor: NSColor(Theme.Palette.textTertiary),
-      .paragraphStyle: style,
-    ]
+    let attrs: [NSAttributedString.Key: Any]
+    if let cachedPlaceholderAttrs {
+      attrs = cachedPlaceholderAttrs
+    } else {
+      let style = NSMutableParagraphStyle()
+      style.lineSpacing = 4
+      let built: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: Theme.Typography.bodySize),
+        .foregroundColor: NSColor(Theme.Palette.textTertiary),
+        .paragraphStyle: style,
+      ]
+      cachedPlaceholderAttrs = built
+      attrs = built
+    }
     let padding = textContainer?.lineFragmentPadding ?? 0
     let origin = NSPoint(x: textContainerInset.width + padding, y: textContainerInset.height)
     placeholder.draw(at: origin, withAttributes: attrs)
