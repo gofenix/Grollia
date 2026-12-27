@@ -2,7 +2,7 @@ import AppKit
 import LokiCore
 import SwiftUI
 
-struct TimelineView: View {
+struct TimelineView: View, Equatable {
   let rows: [TraceRow]
   let isRunning: Bool
   var stage: RunStage?
@@ -13,6 +13,20 @@ struct TimelineView: View {
   var thinkingStartedAt: Date? = nil
   @State private var expanded = false
   @State private var needsBottomCollapse = false
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.isRunning == rhs.isRunning,
+      lhs.stage == rhs.stage,
+      lhs.showsDisclosure == rhs.showsDisclosure,
+      lhs.showsThinkingPreview == rhs.showsThinkingPreview,
+      lhs.runDuration == rhs.runDuration,
+      lhs.thinkingDuration == rhs.thinkingDuration,
+      lhs.thinkingStartedAt == rhs.thinkingStartedAt,
+      lhs.rows.count == rhs.rows.count
+    else { return false }
+    // `TraceRow` is not Equatable; its wire counterpart is and carries the same fields.
+    return zip(lhs.rows, rhs.rows).allSatisfy { WorkspaceTraceRow($0) == WorkspaceTraceRow($1) }
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {

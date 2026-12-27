@@ -67,6 +67,7 @@ struct ConversationView: View {
   @State private var fileIndex = WorkspaceFileIndex()
   @State private var editorController = T3ComposerEditorController()
   @State private var voiceController = T3VoiceDictationController()
+  @State private var derivedCache = TranscriptDerivedCache()
 
   private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
   private var composerDraft: ComposerDraftContent { workspace.composerDraft(in: threadID) }
@@ -105,25 +106,6 @@ struct ConversationView: View {
   }
 
   // Retry appends a fresh turn because the CLI session has already advanced.
-  private struct PreviousMessages {
-    var previousAssistantByID: [UUID: WorkspaceMessage] = [:]
-    var previousUserPromptByID: [UUID: String] = [:]
-
-    init(_ visible: [WorkspaceMessage]) {
-      var assistant: WorkspaceMessage?
-      var prompt: String?
-      for message in visible {
-        if message.role == .assistant {
-          previousAssistantByID[message.id] = assistant
-          previousUserPromptByID[message.id] = prompt
-          assistant = message
-        } else if message.role == .user {
-          prompt = message.text
-        }
-      }
-    }
-  }
-
   private func retryAction(
     for message: WorkspaceMessage, at index: Int, prompt: String?, newest: UUID?, busy: Bool
   ) -> (() -> Void)? {
@@ -480,12 +462,12 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
       }
-      let activeWorkers = messages.filter(\.isActiveBackgroundJob)
-      let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
-      let queuedMessages = orderedMessages.filter { queuedIDs.contains($0.id) }
-      let visible = orderedMessages.filter {
-        !$0.hidden && !$0.isActiveBackgroundJob && !queuedIDs.contains($0.id)
-      }
+      let current = messages
+      let derived = derivedCache.derived(
+        from: current, queuedIDs: store.workspaceQueuedMessageIDs(in: threadID))
+      let activeWorkers = derived.activeWorkerIndices.map { current[$0] }
+      let queuedMessages = derived.queuedIndices.map { current[$0] }
+      let visible = derived.visible(in: current)
       if thread.kind == .group, !visible.isEmpty {
         HStack(alignment: .top) {
           ScrollView(.horizontal) {
@@ -504,13 +486,9 @@ struct ConversationView: View {
           }
         }.padding(.horizontal, 20).padding(.vertical, 6)
       }
-      let finishedWorkers = visible.filter {
-        $0.isWorkerTask && ($0.run?.status == .completed || $0.run?.status == .failed)
-      }
-      let finishedWorkerIDs = finishedWorkers.map(\.id)
-      let unseenUpdates = finishedWorkers
+      let finishedWorkerIDs = derived.finishedWorkerIDs
+      let unseenUpdates = derived.finishedWorkers
         .filter { !seenFinishedWorkerIDs.contains($0.id) }
-      let prior = PreviousMessages(visible)
       let newest = visible.last?.id
       let latestReply = visible.last(where: \.isTranscriptReply)?.sequence ?? -1
       let unreadDividerID = unreadDividerSequence.flatMap { unread in
@@ -524,14 +502,15 @@ struct ConversationView: View {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
           scrollToBottomNonce: scrollToBottomNonce,
-          userTurns: visible.filter { $0.role == .user }, highlightedMessageID: highlightedMessageID,
+          userTurns: derived.userTurns, highlightedMessageID: highlightedMessageID,
           composerDockHeight: composerDockHeight, jumpTo: jumpTo,
           bottomClearance: max(80, composerDockHeight + 16),
           onSelectionChange: { quote = $0 }
         ) { index, message in
-          let retry = retryAction(for: message, at: index, prompt: prior.previousUserPromptByID[message.id], newest: newest, busy: busy)
+          let context = derived.rows[index]
+          let retry = retryAction(for: message, at: index, prompt: context.prompt, newest: newest, busy: busy)
           VStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) {
-            if showsDaySeparator(before: index, in: visible) {
+            if context.showsDaySeparator {
               DaySeparator(date: message.createdAt)
             }
             if message.id == unreadDividerID {
@@ -546,18 +525,15 @@ struct ConversationView: View {
               .padding(.horizontal, Theme.Metrics.gutter)
               .accessibilityElement(children: .combine)
             }
-            if message.role == .assistant,
-              let previous = prior.previousAssistantByID[message.id],
-              let from = handoffSide(previous), let to = handoffSide(message),
-              from.runtime != to.runtime || (!from.model.isEmpty && !to.model.isEmpty && from.model != to.model) {
+            if let handoff = context.handoff {
               HStack(spacing: 6) {
                 Image(systemName: "arrow.left.arrow.right").font(.system(size: 10, weight: .medium))
                 Text("上下文交接")
-                T3HarnessMark(runtime: from.runtime, size: 13)
-                Text(from.label)
+                T3HarnessMark(runtime: handoff.from.runtime, size: 13)
+                Text(handoff.from.label)
                 Image(systemName: "arrow.right").font(.system(size: 9, weight: .medium))
-                T3HarnessMark(runtime: to.runtime, size: 13)
-                Text(to.label)
+                T3HarnessMark(runtime: handoff.to.runtime, size: 13)
+                Text(handoff.to.label)
               }
               .lineLimit(1).truncationMode(.middle)
               .font(Theme.Typography.meta)
@@ -596,7 +572,7 @@ struct ConversationView: View {
             // Keep one identity per row: a newer message must not rebuild a reply that is still streaming.
             .gEntrance(isNew: isNew)
           }
-          .padding(.bottom, spacingAfter(index: index, in: visible))
+          .padding(.bottom, context.spacingAfter)
         }
         .onAppear {
           unreadDividerSequence = thread.firstUnreadReplySequence
@@ -660,8 +636,7 @@ struct ConversationView: View {
               if !follow, let first = unseenUpdates.first {
                 let labelText: String = {
                   if unseenUpdates.count > 1 { return "\(unseenUpdates.count) 条新任务动态" }
-                  return first.run?.status == .failed
-                    ? "任务失败" : "新任务结果"
+                  return first.failed ? "任务失败" : "新任务结果"
                 }()
                 Button {
                   seenFinishedWorkerIDs.insert(first.id)
@@ -843,31 +818,6 @@ struct ConversationView: View {
     .allowsHitTesting(false)
   }
 
-  private func handoffSide(_ message: WorkspaceMessage) -> (runtime: RuntimeKind, model: String, label: String)? {
-    guard let raw = message.senderRuntime, let runtime = RuntimeKind(rawValue: raw) else { return nil }
-    let model = message.senderModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let name = T3PickerModelName(model, id: model, runtime: runtime).compact
-    return (runtime, model, runtime.chooserLabel + (model.isEmpty ? "" : " · " + name))
-  }
-
-  private func spacingAfter(index: Int, in visible: [WorkspaceMessage]) -> CGFloat {
-    guard index + 1 < visible.count else { return 0 }
-    let current = visible[index]
-    let next = visible[index + 1]
-    let sameSender = current.role == next.role && current.senderAgentID == next.senderAgentID
-      && current.senderName == next.senderName && !showsDaySeparator(before: index + 1, in: visible)
-    return sameSender ? 0 : 8
-  }
-
-  // The caller supplies the index so checking a date break stays constant time.
-  private func showsDaySeparator(before index: Int, in visible: [WorkspaceMessage]) -> Bool {
-    guard index > 0 else { return true }
-    let previous = visible[index - 1].createdAt
-    let date = visible[index].createdAt
-    return !Calendar.current.isDate(previous, inSameDayAs: date)
-      || date.timeIntervalSince(previous) >= 60 * 60
-  }
-
   private func pillOffset(for selection: QuoteSelection) -> CGFloat {
     let halfPill: CGFloat = 58
     let width = max(selection.container.width, 240)
@@ -1009,6 +959,205 @@ private struct ConversationTurnRail: View {
   }
 }
 
+@MainActor @Observable private final class TranscriptScrollTracker {
+  var visibleIDs: Set<UUID> = []
+  var activeTick = 0
+}
+
+/// The only view that reads the scroll tracker, so scrolling re-evaluates the rail alone.
+private struct TrackedTurnRail: View {
+  let tracker: TranscriptScrollTracker
+  let messages: [WorkspaceMessage]
+  let turns: [WorkspaceMessage]
+  let highlightedMessageID: UUID?
+  let follow: Bool
+  let jumpTo: (UUID) -> Void
+
+  var body: some View {
+    let visibleIDs = tracker.visibleIDs
+    ConversationTurnRail(turns: turns, highlightedMessageID: highlightedMessageID,
+      visibleSequence: visibleIDs.isEmpty ? nil : messages.last(where: { visibleIDs.contains($0.id) })?.sequence,
+      activeIndex: follow ? 27 : tracker.activeTick, jumpTo: jumpTo)
+  }
+}
+
+private struct TranscriptHandoff {
+  struct Side {
+    let runtime: RuntimeKind
+    let model: String
+    let label: String
+  }
+  let from: Side
+  let to: Side
+
+  /// Nil unless the runtime or a known model changed between two replies.
+  init?(from previous: WorkspaceMessage, to message: WorkspaceMessage) {
+    guard let from = Self.side(previous), let to = Self.side(message),
+      from.runtime != to.runtime || (!from.model.isEmpty && !to.model.isEmpty && from.model != to.model)
+    else { return nil }
+    self.from = from
+    self.to = to
+  }
+
+  private static func side(_ message: WorkspaceMessage) -> Side? {
+    guard let raw = message.senderRuntime, let runtime = RuntimeKind(rawValue: raw) else { return nil }
+    let model = message.senderModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let name = T3PickerModelName(model, id: model, runtime: runtime).compact
+    return Side(runtime: runtime, model: model,
+      label: runtime.chooserLabel + (model.isEmpty ? "" : " · " + name))
+  }
+}
+
+/// What a transcript row needs to know about its neighbors.
+private struct TranscriptRowContext {
+  /// The user message this row answers.
+  var prompt: String?
+  var handoff: TranscriptHandoff?
+  var showsDaySeparator = true
+  var spacingAfter: CGFloat = 0
+}
+
+private struct FinishedWorker {
+  let id: UUID
+  let failed: Bool
+}
+
+/// Reuses everything derived from the transcript's structure while a reply is streaming.
+/// Streaming content must stay out of the cache, so messages that can still change are kept as
+/// indices and read from the current array.
+@MainActor private final class TranscriptDerivedCache {
+  struct Derived {
+    /// Nil when every message is visible and already in order.
+    var visibleIndices: [Int]?
+    var activeWorkerIndices: [Int] = []
+    var queuedIndices: [Int] = []
+    var userTurns: [WorkspaceMessage] = []
+    var finishedWorkers: [FinishedWorker] = []
+    var finishedWorkerIDs: [UUID] = []
+    /// One entry per visible message.
+    var rows: [TranscriptRowContext] = []
+
+    func visible(in messages: [WorkspaceMessage]) -> [WorkspaceMessage] {
+      visibleIndices.map { $0.map { messages[$0] } } ?? messages
+    }
+  }
+
+  /// Every message field that `derive` reads. A field added there belongs here too.
+  private struct Key {
+    let id: UUID
+    let role: MessageRole
+    let kind: MessageKind
+    let sequence: Int
+    let createdAt: Date
+    let hidden: Bool
+    let isActiveBackgroundJob: Bool
+    let workerStatus: RunStatus?
+    let senderAgentID: UUID?
+    let senderName: String?
+    let senderRuntime: String?
+    let senderModel: String?
+    let userText: String?
+    let userAttachments: [WorkspaceAttachment]
+
+    init(_ message: WorkspaceMessage) {
+      id = message.id
+      role = message.role
+      kind = message.kind
+      sequence = message.sequence
+      createdAt = message.createdAt
+      hidden = message.hidden
+      isActiveBackgroundJob = message.isActiveBackgroundJob
+      workerStatus = message.isWorkerTask ? message.run?.status : nil
+      senderAgentID = message.senderAgentID
+      senderName = message.senderName
+      senderRuntime = message.senderRuntime
+      senderModel = message.senderModel
+      userText = message.role == .user ? message.text : nil
+      userAttachments = message.role == .user ? message.attachments : []
+    }
+
+    /// Compares in place so an unchanged transcript is confirmed without building new keys.
+    func matches(_ message: WorkspaceMessage) -> Bool {
+      guard id == message.id, role == message.role, kind == message.kind,
+        sequence == message.sequence, createdAt == message.createdAt, hidden == message.hidden,
+        isActiveBackgroundJob == message.isActiveBackgroundJob,
+        senderAgentID == message.senderAgentID, senderName == message.senderName,
+        senderRuntime == message.senderRuntime, senderModel == message.senderModel
+      else { return false }
+      if kind == .workerTask, workerStatus != message.run?.status { return false }
+      if role == .user, userText != message.text || userAttachments != message.attachments { return false }
+      return true
+    }
+  }
+
+  private var keys: [Key] = []
+  private var queuedIDs: Set<UUID> = []
+  private var calendar: Calendar?
+  private var cached = Derived()
+
+  func derived(
+    from messages: [WorkspaceMessage], queuedIDs: Set<UUID>, calendar: Calendar = .current
+  ) -> Derived {
+    if self.calendar == calendar, self.queuedIDs == queuedIDs, keys.count == messages.count,
+      messages.indices.allSatisfy({ keys[$0].matches(messages[$0]) }) {
+      return cached
+    }
+    keys = messages.map { Key($0) }
+    self.queuedIDs = queuedIDs
+    self.calendar = calendar
+    cached = Self.derive(from: messages, queuedIDs: queuedIDs, calendar: calendar)
+    return cached
+  }
+
+  private static func derive(
+    from messages: [WorkspaceMessage], queuedIDs: Set<UUID>, calendar: Calendar
+  ) -> Derived {
+    var order = Array(messages.indices)
+    let inOrder = order.dropFirst().allSatisfy { messages[$0 - 1].sequence <= messages[$0].sequence }
+    if !inOrder { order.sort { messages[$0].sequence < messages[$1].sequence } }
+
+    var result = Derived()
+    result.activeWorkerIndices = messages.indices.filter { messages[$0].isActiveBackgroundJob }
+    result.queuedIndices = order.filter { queuedIDs.contains(messages[$0].id) }
+    let visible = order.filter {
+      let message = messages[$0]
+      return !message.hidden && !message.isActiveBackgroundJob && !queuedIDs.contains(message.id)
+    }
+    result.visibleIndices = inOrder && visible.count == messages.count ? nil : visible
+    result.rows.reserveCapacity(visible.count)
+
+    var previous: WorkspaceMessage?
+    var previousAssistant: WorkspaceMessage?
+    var prompt: String?
+    for index in visible {
+      let message = messages[index]
+      var row = TranscriptRowContext()
+      if let previous {
+        row.showsDaySeparator = !calendar.isDate(previous.createdAt, inSameDayAs: message.createdAt)
+          || message.createdAt.timeIntervalSince(previous.createdAt) >= 60 * 60
+        let sameSender = previous.role == message.role && previous.senderAgentID == message.senderAgentID
+          && previous.senderName == message.senderName && !row.showsDaySeparator
+        result.rows[result.rows.count - 1].spacingAfter = sameSender ? 0 : 8
+      }
+      if message.role == .assistant {
+        row.prompt = prompt
+        row.handoff = previousAssistant.flatMap { TranscriptHandoff(from: $0, to: message) }
+        previousAssistant = message
+      } else if message.role == .user {
+        prompt = message.text
+        result.userTurns.append(message)
+      }
+      if message.isWorkerTask, let status = message.run?.status, status == .completed || status == .failed {
+        result.finishedWorkers.append(FinishedWorker(id: message.id, failed: status == .failed))
+      }
+      result.rows.append(row)
+      previous = message
+    }
+    result.finishedWorkerIDs = result.finishedWorkers.map(\.id)
+    return result
+  }
+}
+
 private struct TranscriptScroll<Row: View>: View {
   let messages: [WorkspaceMessage]
   let jump: TranscriptJump?
@@ -1023,8 +1172,8 @@ private struct TranscriptScroll<Row: View>: View {
   let onSelectionChange: (QuoteSelection?) -> Void
   @ViewBuilder let row: (Int, WorkspaceMessage) -> Row
 
-  @State private var activeTick = 0
-  @State private var visibleIDs: Set<UUID> = []
+  // Never read this in `body`: that would re-evaluate the whole transcript while scrolling.
+  @State private var scrollTracker = TranscriptScrollTracker()
   @State private var position = ScrollPosition()
   private enum Target: Hashable { case bottom }
   @State private var phase = ScrollPhase.idle
@@ -1048,7 +1197,8 @@ private struct TranscriptScroll<Row: View>: View {
     .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
     .scrollPosition($position)
     .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.15) { ids in
-      visibleIDs = Set(ids)
+      let visible = Set(ids)
+      if scrollTracker.visibleIDs != visible { scrollTracker.visibleIDs = visible }
     }
     .onScrollGeometryChange(for: ScrollEdges.self, of: ScrollEdges.init) { old, edges in
       if scrolled != edges.offTop { scrolled = edges.offTop }
@@ -1065,7 +1215,7 @@ private struct TranscriptScroll<Row: View>: View {
       let fraction = (geometry.contentOffset.y + geometry.contentInsets.top) / range
       return Int((min(1, max(0, fraction)) * CGFloat(min(28, userTurns.count) - 1)).rounded())
     } action: { _, tick in
-      activeTick = tick
+      if scrollTracker.activeTick != tick { scrollTracker.activeTick = tick }
     }
     .onScrollPhaseChange { _, next, context in
       if isUserScroll && next == .idle {
@@ -1083,9 +1233,8 @@ private struct TranscriptScroll<Row: View>: View {
       if userTurns.count >= 4 {
         GeometryReader { geometry in
           if geometry.size.width >= 720 {
-            ConversationTurnRail(turns: userTurns, highlightedMessageID: highlightedMessageID,
-              visibleSequence: visibleIDs.isEmpty ? nil : messages.last(where: { visibleIDs.contains($0.id) })?.sequence,
-              activeIndex: follow ? 27 : activeTick, jumpTo: jumpTo)
+            TrackedTurnRail(tracker: scrollTracker, messages: messages, turns: userTurns,
+              highlightedMessageID: highlightedMessageID, follow: follow, jumpTo: jumpTo)
               .frame(maxHeight: .infinity)
               .padding(.bottom, composerDockHeight)
           }
@@ -2388,6 +2537,7 @@ private struct MessageView: View {
                       showsThinkingPreview: true, runDuration: message.run?.duration,
                       thinkingDuration: bubble.thinkingDuration,
                       thinkingStartedAt: running && bubble.id == turns.last?.id ? activity?.startedAt : nil)
+                      .equatable()
                   }
                   if spoken {
                     let streaming = running && bubble.id == lastSpokenID
@@ -2685,6 +2835,7 @@ private struct LiveWorkersCapsule: View {
           } else {
             TimelineView(rows: trace, isRunning: worker.run?.status == .running, stage: activity?.stage,
               showsDisclosure: multiple)
+              .equatable()
           }
         }
         if worker.id != workers.last?.id { Hairline() }

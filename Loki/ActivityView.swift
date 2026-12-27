@@ -262,16 +262,171 @@ struct ElapsedLabel: View {
   let size: CGFloat
   var prefix: String = ""
   var minimumSeconds: TimeInterval = 0
+  // Advances only when the text changes width, never on an ordinary tick.
+  @State private var sizeRevision = 0
 
   var body: some View {
-    let start = startedAt.addingTimeInterval(minimumSeconds)
-    SwiftUI.TimelineView(.periodic(from: start, by: 1)) { context in
-      let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-      if elapsed >= minimumSeconds {
-        Text(prefix + formatElapsed(elapsed)).font(.system(size: size)).monospacedDigit()
-          .foregroundStyle(Theme.Palette.textTertiary)
+    ElapsedText(
+      startedAt: startedAt, fontSize: size, prefix: prefix, minimumSeconds: minimumSeconds,
+      sizeRevision: sizeRevision, onSizeChange: { sizeRevision &+= 1 })
+  }
+}
+
+private struct ElapsedText: NSViewRepresentable {
+  let startedAt: Date
+  let fontSize: CGFloat
+  let prefix: String
+  let minimumSeconds: TimeInterval
+  let sizeRevision: Int
+  let onSizeChange: () -> Void
+
+  func makeNSView(context: Context) -> ElapsedTextView {
+    let view = ElapsedTextView()
+    updateNSView(view, context: context)
+    return view
+  }
+
+  func updateNSView(_ view: ElapsedTextView, context: Context) {
+    view.onSizeChange = onSizeChange
+    view.configure(
+      startedAt: startedAt, fontSize: fontSize, prefix: prefix, minimumSeconds: minimumSeconds)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: ElapsedTextView, context: Context) -> CGSize? {
+    nsView.reportedSize = nsView.textSize
+    return nsView.textSize
+  }
+
+  static func dismantleNSView(_ view: ElapsedTextView, coordinator: ()) {
+    ElapsedClock.shared.remove(view)
+  }
+}
+
+/// Draws its own text because `NSTextField` invalidates layout whenever its string changes.
+private final class ElapsedTextView: NSView {
+  private static let color = NSColor(Theme.Palette.textTertiary)
+
+  var onSizeChange: (() -> Void)?
+  /// The size SwiftUI last laid out.
+  var reportedSize: NSSize?
+  private(set) var textSize = NSSize.zero
+  private var startedAt = Date.distantFuture
+  private var fontSize: CGFloat = 0
+  private var prefix = ""
+  private var minimumSeconds: TimeInterval = 0
+  private var font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+  private var text = ""
+  /// The text with every digit replaced by zero. Monospaced digits make equal shapes equally wide.
+  private var shape = ""
+
+  override var isFlipped: Bool { true }
+  override var intrinsicContentSize: NSSize { textSize }
+
+  // Several labels sit inside buttons, which must keep receiving the click.
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func isAccessibilityElement() -> Bool { !text.isEmpty }
+  override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+  override func accessibilityValue() -> Any? { text }
+
+  func configure(startedAt: Date, fontSize: CGFloat, prefix: String, minimumSeconds: TimeInterval) {
+    let fontChanged = self.fontSize != fontSize
+    guard fontChanged || self.startedAt != startedAt || self.prefix != prefix
+      || self.minimumSeconds != minimumSeconds else { return }
+    self.startedAt = startedAt
+    self.fontSize = fontSize
+    self.prefix = prefix
+    self.minimumSeconds = minimumSeconds
+    if fontChanged { font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .regular) }
+    refresh(remeasure: fontChanged)
+  }
+
+  func tick() {
+    refresh()
+    guard let reportedSize, reportedSize != textSize else { return }
+    self.reportedSize = textSize
+    onSizeChange?()
+  }
+
+  private func refresh(remeasure: Bool = false) {
+    let elapsed = TimeInterval(
+      max(0, ElapsedClock.currentSecond - Int(startedAt.timeIntervalSinceReferenceDate.rounded())))
+    let nextText = elapsed >= minimumSeconds ? prefix + formatElapsed(elapsed) : ""
+    guard remeasure || nextText != text else { return }
+    text = nextText
+    needsDisplay = true
+    let nextShape = String(nextText.map { $0.isNumber ? "0" : $0 })
+    guard remeasure || nextShape != shape else { return }
+    shape = nextShape
+    let measured: NSSize = nextText.isEmpty ? .zero : attributedText.size()
+    textSize = NSSize(width: ceil(measured.width), height: ceil(measured.height))
+    invalidateIntrinsicContentSize()
+  }
+
+  private var attributedText: NSAttributedString {
+    NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: Self.color])
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard !text.isEmpty else { return }
+    attributedText.draw(at: .zero)
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil {
+      refresh()
+      ElapsedClock.shared.add(self)
+    } else {
+      ElapsedClock.shared.remove(self)
+    }
+  }
+}
+
+/// One wake-up per second for every mounted elapsed label, and none when no label is mounted.
+@MainActor private final class ElapsedClock {
+  static let shared = ElapsedClock()
+  private let views = NSHashTable<ElapsedTextView>.weakObjects()
+  private var task: Task<Void, Never>?
+
+  /// Whole seconds keep labels from skipping or repeating a value when a wake-up is slightly off.
+  static var currentSecond: Int {
+    Int((Date.timeIntervalSinceReferenceDate + 0.05).rounded(.down))
+  }
+
+  func add(_ view: ElapsedTextView) {
+    views.add(view)
+    guard task == nil else { return }
+    task = Task {
+      while !Task.isCancelled {
+        let now = Date.timeIntervalSinceReferenceDate
+        try? await Task.sleep(
+          for: .seconds(now.rounded(.down) + 1 - now), tolerance: .milliseconds(20))
+        guard !Task.isCancelled else { return }
+        tick()
       }
     }
+  }
+
+  func remove(_ view: ElapsedTextView) {
+    views.remove(view)
+    if views.allObjects.isEmpty { stop() }
+  }
+
+  private func tick() {
+    let mounted = views.allObjects
+    if mounted.isEmpty { stop() }
+    for view in mounted { view.tick() }
+  }
+
+  private func stop() {
+    task?.cancel()
+    task = nil
   }
 }
 
