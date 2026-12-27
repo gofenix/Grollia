@@ -198,6 +198,22 @@ public enum StreamProtocol {
   public var model = ""
   public var effort = ""
   public var permissionMode = BotPermissionMode.storedDefault
+  public var extraSkills: [String] = []
+  public var extraEnvironment: [String: String] = [:]
+  public var ephemeralSession = false
+  var allowsEmptyReply = false
+
+  @discardableResult public func abort() -> Bool {
+    guard runtime == .pi, !terminal, process.isRunning else { return false }
+    do { try send(["type": "abort"]) } catch { return false }
+    // Allow Pi to flush the session before releasing its process slot.
+    Task { [weak self] in
+      try? await Task.sleep(for: .seconds(5))
+      if self?.running == true { self?.cancel() }
+    }
+    return true
+  }
+
   public var keepsProcessAlive = false
   @ObservationIgnored var environment = ProcessInfo.processInfo.environment
 
@@ -340,7 +356,7 @@ public enum StreamProtocol {
       throw RuntimeFailure("\(runtime.rawValue) 暂不支持接收图片。请去掉图片，或将此 Bot 切换到 Claude 或 Pi。")
     }
     // Choose Pi’s session ID before launching so a later turn can resume it.
-    let resume = sessionID ?? (runtime == .pi ? UUID().uuidString.lowercased() : nil)
+    let resume = sessionID ?? (runtime == .pi && !ephemeralSession ? UUID().uuidString.lowercased() : nil)
     self.sessionID = resume
     if sessionID == nil, let resume { session(resume) }
     let restrictTools = isRouter || toolsDisabled
@@ -375,6 +391,10 @@ public enum StreamProtocol {
       }
     }
     if runtime == .pi {
+      for path in extraSkills where !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        arguments += ["--skill", path]
+      }
+      if resume == nil { arguments.append("--no-session") }
       let root = PiSessionLog.directory
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       piDirectory = root
@@ -383,7 +403,7 @@ public enum StreamProtocol {
     awaitingProcessExit = true
     do {
       try process.start(
-      binary: binary, arguments: arguments, directory: directory, environment: environment,
+      binary: binary, arguments: arguments, directory: directory, environment: environment.merging(extraEnvironment) { _, new in new },
       receive: { [weak self] in self?.receive($0) },
       exited: { [weak self] status in
         guard let self else { return }
@@ -438,6 +458,7 @@ public enum StreamProtocol {
     }
     guard !running else { throw RuntimeFailure("A turn is already running.") }
     self.emit = emit
+    allowsEmptyReply = false
     receivedText = false
     lastAssistantUsage = nil
     streamedMessageText = ""
@@ -522,6 +543,11 @@ public enum StreamProtocol {
   }
   private func handle(_ object: [String: Any]) throws {
     let type = object["type"] as? String ?? ""
+    if runtime == .pi, type == "response", object["success"] as? Bool == false,
+      object["command"] as? String == "prompt" {
+      fail(object["error"] as? String ?? "Pi rejected the prompt.")
+      return
+    }
     let isInventory = (runtime == .claude && type == "system" && object["subtype"] as? String == "init")
       || (runtime == .pi && type == "session_init")
     if isInventory {
@@ -679,7 +705,7 @@ public enum StreamProtocol {
         fail("Pi turn was aborted.")
         return
       }
-      completeTurn(keepAlive: keepsProcessAlive, missingOutput: receivedText ? nil : "Pi returned no text.")
+      completeTurn(keepAlive: keepsProcessAlive, missingOutput: receivedText || allowsEmptyReply ? nil : "Pi returned no text.")
       return
     }
     if type == "agent_end" { completed = true }

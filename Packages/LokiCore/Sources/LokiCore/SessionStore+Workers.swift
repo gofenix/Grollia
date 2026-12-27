@@ -87,6 +87,11 @@ extension SessionStore {
       let attachments = messages.flatMap { $0.attachments + ($0.quotedMessage?.attachments ?? []) }
       var input = SessionContext.composed(task, quoting: nil,
         files: AttachmentStore.handoff(attachments, to: thread.workingDirectory, turn: reply.id))
+      if let record = delegationTask(forWorker: reply.id), record.workerSessionID != nil,
+        reply.previousWorkerID != nil {
+        input = "Continue this job from its saved progress. Check prior effects before repeating work.\n" + input
+        if let summary = record.resultSummary { input += "\nLast checkpoint: " + summary }
+      }
       if let output = try? artifactStore?.prepare(for: reply.id) {
         input += """
 
@@ -100,12 +105,19 @@ extension SessionStore {
           """
       }
       input = knowledgeAttachTurn(input, agent: agent, thread: thread, run: run, query: task,
-        resident: false, skills: true, sessionID: run.id.uuidString)
+        resident: false, skills: true, sessionID: run.cliSessionID ?? run.id.uuidString)
       startTurn(input, reply: reply, run: run, in: thread, agent: agent, images: AttachmentStore.images(of: attachments))
     }
   }
   func announceWorkerResult(_ reply: Message, in thread: ChatThread, failed: Bool) {
     commitWorkerResult(reply, failed: failed)
+    if thread.kind == .direct, thread.agent?.runtime == .pi {
+      guard let task = delegationTask(forWorker: reply.id), task.workerMessageID == reply.id,
+        [.failed, .succeeded].contains(task.status) else { return }
+      reply.hidden = true
+      queuePiCompletion(reply, in: thread)
+      return
+    }
     guard beginOutboxDelivery(reply) else { return }
     thread.hasUnreadTaskUpdate = true
     if failed { thread.hasUnreadTaskFailure = true }

@@ -227,7 +227,7 @@ extension SessionStore {
     return task.revision == expected
   }
 
-  private func startDelegation(_ command: DelegationCommand) -> DelegationCommandResult {
+  private func startDelegation(_ command: DelegationCommand, priority: DelegationPriority? = nil) -> DelegationCommandResult {
     guard let threadID = command.threadID,
       let thread = ((try? context.fetch(FetchDescriptor<ChatThread>())) ?? []).first(where: {
         $0.id == threadID
@@ -237,6 +237,7 @@ extension SessionStore {
     else { return reject("无法启动任务。", task: nil) }
     let worker = makeWorker(prompt, sources: command.sourceMessageIDs, in: thread, agent: agent)
     guard let task = ensureDelegation(for: worker) else { return reject("无法保存任务。", task: nil) }
+    if let priority { task.priority = priority }
     recordInboxCommand(command, task: task)
     guard save() else { return reject("无法保存任务。", task: task) }
     drainWorkers()
@@ -305,11 +306,11 @@ extension SessionStore {
     guard let id = command.taskID, let task = delegationTask(id: id) ?? delegationTask(forWorker: id)
     else { return reject("找不到任务。", task: nil) }
     guard cas(task, expected: command.expectedRevision) else { return reject("陈旧命令。", task: task) }
-    recordInboxCommand(command, task: task)
-    if task.status == .running {
-      invalidateLease(task, reason: "paused")
-      if let workerID = task.workerMessageID { stopWorkerProcess(workerID) }
+    guard [.queued, .running, .waiting].contains(task.status) else {
+      return reject("任务当前不能暂停。", task: task)
     }
+    recordInboxCommand(command, task: task)
+    suspendWorker(task, reason: command.note ?? "paused")
     task.status = .paused
     task.updatedAt = delegationNow()
     guard save() else { return reject("无法保存暂停。", task: task) }
@@ -323,7 +324,11 @@ extension SessionStore {
     guard task.status == .paused || task.status == .waiting else {
       return reject("任务当前不能恢复。", task: task)
     }
+    if let note = command.note, !note.isEmpty { task.prompt += "\n\nResume guidance: " + note }
     task.status = .queued
+    if let id = task.workerMessageID, let worker = workerMessage(id) {
+      prepareResumedWorker(worker, task: task)
+    }
     task.nextWakeAt = nil
     task.waitCorrelationID = nil
     task.queuedAt = delegationNow()
@@ -348,20 +353,19 @@ extension SessionStore {
     return accept(delegationTask(id: task.id) ?? task)
   }
 
-  private func waitDelegation(_ command: DelegationCommand) -> DelegationCommandResult {
+  private func waitDelegation(_ command: DelegationCommand, nextStep: String? = nil) -> DelegationCommandResult {
     guard let id = command.taskID, let task = delegationTask(id: id) ?? delegationTask(forWorker: id)
     else { return reject("找不到任务。", task: nil) }
     guard cas(task, expected: command.expectedRevision) else { return reject("陈旧命令。", task: task) }
+    guard [.queued, .running, .succeeded].contains(task.status) else { return reject("任务当前不能等待。", task: task) }
+    suspendWorker(task, reason: "waiting")
     task.status = .waiting
+    if let summary = command.prompt { task.resultSummary = String(summary.prefix(1600)) }
     task.waitCorrelationID = command.correlationID
     task.waitRevision = task.revision
     task.nextWakeAt = nil
-    if let workerID = task.workerMessageID {
-      workerFences.removeValue(forKey: workerID)
-      if workerAdapters[workerID] != nil { stopWorkerProcess(workerID) }
-    }
     let checkpoint = DelegationCheckpoint(
-      taskID: task.id, taskRevision: task.revision, nextStep: "wait",
+      taskID: task.id, taskRevision: task.revision, completedSteps: command.prompt.map { [$0] } ?? [], nextStep: nextStep ?? "wait",
       waitCondition: command.note, callbackCorrelationID: command.correlationID, at: delegationNow())
     context.insert(checkpoint)
     task.updatedAt = delegationNow()
@@ -419,5 +423,114 @@ extension SessionStore {
     if let workerID = task.workerMessageID { workerFences.removeValue(forKey: workerID) }
     task.fenceToken += 1
     task.leaseExpiresAt = nil
+  }
+}
+
+extension SessionStore {
+  private func suspendWorker(_ task: DelegationTask, reason: String) {
+    guard task.status == .running, let id = task.workerMessageID, let worker = workerMessage(id) else { return }
+    pendingSteerAcks.removeValue(forKey: task.id)
+    invalidateLease(task, reason: reason)
+    markWorkerStopped(worker, cancelTask: false)
+    if task.workerSessionID != nil { worker.hidden = true }
+    // An explicit suspension is not a failed attempt.
+    task.budgetRemaining += 1
+    if (workerAdapters[id] as? StreamAdapter)?.abort() != true { stopWorkerProcess(id) }
+  }
+
+  func prepareResumedWorker(_ worker: Message, task: DelegationTask) {
+    if task.workerSessionID != nil, worker.run != nil, let thread = worker.thread, let agent = thread.agent {
+      // Keep the previous run as evidence. drainWorkers waits for its confirmed exit.
+      _ = makeWorker(task.prompt, sources: task.sourceMessageIDs, in: thread, agent: agent, previous: worker)
+    } else {
+      worker.dispatchedTask = task.prompt
+      worker.run = nil
+    }
+  }
+
+  public func colleagueStartJob(goal: String, priority: DelegationPriority? = nil, in thread: ChatThread,
+    sourceMessageIDs: [UUID] = []) -> DelegationCommandResult {
+    guard thread.kind == .direct, !thread.archived else { return reject("此会话不可用。", task: nil) }
+    return startDelegation(.init(kind: .start, threadID: thread.id, prompt: goal, sourceMessageIDs: sourceMessageIDs),
+      priority: priority)
+  }
+
+  public func colleagueListJobs(in thread: ChatThread) -> [DelegationTaskSnapshot] {
+    let id = thread.id
+    let query = FetchDescriptor<DelegationTask>(predicate: #Predicate { $0.threadID == id },
+      sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
+    return ((try? context.fetch(query)) ?? []).map(\.snapshot)
+  }
+
+  public func colleagueShowJob(id: UUID, in thread: ChatThread) -> String? {
+    guard let task = delegationTask(id: id), task.threadID == thread.id else { return nil }
+    let run = task.workerMessageID.flatMap { workerMessage($0)?.run }
+    let step = run?.steps.filter { $0.finishedAt == nil }.max { $0.sequence < $1.sequence }
+    let elapsed = max(0, Int((task.status == .running ? delegationNow() : task.updatedAt)
+      .timeIntervalSince(task.createdAt)))
+    return [
+      "\(id) revision=\(task.revision) status=\(task.status.rawValue) elapsed=\(elapsed)s",
+      step.map { "step=\($0.name) \($0.summary.prefix(180))" },
+      "goal=\(task.prompt.prefix(600))", task.resultSummary, run?.errorMessage, task.freezeReason,
+    ].compactMap { $0 }.joined(separator: "\n")
+  }
+
+  private func colleagueCommand(_ kind: DelegationCommandKind, _ id: UUID, _ revision: Int?,
+    _ thread: ChatThread, note: String? = nil) -> DelegationCommandResult {
+    guard delegationTask(id: id)?.threadID == thread.id else { return reject("找不到任务。", task: nil) }
+    return applyDelegationCommand(.init(kind: kind, taskID: id, expectedRevision: revision, note: note))
+  }
+
+  public func colleagueSteerJob(id: UUID, note: String, expectedRevision: Int? = nil,
+    in thread: ChatThread) -> DelegationCommandResult {
+    colleagueCommand(.steer, id, expectedRevision, thread, note: note)
+  }
+
+  public func colleaguePauseJob(id: UUID, reason: String? = nil, expectedRevision: Int? = nil,
+    in thread: ChatThread) -> DelegationCommandResult {
+    colleagueCommand(.pause, id, expectedRevision, thread, note: reason)
+  }
+
+  public func colleagueResumeJob(id: UUID, note: String? = nil, expectedRevision: Int? = nil,
+    in thread: ChatThread) -> DelegationCommandResult {
+    colleagueCommand(.resume, id, expectedRevision, thread, note: note)
+  }
+
+  public func colleagueCancelJob(id: UUID, expectedRevision: Int? = nil,
+    in thread: ChatThread) -> DelegationCommandResult {
+    colleagueCommand(.cancel, id, expectedRevision, thread)
+  }
+
+  public func colleagueWaitJob(id: UUID, waitFor: String, summary: String, nextStep: String? = nil,
+    expectedRevision: Int? = nil, in thread: ChatThread) -> DelegationCommandResult {
+    guard delegationTask(id: id)?.threadID == thread.id, !waitFor.isEmpty else {
+      return reject("找不到任务或等待条件。", task: nil)
+    }
+    return waitDelegation(.init(kind: .wait, taskID: id, expectedRevision: expectedRevision,
+      prompt: summary, note: waitFor, correlationID: waitFor), nextStep: nextStep)
+  }
+
+  public func colleagueEscalateJob(id: UUID, question: String, in thread: ChatThread) -> Bool {
+    guard delegationTask(id: id)?.threadID == thread.id, let agent = thread.agent,
+      !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    let message = newAssistantMessage(in: thread, agent: agent)
+    message.text = question
+    message.replyToID = delegationTask(id: id)?.workerMessageID
+    thread.messages.append(message)
+    thread.updatedAt = .now
+    markReplyUnread(message, in: thread)
+    return save()
+  }
+
+  public func colleagueMarkSilent(replyID: UUID?, in thread: ChatThread, note: String? = nil) -> Bool {
+    let candidates = liveState(for: thread).foreground.filter { !$0.isGuestReply }
+    guard let id = replyID ?? (candidates.count == 1 ? candidates.first?.id : nil),
+      let reply = thread.messages.first(where: { $0.id == id && $0.run?.status == .running })
+      else { return false }
+    silentTurnIDs.insert(id)
+    reply.hidden = true
+    let adapter = concurrentPiTurns[id] ?? (workerAdapters[id] as? StreamAdapter) ?? resident[thread.id]
+    adapter?.allowsEmptyReply = true
+    return save()
   }
 }

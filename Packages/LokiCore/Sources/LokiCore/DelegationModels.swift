@@ -59,6 +59,8 @@ public struct DelegationTaskSnapshot: Codable, Equatable, Sendable {
   public let fenceToken: Int
   public let freezeReason: String?
   public let sourceMessageIDs: [UUID]
+  public let workerSessionID: String?
+  public let resultSummary: String?
 }
 
 public struct DelegationCommand: Codable, Equatable, Sendable {
@@ -151,6 +153,8 @@ struct PendingDelegationSteer {
   var launchEffort: String?
   public var authorizationScope: String
   public var workerMessageID: UUID?
+  public var workerSessionID: String?
+  public var resultSummary: String?
   public var originWorkerMessageID: UUID?
   public var previousWorkerMessageIDsData: Data?
   public var savedTaskID: UUID?
@@ -224,7 +228,8 @@ struct PendingDelegationSteer {
     DelegationTaskSnapshot(
       id: id, revision: revision, status: status, workerMessageID: workerMessageID,
       threadID: threadID, prompt: prompt, mayMutate: mayMutate, fenceToken: fenceToken,
-      freezeReason: freezeReason, sourceMessageIDs: sourceMessageIDs)
+      freezeReason: freezeReason, sourceMessageIDs: sourceMessageIDs,
+      workerSessionID: workerSessionID, resultSummary: resultSummary)
   }
 }
 

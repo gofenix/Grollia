@@ -75,7 +75,7 @@ extension SessionStore {
   }
 
   func routingFallbackNotice(runtime: RuntimeKind, evidence: RouterEvidence?) -> String? {
-    allowsNaturalLanguageRouting(runtime: runtime, evidence: evidence)
+    runtime == .pi || allowsNaturalLanguageRouting(runtime: runtime, evidence: evidence)
       ? nil : RuntimeCapabilities.noQualifiedRouterNotice
   }
 
@@ -162,6 +162,11 @@ extension SessionStore {
   }
 
   private func statusText(for id: UUID?, in thread: ChatThread, revisions: [UUID: Int]) -> String {
+    if thread.agent?.runtime == .pi {
+      let jobs = colleagueListJobs(in: thread).filter { id == nil || $0.id == id }
+      let summaries = jobs.compactMap { colleagueShowJob(id: $0.id, in: thread) }
+      return summaries.isEmpty ? "当前没有可报告的后台任务。" : summaries.joined(separator: "\n\n")
+    }
     let views = routeViews(in: thread, revisions: revisions)
     let selected = id.map { wanted in views.filter { $0.id == wanted } } ?? views
     if selected.isEmpty { return "当前没有可报告的后台任务。" }

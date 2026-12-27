@@ -18,7 +18,7 @@ extension SessionStore {
     let now = delegationNow()
     return ready.compactMap { reply -> (Message, Int, Date, Int)? in
       guard let task = ensureDelegation(for: reply) else { return nil }
-      guard task.status == .queued else { return nil }
+      guard task.status == .queued, task.workerMessageID == reply.id, workerAdapters[reply.id] == nil else { return nil }
       if isolatedResources.contains(task.resourceKey) { return nil }
       if let wake = task.nextWakeAt, wake > now { return nil }
       if task.budgetRemaining <= 0 { return nil }
@@ -63,6 +63,11 @@ extension SessionStore {
     attempt.status = .running
     context.insert(attempt)
     let run = Run(status: .running)
+    if task.launchRuntime == RuntimeKind.pi.rawValue {
+      if task.workerSessionID == nil { task.workerSessionID = UUID().uuidString.lowercased() }
+      run.cliSessionID = task.workerSessionID
+      attempt.nativeSessionID = task.workerSessionID
+    }
     reply.run = run
     attempt.runID = run.id
     workerFences[reply.id] = DelegationFence(
@@ -108,9 +113,11 @@ extension SessionStore {
   }
 
   func recordLateWorkerEvidence(_ reply: Message, event: String) {
-    guard let task = delegationTask(forWorker: reply.id), let attempt = currentAttempt(for: task)
-      ?? latestAttempt(taskID: task.id)
-    else { return }
+    // A resumed job may already have a newer attempt. Keep late evidence with its original run.
+    let workerID = reply.id
+    let query = FetchDescriptor<DelegationAttempt>(predicate: #Predicate { $0.workerMessageID == workerID },
+      sortBy: [SortDescriptor(\.token, order: .reverse)])
+    guard let attempt = try? context.fetch(query).first else { return }
     let line = event.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !line.isEmpty else { return }
     if attempt.evidence.isEmpty { attempt.evidence = line } else { attempt.evidence += "\n" + line }
@@ -128,7 +135,8 @@ extension SessionStore {
       recordLateWorkerEvidence(reply, event: reply.text)
       return
     }
-    if task.status == .cancelled || task.status == .frozen || task.status == .isolated { return }
+    guard task.status == .running, task.workerMessageID == reply.id else { return }
+    task.resultSummary = String((failed ? reply.run?.errorMessage ?? reply.text : reply.text).prefix(1600))
     if let attempt = currentAttempt(for: task) {
       attempt.status = failed ? .failed : .completed
       attempt.endedAt = delegationNow()
@@ -344,7 +352,7 @@ extension SessionStore {
       task.waitCorrelationID = nil
       task.queuedAt = delegationNow()
       if let workerID = task.workerMessageID, let worker = workerMessage(workerID) {
-        worker.run = nil
+        prepareResumedWorker(worker, task: task)
       }
       item.status = .consumed
       item.taskID = task.id

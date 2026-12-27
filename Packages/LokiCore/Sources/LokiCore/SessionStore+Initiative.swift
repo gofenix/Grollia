@@ -2,9 +2,43 @@ import Foundation
 import SwiftData
 
 extension SessionStore {
+  // Leave the outbox pending until its summary is in a durable, hidden conversation input.
+  func queuePiCompletion(_ worker: Message, in thread: ChatThread) {
+    let id = thread.id
+    pendingPiCompletions[id, default: []].insert(worker.id)
+    piWakeTimers[id]?.cancel()
+    piWakeTimers[id] = Task { [weak self, weak thread] in
+      do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+      guard let self, let thread else { return }
+      self.piWakeTimers.removeValue(forKey: id)
+      self.flushPiCompletions(in: thread)
+    }
+  }
+
+  func flushPiCompletions(in thread: ChatThread) {
+    guard !shuttingDown, !thread.archived, thread.agent?.runtime == .pi,
+      piWakeTimers[thread.id] == nil, !isBusy(thread),
+      let ids = pendingPiCompletions.removeValue(forKey: thread.id) else { return }
+    let workers = thread.orderedMessages.filter { ids.contains($0.id) }
+    let summaries = workers.compactMap { worker -> String? in
+      guard let task = delegationTask(forWorker: worker.id), task.workerMessageID == worker.id,
+        [.succeeded, .failed].contains(task.status) else { return nil }
+      return colleagueShowJob(id: task.id, in: thread)
+    }
+    guard !summaries.isEmpty else { return }
+    let input = Message(role: .user, text: "Background job updates:\n" + summaries.joined(separator: "\n\n"),
+      sequence: nextSequence(in: thread))
+    input.hidden = true
+    input.isProactive = true
+    input.delivery = .pending
+    thread.messages.append(input)
+    for worker in workers { finishOutboxDelivery(worker, receipt: input.id.uuidString) }
+    if save() { drain(thread) }
+  }
+
   func queueWorkerWrapUp(_ worker: Message, in thread: ChatThread) {
     guard thread.kind == .direct, !thread.archived,
-      let agent = thread.agent,
+      let agent = thread.agent, agent.runtime != .pi,
       RuntimeCapabilities.supportsPersonalAgent(agent.runtime),
       worker.isWorkerTask,
       let status = worker.run?.status,
@@ -12,6 +46,10 @@ extension SessionStore {
     pendingWorkerWrapUps[thread.id] = worker.id
   }
   func flushWorkerWrapUp(in thread: ChatThread) {
+    if thread.agent?.runtime == .pi {
+      flushPiCompletions(in: thread)
+      return
+    }
     guard let workerID = pendingWorkerWrapUps[thread.id],
       let worker = thread.messages.first(where: { $0.id == workerID }),
       !isBusy(thread),
@@ -22,7 +60,7 @@ extension SessionStore {
   /// A wrap-up uses its own tool-free process.
   @discardableResult
   func startWorkerWrapUp(_ worker: Message, in thread: ChatThread) -> Bool {
-    guard let agent = thread.agent,
+    guard let agent = thread.agent, agent.runtime != .pi,
       RuntimeCapabilities.supportsPersonalAgent(agent.runtime),
       !isBusy(thread),
       !scheduleRunning("wrap", in: thread),
@@ -84,7 +122,7 @@ extension SessionStore {
 
   public func shouldSpeakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
     guard thread.kind == .direct, !thread.archived, let agent = thread.agent,
-      agent.enabled, agent.proactiveMinutes > 0, !isBusy(thread) else { return false }
+      agent.runtime != .pi, agent.enabled, agent.proactiveMinutes > 0, !isBusy(thread) else { return false }
     let quiet = TimeInterval(agent.proactiveMinutes * 60)
     guard now.timeIntervalSince(thread.updatedAt) >= quiet else { return false }
     if let last = agent.lastProactiveAt, now.timeIntervalSince(last) < quiet { return false }
