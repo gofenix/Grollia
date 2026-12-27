@@ -464,7 +464,6 @@ enum ReplyBlockWidth {
 
   private static func measure(_ source: String, limit: CGFloat) -> CGFloat {
     let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .regular)
-    let strong = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
     let inlineMono = NSFont.monospacedSystemFont(ofSize: Theme.Typography.inlineCodeSize, weight: .regular)
     var widest: CGFloat = 0
     var remaining = source.unicodeScalars[...]
@@ -473,8 +472,10 @@ enum ReplyBlockWidth {
       let raw = String(remaining[..<end])
       remaining = end == remaining.endIndex ? remaining[end...] : remaining[remaining.index(after: end)...]
       let trimmed = raw.trimmingCharacters(in: .whitespaces)
-      let face = headingFace(trimmed) ? strong : font
-      widest = max(widest, proseWidth(trimmed, font: face, inlineMono: inlineMono) + listIndent(trimmed))
+      // Heading styles are larger than the body font. Let the renderer fit them
+      // against the column instead of wrapping isolated frozen headings early.
+      if headingFace(trimmed) { return limit }
+      widest = max(widest, proseWidth(trimmed, font: font, inlineMono: inlineMono) + listIndent(trimmed))
       if widest >= limit { return limit }
     }
     return min(ceil(widest) + 8, limit)
