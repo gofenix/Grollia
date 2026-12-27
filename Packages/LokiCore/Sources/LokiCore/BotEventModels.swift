@@ -17,6 +17,7 @@ public enum BotEventStatus: String, Codable, Sendable {
   public var dedupeKey: String
   public var statusRaw: String
   public var payloadJSON: String
+  public var wakeInputID: UUID?
   public var sourceMessageID: UUID?
   public var jobID: UUID?
   public var jobRevision: Int?

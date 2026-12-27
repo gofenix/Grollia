@@ -4,7 +4,18 @@ import SwiftData
 extension SessionStore {
   // Leave the outbox pending until its summary is in a durable, hidden conversation input.
   func queuePiCompletion(_ worker: Message, in thread: ChatThread) {
+    guard let task = delegationTask(forWorker: worker.id) else { return }
     let id = thread.id
+    let event = BotEvent(botID: task.botID, threadID: id, kind: .workerFinished,
+      dedupeKey: BotEvent.dedupeKey(kind: .workerFinished, sourceID: worker.id, revision: task.revision),
+      sourceMessageID: worker.id, jobID: task.id, jobRevision: task.revision)
+    do {
+      if try !event.insertIfNew(in: context) {
+        let key = event.dedupeKey
+        let existing = try context.fetch(FetchDescriptor<BotEvent>(predicate: #Predicate { $0.dedupeKey == key })).first
+        guard existing?.status == .pending else { return }
+      }
+    } catch { errorMessage = error.localizedDescription; return }
     pendingPiCompletions[id, default: []].insert(worker.id)
     piWakeTimers[id]?.cancel()
     piWakeTimers[id] = Task { [weak self, weak thread] in
@@ -16,24 +27,26 @@ extension SessionStore {
   }
 
   func flushPiCompletions(in thread: ChatThread) {
-    guard !shuttingDown, !thread.archived, thread.agent?.runtime == .pi,
-      piWakeTimers[thread.id] == nil, !isBusy(thread),
-      let ids = pendingPiCompletions.removeValue(forKey: thread.id) else { return }
-    let workers = thread.orderedMessages.filter { ids.contains($0.id) }
-    let summaries = workers.compactMap { worker -> String? in
-      guard let task = delegationTask(forWorker: worker.id), task.workerMessageID == worker.id,
-        [.succeeded, .failed].contains(task.status) else { return nil }
-      return colleagueShowJob(id: task.id, in: thread)
+    let id = thread.id
+    guard piWakeTimers[id] == nil, !isBusy(thread),
+      let ids = pendingPiCompletions.removeValue(forKey: id) else { return }
+    let query = FetchDescriptor<BotEvent>(predicate: #Predicate { $0.threadID == id && $0.statusRaw == "pending" })
+    var summaries: [String] = []
+    var events: [BotEvent] = []
+    for event in (try? context.fetch(query)) ?? [] where event.kind == .workerFinished {
+      guard let workerID = event.sourceMessageID, ids.contains(workerID) else { continue }
+      guard !shuttingDown, !thread.archived, thread.agent?.runtime == .pi,
+        let task = delegationTask(forWorker: workerID), task.workerMessageID == workerID,
+        task.revision == event.jobRevision, [.succeeded, .failed].contains(task.status),
+        let summary = colleagueShowJob(id: task.id, in: thread) else {
+        event.markDiscarded()
+        continue
+      }
+      summaries.append(summary)
+      events.append(event)
     }
-    guard !summaries.isEmpty else { return }
-    let input = Message(role: .user, text: "Background job updates:\n" + summaries.joined(separator: "\n\n"),
-      sequence: nextSequence(in: thread))
-    input.hidden = true
-    input.isProactive = true
-    input.delivery = .pending
-    thread.messages.append(input)
-    for worker in workers { finishOutboxDelivery(worker, receipt: input.id.uuidString) }
-    if save() { drain(thread) }
+    guard !summaries.isEmpty else { save(); return }
+    enqueueWake("Background job updates:\n" + summaries.joined(separator: "\n\n"), events: events, in: thread)
   }
 
   func queueWorkerWrapUp(_ worker: Message, in thread: ChatThread) {

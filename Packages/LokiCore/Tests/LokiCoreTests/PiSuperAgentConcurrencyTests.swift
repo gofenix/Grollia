@@ -12,7 +12,7 @@ import Testing
 
     init() throws {
       container = try Persistence.makeContainer(inMemory: true)
-      store = SessionStore(context: container.mainContext)
+      store = SessionStore(context: container.mainContext, controlBridgeBaseDirectory: root)
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       let binary = root.appending(path: "pi")
       try #"""

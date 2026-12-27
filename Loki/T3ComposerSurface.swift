@@ -678,14 +678,14 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           _ = onPasteImages()
         }
         .disabled(!canPasteImages)
-        if canTeach || canSteer { Hairline().padding(.vertical, 3) }
+        if canTeach || (queuesOnSend && canSteer) { Hairline().padding(.vertical, 3) }
         if canTeach {
           actionRow("添加常用任务", symbol: "record.circle") {
             showActions = false
             onTeachRoutine()
           }
         }
-        if canSteer {
+        if queuesOnSend && canSteer {
           actionRow("补充到当前回复", symbol: "arrow.turn.down.right") {
             showActions = false
             onSteer()

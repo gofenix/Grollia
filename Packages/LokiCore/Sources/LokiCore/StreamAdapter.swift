@@ -200,6 +200,14 @@ public enum StreamProtocol {
   public var permissionMode = BotPermissionMode.storedDefault
   public var extraSkills: [String] = []
   public var extraEnvironment: [String: String] = [:]
+  // One credential per process, including all warm turns on the resident process.
+  @ObservationIgnored weak var controlBridge: LokiControlBridge?
+  @ObservationIgnored var controlToken: String?
+  private func revokeControlToken() {
+    if let controlToken { controlBridge?.revoke(controlToken) }
+    controlToken = nil
+  }
+
   public var ephemeralSession = false
   var allowsEmptyReply = false
 
@@ -280,7 +288,7 @@ public enum StreamProtocol {
   /// A busy resident process cannot accept a second ordinary turn.
   public var isRunningTurn: Bool { running }
   @ObservationIgnored private var sessionID: String?
-  @ObservationIgnored private var piDirectory: URL?
+  @ObservationIgnored var piDirectory: URL?
   @ObservationIgnored private var permissionInput: [UUID: [String: Any]] = [:]
   @ObservationIgnored private var emit: (RuntimeEvent) -> Void = { _ in }
   @ObservationIgnored private var session: (String) -> Void = { _ in }
@@ -395,9 +403,8 @@ public enum StreamProtocol {
         arguments += ["--skill", path]
       }
       if resume == nil { arguments.append("--no-session") }
-      let root = PiSessionLog.directory
+      let root = piDirectory ?? PiSessionLog.directory
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-      piDirectory = root
       arguments += ["--session-dir", root.path]
     }
     awaitingProcessExit = true
@@ -423,6 +430,7 @@ public enum StreamProtocol {
   }
 
   private func processExited(_ status: Int32) {
+    revokeControlToken()
     process.didExit()
     awaitingProcessExit = false
     defer { onProcessExit?() }
@@ -781,6 +789,7 @@ public enum StreamProtocol {
     } catch { fail("无法发送 CLI 权限响应") }
   }
   public func cancel() {
+    revokeControlToken()
     disarmTimeout()
     terminal = true
     helpProbe?.cancel()

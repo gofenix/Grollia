@@ -47,6 +47,11 @@ public enum LokiColleaguePrompt {
     ["LOKI_CTL_SOCKET": socketPath, "LOKI_CTL_TOKEN": token]
   }
 
+  public func updateContext(for token: String, context: BotControlContext) {
+    guard sessions[token] != nil else { return }
+    sessions[token] = context
+  }
+
   public func revoke(_ token: String) { sessions[token] = nil }
 
   public func shutdown() {

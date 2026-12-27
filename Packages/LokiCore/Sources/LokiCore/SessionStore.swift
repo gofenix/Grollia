@@ -18,7 +18,7 @@ import SwiftData
     WikiScopeLock.self, MagpieMapping.self, SkillRecord.self, SkillVersion.self, SkillExecution.self,
     InitiativePolicy.self, Subscription.self, SourceCursor.self, SourceInboxItem.self,
     InitiativeDecision.self, SubscriptionOutboxItem.self, ObserveCandidate.self,
-    OneShotCommitment.self,
+    OneShotCommitment.self, BotEvent.self,
   ])
   public static func makeContainer(at url: URL? = nil, inMemory: Bool = false) throws
     -> ModelContainer {
@@ -77,11 +77,15 @@ import SwiftData
   private let makeAntigravity: (String) -> any RuntimeConnection
   private let makeOpenCode: (String) -> any RuntimeConnection
   public init(context: ModelContext, artifacts: ArtifactStore? = nil,
+    controlBridgeBaseDirectory: URL? = nil,
     makeCodex: @escaping (String) -> any RuntimeConnection = { CodexAdapter(instructions: $0) },
     makeAntigravity: @escaping (String) -> any RuntimeConnection = { AntigravityAdapter(instructions: $0) },
     makeOpenCode: @escaping (String) -> any RuntimeConnection = { OpenCodeAdapter(instructions: $0) }) {
     self.context = context
     let configuration = context.container.configurations.first
+    self.controlBridgeBaseDirectory = controlBridgeBaseDirectory ?? (configuration?.isStoredInMemoryOnly == true
+      ? FileManager.default.temporaryDirectory.appending(path: "loki-bridge-" + UUID().uuidString)
+      : URL.applicationSupportDirectory.appending(path: "Grollia"))
     self.artifactStore = artifacts ?? configuration.flatMap {
       $0.isStoredInMemoryOnly ? nil : ArtifactStore(root: $0.url.deletingLastPathComponent()
         .appending(path: "Artifacts", directoryHint: .isDirectory))
@@ -97,11 +101,10 @@ import SwiftData
   var groupInputIDs: [UUID: UUID] = [:]
   @ObservationIgnored var streamEnvironment = ProcessInfo.processInfo.environment
   var resident: [UUID: StreamAdapter] = [:]
-  static let colleagueHint = """
-    Work as a colleague in this conversation. Use the loki-colleague skill to manage background jobs when helpful.
-    Check existing jobs before starting duplicate work. Stay silent on background updates that need no attention.
-    """
-  public var colleagueSkillPaths: [String] = []
+  let controlBridgeBaseDirectory: URL
+  @ObservationIgnored var controlBridge: LokiControlBridge?
+  @ObservationIgnored var reminderTimers: [UUID: Task<Void, Never>] = [:]
+  public var colleagueSkillPaths: [String]?
   public var colleagueHintOverride: String?
   public var colleagueEnvironmentProvider: ((ChatThread, Run, UUID?, Bool) -> [String: String])?
   var concurrentPiTurns: [UUID: StreamAdapter] = [:]
@@ -120,6 +123,7 @@ import SwiftData
   @ObservationIgnored var shuttingDown = false {
     didSet {
       if shuttingDown {
+        shutdownControlBridge()
         for engine in publishing.values { engine.stopWriting() }
         WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
         cancelResidents()
@@ -300,7 +304,8 @@ import SwiftData
       if let message = run.message {
         if message.dispatchedTask != nil, message.senderRuntime == RuntimeKind.pi.rawValue,
           let id = run.cliSessionID,
-          let recovered = PiSessionLog.recover(sessionID: id, after: message.createdAt, prefix: message.text) {
+          let recovered = PiSessionLog.recover(sessionID: id, after: message.createdAt, prefix: message.text,
+            in: controlBridgeBaseDirectory.appending(path: "PiSessions")) {
           let tail = String(recovered.dropFirst(message.text.count))
           message.text = recovered
           appendText(tail, to: run)
@@ -755,7 +760,7 @@ import SwiftData
         && $0.scheduleRaw.isEmpty && (runtime != .pi || (concurrentPiTurns[$0.id] == nil
           && !(thread.cliSessionID != nil && $0.run?.cliSessionID == thread.cliSessionID)))
     }
-    var parts = [current]
+    var parts = concurrent ? [] : [current]
     if runtime == .pi {
       let jobs = colleagueListJobs(in: thread).filter {
         [.queued, .running, .waiting, .paused].contains($0.status)
@@ -764,7 +769,9 @@ import SwiftData
       if concurrent {
         let recent = earlier.filter { !$0.hidden && !$0.isWorkerTask && !$0.text.isEmpty }
           .suffix(12).map { "\($0.role.rawValue): \($0.text.prefix(600))" }
-        parts.append("Recent conversation (another turn is in progress):\n" + recent.joined(separator: "\n"))
+        parts.append("Conversation history for reference only. Other turns are handled separately. Do not repeat their requests.\n"
+          + recent.joined(separator: "\n"))
+        parts.append("Current user message (answer only this request):\n" + current)
       }
     } else if let workers = workerContext(from: earlier, for: reply, in: thread) { parts.append(workers) }
     if personal {
@@ -857,6 +864,9 @@ import SwiftData
     if let stream = resident[thread.id], thread.cliSessionID != nil {
       do {
         _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: personal)
+        if let token = stream.controlToken {
+          controlBridge?.updateContext(for: token, context: .init(botID: agent.id, threadID: thread.id, runID: run.id))
+        }
         try stream.beginTurn(prompt: input, images: images, emit: eventHandler(for: reply, in: thread))
         started[thread.id] = .now
         return
@@ -918,6 +928,9 @@ import SwiftData
     for message in thread.messages
     where sources.contains(message.id) && (!onlyPending || message.delivery == .pending) {
       message.delivery = delivery
+      if message.hidden, message.isProactive, delivery == .handled || delivery == .failed {
+        finishWake(inputID: message.id, delivered: delivery == .handled)
+      }
     }
   }
   func applyDecision(_ decision: RouterDecision, to reply: Message,
@@ -1132,9 +1145,7 @@ import SwiftData
     if let stream = adapter as? StreamAdapter {
       if RuntimeCapabilities.keepsProcessAlive(runtime) {
         if runtime == .pi, thread.kind == .direct, !isGuest {
-          stream.extraSkills = colleagueSkillPaths
-          stream.extraEnvironment = colleagueEnvironmentProvider?(thread, run, binding?.id, isWorker) ?? [:]
-          stream.instructions += "\n" + (colleagueHintOverride ?? Self.colleagueHint)
+          configureColleague(stream, thread: thread, run: run, bot: agent, jobID: binding?.id, isWorker: isWorker)
           stream.ephemeralSession = concurrentPi
           stream.toolsDisabled = false
         }
@@ -1266,6 +1277,7 @@ import SwiftData
     } catch {
       if residentCodex[thread.id] === adapter { residentCodex.removeValue(forKey: thread.id) }
       if residentAntigravity[thread.id] === adapter { residentAntigravity.removeValue(forKey: thread.id) }
+      (adapter as? StreamAdapter)?.cancel()
       if resident[thread.id] === adapter { resident.removeValue(forKey: thread.id) }
       apply(.error(error.localizedDescription), reply: reply, thread: thread)
     }
@@ -1505,20 +1517,20 @@ import SwiftData
       clearTurnState(reply)
       run.errorMessage = TracePrivacy.redact(message)
       finishRun(run, reply: reply, in: thread, status: .failed)
-      if thread.kind == .direct { setDelivery(for: reply, in: thread, to: .failed) }
+      let missing = !isWorker && !reply.isGuestReply && !concurrent && turn.resumingPi
+        && run.steps.isEmpty && reply.text.isEmpty
+        && ["session not found", "session file not found", "no session found", "session does not exist"]
+          .contains { message.lowercased().hasPrefix($0) }
+      if thread.kind == .direct { setDelivery(for: reply, in: thread, to: missing ? .pending : .failed) }
       presentedResults.removeValue(forKey: replyID)
       if isWorker {
         announceWorkerResult(reply, in: thread, failed: true)
       } else if reply.isGuestReply || concurrent {
-        markReplyUnread(reply, in: thread)
+        if !reply.hidden { markReplyUnread(reply, in: thread) }
       } else {
-        let missing = turn.resumingPi && run.steps.isEmpty && reply.text.isEmpty &&
-          ["session not found", "session file not found", "no session found", "session does not exist"]
-            .contains { message.lowercased().hasPrefix($0) }
         if missing {
           reply.hidden = true
-          setDelivery(for: reply, in: thread, to: .pending)
-        } else if thread.kind == .direct { markReplyUnread(reply, in: thread) }
+        } else if thread.kind == .direct && !reply.hidden { markReplyUnread(reply, in: thread) }
         if turn.cursorEndSequence == nil || missing { invalidate(thread, reply: reply) }
         else { run.handoffDelivery = nil }
         discardResident(thread)
@@ -1597,7 +1609,7 @@ import SwiftData
           thread.members.first(where: { $0.agent?.id == reply.senderAgentID })?.cursor =
             reply.sequence
         } else {
-          markReplyUnread(reply, in: thread)
+          if !reply.hidden { markReplyUnread(reply, in: thread) }
           thread.contextCursor = turn.cursorEndSequence.map { max(thread.contextCursor, $0) } ?? reply.sequence
           thread.syncRuntimeCursor()
         }
@@ -1837,9 +1849,6 @@ import SwiftData
     WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
     shuttingDown = true
     for task in groupTasks.values { task.cancel() }
-    for timer in piWakeTimers.values { timer.cancel() }
-    piWakeTimers.removeAll()
-    pendingPiCompletions.removeAll()
     for adapter in concurrentPiTurns.values { adapter.cancel() }
     concurrentPiTurns.removeAll()
     silentTurnIDs.removeAll()
@@ -2311,7 +2320,10 @@ import SwiftData
   }
   public func archive(_ thread: ChatThread, archived: Bool) {
     thread.archived = archived
-    if archived { cancel(thread) }
+    if archived {
+      discardControlEvents(threadID: thread.id)
+      cancel(thread)
+    }
     save()
   }
   private struct RoomDispatch: Codable {

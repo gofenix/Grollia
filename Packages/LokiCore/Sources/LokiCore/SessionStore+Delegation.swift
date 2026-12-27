@@ -100,6 +100,7 @@ extension SessionStore {
   func bindDelegation(to worker: Message, in thread: ChatThread, agent: Agent, previous: Message?) {
     let now = delegationNow()
     if let previous, let existing = delegationTask(forWorker: previous.id) {
+      discardControlEvents(jobID: existing.id)
       var history = existing.previousWorkerMessageIDs
       if let current = existing.workerMessageID, current != worker.id { history.append(current) }
       existing.previousWorkerMessageIDs = history
@@ -286,6 +287,7 @@ extension SessionStore {
     }
     if task.status == .cancelled { return accept(task) }
     recordInboxCommand(command, task: task)
+    discardControlEvents(jobID: task.id)
     invalidateLease(task, reason: "cancelled")
     task.status = .cancelled
     task.updatedAt = delegationNow()
@@ -511,11 +513,20 @@ extension SessionStore {
   }
 
   public func colleagueEscalateJob(id: UUID, question: String, in thread: ChatThread) -> Bool {
-    guard delegationTask(id: id)?.threadID == thread.id, let agent = thread.agent,
+    guard let task = delegationTask(id: id), task.threadID == thread.id, let agent = thread.agent,
       !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
     let message = newAssistantMessage(in: thread, agent: agent)
     message.text = question
-    message.replyToID = delegationTask(id: id)?.workerMessageID
+    message.replyToID = task.workerMessageID
+    if agent.runtime == .pi {
+      // An escalation delivers directly to the user, so its receipt is the visible message.
+      let event = BotEvent(botID: agent.id, threadID: thread.id, kind: .workerEscalated,
+        dedupeKey: BotEvent.dedupeKey(kind: .workerEscalated, sourceID: message.id),
+        sourceMessageID: message.id, jobID: id, jobRevision: task.revision)
+      guard (try? event.insertIfNew(in: context)) == true else { return false }
+      event.markInFlight()
+      event.markConsumed()
+    }
     thread.messages.append(message)
     thread.updatedAt = .now
     markReplyUnread(message, in: thread)
