@@ -397,6 +397,38 @@ private func serverError(_ error: JSONObject) -> String {
 }
 
 @MainActor @Observable public final class AntigravityAdapter: RuntimeConnection {
+  public var keepsProcessAlive = false
+  public var idleTimeout: Duration = .seconds(300)
+  public private(set) var isRunningTurn = false
+  @ObservationIgnored private var idleTimer: Task<Void, Never>?
+  @ObservationIgnored private var launchedBinary = ""
+  @ObservationIgnored private var launchedDirectory = ""
+  @ObservationIgnored private var launchedPermissionMode = ""
+  @ObservationIgnored private var launchedReadOnly = false
+  private var launchedInstructions: String { instructions }
+
+  public var canReuseForNextTurn: Bool {
+    keepsProcessAlive && !terminal && !isRunningTurn && process.isRunning && activeSessionID != nil
+  }
+
+  public func matchesResidentConfig(binary: String, directory: String, permissionMode: String,
+    readOnly: Bool, instructions: String, sessionID: String?) -> Bool {
+    canReuseForNextTurn && binary == launchedBinary && directory == launchedDirectory
+      && permissionMode == launchedPermissionMode && readOnly == launchedReadOnly
+      && instructions == launchedInstructions && sessionID != nil && sessionID == self.activeSessionID
+  }
+
+  private func awaitNextTurn() {
+    let doneEmit = emit
+    emit = { _ in }
+    idleTimer = Task { [weak self, idleTimeout] in
+      try? await Task.sleep(for: idleTimeout)
+      guard !Task.isCancelled, let self, !isRunningTurn else { return }
+      cancel()
+    }
+    doneEmit(.done)
+  }
+
   public private(set) var permissions: [PermissionRequest] = []
   public var model = ""
   public var effort = ""
@@ -409,7 +441,6 @@ private func serverError(_ error: JSONObject) -> String {
 
   @ObservationIgnored private var process = OwnedProcess()
   @ObservationIgnored private var buffer = NDJSONBuffer()
-  @ObservationIgnored private var binary = ""
   @ObservationIgnored private var initialSessionID: String?
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var didRetryColdSession = false
@@ -421,7 +452,6 @@ private func serverError(_ error: JSONObject) -> String {
   private var activePrompt = false
   private var supportsPromptSteer = false
   @ObservationIgnored private var timeout: Task<Void, Never>?
-  @ObservationIgnored private var directory = ""
   @ObservationIgnored private var activeSessionID: String?
   @ObservationIgnored private var sessionParams: JSONObject = [:]
   @ObservationIgnored private var configOptions: [JSONObject] = []
@@ -451,6 +481,7 @@ private func serverError(_ error: JSONObject) -> String {
   public init(instructions: String = "") { self.instructions = instructions }
 
   isolated deinit {
+    idleTimer?.cancel()
     timeout?.cancel()
     if !terminal { process.stop() }
   }
@@ -459,21 +490,50 @@ private func serverError(_ error: JSONObject) -> String {
     images: [AttachmentStore.Image], session: @escaping (String) -> Void,
     emit: @escaping (RuntimeEvent) -> Void) throws {
     guard !terminal, !awaitingConfirmedExit else { throw RuntimeFailure("Antigravity 连接不可重复启动。") }
-    self.directory = directory
+    isRunningTurn = true
+    launchedBinary = binary
+    launchedDirectory = directory
+    launchedPermissionMode = permissionMode
+    launchedReadOnly = readOnly
     self.activeSessionID = sessionID
     self.prompt = prompt
     self.images = images
     self.session = session
     self.emit = emit
-    self.binary = binary
     initialSessionID = sessionID
     do { try startProcess() } catch { cancel(); throw error }
   }
 
+  public func beginTurn(prompt: String, images: [AttachmentStore.Image], model: String, effort: String,
+    emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard canReuseForNextTurn else { throw RuntimeFailure("Antigravity 会话不可复用。") }
+    idleTimer?.cancel()
+    self.prompt = prompt
+    self.images = images
+    self.model = model
+    self.effort = effort
+    self.emit = emit
+    resetPrompt()
+    toolStartTimes = [:]
+    toolNames = [:]
+    isRunningTurn = true
+    armTimeout()
+    do { try selectModel() } catch { cancel(); throw error }
+  }
+
+  private func resetPrompt() {
+    inFlightPromptIDs = []
+    latestPromptID = nil
+    latestOutcome = nil
+    activePrompt = false
+    permissions = []
+    choices = [:]
+  }
+
   private func startProcess() throws {
     let current = generation
-    try process.start(binary: binary, arguments: ACP.arguments(permissionMode: permissionMode, readOnly: readOnly),
-      directory: directory, environment: ACP.cleanEnvironment(environment),
+    try process.start(binary: launchedBinary, arguments: ACP.arguments(permissionMode: permissionMode, readOnly: readOnly),
+      directory: launchedDirectory, environment: ACP.cleanEnvironment(environment),
       receive: { [weak self] data in
         guard let self, generation == current else { return }
         receive(data)
@@ -485,14 +545,23 @@ private func serverError(_ error: JSONObject) -> String {
           process.didExit()
           awaitingConfirmedExit = false
         }
-        if !terminal { finish(.error("Antigravity 在本轮完成前退出（状态 \(status)）。")) }
+        if !isRunningTurn {
+          terminal = true
+          idleTimer?.cancel()
+          if status == -1 { process.stop() }
+        } else if !terminal { finish(.error("Antigravity 在本轮完成前退出（状态 \(status)）。")) }
         if status != -1 { onProcessExit?() }
       })
     awaitingConfirmedExit = true
     try request(.initialize, initialization(readFiles: true))
+    armTimeout()
+  }
+
+  private func armTimeout() {
+    let current = generation
     timeout = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(90)) } catch { return }
-      guard let self, generation == current, !activePrompt else { return }
+      guard !Task.isCancelled, let self, generation == current, !activePrompt else { return }
       finish(.error("Antigravity 初始化超时。"))
     }
   }
@@ -528,6 +597,7 @@ private func serverError(_ error: JSONObject) -> String {
   }
 
   private func handle(_ frame: JSONObject) throws {
+    guard isRunningTurn else { return }
     if let method = frame["method"] as? String {
       let params = frame["params"] as? JSONObject ?? [:]
       if let id = frame["id"] {
@@ -554,10 +624,9 @@ private func serverError(_ error: JSONObject) -> String {
     case .initialize: try openSession(result)
     case .new, .resume, .load: try configureSession(result)
     case .mode: try selectModel()
-    case .model:
+    case .model, .effort:
       if let updated = result["configOptions"] as? [JSONObject] { configOptions = updated }
-      try selectEffort()
-    case .effort: try sendPrompt()
+      if method == .model { try selectEffort() } else { try sendPrompt() }
     case .prompt:
       switch result["stopReason"] as? String {
       case "end_turn", "max_tokens": completePrompt(id, .done)
@@ -578,7 +647,7 @@ private func serverError(_ error: JSONObject) -> String {
     let meta = capabilities?["_meta"] as? JSONObject
     let agy = meta?["antigravity"] as? JSONObject
     let system = agy?["systemPrompt"] as? JSONObject
-    sessionParams = ["cwd": directory, "mcpServers": []]
+    sessionParams = ["cwd": launchedDirectory, "mcpServers": []]
     sessionParams["_meta"] = ACP.sessionMeta(instructions: instructions,
       supportsSystemPromptAppend: enabled(system?["append"]))
     sessionParams["sessionId"] = activeSessionID
@@ -613,6 +682,8 @@ private func serverError(_ error: JSONObject) -> String {
   }
 
   private func retryColdSession() throws {
+    idleTimer?.cancel()
+    isRunningTurn = true
     didRetryColdSession = true
     generation += 1
     timeout?.cancel()
@@ -625,12 +696,7 @@ private func serverError(_ error: JSONObject) -> String {
     configOptions = []
     toolStartTimes = [:]
     toolNames = [:]
-    permissions = []
-    choices = [:]
-    inFlightPromptIDs = []
-    latestPromptID = nil
-    latestOutcome = nil
-    activePrompt = false
+    resetPrompt()
     supportsPromptSteer = false
     activeSessionID = initialSessionID
     try startProcess()
@@ -704,7 +770,7 @@ private func serverError(_ error: JSONObject) -> String {
         permissions.append(pending)
       }
     case "fs/read_text_file":
-      let result = ACP.readWorkspaceTextFile(request: params, workspaceRoot: directory)
+      let result = ACP.readWorkspaceTextFile(request: params, workspaceRoot: launchedDirectory)
       if let content = result.content {
         try process.sendACP(["id": id, "result": ["content": content]])
       } else {
@@ -734,8 +800,16 @@ private func serverError(_ error: JSONObject) -> String {
 
   private func finish(_ event: RuntimeEvent?, cancelling: Bool = false) {
     guard !terminal else { return }
-    terminal = true
+    isRunningTurn = false
     timeout?.cancel()
+    idleTimer?.cancel()
+    if !cancelling, keepsProcessAlive, case .done = event {
+      resetPrompt()
+      images = []
+      awaitNextTurn()
+      return
+    }
+    terminal = true
     if cancelling, let id = activeSessionID {
       try? process.sendACP(["method": "session/cancel", "params": ["sessionId": id]])
     }

@@ -122,12 +122,43 @@ public enum CodexProtocol {
 }
 
 @MainActor @Observable public final class CodexAdapter {
+  public var keepsProcessAlive = false
+  public var idleTimeout: Duration = .seconds(300)
+  public private(set) var isRunningTurn = false
+  @ObservationIgnored private var idleTimer: Task<Void, Never>?
+  @ObservationIgnored private var launchedBinary = ""
+  @ObservationIgnored private var launchedDirectory = ""
+  @ObservationIgnored private var launchedPermissionMode = ""
+  @ObservationIgnored private var launchedReadOnly = false
+  private var launchedInstructions: String { instructions }
+
+  public var canReuseForNextTurn: Bool {
+    keepsProcessAlive && !terminal && !isRunningTurn && process.isRunning && sessionID != nil
+  }
+
+  public func matchesResidentConfig(binary: String, directory: String, permissionMode: String,
+    readOnly: Bool, instructions: String, sessionID: String?) -> Bool {
+    canReuseForNextTurn && binary == launchedBinary && directory == launchedDirectory
+      && permissionMode == launchedPermissionMode && readOnly == launchedReadOnly
+      && instructions == launchedInstructions && sessionID != nil && sessionID == self.sessionID
+  }
+
+  private func awaitNextTurn() {
+    let doneEmit = emit
+    emit = { _ in }
+    idleTimer = Task { [weak self, idleTimeout] in
+      try? await Task.sleep(for: idleTimeout)
+      guard !Task.isCancelled, let self, !isRunningTurn else { return }
+      cancel()
+    }
+    doneEmit(.done)
+  }
+
   public private(set) var permissions: [PermissionRequest] = []
   private let process = OwnedProcess()
   @ObservationIgnored private let buffer = NDJSONBuffer()
   @ObservationIgnored private var prompt = ""
   @ObservationIgnored private var images: [AttachmentStore.Image] = []
-  @ObservationIgnored private var directory = ""
   @ObservationIgnored private var sessionID: String?
   private var terminal = false
   @ObservationIgnored private var itemText: [String: String] = [:]
@@ -146,7 +177,12 @@ public enum CodexProtocol {
   @ObservationIgnored private var awaitingInjection = false
   @ObservationIgnored private var inlinePending = false
   @ObservationIgnored private var turnSent = false
-  @ObservationIgnored private var nextRequestID = 8
+  private enum PendingRequest {
+    case initialize, account, openThread, inject, config, models, start, steer
+  }
+  @ObservationIgnored private var nextRequestID = 1
+  @ObservationIgnored private var pendingRequests: [Int: PendingRequest] = [:]
+  @ObservationIgnored private var previousTurnOverrodeModelOrEffort = false
   @ObservationIgnored private var steerAcks: [Int: () -> Void] = [:]
   @ObservationIgnored var nextSteerAck: (() -> Void)?
   @ObservationIgnored var onProcessExit: (() -> Void)?
@@ -167,30 +203,50 @@ public enum CodexProtocol {
   public func start(binary: String, directory: String, sessionID: String?, prompt: String,
     images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard !terminal, !awaitingConfirmedExit else { throw RuntimeFailure("Codex 连接不可重复启动。") }
     if isRouter {
       throw RuntimeFailure("Codex 不能作为无工具 Router：只读沙箱仍可执行命令。")
     }
     self.prompt = prompt
-    self.directory = directory
+    isRunningTurn = true
+    launchedBinary = binary
+    launchedDirectory = directory
+    launchedPermissionMode = permissionMode
+    launchedReadOnly = readOnly
     self.sessionID = sessionID
     self.session = session
     self.emit = emit
     reasoningSeen = [:]
+    do { try launch() } catch { cancel(); throw error }
+    self.images = images
+    armTimeout()
+  }
+
+  private func launch() throws {
     try process.start(
-      binary: binary, arguments: ["app-server", "--listen", "stdio://"], directory: directory,
+      binary: launchedBinary, arguments: ["app-server", "--listen", "stdio://"], directory: launchedDirectory,
       receive: { [weak self] in self?.receive($0) }, exited: { [weak self] status in
         guard let self else { return }
+        if status == -1 {
+          if self.isRunningTurn { self.fail("Codex 写入失败。") } else { self.cancel() }
+          return
+        }
         self.process.didExit()
         self.awaitingConfirmedExit = false
         defer { self.onProcessExit?() }
-        if !self.terminal {
+        if !self.isRunningTurn {
+          self.terminal = true
+          self.idleTimer?.cancel()
+        } else if !self.terminal {
           self.fail(
             "Codex 在完成本轮前退出（状态 \(status)）。请在终端检查登录与 CLI 是否可用。")
         }
       })
     awaitingConfirmedExit = true
-    self.images = images
     try initialize()
+  }
+
+  private func armTimeout() {
     timeout = Task { [weak self] in
       try? await Task.sleep(for: .seconds(90))
       guard !Task.isCancelled else { return }
@@ -198,8 +254,45 @@ public enum CodexProtocol {
     }
   }
 
+  isolated deinit {
+    idleTimer?.cancel()
+    defaultsTimeout?.cancel()
+    timeout?.cancel()
+    process.stop()
+  }
+
+  public func beginTurn(prompt: String, images: [AttachmentStore.Image], model: String, effort: String,
+    emit: @escaping (RuntimeEvent) -> Void) throws {
+    try beginTurn(prompt: prompt, images: images, model: model, effort: effort, handoff: nil, emit: emit)
+  }
+
+  // ContextHandoff.Plan is internal to LokiCore.
+  func beginTurn(prompt: String, images: [AttachmentStore.Image], model: String, effort: String,
+    handoff: ContextHandoff.Plan?, emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard canReuseForNextTurn, let sessionID else { throw RuntimeFailure("Codex 会话不可复用。") }
+    idleTimer?.cancel()
+    self.prompt = prompt
+    self.images = images
+    self.model = model
+    self.effort = effort
+    self.handoff = handoff
+    self.emit = emit
+    turnSent = false
+    activeTurnID = nil
+    reasoningSeen = [:]
+    itemText = [:]
+    steerAcks = [:]
+    inlinePending = false
+    awaitingInjection = false
+    resolvingDefaults = nil
+    resolveResumeOverrides = previousTurnOverrodeModelOrEffort
+    isRunningTurn = true
+    armTimeout()
+    do { try prepareTurn(sessionID) } catch { cancel(); throw error }
+  }
+
   private func initialize() throws {
-    try request(1, "initialize", [
+    try request(.initialize, "initialize", [
       "clientInfo": ["name": "loki", "version": "0.2.0"],
       "capabilities": ["experimentalApi": experimental],
     ])
@@ -208,7 +301,7 @@ public enum CodexProtocol {
   private func openThread() throws {
     let policy = readOnly ? "never" : BotPermissionMode.resolve(permissionMode).codexApprovalPolicy
     let (method, baseParams) = CodexProtocol.threadRequest(
-      sessionID: sessionID, directory: directory, sandbox: readOnly ? "read-only" : "danger-full-access",
+      sessionID: sessionID, directory: launchedDirectory, sandbox: readOnly ? "read-only" : "danger-full-access",
       approvalPolicy: policy)
     var params = baseParams
     if !instructions.isEmpty { params["developerInstructions"] = instructions }
@@ -222,7 +315,7 @@ public enum CodexProtocol {
         ],
       ]]
     }
-    try request(3, method, params)
+    try request(.openThread, method, params)
   }
 
   private func answerHistory(_ id: Any, params: [String: Any]) throws {
@@ -249,14 +342,24 @@ public enum CodexProtocol {
     return !terminal
   }
 
+  private func prepareTurn(_ id: String) throws {
+    guard let plan = handoff else { try sendTurn(id); return }
+    if !canReadHistory { handoff = plan.withoutReadTool }
+    guard record("pending", thread: id), let handoff else { return }
+    awaitingInjection = true
+    try request(.inject, "thread/inject_items", ["threadId": id, "items": handoff.responseItems])
+  }
+
+  @ObservationIgnored private var requestedOverride = false
+
   private func sendTurn(_ thread: String, inline: Bool = false) throws {
     guard !turnSent else { return }
     inlinePending = inline
+    requestedOverride = !model.isEmpty || !effort.isEmpty
     // turn/start overrides are sticky. A resumed thread's model can be the previous
     // turn's override, so resolve omitted values from the working directory instead.
     if resolveResumeOverrides && (model.isEmpty || effort.isEmpty) {
-      resolvingDefaults = 6
-      try request(6, "config/read", ["cwd": directory, "includeLayers": false])
+      resolvingDefaults = try request(.config, "config/read", ["cwd": launchedDirectory, "includeLayers": false])
       defaultsTimeout = Task { [weak self] in
         try? await Task.sleep(for: .seconds(2))
         guard !Task.isCancelled, let self, !terminal, resolvingDefaults != nil else { return }
@@ -267,22 +370,24 @@ public enum CodexProtocol {
     try submitTurn(thread)
   }
 
-  private func resolveDefaults(_ id: Int, result: [String: Any]?) throws {
+  private func resolveDefaults(_ id: Int, _ pending: PendingRequest, result: [String: Any]?) throws {
     guard resolvingDefaults == id, let sessionID else { return }
-    if id == 6, let config = result?["config"] as? [String: Any] {
+    if pending == .config, let config = result?["config"] as? [String: Any] {
       if model.isEmpty { model = config["model"] as? String ?? "" }
       if effort.isEmpty { effort = config["model_reasoning_effort"] as? String ?? "" }
       if model.isEmpty || effort.isEmpty {
-        resolvingDefaults = 7
-        try request(7, "model/list", ["includeHidden": false, "limit": 100])
+        resolvingDefaults = try request(.models, "model/list", ["includeHidden": false, "limit": 100])
         return
       }
-    } else if id == 7, let rows = result?["data"] as? [[String: Any]],
+    } else if pending == .models, let rows = result?["data"] as? [[String: Any]],
       let row = rows.first(where: { model.isEmpty ? $0["isDefault"] as? Bool == true : $0["model"] as? String == model }) {
       if model.isEmpty { model = row["model"] as? String ?? "" }
       if effort.isEmpty { effort = row["defaultReasoningEffort"] as? String ?? "" }
     }
+    // Restoring both defaults removes the sticky override. Keep partial user choices sticky.
+    let restored = !model.isEmpty && !effort.isEmpty
     try submitTurn(sessionID)
+    if restored { previousTurnOverrodeModelOrEffort = requestedOverride }
   }
 
   private func submitTurn(_ thread: String) throws {
@@ -290,15 +395,21 @@ public enum CodexProtocol {
     defaultsTimeout?.cancel()
     resolvingDefaults = nil
     turnSent = true
+    if !model.isEmpty || !effort.isEmpty { previousTurnOverrodeModelOrEffort = true }
     let inline = inlinePending
     let text = inline ? (handoff?.inline ?? "") + "\n\nUser message:\n" + prompt : prompt
     defer { images = [] }
-    try request(4, "turn/start", CodexProtocol.turnRequest(
+    try request(.start, "turn/start", CodexProtocol.turnRequest(
       sessionID: thread, prompt: text, images: images, model: model, effort: effort))
   }
 
-  private func request(_ id: Int, _ method: String, _ params: [String: Any]) throws {
+  @discardableResult private func request(_ pending: PendingRequest, _ method: String,
+    _ params: [String: Any]) throws -> Int {
+    let id = nextRequestID
+    nextRequestID += 1
     try send(["id": id, "method": method, "params": params])
+    pendingRequests[id] = pending
+    return id
   }
   private func send(_ object: [String: Any]) throws { try process.writeJSON(object) }
   private func receive(_ data: Data) {
@@ -306,7 +417,7 @@ public enum CodexProtocol {
       invalid: { fail("Codex protocol error: \($0.localizedDescription)") }, handle: handle)
   }
   private func handle(_ object: [String: Any]) throws {
-    guard !terminal else { return }
+    guard !terminal, isRunningTurn else { return }
     if let method = object["method"] as? String {
       let params = object["params"] as? [String: Any] ?? [:]
       if let rawID = object["id"] {
@@ -349,7 +460,10 @@ public enum CodexProtocol {
       if let reasoning = reasoningEvents(method, params) {
         for event in reasoning { emit(event) }
       } else {
-        for event in CodexProtocol.events(method: method, params: params) { emit(event) }
+        for event in CodexProtocol.events(method: method, params: params) {
+          if case .error(let message) = event { fail(message); return }
+          emit(event)
+        }
       }
       if method == "turn/completed" {
         let turn = params["turn"] as? [String: Any] ?? [:]
@@ -361,26 +475,26 @@ public enum CodexProtocol {
       }
       return
     }
-    if let id = object["id"] as? Int, id == 6 || id == 7 {
-      try resolveDefaults(id, result: object["result"] as? [String: Any])
+    guard let id = object["id"] as? Int, let pending = pendingRequests.removeValue(forKey: id) else { return }
+    if pending == .config || pending == .models {
+      try resolveDefaults(id, pending, result: object["result"] as? [String: Any])
       return
     }
     if let error = object["error"] as? [String: Any] {
       let code = error["code"] as? Int
-      let responseID = object["id"] as? Int
       // Retry only explicit protocol rejections, never an ambiguous write.
-      if responseID == 5, awaitingInjection, code == -32601, let sessionID {
+      if pending == .inject, awaitingInjection, code == -32601, let sessionID {
         awaitingInjection = false
         try sendTurn(sessionID, inline: true)
         return
       }
       if code == -32600 || code == -32602 {
-        if responseID == 1, experimental {
+        if pending == .initialize, experimental {
           experimental = false
           try initialize()
           return
         }
-        if responseID == 3, registeringTool, sessionID == nil {
+        if pending == .openThread, registeringTool, sessionID == nil {
           registeringTool = false
           try openThread()
           return
@@ -395,18 +509,18 @@ public enum CodexProtocol {
       ack()
       return
     }
-    switch object["id"] as? Int {
-    case 1:
+    switch pending {
+    case .initialize:
       try send(["method": "initialized"])
-      try request(2, "account/read", ["refreshToken": false])
-    case 2:
+      try request(.account, "account/read", ["refreshToken": false])
+    case .account:
       if result["requiresOpenaiAuth"] as? Bool == true && result["account"] is NSNull {
         fail("Codex needs login. Run codex login in Terminal, then retry.")
         return
       }
       registeringTool = experimental && sessionID == nil && (historyRead != nil || handoff != nil)
       try openThread()
-    case 3:
+    case .openThread:
       guard !turnSent, !awaitingInjection, resolvingDefaults == nil else { return }
       guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String,
         !id.isEmpty, sessionID == nil || sessionID == id else {
@@ -418,12 +532,8 @@ public enum CodexProtocol {
       sessionID = id
       session(id)
       guard !terminal else { return }
-      guard let plan = handoff else { try sendTurn(id); return }
-      if !canReadHistory { handoff = plan.withoutReadTool }
-      guard record("pending", thread: id), let handoff else { return }
-      awaitingInjection = true
-      try request(5, "thread/inject_items", ["threadId": id, "items": handoff.responseItems])
-    case 5:
+      try prepareTurn(id)
+    case .inject:
       guard awaitingInjection, let sessionID else { return }
       guard object["result"] is [String: Any] else {
         fail("Codex did not acknowledge history injection.")
@@ -431,7 +541,7 @@ public enum CodexProtocol {
       }
       awaitingInjection = false
       if record("injected", thread: sessionID) { try sendTurn(sessionID) }
-    case 4:
+    case .start:
       guard turnSent, let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String else {
         fail("Codex did not return a turn id")
         return
@@ -450,16 +560,14 @@ public enum CodexProtocol {
   public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
     guard let turnID = activeTurnID else { throw RuntimeFailure("No running turn to steer.") }
     self.emit = emit
-    let id = nextRequestID
-    nextRequestID += 1
-    steerAcks[id] = nextSteerAck
-    nextSteerAck = nil
-    try request(
-      id, "turn/steer",
+    let id = try request(
+      .steer, "turn/steer",
       [
         "threadId": sessionID ?? "", "expectedTurnId": turnID,
         "input": [["type": "text", "text": prompt, "text_elements": []]],
       ])
+    steerAcks[id] = nextSteerAck
+    nextSteerAck = nil
   }
   /// Codex can replay a reasoning snapshot after its deltas.
   func reasoningEvents(_ method: String, _ params: [String: Any]) -> [RuntimeEvent]? {
@@ -510,6 +618,8 @@ public enum CodexProtocol {
   }
   public func cancel() {
     terminal = true
+    isRunningTurn = false
+    idleTimer?.cancel()
     defaultsTimeout?.cancel()
     timeout?.cancel()
     permissions = []
@@ -517,12 +627,24 @@ public enum CodexProtocol {
     process.stop()
   }
   private func finish() {
-    terminal = true
+    isRunningTurn = false
+    terminal = !keepsProcessAlive
     defaultsTimeout?.cancel()
     timeout?.cancel()
     permissions = []
-    emit(.done)
-    process.stop()
+    if keepsProcessAlive {
+      activeTurnID = nil
+      turnSent = false
+      images = []
+      steerAcks = [:]
+      pendingRequests = [:]
+      awaitingInjection = false
+      resolvingDefaults = nil
+      awaitNextTurn()
+    } else {
+      emit(.done)
+      process.stop()
+    }
   }
   private func fail(_ message: String) {
     guard !terminal else { return }

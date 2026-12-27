@@ -640,3 +640,72 @@ import Testing
     }
   }
 }
+
+extension AntigravityAdapterTests {
+  @Test(arguments: ["cancel", "timeout", "exit", "error"])
+  func residentTurns(end: String) async throws {
+    let run = try Run(#"""
+      initialize()
+      with open('log','a') as f: print('init',os.getpid(),file=f)
+      session()
+      def options(model, effort):
+          return [dict(id='model',type='select',currentValue=model,options=[dict(value='a'),dict(value='b')]),
+                  dict(id='thought_level',type='select',currentValue=effort,options=[dict(value='low'),dict(value='high')])]
+      result(sessionId='sid',configOptions=options('a','low'))
+      for i in range(1,4):
+          if i==1 or i==3:
+              model,effort=('b','high') if i==1 else ('a','low')
+              assert request('session/set_config_option')==dict(sessionId='sid',configId='model',value=model)
+              result(configOptions=options(model,'low' if i==1 else 'high'))
+              assert request('session/set_config_option')==dict(sessionId='sid',configId='thought_level',value=effort)
+              result(configOptions=options(model,effort))
+          p=request('session/prompt')
+          assert p==dict(sessionId='sid',prompt=[dict(type='text',text='hello' if i==1 else str(i))])
+          with open('log','a') as f: print('turn',os.getpid(),file=f)
+          result(stopReason='end_turn')
+      if '\#(end)'=='exit': sys.exit(2)
+      if '\#(end)'=='error':
+          request('session/prompt')
+          error(-1,'fixture failure')
+      sys.stdin.read()
+      """#, instructions: "rules")
+    let adapter = run.adapter
+    defer { adapter.cancel() }
+    adapter.keepsProcessAlive = true
+    adapter.model = "b"
+    adapter.effort = "high"
+    try run.start()
+    try await waitFor { !adapter.isRunningTurn }
+    checkResidentConfig(binary: run.fixture.binary, directory: run.fixture.root.path,
+      permission: adapter.permissionMode, matches: adapter.matchesResidentConfig)
+    var done: [Int] = []
+    var errors: [Int] = []
+    for turn in 2...3 {
+      if turn == 3 && end == "timeout" { adapter.idleTimeout = .milliseconds(150) }
+      try adapter.beginTurn(prompt: String(turn), images: [], model: turn == 2 ? "b" : "a",
+        effort: turn == 2 ? "high" : "low") {
+        if case .done = $0 { done.append(turn) }
+        if case .error = $0 { errors.append(turn) }
+      }
+      #expect(adapter.isRunningTurn && !adapter.canReuseForNextTurn)
+      try await waitFor { !adapter.isRunningTurn }
+      try #require(done.last == turn)
+    }
+    let log = try String(contentsOf: run.fixture.root.appending(path: "log"), encoding: .utf8)
+    let lines = log.split(separator: "\n").map { $0.split(separator: " ") }
+    #expect(lines.map { $0.first } == ["init", "turn", "turn", "turn"])
+    #expect(Set(lines.compactMap { $0.last }).count == 1)
+    if end == "cancel" { adapter.cancel() }
+    if end == "error" {
+      try adapter.beginTurn(prompt: "fail", images: [], model: "a", effort: "low") {
+        if case .error = $0 { errors.append(4) }
+      }
+    }
+    try await waitFor { run.exits == 1 }
+    #expect(run.events.count == 1)
+    run.expectDone()
+    #expect(done == [2, 3])
+    #expect(errors == (end == "error" ? [4] : []))
+    #expect(!adapter.isRunningTurn && !adapter.canReuseForNextTurn)
+  }
+}

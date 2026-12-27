@@ -97,3 +97,116 @@ import Testing
     }
   }
 }
+
+@MainActor
+func checkResidentConfig(binary: String, directory: String, permission: String,
+  matches: (String, String, String, Bool, String, String?) -> Bool) {
+  #expect(matches(binary, directory, permission, false, "rules", "sid"))
+  #expect(!matches(binary + "x", directory, permission, false, "rules", "sid"))
+  #expect(!matches(binary, directory + "x", permission, false, "rules", "sid"))
+  #expect(!matches(binary, directory, permission + "x", false, "rules", "sid"))
+  #expect(!matches(binary, directory, permission, true, "rules", "sid"))
+  #expect(!matches(binary, directory, permission, false, "", "sid"))
+  #expect(!matches(binary, directory, permission, false, "rules", "other"))
+  #expect(!matches(binary, directory, permission, false, "rules", nil))
+}
+
+extension CodexHandoffTests {
+  @Test(arguments: ["cancel", "timeout", "exit", "error"])
+  func residentTurns(end: String) async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let binary = root.appending(path: "codex")
+    let script = #"""
+      #!/usr/bin/python3 -u
+      import json, os, sys
+      last = 0
+      def request(method):
+          global last
+          frame = json.loads(sys.stdin.readline())
+          assert frame['method'] == method and frame['id'] > last
+          last = frame['id']
+          return frame['params']
+      def send(**frame): print(json.dumps(frame), flush=True)
+      def result(**data): send(id=last, result=data)
+      request('initialize')
+      with open('log','a') as f: print('init',os.getpid(),file=f)
+      result()
+      assert json.loads(sys.stdin.readline())['method']=='initialized'
+      request('account/read')
+      result()
+      request('thread/start')
+      result(thread=dict(id='sid'))
+      for i in range(1,4):
+          if i==2:
+              assert request('thread/inject_items')['threadId']=='sid'
+              result()
+          if i==3:
+              request('config/read')
+              result(config=dict(model='base'))
+              request('model/list')
+              result(data=[dict(model='base',defaultReasoningEffort='low')])
+          p=request('turn/start')
+          assert p['threadId']=='sid' and p['input'][0]['text']==str(i)
+          assert (p.get('model'),p.get('effort'))==[(None,None),('custom','high'),('base','low')][i-1]
+          with open('log','a') as f: print('turn',os.getpid(),file=f)
+          result(turn=dict(id=str(i)))
+          send(method='turn/completed',params=dict(turn=dict(id=str(i),status='completed')))
+      if '\#(end)'=='exit': sys.exit(2)
+      if '\#(end)'=='error':
+          request('turn/start')
+          send(id=last,error=dict(code=-1,message='fixture failure'))
+      sys.stdin.read()
+      """#
+    try script.write(to: binary, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let adapter = CodexAdapter(instructions: "rules")
+    defer { adapter.cancel() }
+    adapter.keepsProcessAlive = true
+    var exits = 0
+    adapter.onProcessExit = { exits += 1 }
+    var done: [Int] = []
+    var errors: [Int] = []
+    func wait(_ condition: () -> Bool) async throws {
+      let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+      while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+      try #require(condition())
+    }
+    for turn in 1...3 {
+      let emit: (RuntimeEvent) -> Void = {
+        if case .done = $0 { done.append(turn) }
+        if case .error = $0 { errors.append(turn) }
+      }
+      if turn == 1 {
+        try adapter.start(binary: binary.path, directory: root.path, sessionID: nil, prompt: "1",
+          images: [], session: { #expect($0 == "sid") }, emit: emit)
+      } else {
+        if turn == 3 && end == "timeout" { adapter.idleTimeout = .milliseconds(150) }
+        try adapter.beginTurn(prompt: String(turn), images: [], model: turn == 2 ? "custom" : "",
+          effort: turn == 2 ? "high" : "", handoff: turn == 2
+            ? .init(context: "context", inline: "history", selected: [], omitted: []) : nil, emit: emit)
+      }
+      #expect(adapter.isRunningTurn && !adapter.canReuseForNextTurn)
+      try await wait { done.count == turn || exits > 0 }
+      try #require(done == Array(1...turn))
+      if turn == 1 {
+        checkResidentConfig(binary: binary.path, directory: root.path, permission: adapter.permissionMode,
+          matches: adapter.matchesResidentConfig)
+      }
+    }
+    let log = try String(contentsOf: root.appending(path: "log"), encoding: .utf8)
+    let lines = log.split(separator: "\n").map { $0.split(separator: " ") }
+    #expect(lines.map { $0.first } == ["init", "turn", "turn", "turn"])
+    #expect(Set(lines.compactMap { $0.last }).count == 1)
+    if end == "cancel" { adapter.cancel() }
+    if end == "error" {
+      try adapter.beginTurn(prompt: "fail", images: [], model: "", effort: "") {
+        if case .error = $0 { errors.append(4) }
+      }
+    }
+    try await wait { exits == 1 }
+    #expect(errors == (end == "error" ? [4] : []))
+    #expect(!adapter.isRunningTurn && !adapter.canReuseForNextTurn && !adapter.awaitingConfirmedExit)
+  }
+}
