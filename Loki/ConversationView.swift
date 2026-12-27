@@ -957,8 +957,10 @@ private struct ConversationTurnRail: View {
         Button { jumpTo(turn.id) } label: {
           Capsule()
             .fill(active ? Theme.Palette.textPrimary.opacity(0.85) : Theme.Palette.textTertiary.opacity(0.32))
-            .frame(width: active ? 14 : 8, height: 2)
-            .frame(width: 24, height: 10, alignment: .leading).contentShape(Rectangle())
+            .frame(width: active ? 10 : 6, height: 2)
+            .padding(.leading, 2)
+            .frame(width: Theme.Metrics.gutter, height: 10, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hoveredID = $0 ? turn.id : nil }
@@ -1045,7 +1047,6 @@ private struct TranscriptScroll<Row: View>: View {
             ConversationTurnRail(turns: userTurns, highlightedMessageID: highlightedMessageID,
               visibleSequence: visibleIDs.isEmpty ? nil : messages.last(where: { visibleIDs.contains($0.id) })?.sequence,
               activeIndex: follow ? 27 : activeTick, jumpTo: jumpTo)
-              .padding(.leading, 6)
               .frame(maxHeight: .infinity)
               .padding(.bottom, composerDockHeight)
           }
