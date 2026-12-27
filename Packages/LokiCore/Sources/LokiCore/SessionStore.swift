@@ -776,7 +776,12 @@ import SwiftData
     } else if let workers = workerContext(from: earlier, for: reply, in: thread) { parts.append(workers) }
     if personal {
       let recent = earlier.filter { $0.isWorkerTask && $0.run != nil }
-        .suffix(20).map { "\($0.id) revision=\(delegationTask(forWorker: $0.id)?.revision ?? 1) [\(workerStatus($0))] \($0.dispatchedTask ?? "")" }
+        .suffix(20).compactMap { worker -> String? in
+          let job = delegationTask(forWorker: worker.id)
+          if let job, job.workerMessageID != worker.id { return nil }
+          let status = job?.status.rawValue ?? workerStatus(worker)
+          return "\(worker.id) revision=\(job?.revision ?? 1) [\(status)] \(job?.prompt ?? worker.dispatchedTask ?? "")"
+        }
       if !recent.isEmpty { parts.append("Recent task IDs:\n" + recent.joined(separator: "\n")) }
       parts.append(RouterDecision.instructions + "\nCurrent route_revision: \(reply.sequence)")
     }
@@ -880,8 +885,10 @@ import SwiftData
 
   /// Include pending tasks and budgeted results the target CLI session has not seen.
   func workerContext(from earlier: [Message], for reply: Message, in thread: ChatThread) -> String? {
+    let suspended = colleagueListJobs(in: thread).filter { $0.status == .waiting || $0.status == .paused }
+    let suspendedIDs = Set(suspended.compactMap(\.workerMessageID))
     let unreportedAll = earlier.filter { task in
-      guard task.isWorkerTask, let run = task.run,
+      guard task.isWorkerTask, !suspendedIDs.contains(task.id), let run = task.run,
         [.completed, .failed, .cancelled, .unavailable].contains(run.status) else { return false }
       return !run.hasReported(to: thread.cliSessionID, runtime: thread.sessionRuntime)
     }
@@ -889,10 +896,11 @@ import SwiftData
       ? Array(unreportedAll.suffix(Self.maxUnreportedWorkersOnReset))
       : unreportedAll
     let pendingTasks = earlier.filter {
-      $0.isWorkerTask && ($0.run == nil || $0.run?.status == .running)
+      $0.isWorkerTask && !suspendedIDs.contains($0.id) && ($0.run == nil || $0.run?.status == .running)
     }
-    guard !pendingTasks.isEmpty || !unreported.isEmpty else { return nil }
+    guard !pendingTasks.isEmpty || !unreported.isEmpty || !suspended.isEmpty else { return nil }
     let pendingSummaries = pendingTasks.map { formatWorkerSummary($0) }
+      + suspended.compactMap { colleagueShowJob(id: $0.id, in: thread) }
     let results = unreported.reversed().map { (task: $0, body: $0.displayReplyText) }
     // Fit smaller worker results first so one large result cannot block delivery.
     let ordered = results.filter { $0.body.count <= Self.maxSingleWorkerResultChars }
@@ -1062,6 +1070,12 @@ import SwiftData
   func workerStatus(_ task: Message) -> String { task.run?.status.rawValue ?? "queued" }
   func formatWorkerSummary(_ task: Message, output: String = "", maxOutputChars: Int = 0) -> String {
     var summary = "\(task.id) [\(workerStatus(task))] \(task.dispatchedTask ?? "")"
+    if task.isInFlightWorker, let job = delegationTask(forWorker: task.id) {
+      // Routers address the current attempt by the leading worker ID and bracketed status.
+      summary = "\(task.id) [\(job.status.rawValue)] \(job.prompt)"
+      summary += "\nJob \(job.id) revision=\(job.revision) status=\(job.status.rawValue)"
+      if let checkpoint = job.resultSummary { summary += "\nLast checkpoint: " + checkpoint }
+    }
     if let activity = activity(for: task) {
       var details = [activity.stage.label]
       let elapsed = Date.now.timeIntervalSince(activity.startedAt)
@@ -1697,6 +1711,9 @@ import SwiftData
     }
     agent.model = selection.model
     agent.effort = selection.effort
+    if previous != harness, harness == .pi {
+      _ = alignSession(thread, to: agent)
+    }
     guard save() else { return false }
     contextUsageByThread.removeValue(forKey: thread.id)
     return true
@@ -2755,10 +2772,12 @@ import SwiftData
       discardResident(thread)
     }
     if thread.cliSessionID == nil || (thread.sessionRuntime ?? runtime.rawValue) != runtime.rawValue {
-      if identitySame, let saved = thread.runtimeSession(for: runtime.rawValue),
-        saved.continuityKey == continuity {
-        thread.cliSessionID = saved.sessionID
-        thread.contextCursor = saved.cursor
+      let saved = thread.runtimeSession(for: runtime.rawValue)
+      let decision = RetainedSessionHandoff.decide(saved: saved, continuityKey: continuity,
+        history: HandoffHistory(messages: thread.messages, runtime: runtime, sessionID: saved?.sessionID))
+      if identitySame, decision.resume {
+        thread.cliSessionID = decision.sessionID
+        thread.contextCursor = decision.cursor
         thread.sessionRuntime = runtime.rawValue
       } else if switching || !identitySame || routerReset {
         thread.cliSessionID = nil

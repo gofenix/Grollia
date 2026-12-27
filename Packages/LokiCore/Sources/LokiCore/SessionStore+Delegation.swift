@@ -441,10 +441,21 @@ extension SessionStore {
   }
 
   func prepareResumedWorker(_ worker: Message, task: DelegationTask) {
-    if task.workerSessionID != nil, worker.run != nil, let thread = worker.thread, let agent = thread.agent {
+    guard let thread = worker.thread, let agent = thread.agent else { return }
+    let changed = task.launchRuntime != agent.runtime.rawValue
+    if changed {
+      task.launchRuntime = agent.runtime.rawValue
+      task.launchBinary = thread.binaryPath
+      task.launchModel = agent.model
+      task.launchEffort = agent.effort
+      task.workerSessionID = nil
+    }
+    if worker.run != nil && (changed || task.workerSessionID != nil) {
       // Keep the previous run as evidence. drainWorkers waits for its confirmed exit.
       _ = makeWorker(task.prompt, sources: task.sourceMessageIDs, in: thread, agent: agent, previous: worker)
     } else {
+      worker.senderRuntime = agent.runtime.rawValue
+      worker.senderModel = task.launchModel
       worker.dispatchedTask = task.prompt
       worker.run = nil
     }
@@ -470,10 +481,12 @@ extension SessionStore {
     let step = run?.steps.filter { $0.finishedAt == nil }.max { $0.sequence < $1.sequence }
     let elapsed = max(0, Int((task.status == .running ? delegationNow() : task.updatedAt)
       .timeIntervalSince(task.createdAt)))
+    let goal = task.prompt.count <= 600 ? task.prompt
+      : String(task.prompt.prefix(300)) + "… " + task.prompt.suffix(300)
     return [
       "\(id) revision=\(task.revision) status=\(task.status.rawValue) elapsed=\(elapsed)s",
       step.map { "step=\($0.name) \($0.summary.prefix(180))" },
-      "goal=\(task.prompt.prefix(600))", task.resultSummary, run?.errorMessage, task.freezeReason,
+      "goal=\(goal)", task.resultSummary, run?.errorMessage, task.freezeReason,
     ].compactMap { $0 }.joined(separator: "\n")
   }
 

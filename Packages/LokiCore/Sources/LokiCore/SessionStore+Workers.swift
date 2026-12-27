@@ -87,8 +87,7 @@ extension SessionStore {
       let attachments = messages.flatMap { $0.attachments + ($0.quotedMessage?.attachments ?? []) }
       var input = SessionContext.composed(task, quoting: nil,
         files: AttachmentStore.handoff(attachments, to: thread.workingDirectory, turn: reply.id))
-      if let record = delegationTask(forWorker: reply.id), record.workerSessionID != nil,
-        reply.previousWorkerID != nil {
+      if reply.previousWorkerID != nil, let record = delegationTask(forWorker: reply.id) {
         input = "Continue this job from its saved progress. Check prior effects before repeating work.\n" + input
         if let summary = record.resultSummary { input += "\nLast checkpoint: " + summary }
       }
