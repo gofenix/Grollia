@@ -34,9 +34,17 @@ struct ReplyMarkdownView: View {
   }
 
   var body: some View {
-    MarkdownView(source: isStreaming ? displayed : source, cachesWidth: !isStreaming,
-      workspaceRoot: workspaceRoot, onOpenImage: onOpenImage, onOpenFile: onOpenFile)
-      .equatable()
+    let split: (frozen: [String], tail: String) = isStreaming
+      ? StreamingMarkdownSplitter.splitFrozenAndTail(displayed) : (frozen: [], tail: source)
+    // A stable host keeps the refresh lifecycle independent of which branch is showing.
+    VStack(alignment: .leading, spacing: 0) {
+      if split.frozen.isEmpty {
+        markdown(split.tail, cachesWidth: !isStreaming).equatable()
+      } else {
+        streamingBlocks(
+          split.frozen.map { markdown($0, cachesWidth: true) } + [markdown(split.tail, cachesWidth: false)])
+      }
+    }
       .onAppear {
         displayed = source
         pending = source
@@ -71,6 +79,144 @@ struct ReplyMarkdownView: View {
         refreshTask = nil
       }
   }
+
+  private func markdown(_ text: String, cachesWidth: Bool) -> MarkdownView {
+    MarkdownView(source: text, cachesWidth: cachesWidth,
+      workspaceRoot: workspaceRoot, onOpenImage: onOpenImage, onOpenFile: onOpenFile)
+  }
+
+  // The tail shares the frozen blocks' ForEach so it keeps its identity and state when it freezes.
+  private func streamingBlocks(_ blocks: [MarkdownView]) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
+      ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+        block.equatable().frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .frame(
+      maxWidth: blocks.contains { $0.isWide } ? Theme.Metrics.structuredReplyMax : Theme.Metrics.replyMax,
+      alignment: .leading)
+  }
+}
+
+// Split a growing reply into completed top-level blocks and the block still being written.
+enum StreamingMarkdownSplitter {
+  private struct Fence {
+    let marker: UInt8
+    let length: Int
+  }
+
+  static func splitFrozenAndTail(_ source: String) -> (frozen: [String], tail: String) {
+    var text = source
+    text.makeContiguousUTF8()
+    let bytes = text.utf8
+    var frozen: [String] = []
+    var blockStart: String.Index?
+    var blockEnd = bytes.startIndex
+    var inContainer = false
+    var endsIndented = false
+    var afterBlank = false
+    var fence: Fence?
+    var cursor = bytes.startIndex
+
+    while cursor < bytes.endIndex {
+      let lineStart = cursor
+      let lineEnd = bytes[lineStart...].firstIndex(of: UInt8(ascii: "\n")) ?? bytes.endIndex
+      cursor = lineEnd < bytes.endIndex ? bytes.index(after: lineEnd) : lineEnd
+      let line = bytes[lineStart..<lineEnd]
+      let content = line.drop(while: isBlank)
+      let indent = line.count - content.count
+      let hasTab = line.prefix(indent).contains(UInt8(ascii: "\t"))
+      let isIndentedCode = hasTab || indent >= 4
+
+      if let open = fence {
+        blockEnd = lineEnd
+        if inContainer || !isIndentedCode, closes(open, content) { fence = nil }
+        continue
+      }
+      if content.isEmpty {
+        afterBlank = true
+        continue
+      }
+      // A definition can serve links in any block, so the reply must be parsed as a whole.
+      if indent <= 3, isLinkDefinition(content) { return ([], source) }
+
+      let startsContainer = !isIndentedCode
+        && startsListOrQuote(content, isUnfinished: lineEnd == bytes.endIndex)
+      if afterBlank, let start = blockStart {
+        let continues = inContainer
+          ? startsContainer || hasTab || indent >= 2
+          : endsIndented && isIndentedCode
+        if !continues {
+          frozen.append(String(text[start..<blockEnd]))
+          blockStart = nil
+          inContainer = false
+        }
+      }
+      if blockStart == nil { blockStart = lineStart }
+      blockEnd = lineEnd
+      afterBlank = false
+      inContainer = inContainer || startsContainer
+      endsIndented = isIndentedCode
+      if inContainer || !isIndentedCode { fence = openingFence(content) }
+    }
+
+    guard !frozen.isEmpty, let blockStart else { return ([], source) }
+    return (frozen, String(text[blockStart...]))
+  }
+
+  private static func isBlank(_ byte: UInt8) -> Bool {
+    byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\r")
+  }
+
+  private static func isDigit(_ byte: UInt8) -> Bool {
+    (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+  }
+
+  private static func isLinkDefinition(_ content: Substring.UTF8View) -> Bool {
+    guard content.first == UInt8(ascii: "[") else { return false }
+    let label = content.dropFirst()
+    guard let close = label.firstIndex(of: UInt8(ascii: "]")), close > label.startIndex else { return false }
+    let rest = label[close...].dropFirst()
+    guard rest.first == UInt8(ascii: ":") else { return false }
+    return true
+  }
+
+  // Digits at the very end of the stream may still become an ordered marker.
+  private static func startsListOrQuote(_ content: Substring.UTF8View, isUnfinished: Bool) -> Bool {
+    content.first == UInt8(ascii: ">") || listMarkerLength(content) != nil
+      || (isUnfinished && content.count <= 9 && content.allSatisfy(isDigit))
+  }
+
+  private static func listMarkerLength(_ content: Substring.UTF8View) -> Int? {
+    guard let first = content.first else { return nil }
+    var length = 1
+    if first != UInt8(ascii: "-"), first != UInt8(ascii: "*"), first != UInt8(ascii: "+") {
+      let digits = content.prefix(while: isDigit).count
+      guard (1...9).contains(digits), let delimiter = content.dropFirst(digits).first,
+        delimiter == UInt8(ascii: ".") || delimiter == UInt8(ascii: ")") else { return nil }
+      length = digits + 1
+    }
+    return content.dropFirst(length).first.map(isBlank) ?? true ? length : nil
+  }
+
+  // A fence can open on the same line as its list marker.
+  private static func openingFence(_ line: Substring.UTF8View) -> Fence? {
+    var content = line
+    while let length = listMarkerLength(content) {
+      content = content.dropFirst(length).drop(while: isBlank)
+    }
+    guard let marker = content.first, marker == UInt8(ascii: "`") || marker == UInt8(ascii: "~") else { return nil }
+    let length = content.prefix { $0 == marker }.count
+    guard length >= 3 else { return nil }
+    // Backticks after the run make it inline code.
+    if marker == UInt8(ascii: "`"), content.dropFirst(length).contains(marker) { return nil }
+    return Fence(marker: marker, length: length)
+  }
+
+  private static func closes(_ fence: Fence, _ content: Substring.UTF8View) -> Bool {
+    let length = content.prefix { $0 == fence.marker }.count
+    return length >= fence.length && content.dropFirst(length).allSatisfy(isBlank)
+  }
 }
 
 // Render selectable prose together and split top-level tables into selectable cells.
@@ -90,6 +236,8 @@ struct MarkdownView: View, Equatable {
     guard source.contains("|") || source.contains("![") else { return [.markdown(source)] }
     return cachesWidth ? ReplySegmentsCache.split(source) : ReplySegments.split(source)
   }
+
+  fileprivate var isWide: Bool { ReplyBlockWidth.isWide(source, segments: segments) }
 
   var body: some View {
     let segments = segments
@@ -116,6 +264,7 @@ struct MarkdownView: View, Equatable {
     Self.styledProse
       .environment(\.replyProseText, text)
       .environment(\.replyWorkspaceRoot, workspaceRoot)
+      .environment(\.replyCachesProse, cachesWidth)
       .markdownElementRenderer(.link(LocalFileLinkRenderer(
         workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage), urlScheme: "loki-file"))
       .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
@@ -133,15 +282,18 @@ private extension MarkdownView {
 private extension EnvironmentValues {
   @Entry var replyProseText = ""
   @Entry var replyWorkspaceRoot = ""
+  @Entry var replyCachesProse = false
 }
 
 private struct ReplyProse: View {
   @Environment(\.replyProseText) private var text
   @Environment(\.replyWorkspaceRoot) private var workspaceRoot
+  @Environment(\.replyCachesProse) private var cachesProse
 
   var body: some View {
     MarkdownReader(text) { parsed in
-      MarkdownText(ReplyMarkupPolicy.applying(to: parsed, workspaceRoot: workspaceRoot))
+      MarkdownText(ReplyParsedCache.rewritten(
+        parsed, text: text, workspaceRoot: workspaceRoot, stores: cachesProse))
         .lineSpacing(Theme.Typography.bodyLineSpacing)
         .markdownComponentSpacing(14)
         .markdownListIndent(18)
@@ -154,16 +306,70 @@ private struct ReplyProse: View {
   }
 }
 
+@MainActor private enum ReplyParsedCache {
+  private final class Key: NSObject {
+    let text: String
+    let workspaceRoot: String
+
+    init(text: String, workspaceRoot: String) {
+      self.text = text
+      self.workspaceRoot = workspaceRoot
+    }
+
+    override var hash: Int {
+      var hasher = Hasher()
+      hasher.combine(text)
+      hasher.combine(workspaceRoot)
+      return hasher.finalize()
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+      guard let other = object as? Key else { return false }
+      return workspaceRoot == other.workspaceRoot && text == other.text
+    }
+  }
+
+  private final class Entry {
+    let value: MarkdownParseResult
+    init(_ value: MarkdownParseResult) { self.value = value }
+  }
+
+  private static let cache: NSCache<Key, Entry> = {
+    let cache = NSCache<Key, Entry>()
+    cache.countLimit = 256
+    cache.totalCostLimit = 8 * 1024 * 1024
+    return cache
+  }()
+
+  // A growing tail is never seen twice, so storing it would only evict settled replies.
+  static func rewritten(
+    _ parsed: MarkdownParseResult, text: String, workspaceRoot: String, stores: Bool
+  ) -> MarkdownParseResult {
+    guard stores else { return ReplyMarkupPolicy.applying(to: parsed, workspaceRoot: workspaceRoot).result }
+    let key = Key(text: text, workspaceRoot: workspaceRoot)
+    if let entry = cache.object(forKey: key) { return entry.value }
+    let rewrite = ReplyMarkupPolicy.applying(to: parsed, workspaceRoot: workspaceRoot)
+    // An unresolved link may point to a file that has not been written yet.
+    if !rewrite.hasUnresolvedLink {
+      cache.setObject(Entry(rewrite.result), forKey: key, cost: text.utf8.count * 8)
+    }
+    return rewrite.result
+  }
+}
+
 // Apply the reply link policy before MarkdownView receives the parsed document.
 private struct ReplyMarkupPolicy: MarkupRewriter {
   let workspaceRoot: String
+  var hasUnresolvedLink = false
 
-  static func applying(to parsed: MarkdownParseResult, workspaceRoot: String) -> MarkdownParseResult {
+  static func applying(
+    to parsed: MarkdownParseResult, workspaceRoot: String
+  ) -> (result: MarkdownParseResult, hasUnresolvedLink: Bool) {
     var rewriter = Self(workspaceRoot: workspaceRoot)
     var safe = parsed
     safe.document = rewriter.visit(parsed.document) as? Markdown.Document
       ?? Markdown.Document([Paragraph(Markdown.Text(parsed.sourceSnapshot.text))])
-    return safe
+    return (safe, rewriter.hasUnresolvedLink)
   }
 
   mutating func defaultVisit(_ markup: any Markup) -> (any Markup)? {
@@ -193,6 +399,7 @@ private struct ReplyMarkupPolicy: MarkupRewriter {
     var label = link
     label.destination = ReplyMarkdown.localFileTarget(destination, workspaceRoot: workspaceRoot)
       .flatMap(LocalReplyLink.encode)
+    if label.destination == nil { hasUnresolvedLink = true }
     return defaultVisit(label)
   }
 }
@@ -500,12 +707,44 @@ private enum CodeSyntaxHighlighter {
   @MainActor static func highlight(_ code: String, language: String, isDark: Bool) -> AttributedString {
     let key = Key(code: code, language: language, isDark: isDark)
     if let entry = cache.object(forKey: key) { return entry.value }
-    let result = render(code, language: language, isDark: isDark)
-    cache.setObject(Entry(result), forKey: key, cost: code.utf8.count * 8)
+    let result: AttributedString
+    if let tailStart = incrementalTailStart(code) {
+      let prefix = String(code[..<tailStart])
+      let prefixKey = Key(code: prefix, language: language, isDark: isDark)
+      var joined: AttributedString
+      if let hit = cache.object(forKey: prefixKey) {
+        joined = hit.value
+      } else if code.hasSuffix("\n") {
+        joined = tokenize(prefix, language: language, isDark: isDark)
+      } else {
+        joined = highlight(prefix, language: language, isDark: isDark)
+      }
+      joined.append(tokenize(String(code[tailStart...]), language: language, isDark: isDark))
+      result = joined
+    } else {
+      result = tokenize(code, language: language, isDark: isDark)
+    }
+    cache.setObject(Entry(result), forKey: key, cost: cost(code))
     return result
   }
 
-  private static func render(_ code: String, language: String, isDark: Bool) -> AttributedString {
+  private static func cost(_ code: some StringProtocol) -> Int { code.utf8.count * 8 }
+
+  // Only block comments and backtick strings can carry a token across lines.
+  // Without them, the last line can be tokenized apart from a cacheable prefix.
+  @MainActor private static func incrementalTailStart(_ code: String) -> String.Index? {
+    // For a completed prefix reuse the preceding completed line. Never recurse
+    // through a cold document, even when it contains thousands of lines.
+    let complete = code.hasSuffix("\n")
+    let search = complete ? code.dropLast() : code[...]
+    guard let newline = search.lastIndex(of: "\n") else { return nil }
+    let start = code.index(after: newline)
+    guard start < code.endIndex, cost(code[..<start]) <= cache.totalCostLimit,
+      !code.contains("/*"), !code.contains("<!--"), !code.contains("`") else { return nil }
+    return start
+  }
+
+  private static func tokenize(_ code: String, language: String, isDark: Bool) -> AttributedString {
     let pattern = switch language {
     case "bash", "fish": shellTokens
     case "python", "ruby", "yaml", "toml", "makefile": hashTokens
@@ -534,7 +773,7 @@ private enum CodeSyntaxHighlighter {
   // Highlight the whole text before slicing so multi-line comments keep their color.
   // Lines must not contain newlines; the result has one element per input line.
   static func highlightLines(_ lines: [String], language: String, isDark: Bool) -> [AttributedString] {
-    let text = render(lines.joined(separator: "\n"), language: language, isDark: isDark)
+    let text = tokenize(lines.joined(separator: "\n"), language: language, isDark: isDark)
     var cursor = text.startIndex
     return lines.map { _ in
       let end = text.characters[cursor...].firstIndex(of: "\n") ?? text.endIndex
