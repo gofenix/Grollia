@@ -348,6 +348,8 @@ extension SessionStore {
         return false
       }
       event.markConsumed(at: now)
+      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: task.workerMessageID)
+      bumpWorkspaceLiveTick()
       return true
     } catch {
       errorMessage = error.localizedDescription

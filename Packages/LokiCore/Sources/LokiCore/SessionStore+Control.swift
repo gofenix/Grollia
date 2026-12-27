@@ -41,6 +41,8 @@ extension SessionStore {
     }
     func result(_ command: DelegationCommandResult) -> BotControlResponse {
       guard command.accepted, let job = command.snapshot else { return fail(command.reason ?? "Job rejected") }
+      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: job.workerMessageID)
+      bumpWorkspaceLiveTick()
       return .init(output: describe(job))
     }
 
@@ -75,6 +77,8 @@ extension SessionStore {
     case .jobEscalate(let target, let question):
       guard let id = target ?? owner.jobID else { return fail("Missing job ID") }
       guard colleagueEscalateJob(id: id, question: question, in: thread) else { return fail("Cannot escalate job \(id)") }
+      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: delegationTask(id: id)?.workerMessageID)
+      bumpWorkspaceLiveTick()
       return .init(output: "Escalated \(id)")
     case .silent(let note):
       guard let runID = owner.runID, let reply = thread.messages.first(where: { $0.run?.id == runID }),

@@ -107,11 +107,12 @@ import Testing
     var events: [BotEvent] { (try? container.mainContext.fetch(FetchDescriptor<BotEvent>())) ?? [] }
   }
 
-  @concurrent private func probe(_ executable: URL, environment: [String: String]) async throws -> Int32 {
+  @concurrent private func probe(_ executable: URL, environment: [String: String],
+    arguments: [String] = ["job", "list"]) async throws -> Int32 {
     let process = Process()
     process.executableURL = executable
     process.environment = environment
-    process.arguments = ["job", "list"]
+    process.arguments = arguments
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
     try process.run()
@@ -198,5 +199,60 @@ import Testing
     #expect(timer.status == .pending)
     if archive { f.store.archive(f.thread, archived: true) } else { f.store.cancelAll() }
     #expect(timer.status == .discarded && f.store.reminderTimers.isEmpty)
+  }
+
+  @Test func controlPausePublishesWorkerWithoutAnotherChatTurn() async throws {
+    let f = try Fixture()
+    defer { f.close() }
+    try #require(f.store.send("hold-open", in: f.thread))
+    let host = try #require(f.store.resident[f.thread.id])
+    let bridge = try #require(f.store.controlBridge)
+    let job = try #require(f.store.colleagueStartJob(goal: "hold-task", in: f.thread).snapshot)
+    let client = WorkspaceClient(store: f.store)
+    let before = try #require(client.conversation(f.thread.id))
+    let tick = f.store.workspaceLiveTick
+    try #require(try await probe(bridge.executableURL, environment: host.extraEnvironment,
+      arguments: ["job", "pause", job.id.uuidString]) == 0)
+    #expect(f.store.workspaceLiveTick > tick)
+    try await f.wait {
+      client.messages(in: f.thread.id).first { $0.id == job.workerMessageID }?.delegationStatus == .paused
+    }
+    let after = try #require(client.conversation(f.thread.id))
+    #expect(after.messages.count == before.messages.count)
+    #expect(after.cursor > before.cursor)
+  }
+
+  @Test(arguments: [true, false])
+  func workspaceControlsPausedWorker(resume: Bool) async throws {
+    let f = try Fixture()
+    defer { f.close() }
+    let job = try #require(f.store.colleagueStartJob(goal: "hold-task", in: f.thread).snapshot)
+    let id = try #require(job.workerMessageID)
+    func command(_ body: WorkspaceCommandBody) throws {
+      try #require(f.store.applyWorkspaceCommand(.init(body: body)).succeeded)
+    }
+    func conversation() throws -> WorkspaceConversation {
+      try #require(f.store.workspaceConversation(f.thread.id))
+    }
+    _ = try conversation()
+    try command(.pauseWorker(messageID: id))
+    let paused = try #require(try conversation().messages.first { $0.id == id })
+    #expect(paused.delegationStatus == .paused)
+    #expect(paused.isActiveBackgroundJob)
+    try await f.wait { f.store.workerAdapters.isEmpty }
+    if resume {
+      try command(.resumeWorker(messageID: id))
+      try await f.wait { f.store.delegationTask(id: job.id)?.status == .running }
+      let currentID = try #require(f.store.delegationTask(id: job.id)?.workerMessageID)
+      let active = try conversation().messages.filter(\.isActiveBackgroundJob)
+      #expect(active.map(\.id) == [currentID])
+      let resumed = try #require(active.first)
+      #expect(resumed.delegationStatus == .running)
+      #expect(resumed.run?.status == .running)
+    } else {
+      try command(.stopWorker(messageID: id))
+      #expect(f.store.delegationTask(id: job.id)?.status == .cancelled)
+      #expect(try conversation().messages.allSatisfy { !$0.isActiveBackgroundJob })
+    }
   }
 }
