@@ -507,20 +507,21 @@ struct ConversationView: View {
               .accessibilityElement(children: .combine)
             }
             if message.role == .assistant,
-              let current = message.senderRuntime, let to = RuntimeKind(rawValue: current),
-              let previous = visible[..<index].last(where: { $0.role == .assistant })?.senderRuntime,
-              let from = RuntimeKind(rawValue: previous), from != to {
+              let previous = visible[..<index].last(where: { $0.role == .assistant }),
+              let from = handoffSide(previous), let to = handoffSide(message),
+              from.runtime != to.runtime || (!from.model.isEmpty && !to.model.isEmpty && from.model != to.model) {
               HStack(spacing: 6) {
                 Image(systemName: "arrow.left.arrow.right").font(.system(size: 10, weight: .medium))
                 Text("上下文交接")
-                T3HarnessMark(runtime: from, size: 13)
-                Text(from.chooserLabel)
+                T3HarnessMark(runtime: from.runtime, size: 13)
+                Text(from.label)
                 Image(systemName: "arrow.right").font(.system(size: 9, weight: .medium))
-                T3HarnessMark(runtime: to, size: 13)
-                Text(to.chooserLabel)
+                T3HarnessMark(runtime: to.runtime, size: 13)
+                Text(to.label)
               }
+              .lineLimit(1).truncationMode(.middle)
               .font(Theme.Typography.meta)
-              .foregroundStyle(Theme.Palette.textTertiary)
+              .foregroundStyle(Theme.Palette.textSecondary)
               .padding(.horizontal, Theme.Metrics.gutter)
               .padding(.vertical, 4)
             }
@@ -803,21 +804,20 @@ struct ConversationView: View {
     .allowsHitTesting(false)
   }
 
+  private func handoffSide(_ message: WorkspaceMessage) -> (runtime: RuntimeKind, model: String, label: String)? {
+    guard let raw = message.senderRuntime, let runtime = RuntimeKind(rawValue: raw) else { return nil }
+    let model = message.senderModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let name = T3PickerModelName(model, id: model, runtime: runtime).compact
+    return (runtime, model, runtime.chooserLabel + (model.isEmpty ? "" : " · " + name))
+  }
+
   private func spacingAfter(index: Int, in visible: [WorkspaceMessage]) -> CGFloat {
     guard index + 1 < visible.count else { return 0 }
-    if showsDaySeparator(before: index + 1, in: visible) { return Theme.Metrics.turnSpacing }
     let current = visible[index]
     let next = visible[index + 1]
-    if current.role == .user && next.role == .user {
-      return Theme.Metrics.sameSenderSpacing
-    }
-    if current.role == .assistant && next.role == .assistant
-      && current.senderAgentID == next.senderAgentID
-      && current.senderName == next.senderName
-    {
-      return Theme.Metrics.consecutiveReplySpacing
-    }
-    return Theme.Metrics.turnSpacing
+    let sameSender = current.role == next.role && current.senderAgentID == next.senderAgentID
+      && current.senderName == next.senderName && !showsDaySeparator(before: index + 1, in: visible)
+    return sameSender ? 0 : 8
   }
 
   // The caller supplies the index so checking a date break stays constant time.
@@ -933,6 +933,7 @@ private struct TranscriptJump: Equatable {
 private struct ConversationTurnRail: View {
   let turns: [WorkspaceMessage]
   let highlightedMessageID: UUID?
+  let visibleSequence: Int?
   let activeIndex: Int
   let jumpTo: (UUID) -> Void
   @State private var hoveredID: UUID?
@@ -944,7 +945,11 @@ private struct ConversationTurnRail: View {
 
   var body: some View {
     let ticks = sampled
-    let activeID = highlightedMessageID ?? ticks[max(0, min(activeIndex, ticks.count - 1))].id
+    let current = visibleSequence.flatMap { sequence in
+      ticks.last(where: { $0.sequence <= sequence }) ?? ticks.first
+    }
+    let activeID = ticks.first(where: { $0.id == highlightedMessageID })?.id
+      ?? current?.id ?? ticks[max(0, min(activeIndex, ticks.count - 1))].id
     VStack(alignment: .leading, spacing: 0) {
       ForEach(ticks) { turn in
         let active = turn.id == activeID || hoveredID == turn.id
@@ -978,6 +983,7 @@ private struct TranscriptScroll<Row: View>: View {
   @ViewBuilder let row: (Int, WorkspaceMessage) -> Row
 
   @State private var activeTick = 0
+  @State private var visibleIDs: Set<UUID> = []
   @State private var position = ScrollPosition()
   private enum Target: Hashable { case bottom }
   @State private var phase = ScrollPhase.idle
@@ -986,7 +992,7 @@ private struct TranscriptScroll<Row: View>: View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         ForEach(messages.enumerated(), id: \.element.id) { index, message in
-          row(index, message)
+          row(index, message).id(message.id)
         }
         Color.clear.frame(height: bottomClearance).accessibilityHidden(true).id(Target.bottom)
       }
@@ -1000,6 +1006,9 @@ private struct TranscriptScroll<Row: View>: View {
     .defaultScrollAnchor(.top, for: .alignment)
     .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
     .scrollPosition($position)
+    .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.15) { ids in
+      visibleIDs = Set(ids)
+    }
     .onScrollGeometryChange(for: ScrollEdges.self, of: ScrollEdges.init) { old, edges in
       if scrolled != edges.offTop { scrolled = edges.offTop }
       // Only user scrolling changes whether the transcript follows new content.
@@ -1034,6 +1043,7 @@ private struct TranscriptScroll<Row: View>: View {
         GeometryReader { geometry in
           if geometry.size.width >= 720 {
             ConversationTurnRail(turns: userTurns, highlightedMessageID: highlightedMessageID,
+              visibleSequence: visibleIDs.isEmpty ? nil : messages.last(where: { visibleIDs.contains($0.id) })?.sequence,
               activeIndex: follow ? 27 : activeTick, jumpTo: jumpTo)
               .padding(.leading, 6)
               .frame(maxHeight: .infinity)
@@ -1273,6 +1283,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
   @State private var editingQueuedID: UUID?
   @State private var stashedDraft: (text: String, attachments: [AttachmentStore.Pending], replyToID: UUID?)?
   @State private var historyIndex: Int?
+  @State private var applyingHistory = false
   @State private var savedDraftBeforeHistory = ""
 
   private var pending: [AttachmentStore.Pending] {
@@ -1392,7 +1403,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
           symbol: entry.isDirectory ? "folder" : "doc.text",
           avatarStyle: nil,
           groupMembers: nil,
-          payload: "@\(entry.relativePath)",
+          payload: entry.isDirectory ? ComposerMentionFormatting.formatFolder(entry.relativePath)
+            : ComposerMentionFormatting.formatPath(entry.relativePath),
           section: "文件与目录"))
       }
       return options
@@ -1464,7 +1476,9 @@ private struct T3ConversationComposer<Accessory: View>: View {
         imagePaths: ordered.filter(\.isImage).map(\.url),
         attachmentNames: ordered.filter { !$0.isImage }.map(\.filename),
         canPromote: !thread.archived,
-        canEdit: !thread.archived)
+        canEdit: !thread.archived,
+        canSteerNow: store.workspaceCanSteerQueuedMessage(message.id, in: threadID),
+        promoteHint: store.workspaceQueuedPromoteHint(message.id, in: threadID))
     }
   }
 
@@ -1553,10 +1567,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
         return false
       },
       onPasteImages: acceptPastedImages,
-      onDropFileURLs: { urls in
-        addFiles(urls)
-        return true
-      },
+      onDropFileURLs: dropFiles,
       onChooseImages: { chooseAttachments(imagesOnly: true) },
       onChooseFiles: { chooseAttachments(imagesOnly: false) },
       onRemovePending: { id in pending.removeAll { $0.id == id } },
@@ -1604,6 +1615,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
     .onChange(of: match?.query) { _, _ in selectedTriggerIndex = 0 }
     .onChange(of: match?.kind) { _, _ in selectedTriggerIndex = 0 }
     .onChange(of: draft.text) { _, newValue in
+      if !applyingHistory && historyIndex != nil { historyIndex = nil }
+      applyingHistory = false
       if let dismissed = dismissedTrigger, dismissed.text != newValue {
         dismissedTrigger = nil
       }
@@ -1715,43 +1728,42 @@ private struct T3ConversationComposer<Accessory: View>: View {
     }
   }
 
+  private func dropFiles(_ urls: [URL]) -> Bool {
+    attachmentError = nil
+    let root = URL(fileURLWithPath: thread.workingDirectory).standardizedFileURL.pathComponents
+    var regularFiles: [URL] = []
+    var insertion = ""
+    for url in urls {
+      guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else {
+        regularFiles.append(url)
+        continue
+      }
+      let parts = url.standardizedFileURL.pathComponents
+      let nested = !thread.workingDirectory.isEmpty && parts.count > root.count && parts.starts(with: root)
+      let path = nested ? parts.dropFirst(root.count).joined(separator: "/") : url.path
+      insertion += ComposerMentionFormatting.formatFolder(path) + " "
+    }
+    if !insertion.isEmpty {
+      let cursor = NSRange(location: editorController.currentCursorUTF16(), length: 0)
+      editorController.replaceUTF16Range(cursor, with: insertion)
+      editorController.focus()
+    }
+    if !regularFiles.isEmpty { addFiles(regularFiles) }
+    return !urls.isEmpty
+  }
+
   private func navigateHistory(_ delta: Int) -> Bool {
-    guard editingQueuedID == nil else { return false }
+    guard editingQueuedID == nil, historyIndex != nil || (delta < 0 && draft.text.isEmpty) else { return false }
     let history = store.workspacePromptHistory(in: threadID, limit: 40)
     guard !history.isEmpty else { return false }
-    if delta < 0 {
-      if let current = historyIndex {
-        let next = max(0, current - 1)
-        historyIndex = next
-        let text = history[next]
-        draft.text = text
-        editorController.setTextAndMoveCursorToEnd(text)
-      } else {
-        guard draft.text.isEmpty else { return false }
-        savedDraftBeforeHistory = draft.text
-        let next = history.count - 1
-        historyIndex = next
-        let text = history[next]
-        draft.text = text
-        editorController.setTextAndMoveCursorToEnd(text)
-      }
-      return true
-    } else {
-      guard let current = historyIndex else { return false }
-      if current + 1 < history.count {
-        let next = current + 1
-        historyIndex = next
-        let text = history[next]
-        draft.text = text
-        editorController.setTextAndMoveCursorToEnd(text)
-      } else {
-        let restored = savedDraftBeforeHistory
-        historyIndex = nil
-        draft.text = restored
-        editorController.setTextAndMoveCursorToEnd(restored)
-      }
-      return true
-    }
+    if historyIndex == nil { savedDraftBeforeHistory = draft.text }
+    let next = max(0, min(historyIndex ?? history.count, history.count) + delta)
+    historyIndex = next < history.count ? next : nil
+    let text = historyIndex.map { history[$0] } ?? savedDraftBeforeHistory
+    applyingHistory = draft.text != text
+    draft.text = text
+    editorController.setText(text, moveCursorToEnd: delta > 0 || !text.contains("\n"))
+    return true
   }
 
   private func promoteQueued(_ messageID: UUID) {
@@ -2328,7 +2340,9 @@ private struct MessageView: View {
                       rows: bubble.rows,
                       isRunning: running && bubble.id == turns.last?.id,
                       stage: stage,
-                      showsThinkingPreview: true, runDuration: message.run?.duration)
+                      showsThinkingPreview: true, runDuration: message.run?.duration,
+                      thinkingDuration: bubble.thinkingDuration,
+                      thinkingStartedAt: running && bubble.id == turns.last?.id ? activity?.startedAt : nil)
                   }
                   if spoken {
                     let streaming = running && bubble.id == lastSpokenID
@@ -2380,13 +2394,18 @@ private struct MessageView: View {
         Button(reaction) { react(reaction) }
           .buttonStyle(QuietChipStyle()).help("移除回应").accessibilityLabel("移除 \(reaction) 回应")
       }
+    }
+    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+    .padding(.bottom, 8)
+    .overlay(alignment: isUser ? .bottomTrailing : .bottomLeading) {
       actions
-        .frame(height: 26)
+        .padding(.horizontal, 6).frame(height: 22)
+        .background(Theme.Palette.canvas.opacity(0.94), in: Capsule())
+        .overlay { Capsule().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 0.5) }
         .opacity(hovering || voiceOver ? 1 : 0)
         .allowsHitTesting(hovering || voiceOver)
         .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
     }
-    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .overlay {
       if isHighlighted {
         RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard, style: .continuous)
