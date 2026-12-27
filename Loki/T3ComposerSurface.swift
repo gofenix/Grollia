@@ -69,6 +69,7 @@ struct T3ComposerReplyQuote: Equatable {
 struct T3QueuedMessagesDock: View {
   var items: [T3QueuedMessageItem]
   var editingID: UUID? = nil
+  var allowsPromote: Bool = true
   var onPromote: (UUID) -> Void
   var onMove: (UUID, Int) -> Void
   var onEdit: (UUID) -> Void
@@ -171,20 +172,22 @@ struct T3QueuedMessagesDock: View {
       }
     } else {
       HStack(spacing: 4) {
-        Button {
-          onPromote(item.id)
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: item.canSteerNow ? "arrow.turn.down.right" : "arrow.up.to.line")
-            Text(item.canSteerNow ? "立即补充" : "置顶排队")
+        if allowsPromote {
+          Button {
+            onPromote(item.id)
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: item.canSteerNow ? "arrow.turn.down.right" : "arrow.up.to.line")
+              Text(item.canSteerNow ? "立即补充" : "置顶排队")
+            }
+            .font(Theme.Typography.metaMedium)
+            .foregroundStyle(item.canPromote ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+            .padding(.horizontal, 8).padding(.vertical, 4)
           }
-          .font(Theme.Typography.metaMedium)
-          .foregroundStyle(item.canPromote ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
-          .padding(.horizontal, 8).padding(.vertical, 4)
+          .buttonStyle(QuietHoverStyle(radius: 7))
+          .disabled(!item.canPromote)
+          .help(item.promoteHint)
         }
-        .buttonStyle(QuietHoverStyle(radius: 7))
-        .disabled(!item.canPromote)
-        .help(item.promoteHint)
 
         if items.count > 1 {
           iconButton("arrow.up", help: "上移") { onMove(item.id, -1) }
@@ -398,6 +401,8 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var checkCanPasteImages: () -> Bool = { false }
   var canTeach: Bool = false
   var canSteer: Bool = false
+  /// Sends start a new turn right away instead of waiting for the current reply.
+  var allowsConcurrentSend: Bool = false
 
   var onSubmit: () -> Void = {}
   var onStop: () -> Void = {}
@@ -432,10 +437,12 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   @State private var dropping = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+  private var queuesOnSend: Bool { isBusy && !allowsConcurrentSend }
+
   var body: some View {
     VStack(spacing: 8) {
       T3QueuedMessagesDock(
-        items: queued, editingID: editingQueuedID,
+        items: queued, editingID: editingQueuedID, allowsPromote: !allowsConcurrentSend,
         onPromote: onPromoteQueued, onMove: onMoveQueued, onEdit: onEditQueued,
         onDelete: onDeleteQueued, onCancelEdit: onCancelQueuedEdit
       )
@@ -551,7 +558,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           disabled: !isEditable,
           onCommitTranscript: commitTranscript
         )
-        if isBusy && canSteer && canSend && editingQueuedID == nil {
+        if queuesOnSend && canSteer && canSend && editingQueuedID == nil {
           Button(action: onSteer) {
             Label("补充", systemImage: "arrow.turn.down.right")
               .font(Theme.Typography.metaMedium)
@@ -574,14 +581,14 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           .help("停止这次回复")
           .accessibilityLabel("停止这次回复")
         }
-        if !isBusy || canSend || editingQueuedID != nil {
+        if !queuesOnSend || canSend || editingQueuedID != nil {
           Button(action: onSend) {
             T3ComposerSendGlyph(canSend: canSend, isEditing: editingQueuedID != nil)
           }
           .buttonStyle(PressableButtonStyle())
           .disabled(!canSend)
-          .accessibilityLabel(editingQueuedID != nil ? "保存修改" : (isBusy ? "加入队列" : "发送"))
-          .help(editingQueuedID != nil ? "保存排队消息（Return）" : (isBusy ? "加入队列（Return，⇧Return 换行）" : "发送（Return，⇧Return 换行）"))
+          .accessibilityLabel(editingQueuedID != nil ? "保存修改" : (queuesOnSend ? "加入队列" : "发送"))
+          .help(editingQueuedID != nil ? "保存排队消息（Return）" : (queuesOnSend ? "加入队列（Return，⇧Return 换行）" : "发送（Return，⇧Return 换行）"))
         }
       }
       .frame(height: 36)

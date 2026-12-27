@@ -497,6 +497,15 @@ extension SessionStore {
     return canSteer(thread)
   }
 
+  /// Pi direct chats accept a new turn while earlier replies are still running.
+  /// Reads the observable catalog snapshot, so calling it on every keystroke never fetches.
+  public func workspaceAllowsConcurrentSend(_ threadID: UUID) -> Bool {
+    let client = workspaceClient
+    guard let thread = client.thread(threadID), thread.kind == .direct, !thread.archived,
+      let agentID = thread.agentID else { return false }
+    return client.agent(agentID)?.runtime == .pi
+  }
+
   public func workspaceHasUnreadReply(in threadID: UUID) -> Bool {
     workspaceThread(threadID)?.firstUnreadReplySequence != nil
   }

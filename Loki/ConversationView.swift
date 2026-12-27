@@ -566,7 +566,8 @@ struct ConversationView: View {
               .padding(.horizontal, Theme.Metrics.gutter)
               .padding(.vertical, 4)
             }
-            let rowView = EquatableMessageRow(
+            let isNew = message.id == newest && Date.now.timeIntervalSince(message.createdAt) < 2
+            EquatableMessageRow(
               workspaceRoot: thread.workingDirectory,
               message: message,
               agentName: byline(for: message),
@@ -591,12 +592,10 @@ struct ConversationView: View {
               react: { emoji in
                 _ = workspace.apply(.setReaction(messageID: message.id, reaction: message.reaction == emoji ? nil : emoji))
               }
-            ).equatable()
-            if message.id == newest && Date.now.timeIntervalSince(message.createdAt) < 2 {
-              rowView.gEntrance(isNew: true)
-            } else {
-              rowView
-            }
+            )
+            .equatable()
+            // Keep one identity per row: a newer message must not rebuild a reply that is still streaming.
+            .gEntrance(isNew: isNew)
           }
           .padding(.bottom, spacingAfter(index: index, in: visible))
         }
@@ -1586,6 +1585,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
       checkCanPasteImages: pasteboardHasImage,
       canTeach: thread.kind == .direct && bot != nil,
       canSteer: canSteer,
+      allowsConcurrentSend: store.workspaceAllowsConcurrentSend(threadID),
       onSubmit: submitOrSave,
       onStop: { _ = workspace.apply(.cancelReply(threadID: threadID)) },
       onSend: submitOrSave,
@@ -2593,8 +2593,10 @@ private struct LiveWorkersCapsule: View {
       let requested = pending.first(where: { $0.id == requestedWorkerID }) else { return pending }
     return [requested] + pending.filter { $0.id != requestedWorkerID }
   }
-  private var runningWorkers: [WorkspaceMessage] {
-    workers.filter { store.workspaceWorkerPermission(for: $0.id) == nil }
+  /// Running jobs first, then the ones still waiting for a slot.
+  private var activeJobs: [WorkspaceMessage] {
+    let jobs = workers.filter { store.workspaceWorkerPermission(for: $0.id) == nil }
+    return jobs.filter { $0.run != nil } + jobs.filter { $0.run == nil }
   }
 
   var body: some View {
@@ -2623,7 +2625,8 @@ private struct LiveWorkersCapsule: View {
           }
         }
       }
-      if !runningWorkers.isEmpty {
+      let jobs = activeJobs
+      if !jobs.isEmpty {
         VStack(alignment: .leading, spacing: 0) {
           if expanded {
             WorkerProgressHeight {
@@ -2634,7 +2637,7 @@ private struct LiveWorkersCapsule: View {
             }
             Hairline()
           }
-          progressHeader(runningWorkers)
+          progressHeader(jobs)
         }
         .gHairlineBorder(16)
         .glassEffect(.regular.tint(Theme.Palette.glassTint), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -2647,7 +2650,7 @@ private struct LiveWorkersCapsule: View {
   }
 
   private var workerProgress: some View {
-    let workers = runningWorkers
+    let workers = activeJobs
     let multiple = workers.count > 1
     return VStack(alignment: .leading, spacing: 10) {
       ForEach(workers) { worker in
@@ -2656,11 +2659,17 @@ private struct LiveWorkersCapsule: View {
         VStack(alignment: .leading, spacing: 6) {
           if multiple {
             HStack(spacing: 6) {
+              jobIndicator(running: worker.run != nil)
               progressLabel(store.workspaceOriginPrompt(for: worker.id, in: threadID), worker: worker)
               stopButton(worker)
             }
           }
-          if trace.isEmpty {
+          if worker.run == nil {
+            if !multiple {
+              Text("尚未开始").font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textSecondary)
+            }
+          } else if trace.isEmpty {
             Text("开始…").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
           } else {
             TimelineView(rows: trace, isRunning: worker.run?.status == .running, stage: activity?.stage,
@@ -2678,13 +2687,9 @@ private struct LiveWorkersCapsule: View {
     return HStack(spacing: 8) {
       Button { withAnimation(reduceMotion ? nil : Theme.Motion.snappy) { expanded.toggle() } } label: {
         HStack(spacing: 7) {
-          if workers.contains(where: { $0.run?.status == .running }) {
-            BreathingDot()
-          } else if worker != nil {
-            Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
-          }
+          jobIndicator(running: workers.contains { $0.run != nil })
           progressLabel(worker.map { store.workspaceOriginPrompt(for: $0.id, in: threadID) }
-            ?? "\(workers.count) 个后台任务进行中", worker: worker, count: workers.count)
+            ?? summaryTitle(workers), worker: worker, count: workers.count)
           Image(systemName: expanded ? "chevron.down" : "chevron.up")
             .font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.Palette.textTertiary)
         }.contentShape(Rectangle())
@@ -2692,6 +2697,23 @@ private struct LiveWorkersCapsule: View {
       if let worker { stopButton(worker) }
     }
     .padding(.horizontal, 12).padding(.vertical, 7)
+  }
+
+  private func summaryTitle(_ workers: [WorkspaceMessage]) -> String {
+    let queued = workers.count { $0.run == nil }
+    let running = workers.count - queued
+    if queued == 0 { return "\(running) 个后台任务进行中" }
+    if running == 0 { return "\(queued) 个后台任务排队中" }
+    return "\(running) 个后台任务进行中 · \(queued) 个排队中"
+  }
+
+  @ViewBuilder private func jobIndicator(running: Bool) -> some View {
+    if running {
+      BreathingDot()
+    } else {
+      Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
+        .frame(width: 12, height: 12).accessibilityHidden(true)
+    }
   }
 
   @ViewBuilder private func progressLabel(_ title: String, worker: WorkspaceMessage?, count: Int = 1) -> some View {
@@ -2709,7 +2731,7 @@ private struct LiveWorkersCapsule: View {
           .gAnimation(Theme.Motion.snappy, value: steps)
         ElapsedLabel(startedAt: activity.startedAt, size: 10.5)
       } else if worker.run == nil {
-        Text("开始").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+        Text("排队中").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
       }
     }
   }
@@ -2717,6 +2739,7 @@ private struct LiveWorkersCapsule: View {
   private func stopButton(_ worker: WorkspaceMessage) -> some View {
     Button("停止") { _ = store.workspaceClient.apply(.stopWorker(messageID: worker.id)) }.buttonStyle(.borderless)
       .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      .accessibilityLabel("停止 \(store.workspaceOriginPrompt(for: worker.id, in: threadID))")
   }
 }
 
