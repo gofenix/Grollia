@@ -101,7 +101,8 @@ struct MarkdownView: View, Equatable {
       ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
         switch segment {
         case .markdown(let text): prose(text).frame(maxWidth: .infinity, alignment: .leading)
-        case .table(let table): ReplyTableView(table: table)
+        case .table(let table):
+          ReplyTableView(table: table, workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage)
         case .localImage(let alt, let destination):
           LocalReplyImage(alt: alt, destination: destination, workspaceRoot: workspaceRoot, open: onOpenImage)
             .id([workspaceRoot, destination])
@@ -417,7 +418,7 @@ private struct ReplyCodeBlockView: View {
   }
 }
 
-@MainActor private enum CodeSyntaxHighlighter {
+private enum CodeSyntaxHighlighter {
   private final class Key: NSObject {
     let code: String
     let language: String
@@ -448,7 +449,7 @@ private struct ReplyCodeBlockView: View {
     init(_ value: AttributedString) { self.value = value }
   }
 
-  private static let cache: NSCache<Key, Entry> = {
+  @MainActor private static let cache: NSCache<Key, Entry> = {
     let cache = NSCache<Key, Entry>()
     cache.countLimit = 256
     cache.totalCostLimit = 8 * 1024 * 1024
@@ -458,7 +459,7 @@ private struct ReplyCodeBlockView: View {
   private static let aliases = [
     "sh": "bash", "shell": "bash", "zsh": "bash", "shellscript": "bash",
     "js": "javascript", "ts": "typescript", "py": "python", "rb": "ruby", "yml": "yaml",
-    "c++": "cpp", "c#": "csharp", "rs": "rust", "objc": "objective-c", "md": "markdown",
+    "c++": "cpp", "c#": "csharp", "rs": "rust", "objc": "objective-c", "md": "markdown", "txt": "text",
   ]
   private static let names = [
     "swift": "Swift", "bash": "Bash", "json": "JSON", "python": "Python", "yaml": "YAML",
@@ -496,9 +497,15 @@ private struct ReplyCodeBlockView: View {
     values.map { Color(nsColor: NSColor(srgb: $0)) }
   }
 
-  static func highlight(_ code: String, language: String, isDark: Bool) -> AttributedString {
+  @MainActor static func highlight(_ code: String, language: String, isDark: Bool) -> AttributedString {
     let key = Key(code: code, language: language, isDark: isDark)
     if let entry = cache.object(forKey: key) { return entry.value }
+    let result = render(code, language: language, isDark: isDark)
+    cache.setObject(Entry(result), forKey: key, cost: code.utf8.count * 8)
+    return result
+  }
+
+  private static func render(_ code: String, language: String, isDark: Bool) -> AttributedString {
     let pattern = switch language {
     case "bash", "fish": shellTokens
     case "python", "ruby", "yaml", "toml", "makefile": hashTokens
@@ -521,8 +528,19 @@ private struct ReplyCodeBlockView: View {
       cursor = range.upperBound
     }
     result.append(AttributedString(code[cursor...]))
-    cache.setObject(Entry(result), forKey: key, cost: code.utf8.count * 8)
     return result
+  }
+
+  // Highlight the whole text before slicing so multi-line comments keep their color.
+  // Lines must not contain newlines; the result has one element per input line.
+  static func highlightLines(_ lines: [String], language: String, isDark: Bool) -> [AttributedString] {
+    let text = render(lines.joined(separator: "\n"), language: language, isDark: isDark)
+    var cursor = text.startIndex
+    return lines.map { _ in
+      let end = text.characters[cursor...].firstIndex(of: "\n") ?? text.endIndex
+      defer { cursor = end < text.endIndex ? text.index(afterCharacter: end) : end }
+      return AttributedString(text[cursor..<end])
+    }
   }
 }
 
@@ -556,6 +574,9 @@ private struct ReplyOverflowFade: View {
 
 struct ReplyTableView: View {
   let table: ReplyTable
+  var workspaceRoot: String = ""
+  var onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)? = nil
+  var onOpenImage: ((URL, String) -> Void)? = nil
   // Measure the parent width so changing column widths cannot inflate the budget.
   @State private var available: CGFloat = 0
   @State private var tableMemo = ReplyTableMemo()
@@ -566,7 +587,8 @@ struct ReplyTableView: View {
     let fits = available <= 0 || widths.reduce(0, +) - available < 0.5
     // Keep vertical scrolling responsive when the pointer is over the table.
     TableHorizontalScroll(panning: !fits, revision: tableMemo.revision, width: available) {
-      grid(measured, widths: widths)
+      // The grid lives in its own hosting view, which does not inherit this view's environment.
+      grid(measured, widths: widths).environment(\.openURL, openLink)
     }
     .background(Theme.Palette.canvas)
     .overlay(alignment: .trailing) {
@@ -605,18 +627,45 @@ struct ReplyTableView: View {
     }
   }
 
+  private var openLink: OpenURLAction {
+    OpenURLAction { url in
+      guard url.scheme == "loki-file" else { return .systemAction }
+      // The file may have moved or been replaced since the cell was parsed.
+      guard let target = LocalReplyLink.resolve(url, root: workspaceRoot) else { return .discarded }
+      if target.isImage, let onOpenImage {
+        onOpenImage(target.url, target.displayLabel)
+      } else {
+        onOpenFile?(target)
+      }
+      return .handled
+    }
+  }
+
   // Apply the same link policy to selectable table cells.
   private func inlineText(_ value: String) -> AttributedString {
     guard
       var text = try? AttributedString(
         markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
     else { return AttributedString(value) }
-    let disallowed = text.runs.compactMap { run -> Range<AttributedString.Index>? in
+    let rewrites = text.runs.compactMap { run -> (range: Range<AttributedString.Index>, link: URL?)? in
       guard let url = run.link, !ReplyMarkdown.isAllowedLink(url) else { return nil }
-      return run.range
+      return (run.range, localLink(url))
     }
-    for range in disallowed { text[range].link = nil }
+    for (range, link) in rewrites {
+      text[range].link = link
+      if link != nil { text[range].foregroundColor = Theme.Palette.link }
+    }
     return text
+  }
+
+  private func localLink(_ url: URL) -> URL? {
+    let raw = url.absoluteString
+    var target = ReplyMarkdown.localFileTarget(raw, workspaceRoot: workspaceRoot)
+    // Parsing percent-encodes spaces and non-ASCII characters in plain paths.
+    if target == nil, let decoded = raw.removingPercentEncoding, decoded != raw {
+      target = ReplyMarkdown.localFileTarget(decoded, workspaceRoot: workspaceRoot)
+    }
+    return target.flatMap(LocalReplyLink.encode).flatMap { URL(string: $0) }
   }
 
   private static let wrapColumn: CGFloat = 260
@@ -629,7 +678,8 @@ struct ReplyTableView: View {
   }
 
   private func preparedTable() -> ReplyTableMemo.Content {
-    if tableMemo.table == table, let content = tableMemo.content { return content }
+    if tableMemo.table == table, tableMemo.workspaceRoot == workspaceRoot,
+      let content = tableMemo.content { return content }
     let body = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
     let strong = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
     var natural = Array(repeating: Self.minColumn, count: table.headers.count)
@@ -646,6 +696,7 @@ struct ReplyTableView: View {
     }
     let content = ReplyTableMemo.Content(headers: headers, rows: rows, natural: natural)
     tableMemo.table = table
+    tableMemo.workspaceRoot = workspaceRoot
     tableMemo.content = content
     tableMemo.revision &+= 1
     return content
@@ -667,6 +718,8 @@ private final class ReplyTableMemo {
     let natural: [CGFloat]
   }
   var table: ReplyTable?
+  // Local links are resolved against the workspace, so parsed cells depend on it.
+  var workspaceRoot = ""
   var content: Content?
   var revision = 0
 }
@@ -927,8 +980,16 @@ struct LocalFilePreviewSheet: View {
   let target: ReplyMarkdown.LocalFileTarget
   var workspaceRoot: String = ""
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var appearance
   @State private var lines: [String]?
+  @State private var highlightedLines: [AttributedString]?
   @State private var loading = true
+
+  // Fall back to plain text while the highlighted copy is missing or out of step with the lines.
+  private func lineText(_ index: Int, in lines: [String]) -> AttributedString {
+    guard let highlightedLines, highlightedLines.count == lines.count else { return AttributedString(lines[index]) }
+    return highlightedLines[index]
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -954,7 +1015,7 @@ struct LocalFilePreviewSheet: View {
                 let marked = target.line.map { ($0...(target.endLine ?? $0)).contains(number) } ?? false
                 HStack(alignment: .top, spacing: 14) {
                   SwiftUI.Text(String(number)).foregroundStyle(Theme.Palette.textTertiary).frame(width: 52, alignment: .trailing)
-                  SwiftUI.Text(verbatim: lines[index]).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                  SwiftUI.Text(lineText(index, in: lines)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, 3)
                 .background(marked ? Theme.Palette.selection : .clear)
@@ -973,13 +1034,21 @@ struct LocalFilePreviewSheet: View {
       }
     }
     .padding(20).frame(minWidth: 600, minHeight: 460)
-    .task {
+    .task(id: appearance) {
+      let dark = appearance == .dark
+      let language = CodeSyntaxHighlighter.language(target.url.pathExtension).id
+      highlightedLines = nil
       lines = await Task.detached(priority: .userInitiated) { [target, workspaceRoot] () -> [String]? in
         guard let data = LocalReplyLink.read(target.url, root: workspaceRoot, limit: 512 * 1024),
           !data.contains(0), let text = String(data: data, encoding: .utf8) else { return nil }
         return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
       }.value
       loading = false
+      guard let lines, !Task.isCancelled else { return }
+      let styled = await Task.detached(priority: .userInitiated) {
+        CodeSyntaxHighlighter.highlightLines(lines, language: language, isDark: dark)
+      }.value
+      if !Task.isCancelled { highlightedLines = styled }
     }
   }
 }

@@ -9,6 +9,8 @@ struct TimelineView: View {
   var showsDisclosure = true
   var showsThinkingPreview = true
   var runDuration: Double? = nil
+  var thinkingDuration: Double? = nil
+  var thinkingStartedAt: Date? = nil
   @State private var expanded = false
   @State private var needsBottomCollapse = false
 
@@ -36,8 +38,9 @@ struct TimelineView: View {
   private var collapsedThinking: some View {
     let preview = showsThinkingPreview ? thinkingPreview : nil
     let title = preview ?? (isRunning ? stage?.label : nil) ?? "在想"
-    let seconds = runDuration ?? 0
-    let elapsed = !isRunning && seconds >= 1 ? formatElapsed(seconds) : nil
+    // The run duration also covers writing the reply, so it cannot stand in for thinking time.
+    let seconds = thinkingDuration ?? 0
+    let elapsed = !isRunning && seconds >= 0.5 ? formatElapsed(seconds) : nil
     return Button {
       expanded = true
     } label: {
@@ -58,6 +61,9 @@ struct TimelineView: View {
           settledMetadata(elapsed: elapsed)
         }
         Spacer(minLength: 0)
+        if isRunning, let thinkingStartedAt {
+          ElapsedLabel(startedAt: thinkingStartedAt, size: 10.5).fixedSize()
+        }
       }
       .padding(.horizontal, 4).padding(.vertical, 2)
     }
@@ -113,7 +119,10 @@ struct TimelineView: View {
   private func toolHeader(_ group: ToolGroup) -> some View {
     let title = isRunning
       ? ((stage == .waitingForApproval ? stage?.label : group.active?.runningLabel) ?? stage?.label ?? "进行中") : group.settledSummary
-    let seconds = group.duration > 0 ? group.duration : (runDuration ?? 0)
+    // A zero sum means no tool step reported a duration. Use the run total only when
+    // thinking time is unknown too, so it is never presented as tool time.
+    let fallback = thinkingDuration == nil ? (runDuration ?? 0) : 0
+    let seconds = group.duration > 0 ? group.duration : fallback
     let elapsed = !isRunning && seconds >= 0.5 ? formatElapsed(seconds) : nil
     let failed = !isRunning && group.hasFailure
     return Button {
