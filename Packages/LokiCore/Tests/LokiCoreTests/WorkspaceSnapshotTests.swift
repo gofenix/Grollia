@@ -243,6 +243,11 @@ import Testing
       } onChange: { current.withLock { $0 += 1 } }
       store.apply(.text("字"), reply: reply, thread: a)
       store.flushStreamUI()
+      if index.isMultiple(of: 10) {
+        #expect(store.save(streamingCheckpoint: (aID, reply.id)))
+        #expect(!store.workspaceRuntime.fullRebuildThreads.contains(aID))
+        #expect(store.workspaceRuntime.dirtyMessagesByThread[aID] == [reply.id])
+      }
       store.publishWorkspaceSnapshotIfDirty()
       #expect(client.pull())
       #expect(client.conversation(aID)?.messages.last?.text == String(repeating: "字", count: index))

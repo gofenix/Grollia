@@ -97,6 +97,8 @@ import SwiftData
   var groupInputIDs: [UUID: UUID] = [:]
   @ObservationIgnored var streamEnvironment = ProcessInfo.processInfo.environment
   var resident: [UUID: StreamAdapter] = [:]
+  @ObservationIgnored var residentCodex: [UUID: CodexAdapter] = [:]
+  @ObservationIgnored var residentAntigravity: [UUID: AntigravityAdapter] = [:]
   let workerLimit = 4
   var workerAdapters: [UUID: any RuntimeConnection] = [:]
   var workerStarted: [UUID: Date] = [:]
@@ -108,7 +110,8 @@ import SwiftData
     didSet {
       if shuttingDown {
         for engine in publishing.values { engine.stopWriting() }
-        WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded()
+        WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
+        cancelResidents()
         OpenCodeServerManager.shared.shutdown()
         WorkspaceClientRegistry.remove(for: self)
       }
@@ -747,9 +750,10 @@ import SwiftData
     let request = knowledgeAttachTurn(parts.joined(separator: "\n\n"), agent: agent,
       thread: thread, run: run, query: current, resident: thread.cliSessionID != nil,
       skills: !personal, sessionID: thread.cliSessionID ?? run.id.uuidString)
+    let instructions = knowledgeSystemInstructions(for: agent)
     let adapter = resident[thread.id] == nil || thread.cliSessionID == nil
       ? makeTurnAdapter(runtime, agent: agent,
-        instructions: knowledgeSystemInstructions(for: agent)) : nil
+        instructions: instructions) : nil
     let codex = adapter as? CodexAdapter
     let plan = ContextHandoff.plan(history: unseen, request: request, resumed: thread.cliSessionID != nil,
       images: attachments.count(where: \.isImage), files: attachments.count { !$0.isImage },
@@ -766,7 +770,7 @@ import SwiftData
       clearStage(for: reply.id)
       return
     }
-    if let codex {
+    func configure(_ codex: CodexAdapter) {
       codex.canReadHistory = thread.runtimeSession(for: runtime.rawValue)?.supportsHistoryRead == true
       var readable = plan ?? ContextHandoff.Plan(context: "", inline: "", selected: [], omitted: [])
       if !history.omitted.isEmpty {
@@ -787,6 +791,34 @@ import SwiftData
       }
     }
     let images = AttachmentStore.images(of: attachments, includeBytes: runtime != .codex)
+    if residentCodex[thread.id] != nil || residentAntigravity[thread.id] != nil {
+      do {
+        if runtime == .codex, let warm = residentCodex[thread.id],
+          warm.matchesResidentConfig(binary: binary, directory: thread.workingDirectory,
+            permissionMode: agent.permissionMode, readOnly: false, instructions: instructions, sessionID: thread.cliSessionID) {
+          configure(warm)
+          try warm.beginTurn(prompt: input, images: images, model: agent.model, effort: agent.effort,
+            handoff: plan, emit: eventHandler(for: reply, in: thread))
+          active[thread.id] = warm
+        } else if runtime == .agy, let warm = residentAntigravity[thread.id],
+          warm.matchesResidentConfig(binary: binary, directory: thread.workingDirectory,
+            permissionMode: agent.permissionMode, readOnly: false, instructions: instructions, sessionID: thread.cliSessionID) {
+          try warm.beginTurn(prompt: input, images: images, model: agent.model, effort: agent.effort,
+            emit: eventHandler(for: reply, in: thread))
+          active[thread.id] = warm
+        } else {
+          discardResident(thread)
+        }
+        if active[thread.id] != nil {
+          started[thread.id] = .now
+          _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: false)
+          return
+        }
+      } catch {
+        discardResident(thread)
+      }
+    }
+    if let codex { configure(codex) }
     if let stream = resident[thread.id], thread.cliSessionID != nil {
       do {
         try stream.beginTurn(prompt: input, images: images, emit: eventHandler(for: reply, in: thread))
@@ -1090,6 +1122,24 @@ import SwiftData
       workerAdapters[reply.id] = adapter
       workerStarted[reply.id] = .now
     } else {
+      if let connection = adapter as? CodexAdapter {
+        let id = thread.id
+        connection.keepsProcessAlive = true
+        residentCodex[id] = connection
+        connection.onProcessExit = { [weak self, weak connection] in
+          guard let self, let connection, self.residentCodex[id] === connection else { return }
+          self.residentCodex.removeValue(forKey: id)
+        }
+      }
+      if let connection = adapter as? AntigravityAdapter {
+        let id = thread.id
+        connection.keepsProcessAlive = true
+        residentAntigravity[id] = connection
+        connection.onProcessExit = { [weak self, weak connection] in
+          guard let self, let connection, self.residentAntigravity[id] === connection else { return }
+          self.residentAntigravity.removeValue(forKey: id)
+        }
+      }
       active[thread.id] = adapter
       started[thread.id] = .now
     }
@@ -1169,6 +1219,8 @@ import SwiftData
       try adapter.start(binary: binary, directory: directory ?? thread.workingDirectory, sessionID: sessionID,
         prompt: prompt, images: images, session: session, emit: emit ?? eventHandler(for: reply, in: thread))
     } catch {
+      if residentCodex[thread.id] === adapter { residentCodex.removeValue(forKey: thread.id) }
+      if residentAntigravity[thread.id] === adapter { residentAntigravity.removeValue(forKey: thread.id) }
       if resident[thread.id] === adapter { resident.removeValue(forKey: thread.id) }
       apply(.error(error.localizedDescription), reply: reply, thread: thread)
     }
@@ -1271,7 +1323,7 @@ import SwiftData
     guard now.timeIntervalSince(last) >= flushInterval else { return }
     flushStreamUI()
     turn.lastCheckpoint = now
-    if !save() {
+    if !save(streamingCheckpoint: (thread.id, reply.id)) {
       if turn.isWorker || reply.isGuestReply { stopWorkerProcess(turn.id) }
       else { cancelReply(in: thread) }
     }
@@ -1411,7 +1463,7 @@ import SwiftData
       } else {
         if thread.kind == .direct { markReplyUnread(reply, in: thread) }
         invalidate(thread, reply: reply)
-        resident.removeValue(forKey: thread.id)
+        discardResident(thread)
         active.removeValue(forKey: thread.id)?.cancel()
         started.removeValue(forKey: thread.id)
       }
@@ -1713,7 +1765,7 @@ import SwiftData
   }
   public func cancelAll() {
     flushStreamUI()
-    WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded()
+    WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
     shuttingDown = true
     for task in groupTasks.values { task.cancel() }
     for adapter in active.values { adapter.cancel() }
@@ -1726,7 +1778,6 @@ import SwiftData
     roomWaiters.removeAll()
     workerAdapters.removeAll()
     workerStarted.removeAll()
-    resident.removeAll()
     for stage in stages.values { stage.value = .starting }
     stages.removeAll()
     activeReplyByID.removeAll()
@@ -1762,9 +1813,24 @@ import SwiftData
 
   /// Discard resident processes when session configuration changes.
   func discardResident(_ thread: ChatThread) {
-    guard let stream = resident.removeValue(forKey: thread.id) else { return }
-    stream.cancel()
-    if active[thread.id] === stream { active.removeValue(forKey: thread.id) }
+    discardResidents(for: thread.id)
+  }
+
+  private func cancelResidents() {
+    for id in Set(resident.keys).union(residentCodex.keys).union(residentAntigravity.keys) {
+      discardResidents(for: id)
+    }
+  }
+
+  private func discardResidents(for id: UUID) {
+    func stop(_ adapter: (any RuntimeConnection)?) {
+      guard let adapter else { return }
+      if active[id] === adapter { active.removeValue(forKey: id) }
+      adapter.cancel()
+    }
+    stop(resident.removeValue(forKey: id))
+    stop(residentCodex.removeValue(forKey: id))
+    stop(residentAntigravity.removeValue(forKey: id))
   }
   public func cancelReply(in thread: ChatThread) {
     let foreground = liveState(for: thread).foreground
@@ -2620,9 +2686,9 @@ import SwiftData
       agent, directory: thread.workingDirectory, binary: thread.binaryPath, runtime: runtime, legacySelection: legacySelection)
     return base + (RuntimeCapabilities.supportsPersonalAgent(runtime) ? ":router-v1" : "")
   }
-  @discardableResult public func save() -> Bool {
+  @discardableResult public func save(streamingCheckpoint: (threadID: UUID, messageID: UUID)? = nil) -> Bool {
     do {
-      WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded()
+      WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: false)
       let hasContextChanges = context.hasChanges
       var changesRoster = false
       var catalogDirty = false
@@ -2682,14 +2748,21 @@ import SwiftData
           }
           for model in inserted { inspect(model, isMessageMutation: true) }
           for model in deleted { inspect(model, isMessageMutation: true) }
-          for model in changed { inspect(model, isMessageMutation: true) }
+          for model in changed {
+            // Only updates to this streaming reply and its run leave the catalog unchanged.
+            let id = (model as? Message)?.id ?? (model as? Run)?.message?.id
+            inspect(model, isMessageMutation: id == nil || id != streamingCheckpoint?.messageID)
+          }
         }
         try context.save()
         if let runtime = WorkspaceRuntimeRegistry.existing(for: self),
           catalogDirty || !dirtyThreads.isEmpty || !dirtyMessages.isEmpty || unknownThreadChange {
           if catalogDirty { runtime.catalogDirty = true }
           runtime.dirtyThreads.formUnion(dirtyThreads)
-          if unknownThreadChange {
+          if let cp = streamingCheckpoint, !catalogDirty, !unknownThreadChange,
+            dirtyThreads == [cp.threadID], dirtyMessages == [cp.messageID] {
+            runtime.dirtyMessagesByThread[cp.threadID, default: []].insert(cp.messageID)
+          } else if unknownThreadChange {
             runtime.dirtyThreads.formUnion(runtime.watchedThreadIDs)
             runtime.dirtyThreads.formUnion(runtime.lastConversations.keys)
             runtime.fullRebuildThreads.formUnion(runtime.dirtyThreads)
