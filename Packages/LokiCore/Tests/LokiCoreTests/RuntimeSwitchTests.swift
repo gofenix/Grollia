@@ -325,12 +325,14 @@ extension RuntimeSwitchTests {
 }
 
 extension RuntimeSwitchTests {
-  @Test func nativeHandoffCanReadPriorOmissionOnResume() async throws {
+  @Test(arguments: [true, false])
+  func nativeHandoffCanReadPriorOmissionOnResume(warm: Bool) async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let database = try Persistence.makeContainer(inMemory: true)
     let store = SessionStore(context: database.mainContext)
+    defer { store.cancelAll() }
     let bot = Agent(name: "Target", runtime: .codex)
     bot.defaultWorkdir = root.path
     database.mainContext.insert(bot)
@@ -343,6 +345,7 @@ extension RuntimeSwitchTests {
       #!/usr/bin/python3 -u
       import sys,json
       injected = False
+      started = False
       def send(obj): print(json.dumps(obj),flush=True)
       def done(): send(dict(method="turn/completed",params=dict(turn=dict(status="completed"))))
       for line in sys.stdin:
@@ -369,9 +372,11 @@ extension RuntimeSwitchTests {
               assert injected != resumed
               if resumed:
                   assert params["model"]=="configured-model" and params["effort"]=="medium"
-              assert params["input"][0]["text"]==("second" if resumed else "first")
+              second = resumed or started
+              assert params["input"][0]["text"]==("second" if second else "first")
+              started = True
               reply(dict(turn=dict(id="t")))
-              if resumed:
+              if second:
                   send(dict(id=101,method="item/tool/call",params=dict(threadId="native",turnId="t",tool="loki_thread_read",arguments=dict(itemId="\#(long.id.uuidString)",textOffset=0))))
               else: done()
           elif req.get("id")==101:
@@ -391,6 +396,7 @@ extension RuntimeSwitchTests {
         #expect(receipt.status == .injected)
         #expect(receipt.sessionID == "native")
         #expect(receipt.omittedIDs == [long.id.uuidString])
+        if !warm { store.discardResident(chat) }
       } else {
         #expect(run.handoffDelivery == nil)
       }

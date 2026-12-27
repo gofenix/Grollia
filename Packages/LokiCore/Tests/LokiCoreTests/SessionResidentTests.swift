@@ -66,7 +66,7 @@ import Testing
             result(agentInfo=dict(version='1.6.4'),agentCapabilities=dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=True)))))
         elif method in ('thread/start','thread/resume'): result(thread=dict(id='sid'))
         elif method == 'config/read': result(config=dict(model=model,model_reasoning_effort='low'))
-        elif method in ('session/new','session/load'): result(sessionId='sid',configOptions=options())
+        elif method in ('session/new','session/load','session/resume'): result(sessionId='sid',configOptions=options())
         elif method == 'session/set_config_option':
             model = p['value']
             result(configOptions=options())

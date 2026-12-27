@@ -372,3 +372,99 @@ private let environment = ProcessInfo.processInfo.environment
     #expect(count >= 51)
   }
 }
+
+extension PerfBenchmarksTests {
+  @Test func streamingCatalogIsolationAndCheckpoint() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let threads = (0..<8).map { addThread($0, messages: 200, in: container.mainContext) }
+    let thread = threads[0]
+    let reply = try #require(thread.orderedMessages.last)
+    reply.run = Run(status: .running)
+    try container.mainContext.save()
+    store.coalescesStreamUI = true
+    store.activeReplyByID[reply.id] = reply
+    let client = store.workspaceClient
+    _ = client.conversation(thread.id)
+    let catalog = Mutex(0), other = Mutex(0)
+    withObservationTracking {
+      _ = client.catalog
+    } onChange: { catalog.withLock { $0 += 1 } }
+    withObservationTracking {
+      for thread in threads.dropFirst() { _ = client.conversation(thread.id) }
+    } onChange: { other.withLock { $0 += 1 } }
+    let start = ContinuousClock.now
+    for tick in 1...200 {
+      store.apply(.text("x"), reply: reply, thread: thread)
+      store.flushStreamUI()
+      // Simulate 10 flushes per second without sleeping in the timed loop.
+      if tick.isMultiple(of: 20) {
+        try #require(store.save(streamingCheckpoint: (thread.id, reply.id)))
+        #expect(store.workspaceRuntime.fullRebuildThreads.isEmpty)
+      }
+      store.publishWorkspaceSnapshotIfDirty()
+      _ = client.pull()
+    }
+    Self.report("streaming_catalog_checkpoint_200_ms", ContinuousClock.now - start)
+    #expect(catalog.withLock { $0 } == 0)
+    #expect(other.withLock { $0 } == 0)
+    #expect(client.messages(in: thread.id).last?.text == Self.markdown + String(repeating: "x", count: 200))
+  }
+
+  @Test func incrementalContextUsage200Messages() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let thread = addThread(0, messages: 200, in: container.mainContext)
+    for message in thread.messages { message.text = String(repeating: "x", count: 2048) }
+    let reply = try #require(thread.orderedMessages.last)
+    reply.run = Run(status: .running)
+    try container.mainContext.save()
+    store.coalescesStreamUI = true
+    store.activeReplyByID[reply.id] = reply
+    store.refreshWorkspaceAfterExternalChange()
+    _ = store.workspaceContextUsage(for: thread.id)
+    var results: [Int] = []
+    let start = ContinuousClock.now
+    for _ in 1...200 {
+      store.apply(.text("中x"), reply: reply, thread: thread)
+      store.flushStreamUI()
+      store.publishWorkspaceSnapshotIfDirty()
+      results.append(store.workspaceContextUsage(for: thread.id)?.usedTokens ?? -1)
+    }
+    Self.report("incremental_usage_200_ms", ContinuousClock.now - start)
+    #expect(results == (1...200).map { (200 * 2048 + $0 * 5 + 3) / 4 })
+  }
+
+  @Test func composerDraftZeroSQLiteLoop() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let id = addThread(0, messages: 200, in: container.mainContext).id
+    try container.mainContext.save()
+    let draft = store.workspaceComposerDraft(in: id)
+    var hits = 0
+    let start = ContinuousClock.now
+    for _ in 0..<500 where store.workspaceComposerDraft(in: id) === draft { hits += 1 }
+    Self.report("composer_draft_500_ms", ContinuousClock.now - start)
+    #expect(hits == 500)
+  }
+
+  @Test func warmResidentCodexAndAntigravityFixture() async throws {
+    for runtime in [RuntimeKind.codex, .agy] {
+      let fixture = try ResidentFixture(runtime)
+      defer { fixture.close() }
+      for cold in [true, false] {
+        let start = ContinuousClock.now
+        for _ in 0..<10 {
+          if cold { fixture.store.discardResident(fixture.thread) }
+          try await fixture.turn()
+        }
+        Self.report("\(runtime.rawValue)_\(cold ? "cold" : "warm")_10_ms", ContinuousClock.now - start)
+      }
+      let log = try String(contentsOf: fixture.root.appending(path: "turns"), encoding: .utf8)
+      let pids = log.split(separator: "\n").map { $0.split(separator: " ").first }
+      #expect(pids.count == 20)
+      #expect(Set(pids.prefix(10)).count == 10)
+      #expect(Set(pids.suffix(11)).count == 1)
+    }
+  }
+}
