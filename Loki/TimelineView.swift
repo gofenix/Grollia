@@ -15,17 +15,14 @@ struct TimelineView: View, Equatable {
   @State private var needsBottomCollapse = false
 
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    guard lhs.isRunning == rhs.isRunning,
-      lhs.stage == rhs.stage,
-      lhs.showsDisclosure == rhs.showsDisclosure,
-      lhs.showsThinkingPreview == rhs.showsThinkingPreview,
-      lhs.runDuration == rhs.runDuration,
-      lhs.thinkingDuration == rhs.thinkingDuration,
-      lhs.thinkingStartedAt == rhs.thinkingStartedAt,
-      lhs.rows.count == rhs.rows.count
-    else { return false }
-    // `TraceRow` is not Equatable; its wire counterpart is and carries the same fields.
-    return zip(lhs.rows, rhs.rows).allSatisfy { WorkspaceTraceRow($0) == WorkspaceTraceRow($1) }
+    lhs.isRunning == rhs.isRunning &&
+      lhs.stage == rhs.stage &&
+      lhs.showsDisclosure == rhs.showsDisclosure &&
+      lhs.showsThinkingPreview == rhs.showsThinkingPreview &&
+      lhs.runDuration == rhs.runDuration &&
+      lhs.thinkingDuration == rhs.thinkingDuration &&
+      lhs.thinkingStartedAt == rhs.thinkingStartedAt &&
+      lhs.rows == rhs.rows
   }
 
   var body: some View {

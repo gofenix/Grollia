@@ -92,7 +92,7 @@ public enum TraceKind: String, Codable, Sendable {
   }
 }
 
-public enum TraceRow: Identifiable, Sendable {
+public enum TraceRow: Identifiable, Equatable, Sendable {
   case thinking(id: UUID, text: String, isLegacy: Bool)
   case tool(id: UUID, stepID: UUID, name: String, summary: String, outcome: ToolOutcome,
     duration: Double, durationSource: String?, result: String?, callID: String)

@@ -349,11 +349,13 @@ private final class ElapsedTextView: NSView {
   }
 
   private func refresh(remeasure: Bool = false) {
-    let elapsed = TimeInterval(
-      max(0, ElapsedClock.currentSecond - Int(startedAt.timeIntervalSinceReferenceDate.rounded())))
-    let nextText = elapsed >= minimumSeconds ? prefix + formatElapsed(elapsed) : ""
+    // Round the interval down once so a fractional start never reveals the label early.
+    let elapsed = max(0, Date().timeIntervalSince(startedAt))
+    let value = elapsed >= minimumSeconds ? formatElapsed(elapsed.rounded(.down)) : ""
+    let nextText = value.isEmpty ? "" : prefix + value
     guard remeasure || nextText != text else { return }
     text = nextText
+    setAccessibilityLabel(value.isEmpty ? nil : value)
     needsDisplay = true
     let nextShape = String(nextText.map { $0.isNumber ? "0" : $0 })
     guard remeasure || nextShape != shape else { return }
@@ -393,11 +395,6 @@ private final class ElapsedTextView: NSView {
   static let shared = ElapsedClock()
   private let views = NSHashTable<ElapsedTextView>.weakObjects()
   private var task: Task<Void, Never>?
-
-  /// Whole seconds keep labels from skipping or repeating a value when a wake-up is slightly off.
-  static var currentSecond: Int {
-    Int((Date.timeIntervalSinceReferenceDate + 0.05).rounded(.down))
-  }
 
   func add(_ view: ElapsedTextView) {
     views.add(view)
