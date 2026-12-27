@@ -15,7 +15,11 @@ final class T3ComposerEditorController {
   }
 
   func setTextAndMoveCursorToEnd(_ text: String) {
-    textView?.setPlainText(text, moveCursorToEnd: true)
+    setText(text, moveCursorToEnd: true)
+  }
+
+  func setText(_ text: String, moveCursorToEnd: Bool) {
+    textView?.setPlainText(text, moveCursorToEnd: moveCursorToEnd)
   }
 
   func insertNewlineAtCursor() {
@@ -218,7 +222,7 @@ private final class T3TokenLayoutManager: NSLayoutManager {
 final class T3NSTextView: NSTextView {
   // Match the whole document so a caret inside a path never makes its prefix atomic.
   private static let tokenPattern = try! NSRegularExpression(
-    pattern: #"(?<!\S)(@\S+|\$[\p{L}\p{N}_-]+)"#)
+    pattern: #"(?<!\S)(@"(?:[^"\r\n]+)"|@\S+|\$[\p{L}\p{N}_-]+)"#)
   private var hasStyledTokens = false
   private var cachedPlaceholderAttrs: [NSAttributedString.Key: Any]?
 
@@ -442,7 +446,7 @@ final class T3NSTextView: NSTextView {
           onMoveMenu(-1)
           return
         }
-        if cursorAtStart(), onHistoryNavigate(-1) { return }
+        if isOnFirstLine(), onHistoryNavigate(-1) { return }
       }
     case 125:
       if noMods {
@@ -450,7 +454,7 @@ final class T3NSTextView: NSTextView {
           onMoveMenu(1)
           return
         }
-        if cursorAtEnd(), onHistoryNavigate(1) { return }
+        if isOnLastLine(), onHistoryNavigate(1) { return }
       }
     case 48:
       if noMods, isMenuOpen(), onAcceptMenu() { return }
@@ -507,10 +511,8 @@ final class T3NSTextView: NSTextView {
   func setPlainText(_ text: String, moveCursorToEnd: Bool) {
     string = text
     applyTypingStyle()
-    if moveCursorToEnd {
-      let end = (text as NSString).length
-      setSelectedRange(NSRange(location: end, length: 0))
-    }
+    let cursor = moveCursorToEnd ? text.utf16.count : 0
+    setSelectedRange(NSRange(location: cursor, length: 0))
     didChangeText()
     needsDisplay = true
   }
@@ -538,15 +540,22 @@ final class T3NSTextView: NSTextView {
     return min(max(raw, minHeight), maxHeight)
   }
 
-  private func cursorAtStart() -> Bool {
-    let range = selectedRange()
-    return range.location == 0 && range.length == 0
+  private func isOnFirstLine() -> Bool {
+    let selection = selectedRange()
+    guard selection.length == 0 else { return false }
+    let text = string as NSString
+    let cursor = min(max(0, selection.location), text.length)
+    return text.rangeOfCharacter(from: CharacterSet(charactersIn: "\r\n"), options: [],
+      range: NSRange(location: 0, length: cursor)).location == NSNotFound
   }
 
-  private func cursorAtEnd() -> Bool {
-    let range = selectedRange()
-    let end = (string as NSString).length
-    return range.location + range.length >= end && range.length == 0
+  private func isOnLastLine() -> Bool {
+    let selection = selectedRange()
+    guard selection.length == 0 else { return false }
+    let text = string as NSString
+    let cursor = min(max(0, selection.location), text.length)
+    return text.rangeOfCharacter(from: CharacterSet(charactersIn: "\r\n"), options: [],
+      range: NSRange(location: cursor, length: text.length - cursor)).location == NSNotFound
   }
 
   private func fileURLs(from sender: NSDraggingInfo) -> [URL] {

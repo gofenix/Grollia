@@ -9,6 +9,23 @@ struct T3QueuedMessageItem: Identifiable, Equatable {
   var attachmentNames: [String]
   var canPromote: Bool
   var canEdit: Bool
+  let canSteerNow: Bool
+  let promoteHint: String
+
+  init(
+    id: UUID, text: String, imagePaths: [URL], attachmentNames: [String],
+    canPromote: Bool, canEdit: Bool, canSteerNow: Bool = false,
+    promoteHint: String = "移到队首，待当前回复完成后发送"
+  ) {
+    self.id = id
+    self.text = text
+    self.imagePaths = imagePaths
+    self.attachmentNames = attachmentNames
+    self.canPromote = canPromote
+    self.canEdit = canEdit
+    self.canSteerNow = canSteerNow
+    self.promoteHint = promoteHint
+  }
 }
 
 struct T3TriggerOption: Identifiable, Equatable {
@@ -158,8 +175,8 @@ struct T3QueuedMessagesDock: View {
           onPromote(item.id)
         } label: {
           HStack(spacing: 4) {
-            Image(systemName: "arrow.up")
-            Text("立即发送")
+            Image(systemName: item.canSteerNow ? "arrow.turn.down.right" : "arrow.up.to.line")
+            Text(item.canSteerNow ? "立即补充" : "置顶排队")
           }
           .font(Theme.Typography.metaMedium)
           .foregroundStyle(item.canPromote ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
@@ -167,7 +184,7 @@ struct T3QueuedMessagesDock: View {
         }
         .buttonStyle(QuietHoverStyle(radius: 7))
         .disabled(!item.canPromote)
-        .help("立即发送")
+        .help(item.promoteHint)
 
         if items.count > 1 {
           iconButton("arrow.up", help: "上移") { onMove(item.id, -1) }
@@ -534,6 +551,17 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           disabled: !isEditable,
           onCommitTranscript: commitTranscript
         )
+        if isBusy && canSteer && canSend && editingQueuedID == nil {
+          Button(action: onSteer) {
+            Label("补充", systemImage: "arrow.turn.down.right")
+              .font(Theme.Typography.metaMedium)
+              .fixedSize()
+          }
+          .buttonStyle(QuietChipStyle())
+          .frame(height: 28)
+          .help("立即补充到当前回复")
+          .accessibilityLabel("立即补充到当前回复")
+        }
         if isBusy {
           Button(action: onStop) {
             Image(systemName: "stop.fill")
@@ -589,7 +617,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
             )
           }
           .overlay {
-            Label("拖放文件以添加到聊天", systemImage: "arrow.down.doc.fill")
+            Label("拖放文件或文件夹以添加到聊天", systemImage: "arrow.down.doc.fill")
               .font(Theme.Typography.metaMedium)
               .foregroundStyle(Theme.Palette.textPrimary)
               .padding(.horizontal, 12).padding(.vertical, 6)
