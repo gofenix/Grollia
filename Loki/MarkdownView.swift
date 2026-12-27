@@ -15,7 +15,7 @@ struct ReplyMarkdownView: View {
   var onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)? = nil
   @State private var displayed: String
   @State private var pending: String
-  @State private var hasPipe: Bool
+  @State private var splitter = StreamingMarkdownSplitState()
   @State private var refreshTask: Task<Void, Never>?
 
   init(
@@ -30,36 +30,27 @@ struct ReplyMarkdownView: View {
     self.isStreaming = isStreaming
     _displayed = State(initialValue: source)
     _pending = State(initialValue: source)
-    _hasPipe = State(initialValue: source.contains("|"))
   }
 
   var body: some View {
-    let split: (frozen: [String], tail: String) = isStreaming
-      ? StreamingMarkdownSplitter.splitFrozenAndTail(displayed) : (frozen: [], tail: source)
+    let split = isStreaming ? splitter.update(displayed) : nil
     // A stable host keeps the refresh lifecycle independent of which branch is showing.
     VStack(alignment: .leading, spacing: 0) {
-      if split.frozen.isEmpty {
-        markdown(split.tail, cachesWidth: !isStreaming).equatable()
+      if let split, split.count > 0 {
+        streamingBlocks(split)
       } else {
-        streamingBlocks(
-          split.frozen.map { markdown($0, cachesWidth: true) } + [markdown(split.tail, cachesWidth: false)])
+        markdown(split?.tail ?? source, cachesWidth: !isStreaming, layout: split?.layout).equatable()
       }
     }
       .onAppear {
         displayed = source
         pending = source
-        hasPipe = source.contains("|")
       }
       .onChange(of: source) { _, text in
         guard isStreaming else { return }
-        if text.hasPrefix(pending) {
-          if !hasPipe, text.dropFirst(pending.count).contains("|") { hasPipe = true }
-        } else {
-          hasPipe = text.contains("|")
-        }
         pending = text
         guard refreshTask == nil else { return }
-        let delay = hasPipe ? 80 : 40
+        let delay = splitter.containsPipe(text) ? 80 : 40
         refreshTask = Task { @MainActor in
           try? await Task.sleep(for: .milliseconds(delay))
           guard !Task.isCancelled else { return }
@@ -67,12 +58,12 @@ struct ReplyMarkdownView: View {
           refreshTask = nil
         }
       }
-      .onChange(of: isStreaming) { _, _ in
+      .onChange(of: isStreaming) { _, streaming in
+        if !streaming { splitter = StreamingMarkdownSplitState() }
         refreshTask?.cancel()
         refreshTask = nil
         displayed = source
         pending = source
-        hasPipe = source.contains("|")
       }
       .onDisappear {
         refreshTask?.cancel()
@@ -80,21 +71,88 @@ struct ReplyMarkdownView: View {
       }
   }
 
-  private func markdown(_ text: String, cachesWidth: Bool) -> MarkdownView {
+  private func markdown(_ text: String, cachesWidth: Bool, layout: ReplyLayout?) -> MarkdownView {
     MarkdownView(source: text, cachesWidth: cachesWidth,
-      workspaceRoot: workspaceRoot, onOpenImage: onOpenImage, onOpenFile: onOpenFile)
+      workspaceRoot: workspaceRoot, onOpenImage: onOpenImage, onOpenFile: onOpenFile, layout: layout)
   }
 
-  // The tail shares the frozen blocks' ForEach so it keeps its identity and state when it freezes.
-  private func streamingBlocks(_ blocks: [MarkdownView]) -> some View {
+  // Keep a stable index as the tail freezes. Older closures see only their snapshot's prefix.
+  private func streamingBlocks(_ split: StreamingMarkdownSplitState.Snapshot) -> some View {
     VStack(alignment: .leading, spacing: 14) {
-      ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-        block.equatable().frame(maxWidth: .infinity, alignment: .leading)
+      ForEach(0...split.count, id: \.self) { index in
+        let frozen = index < split.count
+        let block = frozen ? split.blocks.values[index] : nil
+        markdown(block?.text ?? split.tail, cachesWidth: frozen, layout: block?.layout ?? split.layout)
+          .equatable().frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .frame(
-      maxWidth: blocks.contains { $0.isWide } ? Theme.Metrics.structuredReplyMax : Theme.Metrics.replyMax,
+      maxWidth: split.anyFrozenWide || split.layout.isWide ? Theme.Metrics.structuredReplyMax : Theme.Metrics.replyMax,
       alignment: .leading)
+  }
+}
+
+// Compare exact bytes because canonical Unicode equality does not preserve UTF-8 offsets.
+private func extendsBytes(_ text: String, _ prefix: String) -> Bool {
+  guard text.utf8.count >= prefix.utf8.count else { return false }
+  if prefix.isEmpty { return true }
+  return text.utf8.withContiguousStorageIfAvailable { bytes in
+    prefix.utf8.withContiguousStorageIfAvailable { old in
+      memcmp(bytes.baseAddress!, old.baseAddress!, old.count) == 0
+    } ?? false
+  } ?? false
+}
+
+@MainActor private final class StreamingMarkdownSplitState {
+  // Append only. Replacing this buffer on reset keeps previous SwiftUI snapshots valid
+  // without copying the entire array at each append.
+  final class Blocks {
+    var values: [(text: String, layout: ReplyLayout)] = []
+  }
+
+  struct Snapshot {
+    let blocks: Blocks
+    let count: Int
+    let anyFrozenWide: Bool
+    let tail: String
+    let layout: ReplyLayout
+  }
+
+  private var previous = ""
+  private var tailStartUTF8Offset = 0
+  private var snapshot: Snapshot?
+  private var hasPipe = false
+
+  func containsPipe(_ text: String) -> Bool {
+    guard extendsBytes(text, previous) else { return text.utf8.contains(UInt8(ascii: "|")) }
+    return hasPipe || text.utf8.dropFirst(previous.utf8.count).contains(UInt8(ascii: "|"))
+  }
+
+  func update(_ text: String) -> Snapshot {
+    let extending = extendsBytes(text, previous)
+    if extending, previous.utf8.count == text.utf8.count, let snapshot { return snapshot }
+    if !extending { tailStartUTF8Offset = 0 }
+    let start = text.utf8.index(text.startIndex, offsetBy: tailStartUTF8Offset)
+    let split = StreamingMarkdownSplitter.scan(text[start...])
+    let reuse = extending && !split.hasDefinition
+    let blocks = reuse ? snapshot?.blocks ?? Blocks() : Blocks()
+    var wide = reuse && snapshot?.anyFrozenWide == true
+    for block in split.frozen {
+      let layout = ReplySegmentsCache.layout(block)
+      blocks.values.append((block, layout))
+      wide = wide || layout.isWide
+    }
+    let tail = split.hasDefinition ? text : String(split.tail)
+    tailStartUTF8Offset = text.utf8.count - tail.utf8.count
+    let result = Snapshot(blocks: blocks, count: blocks.values.count, anyFrozenWide: wide,
+      tail: tail, layout: ReplyLayout(tail))
+    if !extending || !hasPipe {
+      let offset = extending ? previous.utf8.count : 0
+      hasPipe = text.utf8.dropFirst(offset).contains(UInt8(ascii: "|"))
+    }
+    previous = text
+    snapshot = result
+    return result
   }
 }
 
@@ -108,6 +166,11 @@ enum StreamingMarkdownSplitter {
   static func splitFrozenAndTail(_ source: String) -> (frozen: [String], tail: String) {
     var text = source
     text.makeContiguousUTF8()
+    let result = scan(text[...])
+    return (result.frozen, String(result.tail))
+  }
+
+  fileprivate static func scan(_ text: Substring) -> (frozen: [String], tail: Substring, hasDefinition: Bool) {
     let bytes = text.utf8
     var frozen: [String] = []
     var blockStart: String.Index?
@@ -138,7 +201,7 @@ enum StreamingMarkdownSplitter {
         continue
       }
       // A definition can serve links in any block, so the reply must be parsed as a whole.
-      if indent <= 3, isLinkDefinition(content) { return ([], source) }
+      if indent <= 3, isLinkDefinition(content) { return ([], text, true) }
 
       let startsContainer = !isIndentedCode
         && startsListOrQuote(content, isUnfinished: lineEnd == bytes.endIndex)
@@ -160,8 +223,8 @@ enum StreamingMarkdownSplitter {
       if inContainer || !isIndentedCode { fence = openingFence(content) }
     }
 
-    guard !frozen.isEmpty, let blockStart else { return ([], source) }
-    return (frozen, String(text[blockStart...]))
+    guard !frozen.isEmpty, let blockStart else { return ([], text, false) }
+    return (frozen, text[blockStart...], false)
   }
 
   private static func isBlank(_ byte: UInt8) -> Bool {
@@ -231,18 +294,12 @@ struct MarkdownView: View, Equatable {
     lhs.source == rhs.source && lhs.cachesWidth == rhs.cachesWidth && lhs.workspaceRoot == rhs.workspaceRoot
   }
 
-  private var segments: [ReplySegment] {
-    // Plain prose needs no table or image segmentation.
-    guard source.contains("|") || source.contains("![") else { return [.markdown(source)] }
-    return cachesWidth ? ReplySegmentsCache.split(source) : ReplySegments.split(source)
-  }
-
-  fileprivate var isWide: Bool { ReplyBlockWidth.isWide(source, segments: segments) }
+  fileprivate var layout: ReplyLayout? = nil
 
   var body: some View {
-    let segments = segments
-    let hasWideBlock = ReplyBlockWidth.isWide(source, segments: segments)
-    let cap = hasWideBlock
+    let layout = layout ?? (cachesWidth ? ReplySegmentsCache.layout(source) : ReplyLayout(source))
+    let segments = layout.segments
+    let cap = layout.isWide
       ? Theme.Metrics.structuredReplyMax
       : ReplyWidth.cap(for: source, cachesWidth: cachesWidth)
     VStack(alignment: .leading, spacing: 14) {
@@ -267,9 +324,6 @@ struct MarkdownView: View, Equatable {
       .environment(\.replyCachesProse, cachesWidth)
       .markdownElementRenderer(.link(LocalFileLinkRenderer(
         workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage), urlScheme: "loki-file"))
-      .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
-      .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "http"))
-      .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "mailto"))
   }
 }
 
@@ -277,6 +331,9 @@ struct MarkdownView: View, Equatable {
 // modifier stable while the reader receives streaming text through the environment.
 private extension MarkdownView {
   static let styledProse: some View = ReplyProse().markdownFontGroup(ReplyFontGroup.shared)
+    .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
+    .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "http"))
+    .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "mailto"))
 }
 
 private extension EnvironmentValues {
@@ -291,18 +348,24 @@ private struct ReplyProse: View {
   @Environment(\.replyCachesProse) private var cachesProse
 
   var body: some View {
-    MarkdownReader(text) { parsed in
-      MarkdownText(ReplyParsedCache.rewritten(
-        parsed, text: text, workspaceRoot: workspaceRoot, stores: cachesProse))
-        .lineSpacing(Theme.Typography.bodyLineSpacing)
-        .markdownComponentSpacing(14)
-        .markdownListIndent(18)
-        .markdownCodeBlockStyle(ReplyCodeBlockStyle.shared)
-        .markdownBlockQuoteStyle(ReplyBlockQuoteStyle.shared)
-        .markdownTableStyle(ReplyTableStyle.shared)
-        .tint(Theme.Palette.inlineCodeText, for: .inlineCodeBlock)
-        .tint(Theme.Palette.link, for: .link)
+    Group {
+      if cachesProse, let cached = ReplyParsedCache.lookup(text, workspaceRoot: workspaceRoot) {
+        MarkdownText(cached)
+      } else {
+        MarkdownReader(text) { parsed in
+          MarkdownText(ReplyParsedCache.rewritten(
+            parsed, text: text, workspaceRoot: workspaceRoot, stores: cachesProse))
+        }
+      }
     }
+      .lineSpacing(Theme.Typography.bodyLineSpacing)
+      .markdownComponentSpacing(14)
+      .markdownListIndent(18)
+      .markdownCodeBlockStyle(ReplyCodeBlockStyle.shared)
+      .markdownBlockQuoteStyle(ReplyBlockQuoteStyle.shared)
+      .markdownTableStyle(ReplyTableStyle.shared)
+      .tint(Theme.Palette.inlineCodeText, for: .inlineCodeBlock)
+      .tint(Theme.Palette.link, for: .link)
   }
 }
 
@@ -340,6 +403,10 @@ private struct ReplyProse: View {
     cache.totalCostLimit = 8 * 1024 * 1024
     return cache
   }()
+
+  static func lookup(_ text: String, workspaceRoot: String) -> MarkdownParseResult? {
+    cache.object(forKey: Key(text: text, workspaceRoot: workspaceRoot))?.value
+  }
 
   // A growing tail is never seen twice, so storing it would only evict settled replies.
   static func rewritten(
@@ -407,7 +474,7 @@ private struct ReplyMarkupPolicy: MarkupRewriter {
 enum ReplyBlockWidth {
   static func isWide(_ source: String, segments: [ReplySegment]? = nil) -> Bool {
     if source.contains("```") || source.contains("~~~") { return true }
-    guard source.contains("|") || source.contains("![") else { return false }
+    if segments == nil, !source.contains("|"), !source.contains("![") { return false }
     let parts = segments ?? ReplySegments.split(source)
     return parts.contains {
       switch $0 {
@@ -418,23 +485,29 @@ enum ReplyBlockWidth {
   }
 }
 
-@MainActor private enum ReplySegmentsCache {
-  private final class Entry {
-    let segments: [ReplySegment]
-    init(_ segments: [ReplySegment]) { self.segments = segments }
+private final class ReplyLayout {
+  let segments: [ReplySegment]
+  let isWide: Bool
+
+  init(_ source: String) {
+    segments = source.contains("|") || source.contains("![") ? ReplySegments.split(source) : [.markdown(source)]
+    isWide = ReplyBlockWidth.isWide(source, segments: segments)
   }
-  private static let cache: NSCache<NSString, Entry> = {
-    let cache = NSCache<NSString, Entry>()
+}
+
+@MainActor private enum ReplySegmentsCache {
+  private static let cache: NSCache<NSString, ReplyLayout> = {
+    let cache = NSCache<NSString, ReplyLayout>()
     cache.countLimit = 512
     cache.totalCostLimit = 4 * 1024 * 1024
     return cache
   }()
-  static func split(_ source: String) -> [ReplySegment] {
+  static func layout(_ source: String) -> ReplyLayout {
     let key = source as NSString
-    if let hit = cache.object(forKey: key) { return hit.segments }
-    let segments = ReplySegments.split(source)
-    cache.setObject(Entry(segments), forKey: key, cost: key.length * 2)
-    return segments
+    if let hit = cache.object(forKey: key) { return hit }
+    let layout = ReplyLayout(source)
+    cache.setObject(layout, forKey: key, cost: key.length * 2)
+    return layout
   }
 }
 
@@ -554,6 +627,7 @@ private struct ReplyCodeBlockView: View {
   let language: String?
   @Environment(\.colorScheme) private var appearance
   @State private var canScrollRight = false
+  @State private var highlightPrefix = CodeSyntaxHighlighter.Prefix()
   @State private var wrapLines = false
   @State private var copied = false
   @State private var copyRevision = 0
@@ -596,7 +670,8 @@ private struct ReplyCodeBlockView: View {
       .padding(.horizontal, 10).frame(height: 28)
       .background(Theme.Palette.surface.opacity(0.65))
       Hairline()
-      let highlighted = Text(CodeSyntaxHighlighter.highlight(code, language: descriptor.id, isDark: appearance == .dark))
+      let highlighted = Text(CodeSyntaxHighlighter.highlight(
+        code, language: descriptor.id, isDark: appearance == .dark, prefix: highlightPrefix))
         .font(.system(size: Theme.Typography.codeSize, design: .monospaced))
         .lineSpacing(3).textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -705,44 +780,47 @@ private enum CodeSyntaxHighlighter {
     values.map { Color(nsColor: NSColor(srgb: $0)) }
   }
 
-  @MainActor static func highlight(_ code: String, language: String, isDark: Bool) -> AttributedString {
-    let key = Key(code: code, language: language, isDark: isDark)
-    if let entry = cache.object(forKey: key) { return entry.value }
-    let result: AttributedString
-    if let tailStart = incrementalTailStart(code) {
-      let prefix = String(code[..<tailStart])
-      let prefixKey = Key(code: prefix, language: language, isDark: isDark)
-      var joined: AttributedString
-      if let hit = cache.object(forKey: prefixKey) {
-        joined = hit.value
-      } else if code.hasSuffix("\n") {
-        joined = tokenize(prefix, language: language, isDark: isDark)
-      } else {
-        joined = highlight(prefix, language: language, isDark: isDark)
-      }
-      joined.append(tokenize(String(code[tailStart...]), language: language, isDark: isDark))
-      result = joined
-    } else {
-      result = tokenize(code, language: language, isDark: isDark)
-    }
-    cache.setObject(Entry(result), forKey: key, cost: cost(code))
-    return result
+  // A parser may synthesize the final newline. Only earlier lines are stable.
+  // Keep them across batches even when a tick adds several lines at once.
+  @MainActor final class Prefix {
+    fileprivate var code = ""
+    fileprivate var language = ""
+    fileprivate var isDark = false
+    fileprivate var value = AttributedString()
   }
 
-  private static func cost(_ code: some StringProtocol) -> Int { code.utf8.count * 8 }
+  @MainActor static func highlight(
+    _ code: String, language: String, isDark: Bool, prefix: Prefix
+  ) -> AttributedString {
+    let key = Key(code: code, language: language, isDark: isDark)
+    if let entry = cache.object(forKey: key) { return entry.value }
 
-  // Only block comments and backtick strings can carry a token across lines.
-  // Without them, the last line can be tokenized apart from a cacheable prefix.
-  @MainActor private static func incrementalTailStart(_ code: String) -> String.Index? {
-    // For a completed prefix reuse the preceding completed line. Never recurse
-    // through a cold document, even when it contains thousands of lines.
-    let complete = code.hasSuffix("\n")
-    let search = complete ? code.dropLast() : code[...]
-    guard let newline = search.lastIndex(of: "\n") else { return nil }
-    let start = code.index(after: newline)
-    guard start < code.endIndex, cost(code[..<start]) <= cache.totalCostLimit,
-      !code.contains("/*"), !code.contains("<!--"), !code.contains("`") else { return nil }
-    return start
+    let reuse = prefix.language == language && prefix.isDark == isDark && extendsBytes(code, prefix.code)
+    let start = reuse ? code.utf8.index(code.startIndex, offsetBy: prefix.code.utf8.count) : code.startIndex
+    var result = reuse ? prefix.value : AttributedString()
+    let remaining = code[start...]
+    // A block comment or backtick string may span lines. Leave its opening line
+    // and everything after it together for the regex tokenizer.
+    let search = remaining.last == "\n" ? remaining.dropLast() : remaining
+    let firstMarker = ["/*", "<!--", "`"].compactMap { search.range(of: $0)?.lowerBound }.min() ?? search.endIndex
+    let boundary = search[..<firstMarker].lastIndex(of: "\n").map { code.index(after: $0) } ?? start
+    if boundary > start {
+      let stable = String(code[..<boundary])
+      let stableKey = Key(code: stable, language: language, isDark: isDark)
+      if let hit = cache.object(forKey: stableKey) {
+        result = hit.value
+      } else {
+        result.append(tokenize(String(code[start..<boundary]), language: language, isDark: isDark))
+        cache.setObject(Entry(result), forKey: stableKey, cost: stable.utf8.count * 8)
+      }
+      prefix.code = stable
+      prefix.language = language
+      prefix.isDark = isDark
+      prefix.value = result
+    }
+    result.append(tokenize(String(code[boundary...]), language: language, isDark: isDark))
+    cache.setObject(Entry(result), forKey: key, cost: code.utf8.count * 8)
+    return result
   }
 
   private static func tokenize(_ code: String, language: String, isDark: Bool) -> AttributedString {
