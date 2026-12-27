@@ -88,7 +88,9 @@ extension SessionStore {
       default: .synthetic
       }
       guard let id = createExplicitSubscription(bot: bot, thread: thread, sourceKind: kind,
-        locator: locator, impactCriteria: criteria ?? "") else { return fail("Cannot subscribe to \(locator)") }
+        locator: locator, impactCriteria: criteria ?? "", targetJobID: jobID) else {
+        return fail("Cannot subscribe to \(locator)")
+      }
       return .init(output: "Watching \(kind.rawValue) subscription=\(id)")
     case .remind(let seconds, let note, let jobID):
       if let jobID, delegationTask(id: jobID)?.threadID != thread.id { return fail("Job not found") }

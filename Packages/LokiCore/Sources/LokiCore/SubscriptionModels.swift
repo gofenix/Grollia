@@ -54,6 +54,7 @@ public struct SubscriptionSnapshot: Identifiable, Equatable, Sendable {
   public var id: UUID
   public var botID: UUID
   public var threadID: UUID
+  public var targetJobID: UUID? = nil
   public var sourceKind: SubscriptionSourceKind
   public var locator: String
   public var origin: SubscriptionOrigin
@@ -179,6 +180,7 @@ enum SubscriptionDigest {
   @Attribute(.unique) public var id: UUID
   public var botID: UUID
   public var threadID: UUID
+  public var targetJobID: UUID? = nil
   public var sourceKindRaw: String
   public var locator: String
   public var scopeKindRaw: String
@@ -216,10 +218,11 @@ enum SubscriptionDigest {
   public init(botID: UUID, threadID: UUID, sourceKind: SubscriptionSourceKind, locator: String,
     origin: SubscriptionOrigin, scopeKind: SubscriptionScopeKind = .bot, scopeID: String? = nil,
     impactCriteria: String = "", intervalSeconds: TimeInterval = 0, dailyMinute: Int? = nil,
-    now: Date = .now) {
+    now: Date = .now, targetJobID: UUID? = nil) {
     id = UUID()
     self.botID = botID
     self.threadID = threadID
+    self.targetJobID = targetJobID
     sourceKindRaw = sourceKind.rawValue
     self.locator = locator
     scopeKindRaw = scopeKind.rawValue

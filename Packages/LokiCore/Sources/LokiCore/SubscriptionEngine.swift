@@ -212,6 +212,13 @@ import SwiftData
         now: now)
       return
     }
+    if subscription.targetJobID != nil,
+      store.deliverSubscriptionToWaitingJob(subscription: subscription, diffs: accepted, now: now) {
+      record(subscription, action: .send, reason: "stage-a direct job wake",
+        evidence: accepted.map { $0.evidence.joined(separator: ",") }.joined(separator: " | "),
+        changeIDs: accepted.map(\.changeID), store: store, now: now)
+      return
+    }
     policy.hostRequestsToday += 1
     if policy.hostRequestsToday > policy.dailyHostLimit {
       record(subscription, action: .defer, reason: "daily budget exhausted",
@@ -500,7 +507,9 @@ import SwiftData
   }
 
   private func dedupeKey(subscription: Subscription, externalID: String) -> String {
-    "\(subscription.sourceKey)|\(subscription.scopeKind.rawValue):\(subscription.scopeID)|\(externalID)"
+    // A bot-wide watch must not consume an event before a job watching the same source.
+    let target = subscription.targetJobID.map { "job:\($0)|" } ?? ""
+    return "\(target)\(subscription.sourceKey)|\(subscription.scopeKind.rawValue):\(subscription.scopeID)|\(externalID)"
   }
 
   private func record(_ subscription: Subscription, action: InitiativeAction, reason: String,
