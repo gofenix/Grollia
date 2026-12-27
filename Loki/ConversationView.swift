@@ -58,6 +58,11 @@ struct ConversationView: View {
   @State private var personalAgentTab: PersonalAgentSettingsTab?
   @State private var gitSnapshot = GitWorkspaceSnapshot.nonRepo(directory: "")
   @State private var gitRefreshNonce = 0
+  @State private var pendingGitRefresh: Task<Void, Never>?
+
+  private var runningMessageIDs: Set<UUID> {
+    Set(messages.compactMap { $0.run?.status == .running ? $0.id : nil })
+  }
   @State private var computerCheckStatus: (label: String, tone: StatusTone) = ("就绪", .ready)
   @State private var fileIndex = WorkspaceFileIndex()
   @State private var editorController = T3ComposerEditorController()
@@ -100,8 +105,27 @@ struct ConversationView: View {
   }
 
   // Retry appends a fresh turn because the CLI session has already advanced.
+  private struct PreviousMessages {
+    var previousAssistantByID: [UUID: WorkspaceMessage] = [:]
+    var previousUserPromptByID: [UUID: String] = [:]
+
+    init(_ visible: [WorkspaceMessage]) {
+      var assistant: WorkspaceMessage?
+      var prompt: String?
+      for message in visible {
+        if message.role == .assistant {
+          previousAssistantByID[message.id] = assistant
+          previousUserPromptByID[message.id] = prompt
+          assistant = message
+        } else if message.role == .user {
+          prompt = message.text
+        }
+      }
+    }
+  }
+
   private func retryAction(
-    for message: WorkspaceMessage, at index: Int, in visible: [WorkspaceMessage], newest: UUID?, busy: Bool
+    for message: WorkspaceMessage, at index: Int, prompt: String?, newest: UUID?, busy: Bool
   ) -> (() -> Void)? {
     guard message.role == .assistant, !thread.archived else { return nil }
     if message.isWorkerTask {
@@ -118,7 +142,7 @@ struct ConversationView: View {
     }
     let retryable = status == .failed || status == .cancelled || message.id == newest
     guard retryable,
-      let prompt = visible[..<index].last(where: { $0.role == .user })?.text,
+      let prompt,
       !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return nil }
     return {
@@ -165,7 +189,23 @@ struct ConversationView: View {
         jumpTo(request.messageID)
       }
     }
+    .onChange(of: runningMessageIDs) { previous, current in
+      let ended = previous.subtracting(current)
+      guard !ended.isEmpty, messages.contains(where: { message in
+        guard ended.contains(message.id), let run = message.run,
+          [.completed, .failed, .cancelled].contains(run.status) else { return false }
+        return run.steps.contains { ToolActivity.classify(name: $0.name, summary: $0.summary).mayMutate }
+      }) else { return }
+      pendingGitRefresh?.cancel()
+      pendingGitRefresh = Task {
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled else { return }
+        gitRefreshNonce &+= 1
+      }
+    }
+    .onDisappear { pendingGitRefresh?.cancel() }
     .task(id: gitPollKey) {
+      pendingGitRefresh?.cancel()
       let directory = thread.workingDirectory
       guard !directory.isEmpty else {
         gitSnapshot = .nonRepo(directory: "")
@@ -241,7 +281,7 @@ struct ConversationView: View {
   }
 
   private var gitPollKey: String {
-    "\(threadID.uuidString)|\(thread.workingDirectory)|\(messages.count)|\(gitRefreshNonce)"
+    "\(threadID.uuidString)|\(thread.workingDirectory)|\(gitRefreshNonce)"
   }
 
   private var rightInspector: some View {
@@ -471,6 +511,7 @@ struct ConversationView: View {
       let finishedWorkerIDs = finishedWorkers.map(\.id)
       let unseenUpdates = finishedWorkers
         .filter { !seenFinishedWorkerIDs.contains($0.id) }
+      let prior = PreviousMessages(visible)
       let newest = visible.last?.id
       let latestReply = visible.last(where: \.isTranscriptReply)?.sequence ?? -1
       let unreadDividerID = unreadDividerSequence.flatMap { unread in
@@ -489,7 +530,7 @@ struct ConversationView: View {
           bottomClearance: max(80, composerDockHeight + 16),
           onSelectionChange: { quote = $0 }
         ) { index, message in
-          let retry = retryAction(for: message, at: index, in: visible, newest: newest, busy: busy)
+          let retry = retryAction(for: message, at: index, prompt: prior.previousUserPromptByID[message.id], newest: newest, busy: busy)
           VStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) {
             if showsDaySeparator(before: index, in: visible) {
               DaySeparator(date: message.createdAt)
@@ -507,7 +548,7 @@ struct ConversationView: View {
               .accessibilityElement(children: .combine)
             }
             if message.role == .assistant,
-              let previous = visible[..<index].last(where: { $0.role == .assistant }),
+              let previous = prior.previousAssistantByID[message.id],
               let from = handoffSide(previous), let to = handoffSide(message),
               from.runtime != to.runtime || (!from.model.isEmpty && !to.model.isEmpty && from.model != to.model) {
               HStack(spacing: 6) {
