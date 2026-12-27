@@ -3,6 +3,12 @@ import Observation
 import SwiftData
 
 @MainActor @Observable public final class WorkspaceClient {
+  @MainActor @Observable fileprivate final class ThreadBox {
+    var value: WorkspaceConversation?
+    init(_ value: WorkspaceConversation?) { self.value = value }
+  }
+
+  @ObservationIgnored private var threadBoxes: [UUID: ThreadBox] = [:]
   public let store: SessionStore
   public private(set) var catalog: WorkspaceCatalog
   public private(set) var conversations: [UUID: WorkspaceConversation] = [:]
@@ -37,15 +43,31 @@ import SwiftData
     thread.members.sorted { $0.position < $1.position }.compactMap { $0.agentID.flatMap(agent) }
   }
 
+  private func threadBox(for id: UUID) -> ThreadBox {
+    if let box = threadBoxes[id] { return box }
+    let box = ThreadBox(store.workspaceConversation(id))
+    threadBoxes[id] = box
+    return box
+  }
+
   public func conversation(_ id: UUID) -> WorkspaceConversation? {
-    let cached = conversations[id]
+    let value = threadBox(for: id).value
     if watchedThreads.insert(id).inserted {
       store.workspaceRuntime.watchedThreadIDs = watchedThreads
       scheduleWatchedSync()
-    } else if cached == nil {
+    } else if value == nil {
       scheduleWatchedSync()
     }
-    return cached ?? store.workspaceConversation(id)
+    return value
+  }
+
+  private func updateConversation(_ id: UUID, _ incoming: WorkspaceConversation?) {
+    func changed(_ existing: WorkspaceConversation?) -> Bool {
+      existing?.cursor != incoming?.cursor || existing?.messages.count != incoming?.messages.count
+        || existing != incoming
+    }
+    if changed(conversations[id]) { conversations[id] = incoming }
+    if let box = threadBoxes[id], changed(box.value) { box.value = incoming }
   }
 
   public func unwatch(_ id: UUID) {
@@ -100,7 +122,7 @@ import SwiftData
   @discardableResult
   public func pull(from remote: WorkspaceCursor? = nil) -> Bool {
     let target = remote ?? store.workspaceCursor
-    if target == cursor, catalog.cursor == cursor {
+    if target == cursor {
       return true
     }
     let batch = store.workspaceDeltas(since: cursor)
@@ -125,11 +147,10 @@ import SwiftData
     if catalog != nextCatalog { catalog = nextCatalog }
     let nextCursor = store.workspaceCursor
     if cursor != nextCursor { cursor = nextCursor }
-    var next: [UUID: WorkspaceConversation] = [:]
-    for id in watchedThreads {
-      if let conversation = store.workspaceConversation(id) { next[id] = conversation }
+    for id in conversations.keys where !watchedThreads.contains(id) {
+      updateConversation(id, nil)
     }
-    if conversations != next { conversations = next }
+    syncWatchedThreads()
   }
 
   private func apply(_ batch: WorkspaceDeltaBatch) {
@@ -142,9 +163,7 @@ import SwiftData
         catalogChanged = true
       case .conversation(let conversation):
         let id = conversation.thread.id
-        if conversations[id] != conversation {
-          conversations[id] = conversation
-        }
+        updateConversation(id, conversation)
         if let index = nextCatalog.threads.firstIndex(where: { $0.id == id }),
           nextCatalog.threads[index] != conversation.thread {
           nextCatalog.threads[index] = conversation.thread
@@ -154,14 +173,16 @@ import SwiftData
         break
       }
     }
-    nextCatalog.cursor = batch.to
-    if (catalogChanged || catalog.cursor != batch.to), catalog != nextCatalog {
-      catalog = nextCatalog
+    if catalogChanged {
+      nextCatalog.cursor = batch.to
+      if catalog != nextCatalog { catalog = nextCatalog }
+      let ids = Set(nextCatalog.threads.map(\.id))
+      for id in conversations.keys where !ids.contains(id) { updateConversation(id, nil) }
     }
     if cursor != batch.to { cursor = batch.to }
     for id in watchedThreads where conversations[id] == nil {
       if let conversation = store.workspaceConversation(id) {
-        conversations[id] = conversation
+        updateConversation(id, conversation)
       }
     }
   }
@@ -178,9 +199,7 @@ import SwiftData
 
   private func syncWatchedThreads() {
     for id in watchedThreads {
-      if let conversation = store.workspaceConversation(id), conversations[id] != conversation {
-        conversations[id] = conversation
-      }
+      updateConversation(id, store.workspaceConversation(id))
     }
   }
 

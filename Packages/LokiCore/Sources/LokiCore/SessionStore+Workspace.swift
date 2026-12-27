@@ -1,5 +1,6 @@
 import Foundation
 import SwiftData
+import Synchronization
 
 @MainActor final class WorkspaceRuntime {
   var cursor = WorkspaceCursor()
@@ -17,10 +18,11 @@ import SwiftData
   var messageIndexByThread: [UUID: [UUID: Int]] = [:]
   var watchedThreadIDs: Set<UUID> = []
   var messageSnapshotCache: [UUID: (key: MessageSnapshotKey, value: WorkspaceMessage)] = [:]
-  var estimatedUsageCache: [UUID: (cursor: WorkspaceCursor, messageCount: Int, usage: ContextWindowUsage?)] = [:]
+  var estimatedUsageCache: [UUID: ThreadTokenStats] = [:]
   var journalDirty = false
   private var pendingJournalTask: Task<Void, Never>?
-  private static let journalQueue = DispatchQueue(label: "com.gofenix.Grollia.workspace-journal", qos: .utility)
+  private let journalGeneration = Mutex<UInt64>(0)
+  static let journalQueue = DispatchQueue(label: "com.gofenix.Grollia.workspace-journal", qos: .utility)
   let journalURL: URL?
   static let revisionLimit = 64
   static let appliedLimit = 512
@@ -56,45 +58,35 @@ import SwiftData
       drafts: Array(drafts.values))
   }
 
-  private nonisolated static func writeJournal(_ journal: WorkspaceJournal, to url: URL) {
-    guard let data = try? JSONEncoder().encode(journal) else { return }
-    try? FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: url, options: .atomic)
-  }
-
   func saveJournal(debounced: Bool = false) {
-    guard let journalURL else {
-      journalDirty = false
-      return
-    }
+    guard let journalURL else { return }
+    pendingJournalTask?.cancel()
+    journalDirty = debounced
     if debounced {
-      journalDirty = true
-      pendingJournalTask?.cancel()
       pendingJournalTask = Task { @MainActor [weak self] in
         try? await Task.sleep(for: .milliseconds(400))
-        guard let self, !Task.isCancelled, self.journalDirty else { return }
-        self.pendingJournalTask = nil
-        self.journalDirty = false
-        let journal = self.makeJournalSnapshot()
-        Self.journalQueue.async {
-          Self.writeJournal(journal, to: journalURL)
-        }
+        guard !Task.isCancelled else { return }
+        self?.flushPendingJournalIfNeeded()
       }
       return
     }
-    pendingJournalTask?.cancel()
     pendingJournalTask = nil
-    journalDirty = false
     let journal = makeJournalSnapshot()
-    Self.journalQueue.sync {
-      Self.writeJournal(journal, to: journalURL)
+    let generation = journalGeneration.withLock { $0 &+= 1; return $0 }
+    Self.journalQueue.async { [self] in
+      guard journalGeneration.withLock({ $0 == generation }),
+        let data = try? JSONEncoder().encode(journal) else { return }
+      try? FileManager.default.createDirectory(
+        at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      guard journalGeneration.withLock({ $0 == generation }) else { return }
+      try? data.write(to: journalURL, options: .atomic)
     }
   }
 
-  func flushPendingJournalIfNeeded() {
-    guard journalDirty else { return }
-    saveJournal(debounced: false)
+  func flushPendingJournalIfNeeded(blocking: Bool = false) {
+    if journalDirty { saveJournal() }
+    // Also drain immediate writes that are queued but no longer marked dirty.
+    if blocking, journalURL != nil { Self.journalQueue.sync {} }
   }
 
   func remember(_ result: WorkspaceCommandResult) {
@@ -105,15 +97,79 @@ import SwiftData
       for id in drop { applied.removeValue(forKey: id) }
       appliedOrder.removeFirst(appliedOrder.count - Self.appliedLimit)
     }
-    saveJournal()
+    saveJournal(debounced: true)
   }
 
   func record(deltas: [WorkspaceDelta]) {
     cursor.revision &+= 1
-    revisions.append((cursor, deltas))
+    let stamped = deltas.map { delta -> WorkspaceDelta in
+      switch delta {
+      case .conversation(var value):
+        value.cursor = cursor
+        return .conversation(value)
+      case .catalog(var value):
+        value.cursor = cursor
+        return .catalog(value)
+      case .draft: return delta
+      }
+    }
+    revisions.append((cursor, stamped))
     if revisions.count > Self.revisionLimit {
       revisions.removeFirst(revisions.count - Self.revisionLimit)
     }
+  }
+}
+
+struct ThreadTokenStats {
+  private struct MessageStats {
+    var quarters = 0
+    var trailing = 0
+
+    mutating func append(_ scalars: String.UnicodeScalarView.SubSequence) {
+      for scalar in scalars {
+        let cost = scalar.isASCII ? 1 : 4
+        if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+          if quarters > 0 { trailing += cost }
+        } else {
+          quarters += trailing + cost
+          trailing = 0
+        }
+      }
+    }
+  }
+
+  private static func hasBytePrefix(_ text: String, _ prefix: String) -> Bool {
+    guard !prefix.isEmpty else { return true }
+    guard text.utf8.count >= prefix.utf8.count else { return false }
+    var text = text, prefix = prefix
+    return text.withUTF8 { bytes in
+      prefix.withUTF8 { head in
+        memcmp(bytes.baseAddress!, head.baseAddress!, head.count) == 0
+      }
+    }
+  }
+
+  private var messages: [UUID: MessageStats] = [:]
+  private(set) var quarters = 0
+
+  mutating func update(_ next: WorkspaceMessage, replacing old: WorkspaceMessage? = nil) {
+    let previous = messages[next.id]
+    quarters -= previous?.quarters ?? 0
+    guard !next.hidden, !next.isInFlightWorker else {
+      messages.removeValue(forKey: next.id)
+      return
+    }
+    var stats = MessageStats()
+    var start = next.text.startIndex
+    // A replacement can grow too. Verify bytes exactly, even for canonically
+    // equivalent spellings, then count only the newly appended scalars.
+    if let previous, let old, Self.hasBytePrefix(next.text, old.text) {
+      stats = previous
+      start = next.text.utf8.index(start, offsetBy: old.text.utf8.count)
+    }
+    stats.append(next.text.unicodeScalars[start...])
+    messages[next.id] = stats
+    quarters += stats.quarters
   }
 }
 
@@ -278,6 +334,9 @@ extension SessionStore {
   }
 
   public func workspaceComposerDraft(in threadID: UUID) -> ComposerDraftContent {
+    if let existing = composerDrafts[threadID], workspaceRuntime.restoredDrafts.contains(threadID) {
+      return existing
+    }
     guard let thread = fetchThread(threadID) else { return ComposerDraftContent() }
     let draft = composerDraft(in: thread)
     let runtime = workspaceRuntime
@@ -358,29 +417,15 @@ extension SessionStore {
   public func workspaceContextUsage(for threadID: UUID) -> ContextWindowUsage? {
     if let usage = contextUsageByThread[threadID] { return usage }
     let runtime = workspaceRuntime
-    if let conversation = runtime.lastConversations[threadID] {
-      if let cached = runtime.estimatedUsageCache[threadID],
-        cached.cursor == conversation.cursor,
-        cached.messageCount == conversation.messages.count
-      {
-        return cached.usage
-      }
-      var quarters = 0
-      for message in conversation.messages where !message.hidden && !message.isInFlightWorker {
-        let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for scalar in text.unicodeScalars { quarters += scalar.isASCII ? 1 : 4 }
-      }
-      let usage = quarters > 0 ? ContextWindowUsage(usedTokens: (quarters + 3) / 4, isEstimated: true) : nil
-      runtime.estimatedUsageCache[threadID] = (conversation.cursor, conversation.messages.count, usage)
-      return usage
+    if runtime.fullRebuildThreads.contains(threadID) { publishWorkspaceSnapshotIfDirty() }
+    if runtime.estimatedUsageCache[threadID] == nil {
+      guard let conversation = workspaceConversation(threadID) else { return nil }
+      var stats = ThreadTokenStats()
+      for message in conversation.messages { stats.update(message) }
+      runtime.estimatedUsageCache[threadID] = stats
     }
-    guard let thread = fetchThread(threadID) else { return nil }
-    var quarters = 0
-    for message in thread.messages where !message.hidden && !message.isInFlightWorker {
-      let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      for scalar in text.unicodeScalars { quarters += scalar.isASCII ? 1 : 4 }
-    }
-    return quarters > 0 ? ContextWindowUsage(usedTokens: (quarters + 3) / 4, isEstimated: true) : nil
+    guard let quarters = runtime.estimatedUsageCache[threadID]?.quarters, quarters > 0 else { return nil }
+    return ContextWindowUsage(usedTokens: (quarters + 3) / 4, isEstimated: true)
   }
 
   public func workspaceComposerSkills(agentID: UUID?, workingDirectory: String) -> [ComposerSkillItem] {
@@ -402,13 +447,22 @@ extension SessionStore {
   }
 
   public func workspacePromptHistory(in threadID: UUID, limit: Int = 40) -> [String] {
-    guard limit > 0, let thread = fetchThread(threadID) else { return [] }
+    guard limit > 0 else { return [] }
+    if workspaceRuntime.fullRebuildThreads.contains(threadID) { publishWorkspaceSnapshotIfDirty() }
     var prompts: [String] = []
-    for message in thread.orderedMessages.reversed() where !message.hidden && message.role == .user {
-      let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      if text.isEmpty || prompts.last == text { continue }
-      prompts.append(text)
-      if prompts.count == limit { break }
+    func collect(_ raw: String) -> Bool {
+      let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !text.isEmpty, prompts.last != text { prompts.append(text) }
+      return prompts.count == limit
+    }
+    if let conversation = workspaceRuntime.lastConversations[threadID] {
+      for message in conversation.messages.reversed() where !message.hidden && message.role == .user {
+        if collect(message.text) { break }
+      }
+    } else if let thread = fetchThread(threadID) {
+      for message in thread.orderedMessages.reversed() where !message.hidden && message.role == .user {
+        if collect(message.text) { break }
+      }
     }
     return prompts.reversed()
   }
@@ -617,7 +671,14 @@ extension SessionStore {
     let candidateIDs = runtime.dirtyThreads
       .union(runtime.watchedThreadIDs.filter { runtime.lastConversations[$0] == nil })
       .union(initial ? Set(catalog.threads.filter { !$0.archived }.prefix(8).map(\.id)) : [])
-    var conversations = runtime.lastConversations.filter { existingIDs.contains($0.key) }
+    var conversations = runtime.lastConversations
+    if changedCatalog {
+      for id in conversations.keys where !existingIDs.contains(id) {
+        conversations.removeValue(forKey: id)
+        runtime.messageIndexByThread.removeValue(forKey: id)
+        runtime.estimatedUsageCache.removeValue(forKey: id)
+      }
+    }
     var changedThreadIDs: [UUID] = []
     for id in candidateIDs {
       guard existingIDs.contains(id) else {
@@ -635,7 +696,6 @@ extension SessionStore {
         if patched.changed {
           deltas.append(.conversation(patched.conversation))
           changedThreadIDs.append(id)
-          runtime.estimatedUsageCache.removeValue(forKey: id)
         }
         conversations[id] = patched.conversation
         continue
@@ -646,17 +706,12 @@ extension SessionStore {
         runtime.estimatedUsageCache.removeValue(forKey: id)
         continue
       }
-      if let previous = runtime.lastConversations[id] {
-        if previous.thread != conversation.thread || previous.messages != conversation.messages {
-          deltas.append(.conversation(conversation))
-          changedThreadIDs.append(id)
-          runtime.estimatedUsageCache.removeValue(forKey: id)
-        }
-      } else {
-        deltas.append(.conversation(conversation))
-        changedThreadIDs.append(id)
-        runtime.estimatedUsageCache.removeValue(forKey: id)
+      if let previous = runtime.lastConversations[id],
+        previous.thread == conversation.thread, previous.messages == conversation.messages {
+        continue
       }
+      deltas.append(.conversation(conversation))
+      changedThreadIDs.append(id)
       conversations[id] = conversation
     }
     runtime.catalogDirty = false
@@ -678,14 +733,8 @@ extension SessionStore {
       } else if !deltas.isEmpty {
         runtime.record(deltas: deltas)
         runtime.lastCatalog?.cursor = runtime.cursor
-        if changedCatalog {
-          for id in runtime.lastConversations.keys {
-            runtime.lastConversations[id]?.cursor = runtime.cursor
-          }
-        } else {
-          for id in changedThreadIDs {
-            runtime.lastConversations[id]?.cursor = runtime.cursor
-          }
+        for id in changedThreadIDs {
+          runtime.lastConversations[id]?.cursor = runtime.cursor
         }
       }
     } else {
@@ -714,7 +763,13 @@ extension SessionStore {
       else { return nil }
       guard model.replyToID == nil else { return nil }
       let next = snapshot(message: model, messageByID: [:])
-      if updated[index] != next {
+      let old = existing.messages[index]
+      let textChanged = old.text.utf8.count != next.text.utf8.count
+        || !old.text.utf8.elementsEqual(next.text.utf8)
+      if textChanged || old != next {
+        if textChanged || old.hidden != next.hidden || old.isInFlightWorker != next.isInFlightWorker {
+          workspaceRuntime.estimatedUsageCache[existing.thread.id]?.update(next, replacing: old)
+        }
         updated[index] = next
         changed = true
       }
@@ -726,6 +781,7 @@ extension SessionStore {
   }
 
   fileprivate func buildConversation(_ threadID: UUID) -> WorkspaceConversation? {
+    workspaceRuntime.estimatedUsageCache.removeValue(forKey: threadID)
     guard let thread = fetchThread(threadID) else { return nil }
     let messageByID = Dictionary(thread.messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     let messages = thread.orderedMessages.map { snapshot(message: $0, messageByID: messageByID) }
