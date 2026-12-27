@@ -669,6 +669,12 @@ import SwiftData
   }
 
   func nextSequence(in thread: ChatThread) -> Int { (thread.messages.map(\.sequence).max() ?? -1) + 1 }
+  private func invokedSkills(_ text: String, agent: Agent, thread: ChatThread) -> String? {
+    guard text.contains("$") else { return nil }
+    return ComposerPromptResolver.resolveSkillsBlock(in: text,
+      available: workspaceComposerSkills(agentID: agent.id, workingDirectory: thread.workingDirectory))
+  }
+
   func drain(_ thread: ChatThread) {
     guard !shuttingDown, thread.kind == .direct, !thread.archived, !isBusy(thread),
       let agent = thread.agent else { return }
@@ -734,6 +740,9 @@ import SwiftData
         .suffix(20).map { "\($0.id) revision=\(delegationTask(forWorker: $0.id)?.revision ?? 1) [\(workerStatus($0))] \($0.dispatchedTask ?? "")" }
       if !recent.isEmpty { parts.append("Recent task IDs:\n" + recent.joined(separator: "\n")) }
       parts.append(RouterDecision.instructions + "\nCurrent route_revision: \(reply.sequence)")
+    }
+    if let skills = invokedSkills(incoming.map(\.text).joined(separator: "\n"), agent: agent, thread: thread) {
+      parts.append(skills)
     }
     let request = knowledgeAttachTurn(parts.joined(separator: "\n\n"), agent: agent,
       thread: thread, run: run, query: current, resident: thread.cliSessionID != nil,
@@ -830,6 +839,7 @@ import SwiftData
   func newAssistantMessage(in thread: ChatThread, agent: Agent) -> Message {
     let message = Message(role: .assistant, text: "", sequence: nextSequence(in: thread))
     message.senderName = agent.name
+    message.senderModel = agent.model.isEmpty ? nil : agent.model
     message.senderRuntime = agent.runtime.rawValue
     message.senderAgentID = agent.id
     return message
@@ -1023,6 +1033,7 @@ import SwiftData
     prepared: (any RuntimeConnection)? = nil) {
     _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: asRouter)
     let binding = reply.isWorkerTask ? delegationTask(forWorker: reply.id) : nil
+    if let model = binding?.launchModel, !model.isEmpty { reply.senderModel = model }
     let runtime = binding?.launchRuntime.flatMap(RuntimeKind.init(rawValue:)) ?? runtime ?? agent.runtime
     guard let binary = binary ?? RuntimeDiscovery.find(runtime, override: binding?.launchBinary ?? thread.binaryPath) else {
       errorMessage = "未找到可用的 CLI。请在详情的「电脑」设置中指定可执行文件的绝对路径。"
@@ -2318,7 +2329,8 @@ import SwiftData
       return SessionContext.composed(message.text, quoting: quote,
         files: AttachmentStore.handoff(message.orderedAttachments, to: room.workingDirectory, turn: message.id))
     }
-    let request = userBody(input)
+    var request = userBody(input)
+    if let skills = invokedSkills(input.text, agent: agent, thread: room) { request += "\n\n" + skills }
     let attachments = history.filter { $0.role == .user }.flatMap(\.orderedAttachments)
       + input.orderedAttachments
     let images = RuntimeCapabilities.acceptsImages(agent.runtime)
@@ -2382,14 +2394,26 @@ import SwiftData
   }
 
   private func appendThinking(_ delta: String, to run: Run) {
-    if !delta.isEmpty { appendSegment(.thinking, delta, to: run) }
+    guard !delta.isEmpty else { return }
+    let now = Date.now
+    let segment = startThinking(run, at: now)
+    segment.text += delta
+    segment.duration = max(segment.duration ?? 0, now.timeIntervalSince(segment.startedAt ?? now))
   }
-  func appendText(_ delta: String, to run: Run) { appendSegment(.text, delta, to: run) }
-  private func appendSegment(_ kind: TraceKind, _ delta: String, to run: Run) {
-    if let last = run.segments.max(by: { $0.sequence < $1.sequence }), last.kind == kind {
+
+  private func closeOpenThinking(_ run: Run, at now: Date = .now) {
+    guard let last = run.segments.max(by: { $0.sequence < $1.sequence }), last.kind == .thinking,
+      !last.thinkingClosed, let start = last.startedAt else { return }
+    last.duration = max(last.duration ?? 0, now.timeIntervalSince(start))
+    last.thinkingClosed = true
+  }
+
+  func appendText(_ delta: String, to run: Run) {
+    if let last = run.segments.max(by: { $0.sequence < $1.sequence }), last.kind == .text {
       last.text += delta
     } else {
-      run.segments.append(TraceSegment(kind: kind, sequence: run.segments.count, text: delta))
+      closeOpenThinking(run)
+      run.segments.append(TraceSegment(kind: .text, sequence: run.segments.count, text: delta))
     }
   }
   func finishRun(_ run: Run, reply: Message, in thread: ChatThread, status: RunStatus) {
@@ -2484,16 +2508,23 @@ import SwiftData
     run.segments.removeAll { ids.contains($0.id) }
     for segment in empty { context.delete(segment) }
   }
-  func startThinking(_ run: Run) {
-    if run.segments.max(by: { $0.sequence < $1.sequence })?.kind == .thinking { return }
-    let segment = TraceSegment(kind: .thinking, sequence: run.segments.count, text: "")
+  @discardableResult
+  func startThinking(_ run: Run, at now: Date = .now) -> TraceSegment {
+    if let last = run.segments.max(by: { $0.sequence < $1.sequence }), last.kind == .thinking,
+      !last.thinkingClosed { return last }
+    let segment = TraceSegment(kind: .thinking, sequence: run.segments.count)
+    segment.startedAt = now
+    segment.duration = 0
     run.segments.append(segment)
+    return segment
   }
   func appendTool(_ step: ToolStep, to run: Run) {
+    closeOpenThinking(run)
     let segment = TraceSegment(kind: .tool, sequence: run.segments.count, step: step)
     run.segments.append(segment)
   }
   func finishTools(_ run: Run, cancelled: Bool, interrupted: Bool = false) {
+    closeOpenThinking(run)
     for step in run.steps where step.outcome == .running {
       step.outcome = cancelled ? .cancelled : .unknown
       step.finishedAt = .now

@@ -21,6 +21,11 @@ import Testing
     #expect(ACP.sessionMode(permissionMode: "acceptEdits", readOnly: false, availableModes: ["auto_edit"]) == "auto_edit")
     let env = ["T3": "a", "T3_CODE": "b", "AGY_PROFILE": "c", "ANTIGRAVITY_CSRF": "d", "PATH": "p", "HOME": "h"]
     #expect(ACP.cleanEnvironment(env) == ["PATH": "p", "HOME": "h"])
+    for key in ["T3_CODE", "ANTIGRAVITY_PROFILE", "AGY_HOME"] {
+      #expect(ACP.cleanEnvironment([key: "x", "GEMINI_HOME": "/custom"]).isEmpty)
+    }
+    #expect(ACP.cleanEnvironment(["GEMINI_HOME": "/home/.t3/profile"]).isEmpty)
+    #expect(ACP.cleanEnvironment(["GEMINI_HOME": "/custom"])["GEMINI_HOME"] == "/custom")
     #expect(ACP.isAuthError(code: -32000, message: ""))
     for phrase in ["Sign in", "Unauthenticated", "not logged in", "Login", "AUTH required", "OAuth", "Unauthorized"] {
       #expect(ACP.isAuthError(code: nil, message: phrase))
@@ -551,12 +556,58 @@ import Testing
     #expect(run.events.isEmpty)
   }
 
-  @Test func steerUsesActiveSessionAndNewEmitter() async throws {
+  @Test(arguments: [true, false])
+  func coldSessionRetriesOnlyOnce(recovers: Bool) async throws {
+    let run = try Run(#"""
+      initialize()
+      session()
+      if not os.path.exists('cold'):
+          open('cold','w').close()
+          result(sessionId='discarded',configOptions=[])
+          time.sleep(5)
+      elif \#(recovers ? "True" : "False"):
+          result(sessionId='sid',configOptions=[dict(id='model',type='select',currentValue='old')])
+          assert request('session/set_config_option') == dict(sessionId='sid',configId='model',value='new')
+          result(configOptions=[dict(id='thought_level',type='select',currentValue='low',options=[dict(value='high')])])
+          assert request('session/set_config_option') == dict(sessionId='sid',configId='thought_level',value='high')
+          result()
+          assert request('session/prompt')['prompt'] == [dict(type='text',text='hello'),
+              dict(type='image',data='AQID',mimeType='image/png')]
+          verify()
+          result(stopReason='end_turn')
+      else:
+          assert not os.path.exists('verified')
+          verify()
+          result(sessionId='sid',configOptions=[])
+          assert not sys.stdin.readline()
+      """#)
+    run.adapter.model = "new"
+    run.adapter.effort = "high"
+    try run.start(images: [.init(mediaType: "image/png", data: Data([1, 2, 3]))])
+    try await waitFor { run.exits == 1 }
+    #expect(run.fixture.marker)
+    #expect(run.events.count == 1)
+    if recovers { run.expectDone() }
+    else {
+      #expect(run.sessions.isEmpty)
+      guard case .error(let message) = run.events.last else { Issue.record("Expected model error"); return }
+      #expect(message == "Antigravity 未返回可选模型列表，无法切换到指定模型（new），请重试。")
+    }
+  }
+
+  @Test(arguments: ["end_turn", "cancelled", "refusal", "error", "latest-first"])
+  func steerUsesActiveSessionAndNewEmitter(older: String) async throws {
     let run = try Run(#"""
       start('1.5.0')
+      old = last
       assert request('session/prompt') == dict(sessionId='sid',prompt=[dict(type='text',text='more')])
+      reason = '\#(older)'
+      if reason == 'error': send(id=old,error=dict(code=-32800,message='cancelled'))
+      elif reason == 'latest-first': result(stopReason='end_turn')
+      else: send(id=old,result=dict(stopReason=reason))
       update('agent_message_chunk',content='steered')
-      result(stopReason='end_turn')
+      if reason == 'latest-first': send(id=old,result=dict(stopReason='refusal'))
+      else: result(stopReason='end_turn')
       """#)
     try run.start()
     try await waitFor { run.adapter.acceptsSteering }
@@ -564,6 +615,7 @@ import Testing
     try run.adapter.steer("more") { events.append($0) }
     try await waitFor { run.exits == 1 }
     #expect(run.events.isEmpty)
+    #expect(events.count == 2)
     guard case .text("steered") = events.first, case .done = events.last else { Issue.record("Steer failed"); return }
   }
 

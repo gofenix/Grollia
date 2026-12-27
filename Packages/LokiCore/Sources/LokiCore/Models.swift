@@ -73,6 +73,9 @@ public enum TraceKind: String, Codable, Sendable {
   @Attribute(.unique) public var id: UUID
   public var kindRaw: String
   public var sequence: Int
+  public var startedAt: Date? = nil
+  public var duration: Double? = nil
+  @Transient var thinkingClosed = false
   public var text: String = ""
   public var run: Run?
   public var step: ToolStep?
@@ -111,7 +114,9 @@ public struct ReplyBubble: Identifiable, Sendable {
   public let id: UUID
   public let text: String
   public let rows: [TraceRow]
-  public init(id: UUID, text: String, rows: [TraceRow]) {
+  public let thinkingDuration: Double?
+  public init(id: UUID, text: String, rows: [TraceRow], thinkingDuration: Double? = nil) {
+    self.thinkingDuration = thinkingDuration
     self.id = id
     self.text = text
     self.rows = rows
@@ -303,6 +308,7 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
   public var createdAt: Date
   public var hidden: Bool = false
   public var senderName: String?
+  public var senderModel: String? = nil
   public var senderRuntime: String?
   public var senderAgentID: UUID?
   public var isTranscriptReply: Bool {
@@ -447,6 +453,7 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
     }
   }
   public var bubbles: [ReplyBubble] {
+    var seconds = 0.0
     if !scheduleRaw.isEmpty {
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return [] }
@@ -455,7 +462,11 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
     guard let run, run.segments.contains(where: { $0.kind == .text }) else {
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return [] }
-      return [ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(text), rows: traceRows)]
+      for segment in run?.segments ?? [] where segment.kind == .thinking {
+        seconds += max(0, segment.duration ?? 0)
+      }
+      return [ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(text), rows: traceRows,
+        thinkingDuration: seconds > 0 ? seconds : nil)]
     }
     let ordered = run.orderedSegments
     let liveThinkingID = run.status == .running ? ordered.last?.id : nil
@@ -474,21 +485,23 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
           pendingRows = []
         } else { openText += segment.text }
       case .thinking:
+        seconds += max(0, segment.duration ?? 0)
         guard let row = traceRow(segment, liveThinkingID: liveThinkingID) else { continue }
         if openID == nil { pendingRows.append(row) } else { openRows.append(row) }
       case .tool:
         // A tool call ends the spoken stretch it followed.
-        closeBubble(&bubbles, openID: &openID, openText: &openText, openRows: &openRows)
+        closeBubble(&bubbles, openID: &openID, openText: &openText, openRows: &openRows, seconds: &seconds)
         if let row = traceRow(segment, liveThinkingID: liveThinkingID) { pendingRows.append(row) }
       }
     }
-    closeBubble(&bubbles, openID: &openID, openText: &openText, openRows: &openRows)
+    closeBubble(&bubbles, openID: &openID, openText: &openText, openRows: &openRows, seconds: &seconds)
     // Rows after the last bubble are work in progress: they belong under the tail.
-    if !pendingRows.isEmpty {
+    if !pendingRows.isEmpty || seconds > 0 {
       if let last = bubbles.last {
         bubbles[bubbles.count - 1] = ReplyBubble(
-          id: last.id, text: last.text, rows: last.rows + pendingRows)
-      } else { bubbles.append(ReplyBubble(id: id, text: "", rows: pendingRows)) }
+          id: last.id, text: last.text, rows: last.rows + pendingRows,
+          thinkingDuration: seconds > 0 ? (last.thinkingDuration ?? 0) + seconds : last.thinkingDuration)
+      } else { bubbles.append(ReplyBubble(id: id, text: "", rows: pendingRows, thinkingDuration: seconds > 0 ? seconds : nil)) }
     }
     // Same spoken line after every tool (a repeated intro) collapses into one.
     var collapsed: [ReplyBubble] = []
@@ -498,17 +511,20 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
         !text.isEmpty,
         last.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
         collapsed[collapsed.count - 1] = ReplyBubble(
-          id: last.id, text: last.text, rows: last.rows + bubble.rows)
+          id: last.id, text: last.text, rows: last.rows + bubble.rows,
+          thinkingDuration: bubble.thinkingDuration.map { (last.thinkingDuration ?? 0) + $0 } ?? last.thinkingDuration)
       } else { collapsed.append(bubble) }
     }
     return collapsed
   }
 
   private func closeBubble(_ bubbles: inout [ReplyBubble], openID: inout UUID?, openText: inout String,
-    openRows: inout [TraceRow]) {
+    openRows: inout [TraceRow], seconds: inout Double) {
     guard let id = openID else { return }
     if !openText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      bubbles.append(ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(openText), rows: openRows))
+      bubbles.append(ReplyBubble(id: id, text: Self.collapseRepeatedSpeech(openText), rows: openRows,
+        thinkingDuration: seconds > 0 ? seconds : nil))
+      seconds = 0
     }
     openID = nil
     openText = ""

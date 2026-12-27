@@ -106,7 +106,11 @@ public enum AntigravityACPProtocol {
   }
 
   public static func cleanEnvironment(_ base: [String: String]) -> [String: String] {
-    base.filter { !$0.key.hasPrefix("T3") && !$0.key.hasPrefix("ANTIGRAVITY_") && !$0.key.hasPrefix("AGY_") }
+    func inherited(_ key: String) -> Bool {
+      key.hasPrefix("T3") || key.hasPrefix("ANTIGRAVITY_") || key.hasPrefix("AGY_")
+    }
+    let stripHome = base.keys.contains(where: inherited) || base["GEMINI_HOME"]?.contains("/.t3/") == true
+    return base.filter { !inherited($0.key) && !(stripHome && $0.key == "GEMINI_HOME") }
   }
 
   public static func isAuthError(code: Int?, message: String) -> Bool {
@@ -403,8 +407,15 @@ private func serverError(_ error: JSONObject) -> String {
   public private(set) var awaitingConfirmedExit = false
   public var acceptsSteering: Bool { !terminal && activePrompt && supportsPromptSteer }
 
-  private let process = OwnedProcess()
-  private let buffer = NDJSONBuffer()
+  @ObservationIgnored private var process = OwnedProcess()
+  @ObservationIgnored private var buffer = NDJSONBuffer()
+  @ObservationIgnored private var binary = ""
+  @ObservationIgnored private var initialSessionID: String?
+  @ObservationIgnored private var generation = 0
+  @ObservationIgnored private var didRetryColdSession = false
+  @ObservationIgnored private var inFlightPromptIDs: Set<Int> = []
+  @ObservationIgnored private var latestPromptID: Int?
+  @ObservationIgnored private var latestOutcome: RuntimeEvent?
   private let instructions: String
   private var terminal = false
   private var activePrompt = false
@@ -454,11 +465,21 @@ private func serverError(_ error: JSONObject) -> String {
     self.images = images
     self.session = session
     self.emit = emit
+    self.binary = binary
+    initialSessionID = sessionID
+    do { try startProcess() } catch { cancel(); throw error }
+  }
+
+  private func startProcess() throws {
+    let current = generation
     try process.start(binary: binary, arguments: ACP.arguments(permissionMode: permissionMode, readOnly: readOnly),
       directory: directory, environment: ACP.cleanEnvironment(environment),
-      receive: { [weak self] data in self?.receive(data) },
+      receive: { [weak self] data in
+        guard let self, generation == current else { return }
+        receive(data)
+      },
       exited: { [weak self] status in
-        guard let self else { return }
+        guard let self, generation == current else { return }
         // A failed write reports -1 before waitpid confirms the real exit.
         if status != -1 {
           process.didExit()
@@ -468,23 +489,38 @@ private func serverError(_ error: JSONObject) -> String {
         if status != -1 { onProcessExit?() }
       })
     awaitingConfirmedExit = true
-    do { try request(.initialize, initialization(readFiles: true)) }
-    catch { cancel(); throw error }
+    try request(.initialize, initialization(readFiles: true))
     timeout = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(90)) } catch { return }
-      self?.finish(.error("Antigravity 初始化超时。"))
+      guard let self, generation == current, !activePrompt else { return }
+      finish(.error("Antigravity 初始化超时。"))
     }
   }
 
-  private func request(_ request: Request, _ params: JSONObject) throws {
+  @discardableResult private func request(_ request: Request, _ params: JSONObject) throws -> Int {
     let id = nextRequestID
     nextRequestID += 1
     try process.sendACP(["id": id, "method": request.method, "params": params])
     pendingMethod[id] = request
+    return id
+  }
+
+  private func trackPrompt(_ id: Int) {
+    inFlightPromptIDs.insert(id)
+    latestPromptID = id
+    latestOutcome = nil
+  }
+
+  // Responses can arrive in either order. Only the newest prompt decides the outcome.
+  private func completePrompt(_ id: Int, _ outcome: RuntimeEvent?) {
+    inFlightPromptIDs.remove(id)
+    if id == latestPromptID { latestOutcome = outcome }
+    if inFlightPromptIDs.isEmpty { finish(latestOutcome) }
   }
 
   private func receive(_ data: Data) {
-    buffer.receive(data, while: { !terminal },
+    let current = generation
+    buffer.receive(data, while: { !terminal && current == generation },
       overflow: { finish(.error("Antigravity 协议消息过大。")) },
       invalid: { error in
         finish(.error((error as? RuntimeFailure)?.message ?? "Antigravity 协议消息无效。"))
@@ -508,6 +544,7 @@ private func serverError(_ error: JSONObject) -> String {
       let code = integer(error["code"])
       if method == .resume, code == -32601 { try request(.load, sessionParams) }
       else if method == .effort, code == -32602 { try sendPrompt() }
+      else if method == .prompt { completePrompt(id, .error(serverError(error))) }
       else { finish(.error(serverError(error))) }
       return
     }
@@ -523,10 +560,10 @@ private func serverError(_ error: JSONObject) -> String {
     case .effort: try sendPrompt()
     case .prompt:
       switch result["stopReason"] as? String {
-      case "end_turn", "max_tokens": finish(.done)
-      case "cancelled": finish(nil)
-      case "refusal": finish(.error("Antigravity 拒绝了本次请求。"))
-      default: finish(.error("Antigravity 返回了未知的停止原因。"))
+      case "end_turn", "max_tokens": completePrompt(id, .done)
+      case "cancelled": completePrompt(id, nil)
+      case "refusal": completePrompt(id, .error("Antigravity 拒绝了本次请求。"))
+      default: completePrompt(id, .error("Antigravity 返回了未知的停止原因。"))
       }
     }
   }
@@ -553,16 +590,50 @@ private func serverError(_ error: JSONObject) -> String {
       !id.isEmpty, activeSessionID == nil || activeSessionID == id else {
       throw RuntimeFailure("Antigravity 未返回预期的会话 ID。")
     }
+    configOptions = result["configOptions"] as? [JSONObject] ?? []
+    if (!model.isEmpty || !effort.isEmpty), ACP.modelSelect(configOptions) == nil {
+      if !didRetryColdSession {
+        try retryColdSession()
+        return
+      }
+      if !model.isEmpty {
+        finish(.error("Antigravity 未返回可选模型列表，无法切换到指定模型（\(model)），请重试。"))
+        return
+      }
+    }
     activeSessionID = id
     session(id)
     guard !terminal else { return }
-    configOptions = result["configOptions"] as? [JSONObject] ?? []
     let modes = result["modes"] as? JSONObject
     let available = (modes?["availableModes"] as? [JSONObject] ?? []).compactMap { $0["id"] as? String }
     if let mode = ACP.sessionMode(permissionMode: permissionMode, readOnly: readOnly, availableModes: available),
       mode != modes?["currentModeId"] as? String {
       try request(.mode, ["sessionId": id, "modeId": mode])
     } else { try selectModel() }
+  }
+
+  private func retryColdSession() throws {
+    didRetryColdSession = true
+    generation += 1
+    timeout?.cancel()
+    process.stop()
+    awaitingConfirmedExit = false
+    process = OwnedProcess()
+    buffer = NDJSONBuffer()
+    nextRequestID = 1
+    pendingMethod = [:]
+    configOptions = []
+    toolStartTimes = [:]
+    toolNames = [:]
+    permissions = []
+    choices = [:]
+    inFlightPromptIDs = []
+    latestPromptID = nil
+    latestOutcome = nil
+    activePrompt = false
+    supportsPromptSteer = false
+    activeSessionID = initialSessionID
+    try startProcess()
   }
 
   private func selectModel() throws {
@@ -580,7 +651,7 @@ private func serverError(_ error: JSONObject) -> String {
 
   private func sendPrompt() throws {
     let blocks = try ACP.promptBlocks(prompt: prompt, images: images, supportsImage: supportsImage)
-    try request(.prompt, ["sessionId": activeSessionID ?? "", "prompt": blocks])
+    trackPrompt(try request(.prompt, ["sessionId": activeSessionID ?? "", "prompt": blocks]))
     images = []
     prompt = ""
     activePrompt = true
@@ -589,7 +660,7 @@ private func serverError(_ error: JSONObject) -> String {
 
   public func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {
     guard acceptsSteering, let id = activeSessionID else { throw RuntimeFailure("当前 Antigravity 会话不支持追加消息。") }
-    try request(.prompt, ["sessionId": id, "prompt": [["type": "text", "text": prompt]]])
+    trackPrompt(try request(.prompt, ["sessionId": id, "prompt": [["type": "text", "text": prompt]]]))
     self.emit = emit
   }
 

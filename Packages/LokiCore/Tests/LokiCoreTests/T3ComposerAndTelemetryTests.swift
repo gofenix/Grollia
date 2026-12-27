@@ -26,6 +26,30 @@ private struct Scratch {
 }
 
 struct T3ComposerAndTelemetryTests {
+  @Test func mentionPathsAndExplicitSkills() throws {
+    #expect(ComposerMentionFormatting.formatPath(" a/b ") == "@a/b")
+    #expect(ComposerMentionFormatting.formatPath(" a b ") == "@\"a b\"")
+    #expect(ComposerMentionFormatting.formatPath("a\"b") == "@\"ab\"")
+    #expect(ComposerMentionFormatting.formatFolder("a/") == "@a/")
+    #expect(ComposerMentionFormatting.formatFolder(" a \"b\" ") == "@\"a b/\"")
+    #expect(ComposerMentionFormatting.formatFolder("") == "@")
+    let text = "$Build-1 $100 $build-1 x$no\n$检查_2 $___ $missing"
+    #expect(ComposerPromptResolver.invokedSkillNames(in: text) == ["Build-1", "检查_2", "missing"])
+    let skills = [
+      ComposerSkillItem(id: "a", name: "build-1", description: "unused", source: "workspace",
+        instruction: "compile app", filePath: "/a b/SKILL.md"),
+      ComposerSkillItem(id: "b", name: "检查_2", description: "check app", source: "knowledge"),
+    ]
+    let block = try #require(ComposerPromptResolver.resolveSkillsBlock(in: text, available: skills))
+    #expect(block.contains("workspace") && block.contains("/a b/SKILL.md"))
+    #expect(block.contains("compile app") && !block.contains("unused"))
+    #expect(block.contains("knowledge") && block.contains("check app"))
+    let short = try #require(ComposerPromptResolver.resolveSkillsBlock(in: text, available: skills, maxChars: 64))
+    #expect(short.count <= 64 && short.hasSuffix("…\n</invoked_skills>"))
+    #expect(ComposerPromptResolver.resolveSkillsBlock(in: "$other", available: skills) == nil)
+    #expect(ComposerPromptResolver.resolveSkillsBlock(in: text, available: skills, maxChars: 1) == nil)
+  }
+
   @Test func triggerBoundaries() throws {
     for (text, expected) in [
       ("@文件", ComposerTriggerKind.mention), ("🌸 你好\n$检查", .skill), (" /test", .slash),
@@ -272,6 +296,59 @@ struct T3ComposerAndTelemetryTests {
     return store.applyWorkspaceCommand(decoded).succeeded
   }
 
+  @Test func senderAndThinkingSurviveSnapshotsAndBubbleMerges() throws {
+    bot.model = "test-model"
+    #expect(store.send("question", in: thread))
+    let reply = try #require(thread.orderedMessages.last)
+    #expect(reply.senderModel == "test-model")
+    let run = try #require(reply.run)
+    runtime.emit?(.thinkingStarted)
+    let first = try #require(run.orderedSegments.last)
+    #expect(first.startedAt != nil && first.duration == 0)
+    first.startedAt = Date.now.addingTimeInterval(-3)
+    runtime.emit?(.thinking("thought"))
+    #expect((first.duration ?? 0) >= 3)
+    runtime.emit?(.text("answer"))
+    let frozen = first.duration
+    runtime.emit?(.toolUse(callID: "a", name: "read", summary: "file"))
+    runtime.emit?(.thinking("again"))
+    let second = try #require(run.orderedSegments.last)
+    #expect(second.startedAt != nil)
+    second.startedAt = Date.now.addingTimeInterval(-2)
+    runtime.emit?(.text("answer"))
+    runtime.emit?(.toolUse(callID: "b", name: "read", summary: "file"))
+    runtime.emit?(.thinking("tail"))
+    let tail = try #require(run.orderedSegments.last)
+    tail.startedAt = Date.now.addingTimeInterval(-1)
+    runtime.emit?(.done)
+    #expect(first.duration == frozen)
+    let total = try #require(first.duration) + (second.duration ?? 0) + (tail.duration ?? 0)
+    #expect(total >= 6)
+    #expect(reply.bubbles.count == 1)
+    #expect(reply.bubbles.first?.thinkingDuration == total)
+    let snapshot = try #require(store.workspaceConversation(thread.id)?.messages.first { $0.id == reply.id })
+    let decoded = try JSONDecoder().decode(WorkspaceMessage.self, from: JSONEncoder().encode(snapshot))
+    #expect(decoded.senderModel == "test-model")
+    #expect(decoded.liveBubbles.first?.thinkingDuration == total)
+  }
+
+  @Test func workerLaunchModelOverridesAgent() throws {
+    let reply = store.newAssistantMessage(in: thread, agent: bot)
+    #expect(reply.senderModel == nil)
+    reply.dispatchedTask = "work"
+    let run = Run(status: .running)
+    reply.run = run
+    thread.messages.append(reply)
+    let task = DelegationTask(id: reply.id, prompt: "work", botID: bot.id, threadID: thread.id, workspace: "/tmp")
+    task.launchModel = "bound"
+    store.context.insert(task)
+    bot.model = "changed"
+    #expect(store.save())
+    store.startTurn("work", reply: reply, run: run, in: thread, agent: bot, binary: "/bin/echo", prepared: runtime)
+    #expect(reply.senderModel == "bound")
+    runtime.emit?(.done)
+  }
+
   @Test func estimatesAndPromptHistory() throws {
     let id = thread.id
     #expect(store.workspaceContextUsage(for: id) == nil)
@@ -317,6 +394,33 @@ struct T3ComposerAndTelemetryTests {
     #expect(skills.first { $0.name == name + "local" }?.source == "workspace")
     let unscoped = store.workspaceComposerSkills(agentID: nil, workingDirectory: scratch.root.path)
     #expect(!unscoped.contains { $0.source == "knowledge" })
+    let input = "please $\(name)keep"
+    #expect(store.send(input, in: thread))
+    #expect(thread.orderedMessages.first?.text == input)
+    let prompt = try #require(runtime.prompts.first)
+    #expect(prompt.contains("<invoked_skills>") && prompt.contains("version 2"))
+  }
+
+  @Test func roomSkillIsResolvedFromCurrentInputOnly() async throws {
+    let scratch = try Scratch()
+    defer { scratch.clean() }
+    try scratch.write(".agents/skills/room-check/SKILL.md", "inspect the room fixture")
+    let other = Agent(name: "Other", runtime: .codex)
+    store.context.insert(other)
+    let room = try #require(store.createRoom(title: "Room", agents: [bot, other]))
+    room.workingDirectory = scratch.root.path
+    room.binaryPath = "/bin/echo"
+    for (index, input) in ["@Composer $room-check", "@Composer next"].enumerated() {
+      try #require(store.send(input, in: room))
+      for _ in 0..<100 where runtime.prompts.count <= index { try await Task.sleep(for: .milliseconds(10)) }
+      try #require(runtime.prompts.count == index + 1)
+      #expect(runtime.prompts[index].contains("<invoked_skills>") == (index == 0))
+      #expect(runtime.prompts[index].contains("inspect the room fixture") == (index == 0))
+      #expect(room.orderedMessages.last { $0.role == .user }?.text == input)
+      runtime.emit?(.text("response \(index)"))
+      runtime.emit?(.done)
+      for _ in 0..<100 where store.isBusy(room) { try await Task.sleep(for: .milliseconds(10)) }
+    }
   }
 
   @Test func queuedEditsAndFailedThenSuccessfulSteeringPreserveDraft() throws {
@@ -326,6 +430,7 @@ struct T3ComposerAndTelemetryTests {
     #expect(try !run(.deleteQueued(threadID: id, messageID: active.id)))
     for text in ["a", "b", "c"] { #expect(store.send(text, in: thread)) }
     let queued = thread.orderedMessages.suffix(3).map(\.id)
+    #expect(store.workspaceQueuedPromoteHint(queued[0], in: id) == "当前运行时尚未就绪，将置顶待本轮完成后发送")
     func texts() -> [String] {
       let ids = store.workspaceQueuedMessageIDs(in: id)
       return thread.orderedMessages.filter { ids.contains($0.id) }.map(\.text)
@@ -341,6 +446,9 @@ struct T3ComposerAndTelemetryTests {
     draft.text = "unsent"
     thread.draft = draft.text
     runtime.acceptsSteering = true
+    #expect(store.workspaceQueuedPromoteHint(queued[0], in: id) == "立即补充到当前回复")
+    #expect(store.workspaceCanSteerQueuedMessage(queued[0], in: id))
+    #expect(!store.workspaceCanSteerQueuedMessage(active.id, in: id))
     runtime.rejectSteer = true
     #expect(try !run(.promoteQueued(threadID: id, messageID: queued[0])))
     #expect(texts() == ["c", "edited", "b"])
@@ -369,6 +477,8 @@ struct T3ComposerAndTelemetryTests {
     runtime.acceptsSteering = true
     let id = thread.id
     for message in [quote, attached] {
+      #expect(!store.workspaceCanSteerQueuedMessage(message.id, in: id))
+      #expect(store.workspaceQueuedPromoteHint(message.id, in: id) == "含附件或引用的消息将在当前回复完成后优先发送")
       #expect(try run(.promoteQueued(threadID: id, messageID: message.id)))
       let pending = store.queuedMessageIDs(in: thread)
       #expect(thread.orderedMessages.first { pending.contains($0.id) }?.id == message.id)

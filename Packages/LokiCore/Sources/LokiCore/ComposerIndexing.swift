@@ -133,6 +133,56 @@ public struct ComposerSkillItem: Identifiable, Equatable, Sendable {
   }
 }
 
+public enum ComposerMentionFormatting {
+  public static func formatPath(_ relativePath: String) -> String {
+    let path = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard path.contains(where: { $0.isWhitespace || $0 == "\"" }) else { return "@" + path }
+    return "@\"" + path.replacingOccurrences(of: "\"", with: "") + "\""
+  }
+
+  public static func formatFolder(_ relativePath: String) -> String {
+    let path = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    return formatPath(path.isEmpty || path.hasSuffix("/") ? path : path + "/")
+  }
+}
+
+public enum ComposerPromptResolver {
+  public static func invokedSkillNames(in text: String) -> [String] {
+    guard let tokens = try? NSRegularExpression(pattern: #"(?<!\S)\$([\p{L}\p{N}_-]+)"#) else { return [] }
+    var seen = Set<String>()
+    return tokens.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+      guard let range = Range(match.range(at: 1), in: text) else { return nil }
+      let name = String(text[range])
+      guard name.contains(where: \.isLetter), seen.insert(name.lowercased()).inserted else { return nil }
+      return name
+    }
+  }
+
+  public static func resolveSkillsBlock(in text: String, available: [ComposerSkillItem],
+    maxChars: Int = 8000) -> String? {
+    var block = "<invoked_skills>\n"
+    let end = "\n</invoked_skills>"
+    guard maxChars > block.count + end.count else { return nil }
+    var matched = false
+    for name in invokedSkillNames(in: text) {
+      guard let skill = available.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+        continue
+      }
+      let source = [skill.source, skill.filePath].compactMap { $0 }.joined(separator: " · ")
+      let entry = (matched ? "\n\n" : "") + "$\(skill.name) (\(source))\n" + (skill.instruction ?? skill.description)
+      let remaining = maxChars - block.count - end.count
+      guard remaining > 0 else { break }
+      matched = true
+      if entry.count > remaining {
+        block += entry.prefix(remaining - 1) + "…"
+        break
+      }
+      block += entry
+    }
+    return matched ? block + end : nil
+  }
+}
+
 public enum ComposerSkillCatalog {
   private struct CacheKey: Hashable, Sendable {
     let workingDirectory: String

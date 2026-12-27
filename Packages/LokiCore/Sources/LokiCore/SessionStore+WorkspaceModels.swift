@@ -137,7 +137,10 @@ public struct WorkspaceBubble: Identifiable, Equatable, Sendable, Codable {
   public var id: UUID
   public var text: String
   public var rows: [WorkspaceTraceRow]
-  public var replyBubble: ReplyBubble { ReplyBubble(id: id, text: text, rows: rows.map(\.traceRow)) }
+  public var thinkingDuration: Double? = nil
+  public var replyBubble: ReplyBubble {
+    ReplyBubble(id: id, text: text, rows: rows.map(\.traceRow), thinkingDuration: thinkingDuration)
+  }
 }
 
 public struct WorkspaceQuotedMessage: Equatable, Sendable, Codable {
@@ -157,6 +160,7 @@ public struct WorkspaceMessage: Identifiable, Equatable, Sendable, Codable {
   public var hidden: Bool
   public var senderName: String?
   public var senderRuntime: String?
+  public var senderModel: String? = nil
   public var senderAgentID: UUID?
   public var thinking: String
   public var isProactive: Bool

@@ -123,6 +123,7 @@ struct MessageSnapshotKey: Equatable {
   let hidden: Bool
   let senderName: String?
   let senderRuntime: String?
+  let senderModel: String?
   let senderAgentID: UUID?
   let isProactive: Bool
   let replyToID: UUID?
@@ -410,6 +411,27 @@ extension SessionStore {
       if prompts.count == limit { break }
     }
     return prompts.reversed()
+  }
+
+  private func queuedMessageNeedsContext(_ messageID: UUID, in threadID: UUID) -> Bool? {
+    guard workspaceQueuedMessageIDs(in: threadID).contains(messageID) else { return nil }
+    if let conversation = workspaceRuntime.lastConversations[threadID] {
+      return conversation.messages.first { $0.id == messageID }.map { !$0.attachments.isEmpty || $0.replyToID != nil }
+    }
+    return fetchThread(threadID)?.messages.first { $0.id == messageID }.map {
+      !$0.attachments.isEmpty || $0.replyToID != nil
+    }
+  }
+
+  public func workspaceCanSteerQueuedMessage(_ messageID: UUID, in threadID: UUID) -> Bool {
+    workspaceIsBusy(threadID) && workspaceCanSteer(threadID)
+      && queuedMessageNeedsContext(messageID, in: threadID) == false
+  }
+
+  public func workspaceQueuedPromoteHint(_ messageID: UUID, in threadID: UUID) -> String {
+    if workspaceCanSteerQueuedMessage(messageID, in: threadID) { return "立即补充到当前回复" }
+    if queuedMessageNeedsContext(messageID, in: threadID) == true { return "含附件或引用的消息将在当前回复完成后优先发送" }
+    return "当前运行时尚未就绪，将置顶待本轮完成后发送"
   }
 
   public func workspaceCanSteer(_ threadID: UUID) -> Bool {
@@ -750,7 +772,7 @@ extension SessionStore {
       sequence: message.sequence,
       hidden: message.hidden,
       senderName: message.senderName,
-      senderRuntime: message.senderRuntime,
+      senderRuntime: message.senderRuntime, senderModel: message.senderModel,
       senderAgentID: message.senderAgentID,
       isProactive: message.isProactive,
       replyToID: message.replyToID,
@@ -804,7 +826,7 @@ extension SessionStore {
     let built = WorkspaceMessage(
       id: message.id, role: message.role, text: message.text, sequence: message.sequence,
       createdAt: message.createdAt, hidden: message.hidden, senderName: message.senderName,
-      senderRuntime: message.senderRuntime, senderAgentID: message.senderAgentID,
+      senderRuntime: message.senderRuntime, senderModel: message.senderModel, senderAgentID: message.senderAgentID,
       thinking: message.thinking, isProactive: message.isProactive, replyToID: message.replyToID,
       dispatchedTask: message.dispatchedTask, savedTaskID: message.savedTaskID,
       reaction: message.reaction, artifacts: message.artifacts,
@@ -819,7 +841,8 @@ extension SessionStore {
       run: run, displayReplyText: message.displayReplyText, quotePreviewText: message.quotePreviewText,
       isTranscriptReply: message.isTranscriptReply,
       bubbles: message.bubbles.map {
-        WorkspaceBubble(id: $0.id, text: $0.text, rows: $0.rows.map(WorkspaceTraceRow.init))
+        WorkspaceBubble(id: $0.id, text: $0.text, rows: $0.rows.map(WorkspaceTraceRow.init),
+          thinkingDuration: $0.thinkingDuration)
       },
       traceRows: message.traceRows.map(WorkspaceTraceRow.init),
       quotedMessage: quoted)
