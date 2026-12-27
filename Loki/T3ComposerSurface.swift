@@ -66,7 +66,11 @@ struct T3ComposerReplyQuote: Equatable {
   var text: String
 }
 
-struct T3QueuedMessagesDock: View {
+struct T3QueuedMessagesDock: View, Equatable {
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.items == rhs.items && lhs.editingID == rhs.editingID && lhs.allowsPromote == rhs.allowsPromote
+  }
+
   var items: [T3QueuedMessageItem]
   var editingID: UUID? = nil
   var allowsPromote: Bool = true
@@ -447,6 +451,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         onPromote: onPromoteQueued, onMove: onMoveQueued, onEdit: onEditQueued,
         onDelete: onDeleteQueued, onCancelEdit: onCancelQueuedEdit
       )
+      .equatable()
       accessory()
       Color.clear
         .frame(height: 0)
@@ -470,7 +475,9 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         }
         .zIndex(20)
       composerCard
-      contextStrip
+      T3ComposerContextStrip(draftID: ObjectIdentifier(draft), footer: footer,
+        onOpenWorkdir: onOpenWorkdir, onSelectBranch: onSelectBranch, onRefreshGit: onRefreshGit)
+        .equatable()
     }
     .frame(maxWidth: Theme.Metrics.composerWidth)
     .frame(maxWidth: .infinity)
@@ -607,7 +614,10 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       }
     }
     .padding(10)
-    .background(Theme.Palette.composer, in: shape)
+    .background {
+      shape.fill(Theme.Palette.composer)
+        .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
+    }
     .overlay {
       shape.strokeBorder(
         isFocused ? Theme.Palette.hairlineStrong : Theme.Palette.composerRestingBorder,
@@ -615,7 +625,6 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       )
       .allowsHitTesting(false)
     }
-    .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
     .overlay {
       if targeted {
         shape.fill(Theme.Palette.unreadSoft)
@@ -786,7 +795,43 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
     .gHairlineBorder(Theme.Metrics.radiusChip)
   }
 
-  private var contextStrip: some View {
+  private func commitTranscript(_ transcript: String) {
+    let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let text = draft.text
+    let separator = text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") ? "" : " "
+    draft.text = text + separator + trimmed
+    editorController?.setTextAndMoveCursorToEnd(draft.text)
+  }
+
+  private func thumbnailSource(_ item: T3ComposerPendingItem) -> AttachmentThumbnailCache.Source {
+    if let data = item.stagedData { return .staged(data) }
+    if let url = item.fileURL { return .file(url) }
+    return .staged(Data())
+  }
+
+  private func fileSymbol(_ name: String) -> String {
+    let ext = (name as NSString).pathExtension.lowercased()
+    if ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(ext) { return "photo.fill" }
+    if ["mp3", "wav", "aac", "m4a"].contains(ext) { return "waveform" }
+    if ["mp4", "mov", "m4v"].contains(ext) { return "film.fill" }
+    if ext == "pdf" { return "doc.richtext.fill" }
+    return "doc.fill"
+  }
+}
+
+private struct T3ComposerContextStrip: View, Equatable {
+  let draftID: ObjectIdentifier
+  let footer: T3ComposerFooterContext
+  let onOpenWorkdir: () -> Void
+  let onSelectBranch: (String) -> Void
+  let onRefreshGit: () -> Void
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.draftID == rhs.draftID && lhs.footer == rhs.footer
+  }
+
+  var body: some View {
     HStack(spacing: 10) {
       Button(action: onOpenWorkdir) {
         HStack(spacing: 5) {
@@ -842,30 +887,6 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
     }
     .frame(height: 26)
     .padding(.horizontal, 4)
-  }
-
-  private func commitTranscript(_ transcript: String) {
-    let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-    let text = draft.text
-    let separator = text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") ? "" : " "
-    draft.text = text + separator + trimmed
-    editorController?.setTextAndMoveCursorToEnd(draft.text)
-  }
-
-  private func thumbnailSource(_ item: T3ComposerPendingItem) -> AttachmentThumbnailCache.Source {
-    if let data = item.stagedData { return .staged(data) }
-    if let url = item.fileURL { return .file(url) }
-    return .staged(Data())
-  }
-
-  private func fileSymbol(_ name: String) -> String {
-    let ext = (name as NSString).pathExtension.lowercased()
-    if ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(ext) { return "photo.fill" }
-    if ["mp3", "wav", "aac", "m4a"].contains(ext) { return "waveform" }
-    if ["mp4", "mov", "m4v"].contains(ext) { return "film.fill" }
-    if ext == "pdf" { return "doc.richtext.fill" }
-    return "doc.fill"
   }
 }
 

@@ -1,10 +1,11 @@
+import AppKit
 import Foundation
 import Observation
 import Synchronization
 import SwiftData
 import Testing
 
-@testable import LokiCore
+@_spi(Composer) @testable import LokiCore
 
 private struct Scratch {
   let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -28,6 +29,53 @@ private struct Scratch {
 }
 
 struct T3ComposerAndTelemetryTests {
+  @MainActor @Test func ordinaryTypingLeavesTokenAttributesUntouched() {
+    let prefix = "@mention $skill\n"
+    let storage = NSTextStorage(string: prefix + String(repeating: "x", count: 4095 - prefix.utf8.count) + "\n")
+    let layout = NSLayoutManager()
+    layout.addTextContainer(NSTextContainer(size: NSSize(width: 320, height: 10000)))
+    storage.addLayoutManager(layout)
+    let style = ComposerTokenStyle(ink: .labelColor, link: .linkColor, mention: .blue, skill: .gray)
+    style.apply(to: storage)
+    let edits = Mutex(0)
+    let observer = NotificationCenter.default.addObserver(
+      forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil
+    ) { _ in edits.withLock { $0 += 1 } }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    let original = storage.string
+    var attributeEdits = 0
+    let start = ContinuousClock.now
+    for _ in 0..<200 {
+      let edit = NSRange(location: storage.length, length: 1)
+      storage.replaceCharacters(in: NSRange(location: edit.location, length: 0), with: "a")
+      let before = edits.withLock { $0 }
+      style.apply(to: storage, edit: edit)
+      attributeEdits += edits.withLock { $0 } - before
+    }
+    let scoped = start.duration(to: .now)
+    #expect(edits.withLock { $0 } >= 200)
+    storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: original)
+    style.apply(to: storage)
+    let baseline = ContinuousClock.now
+    for _ in 0..<200 {
+      storage.replaceCharacters(in: NSRange(location: storage.length, length: 0), with: "a")
+      style.apply(to: storage)
+    }
+    print("TextKit 200 edits / 4096 bytes: scoped \(scoped), full \(baseline.duration(to: .now)), attribute edits \(attributeEdits)")
+    #expect(attributeEdits == 0)
+    #expect(storage.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor == .blue)
+    #expect(storage.attribute(.backgroundColor, at: 9, effectiveRange: nil) as? NSColor == .gray)
+    let edit = NSRange(location: 0, length: 1)
+    storage.replaceCharacters(in: edit, with: "x")
+    #expect(style.apply(to: storage, edit: edit))
+    #expect(storage.attribute(.backgroundColor, at: 1, effectiveRange: nil) == nil)
+    #expect(style.tokenEnding(at: 15, in: storage) == NSRange(location: 9, length: 6))
+    storage.replaceCharacters(in: NSRange(location: 12, length: 0), with: "\n")
+    style.apply(to: storage, edit: NSRange(location: 12, length: 1))
+    #expect(storage.attribute(.backgroundColor, at: 13, effectiveRange: nil) == nil)
+    #expect(style.tokenEnding(at: 12, in: storage) == NSRange(location: 9, length: 3))
+  }
+
   @Test func mentionPathsAndExplicitSkills() throws {
     #expect(ComposerMentionFormatting.formatPath(" a/b ") == "@a/b")
     #expect(ComposerMentionFormatting.formatPath(" a b ") == "@\"a b\"")
@@ -297,6 +345,56 @@ struct T3ComposerAndTelemetryTests {
     #expect(decoded == command)
     return store.applyWorkspaceCommand(decoded).succeeded
   }
+
+  #if DEBUG
+  @Test func streamingRefreshOnlySnapshotsTheDirtyMessage() throws {
+    let id = thread.id
+    let messages = (0..<200).map { Message(role: .assistant, text: "history", sequence: $0) }
+    thread.messages.append(contentsOf: messages)
+    let worker = messages[198]
+    let foreground = messages[199]
+    foreground.replyToID = messages[0].id
+    for model in [worker, foreground] {
+      model.run = Run(status: .running)
+      store.activeReplyByID[model.id] = model
+    }
+    worker.dispatchedTask = "work"
+    let task = DelegationTask(id: worker.id, prompt: "work", botID: bot.id, threadID: id, workspace: "/tmp")
+    task.workerMessageID = worker.id
+    task.status = .running
+    store.context.insert(task)
+    #expect(store.save())
+    store.refreshWorkspaceAfterExternalChange()
+    let state = store.workspaceRuntime
+    let initial = try #require(store.workspaceConversation(id))
+    #expect(initial.messages.count == 200)
+    #expect(initial.messages[198].delegationStatus == .running)
+    let fetches = state.delegationFetchCount
+    let snapshots = state.messageSnapshotCount
+    let start = ContinuousClock.now
+    for tick in 0..<200 {
+      let reply = tick.isMultiple(of: 2) ? worker : foreground
+      reply.text = "delta \(tick)"
+      store.markWorkspaceDirty(threadID: id, messageID: reply.id)
+      store.publishWorkspaceSnapshotIfDirty()
+    }
+    let elapsed = start.duration(to: .now)
+    #expect(state.delegationFetchCount == fetches)
+    #expect(state.messageSnapshotCount - snapshots == 200)
+    #expect(initial.messages[198].text == "history")
+    #expect(state.lastConversations[id]?.messages[199].quotedMessage?.id == messages[0].id)
+    #expect(state.lastConversations[id]?.messages[198].text == "delta 198")
+    #expect(state.lastConversations[id]?.messages[199].text == "delta 199")
+    print("Streaming 200 ticks / 200 messages: \(elapsed), fetches \(state.delegationFetchCount - fetches), snapshots \(state.messageSnapshotCount - snapshots)")
+    task.status = .paused
+    store.markWorkspaceDirty(threadID: id, messageID: worker.id)
+    store.publishWorkspaceSnapshotIfDirty()
+    #expect(state.lastConversations[id]?.messages[198].delegationStatus == .paused)
+    store.markWorkspaceDirty(catalog: true, threadID: id)
+    store.publishWorkspaceSnapshotIfDirty()
+    #expect(state.delegationFetchCount == fetches + 1)
+  }
+  #endif
 
   @Test func nativeTypingKeepsObserversQuietAndSendsLatestDraft() throws {
     let id = thread.id

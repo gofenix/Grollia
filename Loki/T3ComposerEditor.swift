@@ -1,5 +1,5 @@
 import AppKit
-import LokiCore
+@_spi(Composer) import LokiCore
 import SwiftUI
 
 @MainActor @Observable
@@ -68,7 +68,6 @@ struct T3ComposerTextView: NSViewRepresentable {
 
     let textView = T3NSTextView()
     textView.delegate = context.coordinator
-    textView.configureChrome()
     textView.applyPlaceholder(placeholder)
     textView.minHeight = minHeight
     textView.maxHeight = maxHeight
@@ -216,40 +215,24 @@ private final class T3TokenLayoutManager: NSLayoutManager {
   }
 }
 
-final class T3NSTextView: NSTextView {
-  // Match the whole document so a caret inside a path never makes its prefix atomic.
-  private static let tokenPattern = try! NSRegularExpression(
-    pattern: #"(?<!\S)(@"(?:[^"\r\n]+)"|@\S+|\$[\p{L}\p{N}_-]+)"#)
-  private var hasStyledTokens = false
+final class T3NSTextView: NSTextView, @preconcurrency NSTextStorageDelegate {
   private var cachedPlaceholderAttrs: [NSAttributedString.Key: Any]?
+  private var cachedTypingAttrs: [NSAttributedString.Key: Any]?
+  private var tokenStyle: ComposerTokenStyle?
+  private var pendingEdit: NSRange?
+  private var themePending = false
 
-  private func tokens(in storage: NSTextStorage) -> [NSTextCheckingResult] {
-    Self.tokenPattern.matches(in: storage.string, range: NSRange(location: 0, length: storage.length))
-  }
-
-  @discardableResult private func styleTokens() -> Bool {
-    guard !hasMarkedText(), let storage = textStorage, storage.length > 0 else { return false }
-    let raw = storage.string
-    if !hasStyledTokens && !raw.contains("@") && !raw.contains("$") {
-      return false
+  func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
+    range editedRange: NSRange, changeInLength delta: Int) {
+    guard editedMask.contains(.editedCharacters) else { return }
+    // A paste, multi-selection or IME commit may span more than the final caret paragraph.
+    if let previous = pendingEdit {
+      let start = min(previous.location, editedRange.location)
+      let end = min(textStorage.length, max(NSMaxRange(editedRange), NSMaxRange(previous) + max(delta, 0)))
+      pendingEdit = NSRange(location: start, length: end - start)
+    } else {
+      pendingEdit = editedRange
     }
-    let full = NSRange(location: 0, length: storage.length)
-    let text = raw as NSString
-    let ink = NSColor(Theme.Palette.textPrimary)
-    let matches = tokens(in: storage)
-    hasStyledTokens = !matches.isEmpty
-    storage.beginEditing()
-    defer { storage.endEditing() }
-    storage.removeAttribute(.backgroundColor, range: full)
-    storage.addAttribute(.foregroundColor, value: ink, range: full)
-    for match in matches {
-      let mention = text.character(at: match.range.location) == 0x40
-      storage.addAttributes([
-        .foregroundColor: mention ? NSColor(Theme.Palette.link) : ink,
-        .backgroundColor: NSColor(mention ? Theme.Palette.unreadSoft : Theme.Palette.selection),
-      ], range: match.range)
-    }
-    return true
   }
 
   private func deletePreviousToken() -> Bool {
@@ -260,10 +243,10 @@ final class T3NSTextView: NSTextView {
     let caret = selection.location
     let space = (storage.string as NSString).character(at: caret - 1) == 0x20
     let end = space ? caret - 1 : caret
-    guard let token = tokens(in: storage).first(where: { NSMaxRange($0.range) == end }) else {
+    guard let token = tokenStyle?.tokenEnding(at: end, in: storage) else {
       return false
     }
-    replaceUTF16Range(NSRange(location: token.range.location, length: caret - token.range.location), with: "")
+    replaceUTF16Range(NSRange(location: token.location, length: caret - token.location), with: "")
     return true
   }
 
@@ -306,6 +289,7 @@ final class T3NSTextView: NSTextView {
   }
 
   func configureChrome() {
+    textStorage?.delegate = self
     isRichText = false
     allowsUndo = true
     importsGraphics = false
@@ -348,41 +332,40 @@ final class T3NSTextView: NSTextView {
     }
   }
 
-  private func applyThemeColors() {
-    guard !hasMarkedText() else { return }
-    let ink = NSColor(Theme.Palette.textPrimary)
-    if textColor != ink { textColor = ink }
-    insertionPointColor = ink
-    applyTypingStyle()
-  }
-
   private var wasEmpty = true
 
   func applyTypingStyle() {
-    wasEmpty = string.isEmpty
-    guard !hasMarkedText() else { return }
-    let style = NSMutableParagraphStyle()
-    style.lineSpacing = 4
-    let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
-    let ink = NSColor(Theme.Palette.textPrimary)
-    let attrs: [NSAttributedString.Key: Any] = [
-      .font: font,
-      .foregroundColor: ink,
-      .paragraphStyle: style,
-    ]
-    self.font = font
-    defaultParagraphStyle = style
+    guard !hasMarkedText() else { themePending = true; return }
+    themePending = false
+    wasEmpty = textStorage?.length == 0
+    pendingEdit = nil
+    if cachedTypingAttrs == nil {
+      let style = NSMutableParagraphStyle()
+      style.lineSpacing = 4
+      let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
+      let ink = NSColor(Theme.Palette.textPrimary)
+      cachedTypingAttrs = [.font: font, .foregroundColor: ink, .paragraphStyle: style]
+      tokenStyle = ComposerTokenStyle(ink: ink, link: NSColor(Theme.Palette.link),
+        mention: NSColor(Theme.Palette.unreadSoft), skill: NSColor(Theme.Palette.selection))
+      insertionPointColor = ink
+      self.font = font
+      defaultParagraphStyle = style
+    }
+    guard let attrs = cachedTypingAttrs else { return }
     typingAttributes = attrs
     if let storage = textStorage, storage.length > 0 {
+      storage.beginEditing()
       storage.addAttributes(attrs, range: NSRange(location: 0, length: storage.length))
-      styleTokens()
+      tokenStyle?.apply(to: storage)
+      storage.endEditing()
     }
   }
 
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     cachedPlaceholderAttrs = nil
-    applyThemeColors()
+    cachedTypingAttrs = nil
+    applyTypingStyle()
     needsDisplay = true
   }
 
@@ -490,8 +473,15 @@ final class T3NSTextView: NSTextView {
 
   override func didChangeText() {
     super.didChangeText()
-    let empty = string.isEmpty
-    if styleTokens() || empty != wasEmpty { needsDisplay = true }
+    guard !hasMarkedText(), let storage = textStorage else { return }
+    let empty = storage.length == 0
+    if themePending {
+      applyTypingStyle()
+    } else if let edit = pendingEdit {
+      pendingEdit = nil
+      tokenStyle?.apply(to: storage, edit: edit)
+    }
+    if empty != wasEmpty { needsDisplay = true }
     wasEmpty = empty
     syncMeasuredHeight()
   }
@@ -535,7 +525,13 @@ final class T3NSTextView: NSTextView {
 
   private func clampedHeight() -> CGFloat {
     guard let layoutManager, let container = textContainer else { return minHeight }
-    layoutManager.ensureLayout(for: container)
+    guard let storage = textStorage, storage.length > 0 else { return minHeight }
+    // AppKit often laid out the caret already. Only lay out the visible height budget
+    // when a fragment is still invalid, even for a very long pasted document.
+    if layoutManager.firstUnlaidCharacterIndex() < storage.length {
+      layoutManager.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0,
+        width: container.containerSize.width, height: maxHeight), in: container)
+    }
     let used = layoutManager.usedRect(for: container)
     let raw = ceil(used.height + textContainerInset.height * 2)
     return min(max(raw, minHeight), maxHeight)

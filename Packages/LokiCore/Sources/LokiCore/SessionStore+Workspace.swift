@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftData
 import Synchronization
@@ -11,11 +12,18 @@ import Synchronization
   var restoredDrafts: Set<UUID> = []
   var lastCatalog: WorkspaceCatalog?
   var lastConversations: [UUID: WorkspaceConversation] = [:]
+  var catalogThreadIDs: Set<UUID> = []
   var catalogDirty = true
   var dirtyThreads: Set<UUID> = []
   var fullRebuildThreads: Set<UUID> = []
   var dirtyMessagesByThread: [UUID: Set<UUID>] = [:]
   var messageIndexByThread: [UUID: [UUID: Int]] = [:]
+  // Keep live models so a status transition is visible even before the next catalog rebuild.
+  var delegationStatusesByThread: [UUID: [UUID: DelegationTask]] = [:]
+  #if DEBUG
+  var delegationFetchCount = 0
+  var messageSnapshotCount = 0
+  #endif
   var watchedThreadIDs: Set<UUID> = []
   var messageSnapshotCache: [UUID: (key: MessageSnapshotKey, value: WorkspaceMessage)] = [:]
   var estimatedUsageCache: [UUID: ThreadTokenStats] = [:]
@@ -671,20 +679,23 @@ extension SessionStore {
     let runtime = workspaceRuntime
     let initial = runtime.lastCatalog == nil
     let needsCatalog = initial || runtime.catalogDirty
+    if needsCatalog { runtime.delegationStatusesByThread.removeAll(keepingCapacity: true) }
     let catalog = needsCatalog ? buildCatalog() : (runtime.lastCatalog ?? buildCatalog())
     let changedCatalog = initial || (needsCatalog && (runtime.lastCatalog.map {
       $0.agents != catalog.agents || $0.threads != catalog.threads
     } ?? true))
     var deltas: [WorkspaceDelta] = []
-    if changedCatalog { deltas.append(.catalog(catalog)) }
-    let existingIDs = Set(catalog.threads.map(\.id))
+    if changedCatalog {
+      deltas.append(.catalog(catalog))
+      runtime.catalogThreadIDs = Set(catalog.threads.map(\.id))
+    }
+    let existingIDs = runtime.catalogThreadIDs
     let candidateIDs = runtime.dirtyThreads
       .union(runtime.watchedThreadIDs.filter { runtime.lastConversations[$0] == nil })
       .union(initial ? Set(catalog.threads.filter { !$0.archived }.prefix(8).map(\.id)) : [])
-    var conversations = runtime.lastConversations
     if changedCatalog {
-      for id in conversations.keys where !existingIDs.contains(id) {
-        conversations.removeValue(forKey: id)
+      for id in runtime.lastConversations.keys where !existingIDs.contains(id) {
+        runtime.lastConversations.removeValue(forKey: id)
         runtime.messageIndexByThread.removeValue(forKey: id)
         runtime.estimatedUsageCache.removeValue(forKey: id)
       }
@@ -692,7 +703,7 @@ extension SessionStore {
     var changedThreadIDs: [UUID] = []
     for id in candidateIDs {
       guard existingIDs.contains(id) else {
-        conversations.removeValue(forKey: id)
+        runtime.lastConversations.removeValue(forKey: id)
         runtime.messageIndexByThread.removeValue(forKey: id)
         runtime.estimatedUsageCache.removeValue(forKey: id)
         continue
@@ -707,11 +718,11 @@ extension SessionStore {
           deltas.append(.conversation(patched.conversation))
           changedThreadIDs.append(id)
         }
-        conversations[id] = patched.conversation
+        runtime.lastConversations[id] = patched.conversation
         continue
       }
       guard let conversation = buildConversation(id) else {
-        conversations.removeValue(forKey: id)
+        runtime.lastConversations.removeValue(forKey: id)
         runtime.messageIndexByThread.removeValue(forKey: id)
         runtime.estimatedUsageCache.removeValue(forKey: id)
         continue
@@ -722,7 +733,7 @@ extension SessionStore {
       }
       deltas.append(.conversation(conversation))
       changedThreadIDs.append(id)
-      conversations[id] = conversation
+      runtime.lastConversations[id] = conversation
     }
     runtime.catalogDirty = false
     runtime.dirtyThreads.removeAll(keepingCapacity: true)
@@ -730,7 +741,6 @@ extension SessionStore {
     runtime.dirtyMessagesByThread.removeAll(keepingCapacity: true)
     if !deltas.isEmpty || initial {
       runtime.lastCatalog = catalog
-      runtime.lastConversations = conversations
       if runtime.cursor.revision == 0 && runtime.revisions.isEmpty {
         runtime.cursor.revision = 1
         var stamped = catalog
@@ -749,7 +759,6 @@ extension SessionStore {
       }
     } else {
       runtime.lastCatalog = catalog
-      runtime.lastConversations = conversations
     }
   }
 
@@ -771,9 +780,17 @@ extension SessionStore {
       guard let index = indexMap[msgID],
         let model = activeReplyByID[msgID]
       else { return nil }
-      guard model.replyToID == nil else { return nil }
-      let status = model.isWorkerTask ? delegationStatuses(in: existing.thread.id)[model.id] : nil
-      let next = snapshot(message: model, messageByID: [:], delegationStatus: status)
+      let quoted: WorkspaceQuotedMessage?
+      if let id = model.replyToID, let sourceIndex = indexMap[id] {
+        guard !dirtyIDs.contains(id) else { return nil }
+        let source = existing.messages[sourceIndex]
+        quoted = WorkspaceQuotedMessage(id: id, quotePreviewText: source.quotePreviewText,
+          senderName: source.senderName, isWorkerTask: source.isWorkerTask, role: source.role)
+      } else {
+        quoted = nil
+      }
+      let status = model.isWorkerTask ? delegationStatus(for: model.id, in: existing.thread.id) : nil
+      let next = snapshot(message: model, quoted: quoted, delegationStatus: status)
       let old = existing.messages[index]
       let textChanged = old.text.utf8.count != next.text.utf8.count
         || !old.text.utf8.elementsEqual(next.text.utf8)
@@ -793,12 +810,16 @@ extension SessionStore {
 
   fileprivate func buildConversation(_ threadID: UUID) -> WorkspaceConversation? {
     workspaceRuntime.estimatedUsageCache.removeValue(forKey: threadID)
+    workspaceRuntime.delegationStatusesByThread.removeValue(forKey: threadID)
     guard let thread = fetchThread(threadID) else { return nil }
     let messageByID = Dictionary(thread.messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    let statuses = thread.messages.contains(where: \.isWorkerTask) ? delegationStatuses(in: threadID) : [:]
-    let messages = thread.orderedMessages.map {
-      snapshot(message: $0, messageByID: messageByID,
-        delegationStatus: $0.isWorkerTask ? statuses[$0.id] : nil)
+    let messages = thread.orderedMessages.map { message in
+      let quoted = message.replyToID.flatMap { messageByID[$0] }.map {
+        WorkspaceQuotedMessage(id: $0.id, quotePreviewText: $0.quotePreviewText,
+          senderName: $0.senderName, isWorkerTask: $0.isWorkerTask, role: $0.role)
+      }
+      return snapshot(message: message, quoted: quoted,
+        delegationStatus: message.isWorkerTask ? delegationStatus(for: message.id, in: threadID) : nil)
     }
     workspaceRuntime.messageIndexByThread[threadID] = Dictionary(
       messages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -837,18 +858,29 @@ extension SessionStore {
 
   /// Job status keyed by each job's current worker message. One fetch covers the whole thread, and
   /// messages replaced by a resume or retry get no status, so a job never appears twice.
-  fileprivate func delegationStatuses(in threadID: UUID) -> [UUID: DelegationStatus] {
-    let query = FetchDescriptor<DelegationTask>(predicate: #Predicate { $0.threadID == threadID })
-    let tasks = (try? context.fetch(query)) ?? []
-    return Dictionary(
-      tasks.compactMap { task in task.workerMessageID.map { ($0, task.status) } },
-      uniquingKeysWith: { first, _ in first })
+  private func delegationStatus(for workerID: UUID, in threadID: UUID) -> DelegationStatus? {
+    let runtime = workspaceRuntime
+    if runtime.delegationStatusesByThread[threadID] == nil {
+      let query = FetchDescriptor<DelegationTask>(predicate: #Predicate { $0.threadID == threadID })
+      #if DEBUG
+      runtime.delegationFetchCount += 1
+      #endif
+      guard let tasks = try? context.fetch(query) else { return nil }
+      runtime.delegationStatusesByThread[threadID] = Dictionary(
+        tasks.compactMap { task in task.workerMessageID.map { ($0, task) } },
+        uniquingKeysWith: { first, _ in first })
+    }
+    guard let task = runtime.delegationStatusesByThread[threadID]?[workerID],
+      task.modelContext != nil, !task.isDeleted, task.workerMessageID == workerID else { return nil }
+    return task.status
   }
 
   fileprivate func snapshot(
-    message: Message, messageByID: [UUID: Message], delegationStatus: DelegationStatus?
+    message: Message, quoted: WorkspaceQuotedMessage?, delegationStatus: DelegationStatus?
   ) -> WorkspaceMessage {
-    let quotedModel = message.replyToID.flatMap { messageByID[$0] }
+    #if DEBUG
+    workspaceRuntime.messageSnapshotCount += 1
+    #endif
     let runModel = message.run
     let key = MessageSnapshotKey(
       role: message.role,
@@ -877,10 +909,10 @@ extension SessionStore {
       runIsDemo: runModel?.isDemo,
       runStepsCount: runModel?.steps.count ?? 0,
       runSegmentsCount: runModel?.segments.count ?? 0,
-      quotedID: quotedModel?.id,
-      quotedSenderName: quotedModel?.senderName,
-      quotedIsWorkerTask: quotedModel?.isWorkerTask,
-      quotedRole: quotedModel?.role,
+      quotedID: quoted?.id,
+      quotedSenderName: quoted?.senderName,
+      quotedIsWorkerTask: quoted?.isWorkerTask,
+      quotedRole: quoted?.role,
       delegationStatus: delegationStatus)
     let runtime = workspaceRuntime
     if runModel?.status != .running,
@@ -888,14 +920,9 @@ extension SessionStore {
       cached.key == key,
       cached.value.text == message.text,
       cached.value.thinking == message.thinking,
-      cached.value.quotedMessage?.quotePreviewText == quotedModel?.quotePreviewText
+      cached.value.quotedMessage?.quotePreviewText == quoted?.quotePreviewText
     {
       return cached.value
-    }
-    let quoted = quotedModel.map {
-      WorkspaceQuotedMessage(
-        id: $0.id, quotePreviewText: $0.quotePreviewText, senderName: $0.senderName,
-        isWorkerTask: $0.isWorkerTask, role: $0.role)
     }
     let run = runModel.map { run in
       WorkspaceRun(
@@ -1142,5 +1169,82 @@ extension SessionStore {
       guard let thread = homeThread(for: bot) else { return fail() }
       return ok(thread.id)
     }
+  }
+}
+
+// Shared by the native editor and the TextKit regression benchmark. Attribute runs are
+// the cache: NSTextStorage shifts and splits them with edits, including undo and paste.
+@_spi(Composer) @MainActor public struct ComposerTokenStyle {
+  private static let pattern = try! NSRegularExpression(
+    pattern: #"(?<!\S)(@"(?:[^"\r\n]+)"|@\S+|\$[\p{L}\p{N}_-]+)"#)
+  private static let markers = CharacterSet(charactersIn: "@$")
+  private let ink: NSColor
+  private let link: NSColor
+  private let mention: NSColor
+  private let skill: NSColor
+
+  public init(ink: NSColor, link: NSColor, mention: NSColor, skill: NSColor) {
+    self.ink = ink
+    self.link = link
+    self.mention = mention
+    self.skill = skill
+  }
+
+  public func tokenEnding(at end: Int, in storage: NSTextStorage) -> NSRange? {
+    guard end > 0 else { return nil }
+    let range = storage.mutableString.paragraphRange(for: NSRange(location: end - 1, length: 1))
+    return tokens(storage.mutableString, range).first { NSMaxRange($0.0) == end }?.0
+  }
+
+  private func tokens(_ text: NSString, _ range: NSRange) -> [(NSRange, Bool)] {
+    guard text.rangeOfCharacter(from: Self.markers, range: range).location != NSNotFound else { return [] }
+    // Bound the string bridge as well as the regex search to the edited paragraphs.
+    let local = text.substring(with: range)
+    return Self.pattern.matches(in: local, range: NSRange(location: 0, length: range.length)).map {
+      let absolute = NSRange(location: range.location + $0.range.location, length: $0.range.length)
+      return (absolute, text.character(at: absolute.location) == 0x40)
+    }
+  }
+
+  @discardableResult public func apply(to storage: NSTextStorage, edit: NSRange? = nil) -> Bool {
+    let text = storage.mutableString
+    // A newline inserted into a token also changes the paragraph after the newline.
+    let range = edit.map { edit in
+      let caret = NSRange(location: NSMaxRange(edit), length: 0)
+      return NSUnionRange(text.paragraphRange(for: edit), text.paragraphRange(for: caret))
+    } ?? NSRange(location: 0, length: storage.length)
+    guard range.length > 0 else { return false }
+    let matches = tokens(text, range)
+    if edit != nil {
+      if matches.isEmpty {
+        var run = NSRange()
+        if storage.attribute(.backgroundColor, at: range.location, effectiveRange: &run) == nil,
+          NSMaxRange(run) >= NSMaxRange(range) { return false }
+      }
+      var index = 0
+      var unchanged = true
+      storage.enumerateAttribute(.backgroundColor, in: range) { color, run, stop in
+        guard let color else { return }
+        guard index < matches.count, matches[index].0 == run,
+          color as? NSColor == (matches[index].1 ? mention : skill) else {
+          unchanged = false
+          stop.pointee = true
+          return
+        }
+        index += 1
+      }
+      if unchanged && index == matches.count { return false }
+    }
+    storage.beginEditing()
+    defer { storage.endEditing() }
+    storage.removeAttribute(.backgroundColor, range: range)
+    storage.addAttribute(.foregroundColor, value: ink, range: range)
+    for (run, isMention) in matches {
+      storage.addAttributes([
+        .foregroundColor: isMention ? link : ink,
+        .backgroundColor: isMention ? mention : skill,
+      ], range: run)
+    }
+    return true
   }
 }
