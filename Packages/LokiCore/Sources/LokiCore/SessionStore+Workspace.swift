@@ -205,6 +205,7 @@ struct MessageSnapshotKey: Equatable {
   let quotedSenderName: String?
   let quotedIsWorkerTask: Bool?
   let quotedRole: MessageRole?
+  let delegationStatus: DelegationStatus?
 }
 
 struct WorkspaceJournal: Codable, Sendable {
@@ -771,7 +772,8 @@ extension SessionStore {
         let model = activeReplyByID[msgID]
       else { return nil }
       guard model.replyToID == nil else { return nil }
-      let next = snapshot(message: model, messageByID: [:])
+      let status = model.isWorkerTask ? delegationStatuses(in: existing.thread.id)[model.id] : nil
+      let next = snapshot(message: model, messageByID: [:], delegationStatus: status)
       let old = existing.messages[index]
       let textChanged = old.text.utf8.count != next.text.utf8.count
         || !old.text.utf8.elementsEqual(next.text.utf8)
@@ -793,7 +795,11 @@ extension SessionStore {
     workspaceRuntime.estimatedUsageCache.removeValue(forKey: threadID)
     guard let thread = fetchThread(threadID) else { return nil }
     let messageByID = Dictionary(thread.messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    let messages = thread.orderedMessages.map { snapshot(message: $0, messageByID: messageByID) }
+    let statuses = thread.messages.contains(where: \.isWorkerTask) ? delegationStatuses(in: threadID) : [:]
+    let messages = thread.orderedMessages.map {
+      snapshot(message: $0, messageByID: messageByID,
+        delegationStatus: $0.isWorkerTask ? statuses[$0.id] : nil)
+    }
     workspaceRuntime.messageIndexByThread[threadID] = Dictionary(
       messages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
     return WorkspaceConversation(
@@ -829,7 +835,19 @@ extension SessionStore {
       messageCount: thread.messages.count)
   }
 
-  fileprivate func snapshot(message: Message, messageByID: [UUID: Message]) -> WorkspaceMessage {
+  /// Job status keyed by each job's current worker message. One fetch covers the whole thread, and
+  /// messages replaced by a resume or retry get no status, so a job never appears twice.
+  fileprivate func delegationStatuses(in threadID: UUID) -> [UUID: DelegationStatus] {
+    let query = FetchDescriptor<DelegationTask>(predicate: #Predicate { $0.threadID == threadID })
+    let tasks = (try? context.fetch(query)) ?? []
+    return Dictionary(
+      tasks.compactMap { task in task.workerMessageID.map { ($0, task.status) } },
+      uniquingKeysWith: { first, _ in first })
+  }
+
+  fileprivate func snapshot(
+    message: Message, messageByID: [UUID: Message], delegationStatus: DelegationStatus?
+  ) -> WorkspaceMessage {
     let quotedModel = message.replyToID.flatMap { messageByID[$0] }
     let runModel = message.run
     let key = MessageSnapshotKey(
@@ -862,7 +880,8 @@ extension SessionStore {
       quotedID: quotedModel?.id,
       quotedSenderName: quotedModel?.senderName,
       quotedIsWorkerTask: quotedModel?.isWorkerTask,
-      quotedRole: quotedModel?.role)
+      quotedRole: quotedModel?.role,
+      delegationStatus: delegationStatus)
     let runtime = workspaceRuntime
     if runModel?.status != .running,
       let cached = runtime.messageSnapshotCache[message.id],
@@ -910,7 +929,7 @@ extension SessionStore {
           thinkingDuration: $0.thinkingDuration)
       },
       traceRows: message.traceRows.map(WorkspaceTraceRow.init),
-      quotedMessage: quoted)
+      quotedMessage: quoted, delegationStatus: delegationStatus)
     if runModel?.status != .running {
       runtime.messageSnapshotCache[message.id] = (key, built)
     }
@@ -940,6 +959,16 @@ extension SessionStore {
     func edit(_ action: QueueEdit, _ threadID: UUID, _ messageID: UUID) -> WorkspaceCommandResult {
       guard let thread = fetchThread(threadID) else { return fail("会话已不存在。") }
       return editQueue(action, messageID: messageID, in: thread) ? ok() : fail()
+    }
+    func controlJob(
+      _ messageID: UUID, _ action: (DelegationTask, ChatThread) -> DelegationCommandResult
+    ) -> WorkspaceCommandResult {
+      guard let thread = fetchMessage(messageID)?.thread else { return fail("消息已不存在。") }
+      guard let task = delegationTask(forWorker: messageID) else { return fail("找不到任务。") }
+      let result = action(task, thread)
+      guard result.accepted else { return fail(result.reason) }
+      markWorkspaceDirty(threadID: thread.id)
+      return ok()
     }
     switch command.body {
     case .promoteQueued(let threadID, let messageID):
@@ -1050,8 +1079,30 @@ extension SessionStore {
       return ok()
     case .stopWorker(let messageID):
       guard let message = fetchMessage(messageID) else { return fail("消息已不存在。") }
+      // A suspended job has no live run, so stopWorker would ignore it. Cancel the job itself.
+      if let task = delegationTask(forWorker: messageID), task.workerMessageID == messageID,
+        task.status == .paused || task.status == .waiting {
+        return controlJob(messageID) { task, thread in
+          let result = colleagueCancelJob(id: task.id, expectedRevision: task.revision, in: thread)
+          if result.accepted, !message.hidden,
+            message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            message.hidden = true
+            save()
+          }
+          return result
+        }
+      }
       stopWorker(message)
       return ok()
+    case .pauseWorker(let messageID):
+      return controlJob(messageID) { task, thread in
+        colleaguePauseJob(
+          id: task.id, reason: "Paused by user", expectedRevision: task.revision, in: thread)
+      }
+    case .resumeWorker(let messageID):
+      return controlJob(messageID) { task, thread in
+        colleagueResumeJob(id: task.id, note: nil, expectedRevision: task.revision, in: thread)
+      }
     case .teachTask(let threadID, let editing, let name, let prompt, let dailyMinute):
       guard let thread = fetchThread(threadID) else { return fail("会话已不存在。") }
       return teachTask(editing: editing, name: name, prompt: prompt, dailyMinute: dailyMinute, in: thread)

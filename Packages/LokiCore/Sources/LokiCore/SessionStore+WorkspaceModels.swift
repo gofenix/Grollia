@@ -182,9 +182,13 @@ public struct WorkspaceMessage: Identifiable, Equatable, Sendable, Codable {
   public var bubbles: [WorkspaceBubble]
   public var traceRows: [WorkspaceTraceRow]
   public var quotedMessage: WorkspaceQuotedMessage?
+  public var delegationStatus: DelegationStatus? = nil
 
   public var isWorkerTask: Bool { kind == .workerTask }
   public var isInFlightWorker: Bool { isWorkerTask && (run == nil || run?.status == .running) }
+  public var isActiveBackgroundJob: Bool {
+    isWorkerTask && (isInFlightWorker || delegationStatus == .paused || delegationStatus == .waiting)
+  }
   public var orderedAttachments: [WorkspaceAttachment] {
     attachments.sorted { $0.createdAt < $1.createdAt }
   }
@@ -359,6 +363,8 @@ public enum WorkspaceCommandBody: Equatable, Sendable, Codable {
   case retryReply(threadID: UUID, messageID: UUID)
   case retryWorker(messageID: UUID)
   case stopWorker(messageID: UUID)
+  case pauseWorker(messageID: UUID)
+  case resumeWorker(messageID: UUID)
   case teachTask(threadID: UUID, editing: UUID?, name: String, prompt: String, dailyMinute: Int?)
   case pauseTask(threadID: UUID, taskID: UUID, paused: Bool)
   case removeTask(threadID: UUID, taskID: UUID)

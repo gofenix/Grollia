@@ -480,12 +480,11 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
       }
-      let activeWorkerIDSet = Set(store.workspaceActiveWorkerIDs(in: threadID))
-      let activeWorkers = messages.filter { activeWorkerIDSet.contains($0.id) }
+      let activeWorkers = messages.filter(\.isActiveBackgroundJob)
       let queuedIDs = store.workspaceQueuedMessageIDs(in: threadID)
       let queuedMessages = orderedMessages.filter { queuedIDs.contains($0.id) }
       let visible = orderedMessages.filter {
-        !$0.hidden && !$0.isInFlightWorker && !queuedIDs.contains($0.id)
+        !$0.hidden && !$0.isActiveBackgroundJob && !queuedIDs.contains($0.id)
       }
       if thread.kind == .group, !visible.isEmpty {
         HStack(alignment: .top) {
@@ -2593,10 +2592,17 @@ private struct LiveWorkersCapsule: View {
       let requested = pending.first(where: { $0.id == requestedWorkerID }) else { return pending }
     return [requested] + pending.filter { $0.id != requestedWorkerID }
   }
-  /// Running jobs first, then the ones still waiting for a slot.
+  private static let statusOrder: [DelegationStatus] = [.running, .queued, .waiting, .paused]
+
   private var activeJobs: [WorkspaceMessage] {
     let jobs = workers.filter { store.workspaceWorkerPermission(for: $0.id) == nil }
-    return jobs.filter { $0.run != nil } + jobs.filter { $0.run == nil }
+    return Self.statusOrder.flatMap { status in jobs.filter { jobStatus($0) == status } }
+  }
+
+  /// Always one of `statusOrder`. A suspended job keeps its old run, so its own status wins.
+  private func jobStatus(_ worker: WorkspaceMessage) -> DelegationStatus {
+    if let status = worker.delegationStatus, status == .waiting || status == .paused { return status }
+    return worker.run == nil ? .queued : .running
   }
 
   var body: some View {
@@ -2656,17 +2662,18 @@ private struct LiveWorkersCapsule: View {
       ForEach(workers) { worker in
         let activity = store.workspaceActivity(forMessage: worker.id)
         let trace = worker.liveTraceRows
+        let status = jobStatus(worker)
         VStack(alignment: .leading, spacing: 6) {
           if multiple {
             HStack(spacing: 6) {
-              jobIndicator(running: worker.run != nil)
+              jobIndicator(status)
               progressLabel(store.workspaceOriginPrompt(for: worker.id, in: threadID), worker: worker)
-              stopButton(worker)
+              jobActions(worker)
             }
           }
-          if worker.run == nil {
+          if worker.run == nil || (trace.isEmpty && status != .running) {
             if !multiple {
-              Text("尚未开始").font(Theme.Typography.meta)
+              Text(worker.run == nil ? "尚未开始" : "暂无进度").font(Theme.Typography.meta)
                 .foregroundStyle(Theme.Palette.textSecondary)
             }
           } else if trace.isEmpty {
@@ -2687,33 +2694,44 @@ private struct LiveWorkersCapsule: View {
     return HStack(spacing: 8) {
       Button { withAnimation(reduceMotion ? nil : Theme.Motion.snappy) { expanded.toggle() } } label: {
         HStack(spacing: 7) {
-          jobIndicator(running: workers.contains { $0.run != nil })
+          jobIndicator(workers.first.map { jobStatus($0) } ?? .queued)
           progressLabel(worker.map { store.workspaceOriginPrompt(for: $0.id, in: threadID) }
             ?? summaryTitle(workers), worker: worker, count: workers.count)
           Image(systemName: expanded ? "chevron.down" : "chevron.up")
             .font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.Palette.textTertiary)
         }.contentShape(Rectangle())
       }.buttonStyle(.plain).help(expanded ? "收起进度" : "展开进度")
-      if let worker { stopButton(worker) }
+      if let worker { jobActions(worker) }
     }
     .padding(.horizontal, 12).padding(.vertical, 7)
   }
 
   private func summaryTitle(_ workers: [WorkspaceMessage]) -> String {
-    let queued = workers.count { $0.run == nil }
-    let running = workers.count - queued
-    if queued == 0 { return "\(running) 个后台任务进行中" }
-    if running == 0 { return "\(queued) 个后台任务排队中" }
-    return "\(running) 个后台任务进行中 · \(queued) 个排队中"
+    Self.statusOrder.compactMap { status -> String? in
+      let count = workers.count { jobStatus($0) == status }
+      guard count > 0 else { return nil }
+      let label: String = switch status {
+      case .queued: "排队中"
+      case .waiting: "等待中"
+      case .paused: "已暂停"
+      default: "进行中"
+      }
+      return "\(count) 个\(label)"
+    }.joined(separator: " · ")
   }
 
-  @ViewBuilder private func jobIndicator(running: Bool) -> some View {
-    if running {
-      BreathingDot()
-    } else {
-      Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
-        .frame(width: 12, height: 12).accessibilityHidden(true)
+  @ViewBuilder private func jobIndicator(_ status: DelegationStatus) -> some View {
+    switch status {
+    case .queued: statusIcon("clock")
+    case .waiting: statusIcon("hourglass")
+    case .paused: statusIcon("pause.circle")
+    default: BreathingDot()
     }
+  }
+
+  private func statusIcon(_ symbol: String) -> some View {
+    Image(systemName: symbol).font(.system(size: 10)).foregroundStyle(Theme.Palette.textTertiary)
+      .frame(width: 12, height: 12).accessibilityHidden(true)
   }
 
   @ViewBuilder private func progressLabel(_ title: String, worker: WorkspaceMessage?, count: Int = 1) -> some View {
@@ -2722,7 +2740,11 @@ private struct LiveWorkersCapsule: View {
       .gAnimation(Theme.Motion.snappy, value: count)
     Spacer(minLength: 4)
     if let worker {
-      if let activity = store.workspaceActivity(forMessage: worker.id) {
+      let status = jobStatus(worker)
+      if status != .running {
+        Text(status == .queued ? "排队中" : status == .waiting ? "等待事件" : "已暂停")
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+      } else if let activity = store.workspaceActivity(forMessage: worker.id) {
         let stage = activity.stage == .waitingForBackgroundCommand ? "等待命令" : activity.stage.label
         let steps = worker.run?.steps.count ?? 0
         Text(steps > 1 ? "\(stage) · \(steps) 步" : stage)
@@ -2730,16 +2752,26 @@ private struct LiveWorkersCapsule: View {
           .contentTransition(.numericText())
           .gAnimation(Theme.Motion.snappy, value: steps)
         ElapsedLabel(startedAt: activity.startedAt, size: 10.5)
-      } else if worker.run == nil {
-        Text("排队中").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textTertiary)
       }
     }
   }
 
-  private func stopButton(_ worker: WorkspaceMessage) -> some View {
-    Button("停止") { _ = store.workspaceClient.apply(.stopWorker(messageID: worker.id)) }.buttonStyle(.borderless)
+  private func jobActions(_ worker: WorkspaceMessage) -> some View {
+    let status = jobStatus(worker)
+    return HStack(spacing: 8) {
+      if status == .running || status == .queued {
+        jobButton("暂停", worker, .pauseWorker(messageID: worker.id))
+      } else {
+        jobButton("继续", worker, .resumeWorker(messageID: worker.id))
+      }
+      jobButton("停止", worker, .stopWorker(messageID: worker.id))
+    }
+  }
+
+  private func jobButton(_ title: String, _ worker: WorkspaceMessage, _ command: WorkspaceCommandBody) -> some View {
+    Button(title) { _ = store.workspaceClient.apply(command) }.buttonStyle(.borderless)
       .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-      .accessibilityLabel("停止 \(store.workspaceOriginPrompt(for: worker.id, in: threadID))")
+      .accessibilityLabel("\(title) \(store.workspaceOriginPrompt(for: worker.id, in: threadID))")
   }
 }
 
