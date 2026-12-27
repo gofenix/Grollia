@@ -170,7 +170,7 @@ import Testing
       threadID = try #require(bot.botThreadID)
       let client = store.workspaceClient
       let draft = client.composerDraft(in: threadID)
-      draft.text = "防抖草稿"
+      draft.updateFromEditor("防抖草稿", cursorUTF16: 4)
       client.persistDraft(in: threadID, debounced: true)
       #expect(store.workspaceDraft(threadID)?.text == "防抖草稿")
       client.syncAllDrafts()

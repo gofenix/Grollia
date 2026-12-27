@@ -3,7 +3,46 @@ import Observation
 import SwiftData
 
 @MainActor @Observable public final class ComposerDraftContent {
-  public var text: String = ""
+  // AppKit owns native edits. Only external replacements must refresh the editor.
+  @ObservationIgnored private var liveText = ""
+  @ObservationIgnored private var containsTrigger = false
+  @ObservationIgnored private var cursor = 0
+  public private(set) var externalRevision: UInt64 = 0
+  public private(set) var hasNonEmptyText = false
+  public private(set) var trigger: ComposerTriggerMatch?
+
+  public var text: String {
+    get {
+      _ = externalRevision
+      return liveText
+    }
+    set {
+      guard liveText != newValue else { return }
+      updateFromEditor(newValue, cursorUTF16: newValue.utf16.count)
+      externalRevision &+= 1
+    }
+  }
+
+  public func updateFromEditor(_ value: String, cursorUTF16: Int) {
+    liveText = value
+    let nonEmpty = value.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil
+    if hasNonEmptyText != nonEmpty { hasNonEmptyText = nonEmpty }
+    containsTrigger = value.utf8.contains { $0 == 64 || $0 == 36 || $0 == 47 }
+    cursor = cursorUTF16
+    refreshTrigger()
+  }
+
+  public func moveCursor(toUTF16 offset: Int) {
+    guard cursor != offset else { return }
+    cursor = offset
+    refreshTrigger()
+  }
+
+  private func refreshTrigger() {
+    let next = containsTrigger ? ComposerTriggerParser.parse(text: liveText, cursorUTF16: cursor) : nil
+    if trigger != next { trigger = next }
+  }
+
   public var attachments: [AttachmentStore.Pending] = []
   public var replyToID: UUID?
 }

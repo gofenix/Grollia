@@ -373,8 +373,9 @@ struct T3ComposerTriggerPopover: View {
 }
 
 struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
-  @Binding var text: String
-  @Binding var cursorUTF16: Int
+  let draft: ComposerDraftContent
+  let externalRevision: UInt64
+  let onNativeEdit: () -> Void
   @Binding var editorHeight: CGFloat
   @Binding var isFocused: Bool
   var placeholder: String
@@ -528,8 +529,9 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       }
 
       T3ComposerTextView(
-        text: $text,
-        cursorUTF16: $cursorUTF16,
+        draft: draft,
+        externalRevision: externalRevision,
+        onNativeEdit: onNativeEdit,
         measuredHeight: $editorHeight,
         isFocused: $isFocused,
         placeholder: placeholder,
@@ -845,15 +847,10 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   private func commitTranscript(_ transcript: String) {
     let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
-    if text.isEmpty {
-      text = trimmed
-    } else if text.hasSuffix(" ") || text.hasSuffix("\n") {
-      text += trimmed
-    } else {
-      text += " " + trimmed
-    }
-    cursorUTF16 = text.utf16.count
-    editorController?.setTextAndMoveCursorToEnd(text)
+    let text = draft.text
+    let separator = text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") ? "" : " "
+    draft.text = text + separator + trimmed
+    editorController?.setTextAndMoveCursorToEnd(draft.text)
   }
 
   private func thumbnailSource(_ item: T3ComposerPendingItem) -> AttachmentThumbnailCache.Source {

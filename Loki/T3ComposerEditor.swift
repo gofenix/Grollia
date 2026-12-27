@@ -1,4 +1,5 @@
 import AppKit
+import LokiCore
 import SwiftUI
 
 @MainActor @Observable
@@ -33,8 +34,9 @@ final class T3ComposerEditorController {
 }
 
 struct T3ComposerTextView: NSViewRepresentable {
-  @Binding var text: String
-  @Binding var cursorUTF16: Int
+  let draft: ComposerDraftContent
+  let externalRevision: UInt64
+  let onNativeEdit: () -> Void
   @Binding var measuredHeight: CGFloat
   @Binding var isFocused: Bool
   var placeholder: String
@@ -72,7 +74,7 @@ struct T3ComposerTextView: NSViewRepresentable {
     textView.maxHeight = maxHeight
     textView.isEditable = isEditable
     textView.isSelectable = true
-    textView.string = text
+    textView.string = draft.text
     textView.applyTypingStyle()
     textView.syncMeasuredHeight()
     context.coordinator.textView = textView
@@ -90,6 +92,8 @@ struct T3ComposerTextView: NSViewRepresentable {
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
+    let previous = context.coordinator.parent
+    let replaced = previous.draft !== draft || previous.externalRevision != externalRevision
     context.coordinator.parent = self
     guard let textView = scroll.documentView as? T3NSTextView else { return }
     context.coordinator.textView = textView
@@ -100,11 +104,11 @@ struct T3ComposerTextView: NSViewRepresentable {
     if textView.isEditable != isEditable { textView.isEditable = isEditable }
     textView.applyPlaceholder(placeholder)
     var textChanged = false
-    if textView.string != text, !textView.hasMarkedText() {
+    if replaced, !textView.hasMarkedText(), textView.string != draft.text {
       context.coordinator.isUpdatingFromSwiftUI = true
       defer { context.coordinator.isUpdatingFromSwiftUI = false }
-      let selected = min(cursorUTF16, text.utf16.count)
-      textView.string = text
+      let selected = draft.text.utf16.count
+      textView.string = draft.text
       textView.applyTypingStyle()
       textView.setSelectedRange(NSRange(location: selected, length: 0))
       textView.needsDisplay = true
@@ -146,29 +150,23 @@ struct T3ComposerTextView: NSViewRepresentable {
       }
     }
 
-    private func syncCursorIfNeeded(in textView: T3NSTextView) {
-      let text = textView.string
-      let hasTriggerChar = text.contains("@") || text.contains("$") || text.contains("/")
-      guard hasTriggerChar || parent.isMenuOpen() || parent.cursorUTF16 != 0 else { return }
-      let loc = textView.selectedRange().location
-      if parent.cursorUTF16 != loc {
-        parent.cursorUTF16 = loc
-      }
-    }
-
     func textDidChange(_ notification: Notification) {
-      guard !isUpdatingFromSwiftUI, let textView = notification.object as? T3NSTextView else { return }
-      if parent.text != textView.string {
-        parent.text = textView.string
+      guard !isUpdatingFromSwiftUI, let view = notification.object as? T3NSTextView,
+        !view.hasMarkedText() else { return }
+      let value = view.string
+      let cursor = view.selectedRange().location
+      guard parent.draft.text != value else {
+        parent.draft.moveCursor(toUTF16: cursor)
+        return
       }
-      syncCursorIfNeeded(in: textView)
-      textView.needsDisplay = true
-      textView.syncMeasuredHeight()
+      parent.draft.updateFromEditor(value, cursorUTF16: cursor)
+      parent.onNativeEdit()
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-      guard !isUpdatingFromSwiftUI, let textView = notification.object as? T3NSTextView else { return }
-      syncCursorIfNeeded(in: textView)
+      guard !isUpdatingFromSwiftUI, let view = notification.object as? T3NSTextView,
+        !view.hasMarkedText(), parent.draft.text == view.string else { return }
+      parent.draft.moveCursor(toUTF16: view.selectedRange().location)
     }
 
     func textDidBeginEditing(_ notification: Notification) {
@@ -190,9 +188,8 @@ private final class T3ComposerScrollView: NSScrollView {
     super.layout()
     let width = contentSize.width
     guard width > 1, let textView = documentView as? T3NSTextView else { return }
-    if abs(textView.frame.size.width - width) > 0.5 {
-      textView.frame.size.width = width
-    }
+    guard abs(textView.frame.size.width - width) > 0.5 else { return }
+    textView.frame.size.width = width
     textView.minSize = NSSize(width: width, height: textView.minHeight)
     textView.maxSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
     let containerWidth = max(1, width - textView.textContainerInset.width * 2)
@@ -230,11 +227,11 @@ final class T3NSTextView: NSTextView {
     Self.tokenPattern.matches(in: storage.string, range: NSRange(location: 0, length: storage.length))
   }
 
-  private func styleTokens() {
-    guard !hasMarkedText(), let storage = textStorage, storage.length > 0 else { return }
+  @discardableResult private func styleTokens() -> Bool {
+    guard !hasMarkedText(), let storage = textStorage, storage.length > 0 else { return false }
     let raw = storage.string
     if !hasStyledTokens && !raw.contains("@") && !raw.contains("$") {
-      return
+      return false
     }
     let full = NSRange(location: 0, length: storage.length)
     let text = raw as NSString
@@ -252,6 +249,7 @@ final class T3NSTextView: NSTextView {
         .backgroundColor: NSColor(mention ? Theme.Palette.unreadSoft : Theme.Palette.selection),
       ], range: match.range)
     }
+    return true
   }
 
   private func deletePreviousToken() -> Bool {
@@ -358,7 +356,10 @@ final class T3NSTextView: NSTextView {
     applyTypingStyle()
   }
 
+  private var wasEmpty = true
+
   func applyTypingStyle() {
+    wasEmpty = string.isEmpty
     guard !hasMarkedText() else { return }
     let style = NSMutableParagraphStyle()
     style.lineSpacing = 4
@@ -489,8 +490,9 @@ final class T3NSTextView: NSTextView {
 
   override func didChangeText() {
     super.didChangeText()
-    styleTokens()
-    needsDisplay = true
+    let empty = string.isEmpty
+    if styleTokens() || empty != wasEmpty { needsDisplay = true }
+    wasEmpty = empty
     syncMeasuredHeight()
   }
 
@@ -518,15 +520,14 @@ final class T3NSTextView: NSTextView {
   }
 
   func syncMeasuredHeight() {
-    let next = clampedHeight()
-    guard abs(next - lastPublishedHeight) > 0.5 else { return }
-    lastPublishedHeight = next
-    guard !heightPublishScheduled else { return }
+    guard !hasMarkedText(), !heightPublishScheduled else { return }
     heightPublishScheduled = true
     Task { @MainActor [weak self] in
       guard let self else { return }
       self.heightPublishScheduled = false
+      guard !self.hasMarkedText() else { return }
       let height = self.clampedHeight()
+      guard abs(height - self.lastPublishedHeight) > 0.5 else { return }
       self.lastPublishedHeight = height
       self.onMeasuredHeight(height)
     }

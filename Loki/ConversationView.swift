@@ -1259,7 +1259,7 @@ private struct RoomMembersEditor: View {
 private struct T3ConversationComposer<Accessory: View>: View {
   let threadID: UUID
   let store: SessionStore
-  @Bindable var draft: ComposerDraftContent
+  let draft: ComposerDraftContent
   let queuedMessages: [WorkspaceMessage]
   let gitSnapshot: GitWorkspaceSnapshot
   let fileIndex: WorkspaceFileIndex
@@ -1313,7 +1313,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
     ]
   }
 
-  @State private var cursorUTF16 = 0
   @State private var editorHeight: CGFloat = 48
   @State private var attachmentError: String?
   @State private var indexedFiles: [WorkspaceFileEntry] = []
@@ -1338,7 +1337,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
 
   private var canSend: Bool {
     if thread.archived { return false }
-    let hasText = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let hasText = draft.hasNonEmptyText
     if let editingQueuedID,
       let queued = queuedMessages.first(where: { $0.id == editingQueuedID })
     {
@@ -1356,7 +1355,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
 
   private var activeTrigger: ComposerTriggerMatch? {
     guard !thread.archived, editingQueuedID == nil,
-      let match = ComposerTriggerParser.parse(text: draft.text, cursorUTF16: cursorUTF16)
+      let match = draft.trigger
     else { return nil }
     if let dismissed = dismissedTrigger,
       dismissed.kind == match.kind,
@@ -1558,8 +1557,12 @@ private struct T3ConversationComposer<Accessory: View>: View {
     let canSteer = isBusy && store.workspaceCanSteer(threadID) && canSend && pending.isEmpty && replyingTo == nil && editingQueuedID == nil
 
     T3ComposerDock(
-      text: $draft.text,
-      cursorUTF16: $cursorUTF16,
+      draft: draft,
+      externalRevision: draft.externalRevision,
+      onNativeEdit: {
+        if historyIndex != nil { historyIndex = nil }
+        draftDidChange()
+      },
       editorHeight: $editorHeight,
       isFocused: $isFocused,
       placeholder: placeholder,
@@ -1655,13 +1658,10 @@ private struct T3ConversationComposer<Accessory: View>: View {
     }
     .onChange(of: match?.query) { _, _ in selectedTriggerIndex = 0 }
     .onChange(of: match?.kind) { _, _ in selectedTriggerIndex = 0 }
-    .onChange(of: draft.text) { _, newValue in
+    .onChange(of: draft.externalRevision) { _, _ in
       if !applyingHistory && historyIndex != nil { historyIndex = nil }
       applyingHistory = false
-      if let dismissed = dismissedTrigger, dismissed.text != newValue {
-        dismissedTrigger = nil
-      }
-      workspace.persistDraft(in: threadID, debounced: true)
+      draftDidChange()
     }
     .onChange(of: draft.attachments.map(\.id)) { _, _ in
       workspace.persistDraft(in: threadID, debounced: true)
@@ -1669,6 +1669,13 @@ private struct T3ConversationComposer<Accessory: View>: View {
     .onChange(of: draft.replyToID) { _, _ in
       workspace.persistDraft(in: threadID, debounced: true)
     }
+  }
+
+  private func draftDidChange() {
+    if let dismissed = dismissedTrigger, dismissed.text != draft.text {
+      dismissedTrigger = nil
+    }
+    workspace.persistDraft(in: threadID, debounced: true)
   }
 
   private func submitOrSave() {
@@ -1698,7 +1705,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
     pending = []
     attachmentError = nil
     replyingTo = nil
-    cursorUTF16 = 0
     editorController.setTextAndMoveCursorToEnd("")
     onFollowLatest()
   }
@@ -1711,7 +1717,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
     if result.succeeded {
       historyIndex = nil
       savedDraftBeforeHistory = ""
-      cursorUTF16 = 0
       editorController.setTextAndMoveCursorToEnd("")
     } else {
       onError(result.errorMessage ?? store.errorMessage ?? "未能补充到当前回复。")
@@ -1762,7 +1767,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
       pending = []
       replyingTo = nil
       attachmentError = nil
-      cursorUTF16 = 0
       editorController.setTextAndMoveCursorToEnd("")
     default:
       break

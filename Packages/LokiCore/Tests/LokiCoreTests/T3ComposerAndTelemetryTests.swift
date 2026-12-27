@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import Synchronization
 import SwiftData
 import Testing
 
@@ -294,6 +296,52 @@ struct T3ComposerAndTelemetryTests {
     let decoded = try JSONDecoder().decode(WorkspaceCommand.self, from: wire)
     #expect(decoded == command)
     return store.applyWorkspaceCommand(decoded).succeeded
+  }
+
+  @Test func nativeTypingKeepsObserversQuietAndSendsLatestDraft() throws {
+    let id = thread.id
+    let draft = store.workspaceComposerDraft(in: id)
+    let changes = Mutex(0)
+    func observe() {
+      withObservationTracking {
+        _ = (draft.text, draft.hasNonEmptyText, draft.trigger, draft.attachments, draft.replyToID)
+      } onChange: { changes.withLock { $0 += 1 } }
+    }
+    observe()
+    draft.updateFromEditor("  ", cursorUTF16: 2)
+    #expect(changes.withLock { $0 } == 0)
+    draft.updateFromEditor("前后", cursorUTF16: 1)
+    #expect(changes.withLock { $0 } == 1)
+    observe()
+    let start = ContinuousClock.now
+    for i in 0..<1000 {
+      let value = "前😀中文输入\(i)后"
+      draft.updateFromEditor(value, cursorUTF16: value.utf16.count - 1)
+      store.persistWorkspaceDraft(in: id, debounced: true)
+    }
+    print("1000 native draft updates + in-memory persistence: \(start.duration(to: .now))")
+    #expect(changes.withLock { $0 } == 1)
+    #expect(store.workspaceDraft(id)?.text == "前😀中文输入999后")
+    store.syncComposerDraft(in: thread)
+    #expect(thread.draft == "前😀中文输入999后")
+    #expect(try run(.send(threadID: id, prompt: draft.text, attachments: [], replyTo: nil, preservingDraft: false)))
+    #expect(thread.orderedMessages.first?.text == "前😀中文输入999后")
+    #expect(!draft.hasNonEmptyText && draft.text.isEmpty)
+    #expect(changes.withLock { $0 } == 2)
+    draft.text = "history"
+    observe()
+    draft.text = "recalled"
+    #expect(changes.withLock { $0 } == 3)
+    for token in ["@bot", "$skill", "/model"] {
+      draft.updateFromEditor(token, cursorUTF16: token.utf16.count)
+      #expect(draft.trigger?.query == String(token.dropFirst()))
+      draft.moveCursor(toUTF16: 0)
+      #expect(draft.trigger == nil)
+      draft.moveCursor(toUTF16: token.utf16.count)
+      #expect(draft.trigger != nil)
+      draft.updateFromEditor("plain", cursorUTF16: 5)
+      #expect(draft.trigger == nil)
+    }
   }
 
   @Test func senderAndThinkingSurviveSnapshotsAndBubbleMerges() throws {
