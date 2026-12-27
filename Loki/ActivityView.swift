@@ -152,7 +152,8 @@ struct GPUShimmerLabel: NSViewRepresentable {
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: ShimmerTextField, context: Context) -> CGSize? {
     let natural = nsView.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)) ?? nsView.intrinsicContentSize
     if let limit = lineLimit, limit == 1 {
-      let width = proposal.width.map { min(ceil(natural.width), max(0, $0)) } ?? ceil(natural.width)
+      let paddedWidth = ceil(natural.width) + 2
+      let width = proposal.width.map { min(paddedWidth, max(0, $0)) } ?? paddedWidth
       return CGSize(width: width, height: ceil(natural.height))
     }
     if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
@@ -238,14 +239,14 @@ struct LiveStatusLine: View {
       if activity.stage == .waitingForApproval {
         Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.Palette.warning)
         Text(activity.stage.label).foregroundStyle(Theme.Palette.textSecondary)
-          .lineLimit(compact ? 1 : nil)
+          .lineLimit(1)
       } else {
         BreathingDot(size: compact ? 5 : 6)
         GPUShimmerLabel(
           text: activity.stage.label,
           fontSize: 11.5,
           color: NSColor(Theme.Palette.textSecondary),
-          lineLimit: compact ? 1 : nil,
+          lineLimit: 1,
           isRunning: true)
       }
       ElapsedLabel(startedAt: activity.startedAt, size: compact ? 10.5 : 11.5,
