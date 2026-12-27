@@ -619,11 +619,24 @@ struct ReplyTableView: View {
   private func columns(_ values: [AttributedString], widths: [CGFloat], fill: Color) -> some View {
     GridRow {
       ForEach(values.enumerated(), id: \.offset) { index, value in
-        Text(value).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        cell(value).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
           .frame(width: max(0, widths[index] - 20), alignment: alignment(for: index))
           .padding(.horizontal, 10).padding(.vertical, 8)
           .frame(maxHeight: .infinity, alignment: .center).background(fill).textSelection(.enabled)
       }
+    }
+  }
+
+  // A selectable Text in a nested hosting view can swallow link presses.
+  // Give a link-only cell a native action, keeping mixed prose selectable.
+  @ViewBuilder private func cell(_ value: AttributedString) -> some View {
+    if let url = value.link, url.scheme == "loki-file" {
+      Button { openLink(url) } label: {
+        Text(String(value.characters)).foregroundStyle(Theme.Palette.link).textSelection(.disabled)
+      }
+      .buttonStyle(.plain).accessibilityAddTraits(.isLink)
+    } else {
+      Text(value)
     }
   }
 
@@ -851,32 +864,7 @@ private struct ReplyLinkView<Label: View>: View {
 
 // MARK: - Workspace files
 
-enum LocalReplyLink {
-  typealias Target = ReplyMarkdown.LocalFileTarget
-
-  static func encode(_ target: Target) -> String? {
-    var parts = URLComponents()
-    parts.scheme = "loki-file"
-    parts.host = "open"
-    var items = [URLQueryItem(name: "path", value: target.url.path)]
-    if let line = target.line { items.append(.init(name: "line", value: String(line))) }
-    if let end = target.endLine { items.append(.init(name: "endLine", value: String(end))) }
-    parts.queryItems = items
-    return parts.string
-  }
-
-  static func resolve(_ url: URL, root: String) -> Target? {
-    guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-      parts.scheme == "loki-file", parts.host == "open", let items = parts.queryItems,
-      let path = items.first?.value, path.hasPrefix("/") else { return nil }
-    let line = items.first { $0.name == "line" }?.value
-    let end = items.first { $0.name == "endLine" }?.value
-    let destination = path + (line.map { ":" + $0 } ?? "") + (end.map { "-" + $0 } ?? "")
-    guard let target = ReplyMarkdown.localFileTarget(destination, workspaceRoot: root),
-      encode(target) == url.absoluteString else { return nil }
-    return target
-  }
-
+extension LocalReplyLink {
   // Open the canonical path without following a replacement symlink in any component.
   nonisolated static func read(_ url: URL, root: String, limit: Int) -> Data? {
     guard ReplyMarkdown.localFileTarget(url.path, workspaceRoot: root)?.url == url else { return nil }

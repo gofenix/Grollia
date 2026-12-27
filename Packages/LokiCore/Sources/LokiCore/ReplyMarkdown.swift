@@ -257,3 +257,30 @@ public enum ReplyMarkdown {
     return replace(whitespace, in: line, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }
+
+public enum LocalReplyLink {
+  public typealias Target = ReplyMarkdown.LocalFileTarget
+
+  public static func encode(_ target: Target) -> String? {
+    var parts = URLComponents()
+    parts.scheme = "loki-file"
+    parts.host = "open"
+    var items = [URLQueryItem(name: "path", value: target.url.path)]
+    if let line = target.line { items.append(.init(name: "line", value: String(line))) }
+    if let end = target.endLine { items.append(.init(name: "endLine", value: String(end))) }
+    parts.queryItems = items
+    return parts.string
+  }
+
+  public static func resolve(_ url: URL, root: String) -> Target? {
+    guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      parts.scheme == "loki-file", parts.host == "open", let items = parts.queryItems,
+      let path = items.first?.value, path.hasPrefix("/") else { return nil }
+    let line = items.first { $0.name == "line" }?.value
+    let end = items.first { $0.name == "endLine" }?.value
+    let destination = path + (line.map { ":" + $0 } ?? "") + (end.map { "-" + $0 } ?? "")
+    guard let target = ReplyMarkdown.localFileTarget(destination, workspaceRoot: root),
+      encode(target) == url.absoluteString else { return nil }
+    return target
+  }
+}

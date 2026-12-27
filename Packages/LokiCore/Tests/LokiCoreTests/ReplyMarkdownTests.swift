@@ -50,6 +50,23 @@ import Testing
     }
   }
 
+  @Test func tableFileAndImageLinksRoundTripAndRevalidate() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for name in ["Sample File.swift", "预览 & 图.png"] {
+      let file = root.appendingPathComponent(name)
+      try Data().write(to: file)
+      let path = file.path + (name.hasSuffix(".swift") ? ":12-14" : "")
+      let target = try #require(ReplyMarkdown.localFileTarget(path, workspaceRoot: root.path))
+      let link = try #require(LocalReplyLink.encode(target).flatMap { URL(string: $0) })
+      #expect(LocalReplyLink.resolve(link, root: root.path) == target)
+      #expect(target.isImage == name.hasSuffix(".png"))
+      try FileManager.default.removeItem(at: file)
+      #expect(LocalReplyLink.resolve(link, root: root.path) == nil)
+    }
+  }
+
   @Test func temporaryImagesNeedNoWorkspace() throws {
     let image = URL(fileURLWithPath: "/tmp/\(UUID()) shot.PNG")
     try Data().write(to: image)
