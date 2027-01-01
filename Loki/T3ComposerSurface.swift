@@ -474,10 +474,15 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
           }
         }
         .zIndex(20)
-      composerCard
-      T3ComposerContextStrip(draftID: ObjectIdentifier(draft), footer: footer,
-        onOpenWorkdir: onOpenWorkdir, onSelectBranch: onSelectBranch, onRefreshGit: onRefreshGit)
-        .equatable()
+      VStack(spacing: 8) {
+        composerCard
+        T3ComposerContextStrip(draftID: ObjectIdentifier(draft), footer: footer,
+          onOpenWorkdir: onOpenWorkdir, onSelectBranch: onSelectBranch, onRefreshGit: onRefreshGit)
+          .equatable()
+      }
+      .background(alignment: .top) {
+        composerDockBackdrop
+      }
     }
     .frame(maxWidth: Theme.Metrics.composerWidth)
     .frame(maxWidth: .infinity)
@@ -485,6 +490,20 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
     .dropDestination(for: URL.self) { urls, _ in
       onDropFileURLs(urls)
     } isTargeted: { dropping = $0 }
+  }
+
+  private var composerDockBackdrop: some View {
+    VStack(spacing: 0) {
+      LinearGradient(
+        colors: [Theme.Palette.canvas.opacity(0), Theme.Palette.canvas],
+        startPoint: .top,
+        endPoint: .bottom
+      )
+      .frame(height: 18)
+      Theme.Palette.canvas
+    }
+    .padding(.top, -18)
+    .allowsHitTesting(false)
   }
 
   private var composerCard: some View {

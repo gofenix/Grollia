@@ -473,7 +473,9 @@ struct ConversationView: View {
           ScrollView(.horizontal) {
             HStack {
               ForEach(thread.members.sorted { $0.position < $1.position }) { member in
-                if let agent = member.agentID.flatMap({ workspace.agent($0) }) {
+                if let agent = member.agentID.flatMap({ workspace.agent($0) }),
+                  !agent.runtime.isTemporarilyHidden
+                {
                   Button("@" + agent.name) {
                     composerDraft.text +=
                       store.workspaceReadableMention(agentID: agent.id, inThread: threadID) + " "
@@ -726,6 +728,19 @@ struct ConversationView: View {
           }
         }
         .padding(.bottom, 8)
+        .background(alignment: .top) {
+          VStack(spacing: 0) {
+            LinearGradient(
+              colors: [Theme.Palette.canvas.opacity(0), Theme.Palette.canvas],
+              startPoint: .top,
+              endPoint: .bottom
+            )
+            .frame(height: 18)
+            Theme.Palette.canvas
+          }
+          .padding(.top, -18)
+          .allowsHitTesting(false)
+        }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
           if abs(composerDockHeight - height) > 0.5 { composerDockHeight = height }
         }
@@ -1538,7 +1553,9 @@ private struct T3ConversationComposer<Accessory: View>: View {
         let members = thread.members.sorted { $0.position < $1.position }
         for member in members {
           guard let agent = member.agentID.flatMap(workspace.agent) else { continue }
-          if query.isEmpty || agent.name.lowercased().contains(query) {
+          if !agent.runtime.isTemporarilyHidden,
+            query.isEmpty || agent.name.lowercased().contains(query)
+          {
             options.append(T3TriggerOption(
               id: "member:\(member.id)",
               kind: .bot,
@@ -1554,7 +1571,10 @@ private struct T3ConversationComposer<Accessory: View>: View {
         }
       } else {
         let roster = store.workspaceMentionCandidates(excluding: bot?.id)
-        for agent in roster.agents where query.isEmpty || agent.name.lowercased().contains(query) {
+        for agent in roster.agents
+        where !agent.runtime.isTemporarilyHidden
+          && (query.isEmpty || agent.name.lowercased().contains(query))
+        {
           options.append(T3TriggerOption(
             id: "bot:\(agent.id)",
             kind: .bot,

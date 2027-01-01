@@ -118,7 +118,36 @@ struct WorkspaceView: View {
   }
 
   private var roster: [WorkspaceRosterEntry] {
-    workspace.roster(archived: showArchived)
+    let entries = workspace.roster(archived: showArchived)
+    guard !showArchived else { return entries }
+    return entries.filter { entry in
+      guard let runtime = entry.bot?.runtime else { return true }
+      return !runtime.isTemporarilyHidden
+    }
+  }
+
+  private func isTemporarilyHiddenThread(_ threadID: UUID) -> Bool {
+    guard let thread = threads.first(where: { $0.id == threadID }), thread.kind == .direct else {
+      return false
+    }
+    if let bot = workspace.bot(of: thread) { return bot.runtime.isTemporarilyHidden }
+    if let agentID = thread.agentID, let agent = workspace.agent(agentID) {
+      return agent.runtime.isTemporarilyHidden
+    }
+    return false
+  }
+
+  private func restoreVisibleSelectionIfNeeded() {
+    let entries = roster
+    let hiddenSelection = !showArchived && (selection.map(isTemporarilyHiddenThread) ?? false)
+    guard selection == nil || hiddenSelection else { return }
+    if selection == nil,
+      let main = entries.first(where: { $0.bot?.id.uuidString == mainBotID })
+    {
+      selection = main.id
+      return
+    }
+    selection = entries.first(where: { $0.bot?.runtime == .pi })?.id ?? entries.first?.id
   }
 
   private var rosterOrganization: RosterOrganization {
@@ -177,8 +206,9 @@ struct WorkspaceView: View {
     let query = request.query
     let archived = request.archived
     guard let matches = workspace.search(query: query, archived: archived) else { return .unavailable }
-    return .matches(matches.map {
-      MessageSearchMatch(id: $0.id, threadID: $0.threadID, title: $0.title, excerpt: $0.excerpt)
+    return .matches(matches.compactMap { match in
+      guard archived || !isTemporarilyHiddenThread(match.threadID) else { return nil }
+      return MessageSearchMatch(id: match.id, threadID: match.threadID, title: match.title, excerpt: match.excerpt)
     })
   }
 
@@ -480,9 +510,11 @@ struct WorkspaceView: View {
         Text("创建群聊").font(Theme.Typography.h2)
         Text("至少选两个 Bot。创建后可在详情「成员」中调整回答顺序；对话中 @ 某个 Bot 可单独提问。")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-        let verified = agents.filter { RuntimeCapabilities.isVerified($0.runtime) }
+        let verified = agents.filter {
+          RuntimeCapabilities.isVerified($0.runtime) && !$0.runtime.isTemporarilyHidden
+        }
         if verified.isEmpty {
-          Text("还没有可用于群聊的 Bot（需先创建 Pi、Claude Code 或 Codex Bot）。")
+          Text("还没有可用于群聊的 Bot（请先创建 Pi Bot）。")
             .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         }
         if !verified.isEmpty {
@@ -586,13 +618,14 @@ struct WorkspaceView: View {
     .frame(minWidth: 820, minHeight: 620)
     .onAppear {
       repairBotHomes()
-      if selection == nil {
-        selection = entries.first(where: { $0.bot?.id.uuidString == mainBotID })?.id
-          ?? entries.first?.id
-      }
+      restoreVisibleSelectionIfNeeded()
     }
     .onChange(of: selection) { _, active in
       if messageJump?.threadID != active { messageJump = nil }
+      restoreVisibleSelectionIfNeeded()
+    }
+    .onChange(of: showArchived) { _, _ in
+      restoreVisibleSelectionIfNeeded()
     }
     .onChange(of: navigation.pending, initial: true) { _, request in
       guard let request else { return }

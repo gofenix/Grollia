@@ -431,13 +431,17 @@ struct T3HarnessModelPopover: View {
     self.threadID = threadID
     self.store = store
     self.sharedInspector = inspector
-    let runtime = store.workspaceClient.agent(agentID)?.runtime ?? .claude
-    _provider = State(initialValue: runtime)
+    let runtime = store.workspaceClient.agent(agentID)?.runtime ?? .pi
+    let initial = runtime.isTemporarilyHidden ? (RuntimeKind.chooserOrder.first ?? .pi) : runtime
+    _provider = State(initialValue: initial)
     _inspectors = State(initialValue: [runtime: inspector])
     _ownedInspectors = State(initialValue: [])
   }
 
-  private var favorites: [T3ModelKey] { (try? JSONDecoder().decode([T3ModelKey].self, from: saved)) ?? [] }
+  private var favorites: [T3ModelKey] {
+    ((try? JSONDecoder().decode([T3ModelKey].self, from: saved)) ?? [])
+      .filter { !$0.runtime.isTemporarilyHidden }
+  }
   private func selectedKey(for runtime: RuntimeKind) -> T3ModelKey {
     let model = agent.modelSelection(for: runtime).model
     let id = model.isEmpty ? inspectors[runtime]?.configuredDefault?.id ?? "" : model
@@ -449,7 +453,7 @@ struct T3HarnessModelPopover: View {
   private var searching: Bool { !filter.isEmpty }
   private var listedRuntimes: [RuntimeKind] {
     if searching { return RuntimeKind.chooserOrder }
-    if let provider { return [provider] }
+    if let provider { return provider.isTemporarilyHidden ? [] : [provider] }
     return RuntimeKind.chooserOrder.filter { runtime in favorites.contains { $0.runtime == runtime } }
   }
   private var checking: Bool { listedRuntimes.contains { inspectors[$0]?.checking == true } }
@@ -465,6 +469,7 @@ struct T3HarnessModelPopover: View {
   private var rows: [Row] {
     var catalog: [T3ModelKey: RuntimeModel] = [:]
     var keys = (provider == nil && !searching) ? favorites : []
+    keys.removeAll { $0.runtime.isTemporarilyHidden }
     for runtime in listedRuntimes {
       let inspector = inspectors[runtime]
       let cli = T3ModelKey(runtime: runtime, id: "")
@@ -868,7 +873,7 @@ struct T3HarnessModelPopover: View {
     failure = nil
     let targets: [RuntimeKind]
     if let provider {
-      targets = [provider]
+      targets = provider.isTemporarilyHidden ? [] : [provider]
     } else {
       targets = RuntimeKind.chooserOrder.filter { runtime in favorites.contains { $0.runtime == runtime } }
     }

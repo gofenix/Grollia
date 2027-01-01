@@ -787,7 +787,10 @@ private struct EditableBotAvatar: View {
 }
 
 extension RuntimeKind {
-  static let chooserOrder: [Self] = [.codex, .claude, .opencode, .agy, .pi]
+  static let hiddenRuntimes: Set<RuntimeKind> = [.claude, .codex]
+  var isTemporarilyHidden: Bool { Self.hiddenRuntimes.contains(self) }
+
+  static let chooserOrder: [Self] = [.pi, .opencode, .agy]
 
   var chooserLabel: String {
     switch self {
@@ -903,16 +906,20 @@ private struct HarnessModelChooser: View {
     self.agentID = agentID
     self.threadID = threadID
     self.store = store
-    let runtime = store.workspaceClient.agent(agentID)?.runtime ?? .claude
-    _provider = State(initialValue: runtime)
+    let runtime = store.workspaceClient.agent(agentID)?.runtime ?? .pi
+    let initial = runtime.isTemporarilyHidden ? (RuntimeKind.chooserOrder.first ?? .pi) : runtime
+    _provider = State(initialValue: initial)
     _inspectors = State(initialValue: [runtime: inspector])
   }
 
-  private var favorites: [ModelKey] { (try? JSONDecoder().decode([ModelKey].self, from: saved)) ?? [] }
+  private var favorites: [ModelKey] {
+    ((try? JSONDecoder().decode([ModelKey].self, from: saved)) ?? [])
+      .filter { !$0.runtime.isTemporarilyHidden }
+  }
   private var active: ModelKey { ModelKey(runtime: agent.runtime, id: agent.model) }
   private var filter: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var providers: [RuntimeKind] {
-    if let provider { return [provider] }
+    if let provider { return provider.isTemporarilyHidden ? [] : [provider] }
     return RuntimeKind.chooserOrder.filter { runtime in favorites.contains { $0.runtime == runtime } }
   }
   private var checking: Bool { providers.contains { inspectors[$0]?.checking == true } }
@@ -928,6 +935,7 @@ private struct HarnessModelChooser: View {
   private var rows: [Row] {
     var catalog: [ModelKey: RuntimeModel] = [:]
     var keys = provider == nil ? favorites : []
+    keys.removeAll { $0.runtime.isTemporarilyHidden }
     for runtime in providers {
       let inspector = inspectors[runtime]
       let cli = ModelKey(runtime: runtime, id: "")
