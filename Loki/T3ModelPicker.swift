@@ -99,6 +99,7 @@ struct T3HarnessMark: View {
       switch runtime {
       case .codex: CodexMarkShape().fill(Theme.Palette.textPrimary, style: FillStyle(eoFill: true))
       case .claude: ClaudeMarkShape().fill(Color(red: 0.851, green: 0.467, blue: 0.341))
+      case .local: Image(systemName: "cpu")
       case .pi: Text("π").font(.system(size: size * 0.92, weight: .semibold))
       case .opencode: OpenCodeMarkShape().frame(width: size, height: size)
       case .agy:
@@ -223,6 +224,7 @@ private struct T3ModelKey: Hashable, Codable {
 private func t3ModelDisplayName(
   agent: WorkspaceAgent, inspector: RuntimeInspector
 ) -> String {
+  if agent.runtime == .local { return RuntimeCapabilities.localModel.name }
   let model = agent.model.isEmpty ? inspector.configuredDefault
     : inspector.modelChoices.first { $0.id == agent.model }
   return model.map { T3PickerModelName($0.name, id: $0.id, runtime: agent.runtime).compact }
@@ -273,7 +275,7 @@ struct T3ModelAndEffortTrigger: View {
       Button { modelPresented.wrappedValue = true } label: {
         HStack(spacing: 6) {
           T3HarnessMark(runtime: agent.runtime, size: 14)
-          Text(modelName)
+          Text(agent.runtime == .local ? "本地 · " + modelName : modelName)
             .lineLimit(1).truncationMode(.tail)
         }
         .font(Theme.Typography.meta)
@@ -500,7 +502,7 @@ struct T3HarnessModelPopover: View {
       let item = Row(
         id: key, name: T3PickerModelName(name, id: key.id, runtime: key.runtime),
         efforts: model?.efforts ?? (key.id.isEmpty ? inspector?.claude?.efforts ?? [] : []),
-        available: inspector?.binary != nil && inspector?.checking == false
+        available: (key.runtime == .local || inspector?.binary != nil) && inspector?.checking == false
           && (key.id.isEmpty || model != nil))
       return query.isEmpty || name.localizedCaseInsensitiveContains(query)
         || item.help.localizedCaseInsensitiveContains(query)
@@ -646,7 +648,7 @@ struct T3HarnessModelPopover: View {
     if searching {
       return list.isEmpty ? "没有匹配的模型。" : nil
     }
-    if let provider, let inspector = inspectors[provider] {
+    if let provider, provider != .local, let inspector = inspectors[provider] {
       if let notice = pickerModelNotice(inspector) { return notice }
     }
     return list.isEmpty ? "没有匹配的模型。" : nil
@@ -755,7 +757,7 @@ struct T3HarnessModelPopover: View {
     let previewName = item?.name.compact ?? "—"
     return VStack(spacing: 0) {
       HStack(spacing: 6) {
-        Text("思考深度")
+        Text(item?.id.runtime == .local ? "本地" : "思考深度")
           .font(Theme.Typography.micro)
           .foregroundStyle(Theme.Palette.textTertiary)
           .fixedSize()
@@ -768,7 +770,11 @@ struct T3HarnessModelPopover: View {
       .padding(.horizontal, 10)
       .frame(height: 38)
       Hairline()
-      if let item, !efforts.isEmpty {
+      if item?.id.runtime == .local {
+        ScrollView {
+          LocalModelControls().padding(12)
+        }
+      } else if let item, !efforts.isEmpty {
         ScrollViewReader { proxy in
           ScrollView {
             VStack(spacing: 0) {

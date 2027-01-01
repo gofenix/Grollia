@@ -208,7 +208,7 @@ struct ConversationView: View {
           return ("目录不可用", .danger)
         }
         if key.runtimes.isEmpty { return ("无成员", .danger) }
-        if Set(key.runtimes).contains(where: { RuntimeDiscovery.find($0, override: key.binary) == nil }) {
+        if Set(key.runtimes).contains(where: { $0 != .local && RuntimeDiscovery.find($0, override: key.binary) == nil }) {
           return ("缺少 CLI", .danger)
         }
         if key.runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
@@ -474,7 +474,7 @@ struct ConversationView: View {
             HStack {
               ForEach(thread.members.sorted { $0.position < $1.position }) { member in
                 if let agent = member.agentID.flatMap({ workspace.agent($0) }),
-                  !agent.runtime.isTemporarilyHidden
+                  agent.runtime != .local && !agent.runtime.isTemporarilyHidden
                 {
                   Button("@" + agent.name) {
                     composerDraft.text +=
@@ -1317,7 +1317,7 @@ private struct RoomMembersEditor: View {
   private var chosen: [WorkspaceAgent] { selection.compactMap { id in agents.first { $0.id == id } } }
   private var valid: Bool {
     chosen.count == selection.count && chosen.count >= 2
-      && chosen.allSatisfy { RuntimeCapabilities.isVerified($0.runtime) }
+      && chosen.allSatisfy { RuntimeCapabilities.supportsWorker($0.runtime) }
   }
 
   var body: some View {
@@ -1369,7 +1369,7 @@ private struct RoomMembersEditor: View {
             if let agent = agents.first(where: { $0.id == id }) {
               Text(agent.runtime.rawValue + " · " + agent.domain).font(Theme.Typography.meta)
                 .foregroundStyle(Theme.Palette.textSecondary)
-              if !RuntimeCapabilities.isVerified(agent.runtime) {
+              if !RuntimeCapabilities.supportsWorker(agent.runtime) {
                 Text("群聊里用不了。先移出，或换一个可用的运行时。")
                   .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.danger)
               }
@@ -1393,7 +1393,7 @@ private struct RoomMembersEditor: View {
 
   private var addCard: some View {
     let available = agents.filter {
-      RuntimeCapabilities.isVerified($0.runtime) && !selection.contains($0.id)
+      RuntimeCapabilities.supportsWorker($0.runtime) && !selection.contains($0.id)
     }
     return memberCard("添加") {
       if available.isEmpty {
@@ -1499,6 +1499,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
   private var isBusy: Bool { store.workspaceIsBusy(threadID) }
 
+  private var localChat: Bool { thread.kind == .direct && bot?.runtime == .local }
+
   private var canSend: Bool {
     if thread.archived { return false }
     let hasText = draft.hasNonEmptyText
@@ -1512,6 +1514,12 @@ private struct T3ConversationComposer<Accessory: View>: View {
 
   private var placeholder: String {
     if editingQueuedID != nil { return "修改这条排队消息…" }
+    if localChat {
+      if LocalModelManager.shared.status?.installed == false {
+        return "点下方模型名称下载 Qwen3 4B，下载后可离线对话"
+      }
+      return "本地文字对话，不使用附件或工具"
+    }
     if !pending.isEmpty { return "输入消息，或直接发送" }
     if thread.kind == .group { return "给群聊发消息。@ 提及 Bot 或引用文件，$ 使用技能，/ 输入命令" }
     return "想问什么都可以。@ 引用文件，$ 使用技能，/ 输入命令"
@@ -1521,6 +1529,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
     guard !thread.archived, editingQueuedID == nil,
       let match = draft.trigger
     else { return nil }
+    if localChat && match.kind != .slash { return nil }
     if let dismissed = dismissedTrigger,
       dismissed.kind == match.kind,
       dismissed.utf16Range == match.utf16Range,
@@ -1553,7 +1562,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
         let members = thread.members.sorted { $0.position < $1.position }
         for member in members {
           guard let agent = member.agentID.flatMap(workspace.agent) else { continue }
-          if !agent.runtime.isTemporarilyHidden,
+          if agent.runtime != .local && !agent.runtime.isTemporarilyHidden,
             query.isEmpty || agent.name.lowercased().contains(query)
           {
             options.append(T3TriggerOption(
@@ -1572,7 +1581,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
       } else {
         let roster = store.workspaceMentionCandidates(excluding: bot?.id)
         for agent in roster.agents
-        where !agent.runtime.isTemporarilyHidden
+        where agent.runtime != .local && !agent.runtime.isTemporarilyHidden
           && (query.isEmpty || agent.name.lowercased().contains(query))
         {
           options.append(T3TriggerOption(
@@ -1622,6 +1631,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
 
     case .slash:
       var options: [T3TriggerOption] = Self.builtinCommands.compactMap { cmd in
+        if localChat && !["model", "stop", "new", "clear"].contains(cmd.command) { return nil }
         let matches = query.isEmpty
           || cmd.command.contains(query)
           || cmd.description.localizedCaseInsensitiveContains(query)
@@ -1637,7 +1647,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
           groupMembers: nil,
           payload: cmd.command)
       }
-      options += skillOptions(query: query)
+      if !localChat { options += skillOptions(query: query) }
       return options
     }
   }
@@ -1754,7 +1764,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
       voice: voiceController,
       editorController: editorController,
       checkCanPasteImages: pasteboardHasImage,
-      canTeach: thread.kind == .direct && bot != nil,
+      textOnly: localChat,
+      canTeach: thread.kind == .direct && bot != nil && !localChat,
       canSteer: canSteer,
       allowsConcurrentSend: store.workspaceAllowsConcurrentSend(threadID),
       onSubmit: submitOrSave,
@@ -1807,6 +1818,12 @@ private struct T3ConversationComposer<Accessory: View>: View {
         }
       },
       accessory: accessory)
+    .task(id: localChat) {
+      if localChat {
+        voiceController.cancel()
+        await LocalModelManager.shared.refresh()
+      }
+    }
     .task(id: mentionFileQueryKey) {
       guard let trigger = activeTrigger, trigger.kind == .mention else {
         indexedFiles = []
@@ -1858,6 +1875,10 @@ private struct T3ConversationComposer<Accessory: View>: View {
 
   private func sendDraft() {
     guard canSend else { return }
+    if localChat && LocalModelManager.shared.status?.installed == false {
+      openModelPicker = true
+      return
+    }
     historyIndex = nil
     savedDraftBeforeHistory = ""
     workspace.persistDraft(in: threadID)
@@ -1943,6 +1964,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
 
   private func dropFiles(_ urls: [URL]) -> Bool {
+    if localChat { onError("本地模型仅支持文字。"); return true }
     attachmentError = nil
     let root = URL(fileURLWithPath: thread.workingDirectory).standardizedFileURL.pathComponents
     var regularFiles: [URL] = []
@@ -2082,6 +2104,11 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
 
   private func acceptPastedImages() -> Bool {
+    if localChat {
+      guard pasteboardHasImage() else { return false }
+      onError("本地模型仅支持文字。")
+      return true
+    }
     let files = pasteboardImageFiles()
     if !files.isEmpty {
       addFiles(files)

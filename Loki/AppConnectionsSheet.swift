@@ -72,6 +72,8 @@ struct AppConnectionsSheet: View {
       return "OpenCode 的 MCP 连接请通过 opencode mcp 管理。切换到 Claude Code 或 Pi 后可在此管理。"
     case .agy:
       return "Antigravity 的 MCP 连接请通过 agy mcp 管理。切换到 Claude Code 或 Pi 后可在此管理。"
+    case .local:
+      return "本地模型仅支持文字单聊，不使用应用连接。"
     case .codex:
       return "当前运行时不使用这些连接器。切换到 Claude Code 或 Pi 后可在此管理。"
     }

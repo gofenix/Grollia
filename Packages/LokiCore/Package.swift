@@ -9,8 +9,16 @@ let package = Package(
         .executable(name: "LokiSmoke", targets: ["LokiSmoke"]),
         .executable(name: "LokiDogfood", targets: ["LokiDogfood"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm", exact: "2.31.3"),
+        .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.31.3")),
+    ],
     targets: [
-        .target(name: "LokiCore"),
+        .target(name: "LokiCore", dependencies: [
+            .product(name: "MLXLLM", package: "mlx-swift-lm"),
+            .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+            .product(name: "MLX", package: "mlx-swift"),
+        ]),
         .executableTarget(name: "LokiSmoke", dependencies: ["LokiCore"]),
         .executableTarget(name: "LokiDogfood", dependencies: ["LokiCore"]),
         .testTarget(name: "LokiCoreTests", dependencies: ["LokiCore"])

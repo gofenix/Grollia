@@ -37,12 +37,16 @@ struct BotSettingsPane: View {
             .padding(.horizontal, 8).padding(.bottom, 6)
         }
         Hairline()
-        Button { showPermissions = true } label: {
-          row("权限", detail: BotPermissionMode.resolve(agent.permissionMode).detail,
-            value: BotPermissionMode.resolve(agent.permissionMode).label)
+        if agent.runtime == .local {
+          LocalModelControls().padding(8)
+        } else {
+          Button { showPermissions = true } label: {
+            row("权限", detail: BotPermissionMode.resolve(agent.permissionMode).detail,
+              value: BotPermissionMode.resolve(agent.permissionMode).label)
+          }
+          .buttonStyle(QuietHoverStyle()).disabled(thread.archived)
+          .popover(isPresented: $showPermissions, arrowEdge: .leading) { permissionChooser }
         }
-        .buttonStyle(QuietHoverStyle()).disabled(thread.archived)
-        .popover(isPresented: $showPermissions, arrowEdge: .leading) { permissionChooser }
       }
       section {
         fieldRow("一句话描述", detail: "它负责什么，一句话", placeholder: "例如：帮我盯发布", field: .about)

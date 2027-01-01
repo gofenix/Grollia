@@ -233,7 +233,8 @@ extension SessionStore {
       let thread = ((try? context.fetch(FetchDescriptor<ChatThread>())) ?? []).first(where: {
         $0.id == threadID
       }),
-      let agent = thread.agent, let prompt = command.prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+      let agent = thread.agent, agent.runtime != .local,
+      let prompt = command.prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
       !prompt.isEmpty
     else { return reject("无法启动任务。", task: nil) }
     let worker = makeWorker(prompt, sources: command.sourceMessageIDs, in: thread, agent: agent)
@@ -325,6 +326,9 @@ extension SessionStore {
     guard cas(task, expected: command.expectedRevision) else { return reject("陈旧命令。", task: task) }
     guard task.status == .paused || task.status == .waiting else {
       return reject("任务当前不能恢复。", task: task)
+    }
+    guard fetchThread(task.threadID)?.agent?.runtime != .local else {
+      return reject("本地模型不支持后台任务。", task: task)
     }
     if let note = command.note, !note.isEmpty { task.prompt += "\n\nResume guidance: " + note }
     task.status = .queued

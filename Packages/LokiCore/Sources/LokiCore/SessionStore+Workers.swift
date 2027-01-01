@@ -76,7 +76,7 @@ extension SessionStore {
     let ready = scheduledWorkerMessages()
     for reply in ready {
       guard workerAdapters.count < workerLimit else { break }
-      guard let thread = reply.thread, !thread.archived, let agent = thread.agent,
+      guard let thread = reply.thread, !thread.archived, let agent = thread.agent, agent.runtime != .local,
         let task = reply.dispatchedTask else { continue }
       if let previousID = reply.previousWorkerID, workerAdapters[previousID] != nil { continue }
       guard claimDelegation(reply) else { continue }
@@ -174,7 +174,7 @@ extension SessionStore {
     if save() { stopWorkerProcess(id) }
   }
   public func canRetryWorker(_ task: Message) -> Bool {
-    guard task.isWorkerTask, let thread = task.thread, !thread.archived,
+    guard task.isWorkerTask, let thread = task.thread, !thread.archived, thread.agent?.runtime != .local,
       let run = task.run, run.status != .running, !hasActiveReplacement(for: task, in: thread) else { return false }
     if let record = delegationTask(forWorker: task.id),
       record.status == .frozen || record.status == .isolated
@@ -188,7 +188,7 @@ extension SessionStore {
     if save() { drainWorkers() }
   }
   func enqueueScheduledTasks(in thread: ChatThread, now: Date) -> Bool {
-    guard thread.savedTasksData != nil, thread.kind == .direct, !thread.archived,
+    guard thread.agent?.runtime != .local, thread.savedTasksData != nil, thread.kind == .direct, !thread.archived,
       let agent = thread.agent, agent.enabled else { return false }
     var tasks = thread.savedTasks
     let calendar = Calendar.current

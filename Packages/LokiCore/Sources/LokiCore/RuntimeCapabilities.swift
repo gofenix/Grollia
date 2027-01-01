@@ -91,11 +91,13 @@ public struct RouterQualification: Equatable, Sendable {
 }
 
 public enum RuntimeCapabilities {
+  public static let localModel = RuntimeModel(id: "qwen3-4b-4bit", name: "Qwen3 4B",
+    efforts: [], isDefault: true)
   /// Compatibility with legacy session keys, never sufficient to authorize actions.
   public static func supportsPersonalAgent(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
   public static func isVerified(_ runtime: RuntimeKind) -> Bool { true }
   /// Worker execution is independent of routing and process residency.
-  public static func supportsWorker(_ runtime: RuntimeKind) -> Bool { isVerified(runtime) }
+  public static func supportsWorker(_ runtime: RuntimeKind) -> Bool { runtime != .local && isVerified(runtime) }
   /// Only these CLIs advertise a hard tool-disable switch. Eligibility still
   /// requires version, help and a protocol zero-tool check.
   public static func canDisableExecutionTools(_ runtime: RuntimeKind) -> Bool {
@@ -103,7 +105,7 @@ public enum RuntimeCapabilities {
   }
   // Claude and Pi accept another turn on their existing stdin.
   public static func keepsProcessAlive(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
-  public static func acceptsImages(_ runtime: RuntimeKind) -> Bool { true }
+  public static func acceptsImages(_ runtime: RuntimeKind) -> Bool { runtime != .local }
   public static let noQualifiedRouterNotice =
     "当前运行时不能作为无工具路由。自然语言分派不可用，请使用显式后台命令接单、查询或取消。"
   public static let routerProtocolVersion = 2
@@ -118,7 +120,7 @@ public enum RuntimeCapabilities {
       ]
     case .pi:
       ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]
-    case .codex, .opencode, .agy:
+    case .codex, .opencode, .agy, .local:
       []
     }
   }
@@ -127,7 +129,7 @@ public enum RuntimeCapabilities {
     switch runtime {
     case .claude: return advertisesFlag(help, "--tools")
     case .pi: return advertisesFlag(help, "--no-tools")
-    case .codex, .opencode, .agy: return false
+    case .codex, .opencode, .agy, .local: return false
     }
   }
 
@@ -188,6 +190,7 @@ public enum RuntimeCapabilities {
   }
   public static func verification(_ runtime: RuntimeKind) -> String {
     switch runtime {
+    case .local: "Qwen3 4B · MLX 本地文本单聊，无工具调用"
     case .codex: "Codex · 文本/续聊与群聊历史已验证"
     case .claude: "Claude · 文本/续聊与工具调用已验证；工具运行无需额外批准提示"
     case .pi: "Pi/omp · RPC 模式已验证：常驻回合、中途补充、图片、思考级别"
@@ -196,8 +199,9 @@ public enum RuntimeCapabilities {
     }
   }
   public static func controlReason(_ runtime: RuntimeKind, available: Bool) -> String {
-    guard available else { return "未找到本地 CLI 前无法调整模型/思考强度。请刷新可用性。" }
+    guard available || runtime == .local else { return "未找到本地 CLI 前无法调整模型/思考强度。请刷新可用性。" }
     switch runtime {
+    case .local: return "由 MLX 在本机运行，不需要 CLI。"
     case .codex: return "刷新会读取此 CLI 的公开模型目录。目录选项仅为宣传项，未经实机模型/强度验证。"
     case .claude: return "刷新会读取 Claude Code 的 --help 和本地模型配置。"
     case .opencode: return "刷新会连接本地 OpenCode v2 服务，读取模型列表与思考强度（variant）。"
@@ -472,6 +476,11 @@ public enum RuntimeCapabilities {
     lastRuntime = runtime
     lastBinary = binary
     lastDirectory = directory
+    if runtime == .local {
+      models = [RuntimeCapabilities.localModel]
+      status = RuntimeCapabilities.verification(.local)
+      return
+    }
     guard let binary else { status = "未找到 CLI。请在「电脑」设置中指定可执行文件绝对路径，或自行安装/登录 CLI。"; return }
     if runtime == .pi { piSelection = PiSelection.read(binary: binary) }
     if runtime == .claude {
@@ -500,6 +509,7 @@ public enum RuntimeCapabilities {
     } else {
       if !force { models = [] }
       status = switch runtime {
+      case .local: RuntimeCapabilities.verification(.local)
       case .pi: "正在读取 CLI 自带模型目录…"
       case .codex: "正在读取 CLI 登录状态与公开模型目录…"
       case .opencode: "正在读取 OpenCode 模型目录…"

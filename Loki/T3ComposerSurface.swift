@@ -404,6 +404,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var voice: T3VoiceDictationController
   var editorController: T3ComposerEditorController? = nil
   var checkCanPasteImages: () -> Bool = { false }
+  var textOnly: Bool = false
   var canTeach: Bool = false
   var canSteer: Bool = false
   /// Sends start a new turn right away instead of waiting for the current reply.
@@ -508,7 +509,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
 
   private var composerCard: some View {
     let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-    let targeted = isDropTargeted || dropping
+    let targeted = !textOnly && (isDropTargeted || dropping)
     return VStack(alignment: .leading, spacing: 8) {
       if editingQueuedID != nil {
         HStack(spacing: 8) {
@@ -578,14 +579,16 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
       .frame(maxWidth: .infinity)
 
       HStack(spacing: 8) {
-        paperclipButton
+        if !textOnly { paperclipButton }
         Spacer(minLength: 8)
         modelControl()
-        T3ComposerVoiceButton(
-          controller: voice,
-          disabled: !isEditable,
-          onCommitTranscript: commitTranscript
-        )
+        if !textOnly {
+          T3ComposerVoiceButton(
+            controller: voice,
+            disabled: !isEditable,
+            onCommitTranscript: commitTranscript
+          )
+        }
         if queuesOnSend && canSteer && canSend && editingQueuedID == nil {
           Button(action: onSteer) {
             Label("补充", systemImage: "arrow.turn.down.right")

@@ -463,6 +463,8 @@ struct WorkspaceView: View {
         .frame(maxWidth: .infinity)
       }
       .ignoresSafeArea(edges: .top)
+      // The sidebar owns this item. Removing it at the split level leaves it over the + menu.
+      .toolbar(removing: .sidebarToggle)
       .navigationSplitViewColumnWidth(
         min: rosterCompact ? Theme.Metrics.rosterCompactWidth : 245,
         ideal: rosterCompact ? Theme.Metrics.rosterCompactWidth : 292,
@@ -498,8 +500,6 @@ struct WorkspaceView: View {
     }
     .gAnimation(Theme.Motion.smooth, value: rosterCompact)
     .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-    // Remove the default sidebar item while preserving traffic lights.
-    .toolbar(removing: .sidebarToggle)
     .background(SidebarToggleRemover(trafficLightClearance: $trafficLightClearance, chromeTopInset: $chromeTopInset))
     .onChange(of: scenePhase) { _, phase in
       guard phase != .active else { return }
@@ -511,7 +511,7 @@ struct WorkspaceView: View {
         Text("至少选两个 Bot。创建后可在详情「成员」中调整回答顺序；对话中 @ 某个 Bot 可单独提问。")
           .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
         let verified = agents.filter {
-          RuntimeCapabilities.isVerified($0.runtime) && !$0.runtime.isTemporarilyHidden
+          RuntimeCapabilities.supportsWorker($0.runtime) && !$0.runtime.isTemporarilyHidden
         }
         if verified.isEmpty {
           Text("还没有可用于群聊的 Bot（请先创建 Pi Bot）。")
@@ -1425,7 +1425,8 @@ struct ConversationAdvancedSettings: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text("电脑").font(Theme.Typography.h2)
-      Text("只改本会话的工作目录与 CLI。").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      let local = store.workspaceClient.bot(of: thread)?.runtime == .local
+      Text(local ? "本地模型不调用 CLI，也不读取工作目录。" : "只改本会话的工作目录与 CLI。").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
           if thread.kind == .group {
@@ -1435,11 +1436,15 @@ struct ConversationAdvancedSettings: View {
             sheetField("工作目录", text: $workdir, placeholder: "绝对路径", field: .workdir)
             Text("只影响本会话。新会话默认用 Bot 设置里的默认目录。").font(Theme.Typography.meta)
               .foregroundStyle(Theme.Palette.textSecondary).fixedSize(horizontal: false, vertical: true)
-            sheetField("CLI 路径", text: $binaryPath, placeholder: "留空则自动查找", field: .binary)
+            if !local { sheetField("CLI 路径", text: $binaryPath, placeholder: "留空则自动查找", field: .binary) }
             if let agent = thread.agentID.flatMap({ store.workspaceClient.agent($0) }), thread.kind == .direct {
               Hairline().padding(.vertical, 2)
-              RuntimeSettingsView(
-                agent: agent, override: thread.binaryPath, directory: thread.workingDirectory)
+              if local {
+                LocalModelControls()
+              } else {
+                RuntimeSettingsView(
+                  agent: agent, override: thread.binaryPath, directory: thread.workingDirectory)
+              }
             }
           }
         }

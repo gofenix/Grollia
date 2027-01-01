@@ -20,6 +20,16 @@ swift test --package-path Packages/LokiCore
 
 原窗口的构建回读、Claude Code 任务交互及长会话滚动，见 [macOS UI 验收流程](docs/hardening-acceptance.md#native-macos-ui-verification)。
 
+## 本地模型
+
+构建 MLX 需要 Xcode 的 Metal Toolchain。若 `xcrun metal --version` 提示组件缺失，执行 `xcodebuild -downloadComponent MetalToolchain`。首次构建还需要联网解析 Swift 包。若 Xcode 请求批准 `mlx-swift` 的 `CudaBuild` 插件，先核对锁定版本和插件源码，再在 Xcode 中信任该插件。当前锁定版本在 macOS 上不会执行 CUDA 编译，推理使用 Metal。
+
+在「设置 → 本地模型」下载 [Qwen3 4B 4bit](https://huggingface.co/mlx-community/Qwen3-4B-4bit)，约 2.3 GB。下载使用固定版本并逐文件校验 SHA-256，取消会清理临时文件。模型放在 `~/Library/Application Support/Grollia/Models/Qwen3-4B-4bit`，可在同一页释放内存或移除模型。无需安装 Python、Ollama 或启动本地 HTTP 服务。
+
+选择单聊输入框下方的模型菜单，切到「本地 · Qwen3 4B」。下载完成后使用 MLX Swift 离线生成文字，不自动回退到云端。仅使用 Bot 指令和本地对话历史，上下文保留最近的完整轮次，最多 8192 个输入 token、2048 个输出 token。当前不支持本地工具、附件和群聊。空闲 5 分钟后释放权重。此模式约束本地推理，不会关闭应用中其他 Bot 已启用的联网任务。
+
+安装权重后，可用 `swift run --package-path Packages/LokiCore LokiSmoke local-mlx` 验证流式生成、停止、立即续问和释放内存。下载取消测试需显式联网运行 `LOKI_LIVE_MLX_DOWNLOAD=1 swift test --package-path Packages/LokiCore --filter cancelLiveModelDownload`。
+
 ## 使用
 
 1. Loki 以单实例运行，所有会话共用一个主窗口。点击侧栏搜索可找会话或直达消息。新建 Bot时选择名字、角色和颜色，默认使用 Pi 和本机主目录。右键会话可置顶、分组或标记未读。群聊回复保留发言者标记。有未读的会话在预览行显示蓝点和「有未读回复」，打开会话即清除；`+` 菜单的「查看未读」跳到下一个有未读的会话，「紧凑侧栏」把侧栏收成只留头像的一列，切换、新建、搜索和归档移到侧栏底部。

@@ -582,7 +582,7 @@ extension SessionStore {
   public func workspaceMentionCandidates(excluding hostID: UUID?)
     -> (agents: [WorkspaceAgent], groups: [WorkspaceThread]) {
     let catalog = workspaceCatalog()
-    let agents = catalog.agents.filter { RuntimeCapabilities.isVerified($0.runtime) && $0.id != hostID }
+    let agents = catalog.agents.filter { RuntimeCapabilities.supportsWorker($0.runtime) && $0.id != hostID }
     let groups = catalog.threads.filter { $0.kind == .group && !$0.archived }
     return (agents, groups)
   }

@@ -14,7 +14,7 @@ enum StoredJSON {
 
 
 public enum RuntimeKind: String, Codable, CaseIterable, Sendable {
-  case codex, claude, pi, opencode, agy
+  case codex, claude, pi, opencode, agy, local
 }
 
 public struct HarnessModelSelection: Codable, Equatable, Sendable {
@@ -164,6 +164,7 @@ public enum RuntimeEvent: Sendable {
     id = UUID()
     self.name = name
     self.runtime = runtime
+    if runtime == .local { model = RuntimeCapabilities.localModel.id }
   }
   public var avatarStyle: AvatarStyle { AvatarStyle.resolve(name: name, shape: avatarShape, color: avatarColor) }
   public func modelSelection(for harness: RuntimeKind) -> HarnessModelSelection {
@@ -311,6 +312,8 @@ final class ModelReadCache<Value>: Observable, @unchecked Sendable {
   public var senderModel: String? = nil
   public var senderRuntime: String?
   public var senderAgentID: UUID?
+  /// Persist on both sides of a local turn, even if the bot later changes runtime.
+  var isLocalChat: Bool { senderRuntime == RuntimeKind.local.rawValue }
   public var isTranscriptReply: Bool {
     role == .assistant && !hidden && !isWorkerTask && run?.isDemo != true
       && (text.contains { !$0.isWhitespace } || !attachments.isEmpty || run?.errorMessage != nil)

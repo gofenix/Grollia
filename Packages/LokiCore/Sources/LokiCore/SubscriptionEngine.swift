@@ -23,7 +23,7 @@ import SwiftData
     guard !store.shuttingDown, SubscriptionPersistence.isRegistered(in: store.context) else { return }
     processOneShots(store: store, now: now)
     guard let subscriptions = try? store.context.fetch(FetchDescriptor<Subscription>()) else { return }
-    let due = subscriptions.filter { isDue($0, now: now) && $0.enabled }
+    let due = subscriptions.filter { isDue($0, now: now) && $0.enabled && store.fetchAgent($0.botID)?.runtime != .local }
     let grouped = Dictionary(grouping: due, by: \.sourceKey)
     for (_, group) in grouped {
       let coalesced = group.count > 1 || group.contains { missedSlots($0, now: now) > 1 }
@@ -323,6 +323,7 @@ import SwiftData
         store.context.rollback()
         return
       }
+      guard thread.agent?.runtime != .local else { continue }
       if item.deliveryIdentifier.isEmpty { item.deliveryIdentifier = item.id.uuidString }
       if !item.inAppRecorded {
         let messageID = appendNotice(item.body, in: thread, store: store, now: now)

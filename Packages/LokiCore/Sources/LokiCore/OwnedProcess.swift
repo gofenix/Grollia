@@ -279,6 +279,7 @@ public enum RuntimeDiscovery {
       return FileManager.default.fileExists(atPath: path, isDirectory: &directory)
         && !directory.boolValue && FileManager.default.isExecutableFile(atPath: path)
     }
+    guard runtime != .local else { return nil }
     if !override.isEmpty { return override.hasPrefix("/") && executable(override) ? override : nil }
     let path = getenv("PATH").map { String(cString: $0) } ?? ""
     let key = DiscoveryKey(runtime: runtime, path: path, home: home)
@@ -293,9 +294,11 @@ public enum RuntimeDiscovery {
   }
   public static func find(_ runtime: RuntimeKind, override: String, path: String, home: String,
     isExecutable: (String) -> Bool) -> String? {
+    guard runtime != .local else { return nil }
     if !override.isEmpty { return override.hasPrefix("/") && isExecutable(override) ? override : nil }
     let names: [String]
     switch runtime {
+    case .local: return nil
     case .codex: names = ["codex"]
     case .claude: names = ["claude"]
     case .pi: names = ["pi", "omp"]

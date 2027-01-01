@@ -75,6 +75,33 @@ import Testing
     #expect(thread.cliSessionID != "sess-1")
   }
 
+  @Test func localAndCloudTurnsNeverEnterEachOthersPrompts() async throws {
+    let (container, store, probe, chat, _) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    #expect(store.send("cloud-history", in: chat))
+    probe.finish("cloud-answer")
+    #expect(store.selectHarness(.local, model: .init(), in: chat))
+    var inputs: [[String]] = []
+    store.generateLocal = { messages in
+      inputs.append(messages.filter { $0["role"] != "system" }.compactMap { $0["content"] })
+      return AsyncThrowingStream { $0.yield("private-answer"); $0.finish() }
+    }
+    #expect(store.send("private-input", in: chat))
+    for _ in 0..<200 where store.isBusy(chat) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(store.freshSession(in: chat))
+    #expect(store.send("private-next", in: chat))
+    for _ in 0..<200 where store.isBusy(chat) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(inputs == [["private-input"], ["private-next"]])
+    #expect(store.selectHarness(.codex, model: .init(), in: chat))
+    #expect(store.freshSession(in: chat))
+    #expect(store.send("cloud-next", in: chat))
+    let outgoing = try #require(probe.prompts.last)
+    #expect(outgoing.contains("cloud-next"))
+    #expect(outgoing.contains("cloud-history"))
+    #expect(!outgoing.contains("private-"))
+    probe.finish("done")
+  }
+
   /// A resident process carries the configuration it was started with. Changing
   /// that configuration must end it, not hand the next turn to the old process.
   ///

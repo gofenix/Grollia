@@ -56,6 +56,8 @@ struct AppSettingsView: View {
     TabView {
       generalTab
         .tabItem { Label("通用", systemImage: "gearshape") }
+      localTab
+        .tabItem { Label("本地模型", systemImage: "cpu") }
       notificationsTab
         .tabItem { Label("通知", systemImage: "bell.badge") }
     }
@@ -113,6 +115,22 @@ struct AppSettingsView: View {
               .buttonStyle(.borderless)
           }
         }
+      }
+    }
+    .formStyle(.grouped)
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private var localTab: some View {
+    Form {
+      Section {
+        LocalModelControls(management: true)
+          .padding(.vertical, 8)
+      } header: {
+        Label("本地 · Qwen3 4B", systemImage: "cpu")
+      } footer: {
+        Text("MLX · 4 位量化。所有 Bot 共用一份模型，首次发送时载入，空闲后自动释放内存。")
+          .font(.system(size: 11)).foregroundStyle(.secondary)
       }
     }
     .formStyle(.grouped)
@@ -271,6 +289,108 @@ enum AppAppearance {
     case "light": NSAppearance(named: .aqua)
     case "dark": NSAppearance(named: .darkAqua)
     default: nil
+    }
+  }
+}
+
+/// One operation across Settings, the model picker and the Bot inspector.
+/// Closing a popover must not interrupt a download or hide its eventual error.
+@MainActor @Observable final class LocalModelManager {
+  static let shared = LocalModelManager()
+  private(set) var status: LocalMLXStatus?
+  private(set) var errorMessage: String?
+  private(set) var working = false
+  private(set) var cancelling = false
+
+  func refresh() async {
+    status = await LocalMLX.shared.status()
+  }
+
+  func observe() async {
+    while !Task.isCancelled {
+      await refresh()
+      try? await Task.sleep(for: working || status?.progress != nil ? .milliseconds(350) : .seconds(2))
+    }
+  }
+
+  func perform(_ operation: @escaping @Sendable (LocalMLX) async throws -> Void) {
+    guard !working else { return }
+    working = true
+    errorMessage = nil
+    Task {
+      do {
+        try await operation(.shared)
+      } catch {
+        if !cancelling { errorMessage = error.localizedDescription }
+      }
+      await refresh()
+      cancelling = false
+      working = false
+    }
+  }
+
+  func cancel() {
+    guard working, !cancelling else { return }
+    cancelling = true
+    Task { await LocalMLX.shared.cancelDownload() }
+  }
+}
+
+struct LocalModelControls: View {
+  var management = false
+  @State private var confirmRemoval = false
+  private let manager = LocalModelManager.shared
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let status = manager.status {
+        if let progress = status.progress {
+          HStack(spacing: 8) {
+            Text(manager.cancelling ? "正在取消…" : "下载中 " + String(min(99, Int(progress * 100))) + "%")
+              .monospacedDigit()
+            Spacer(minLength: 0)
+            Button("取消") { manager.cancel() }.disabled(manager.cancelling)
+          }
+          ProgressView(value: progress).tint(.primary).accessibilityLabel("模型下载进度")
+        } else if status.installed {
+          Text(status.busy ? "使用中" : status.loaded ? "已载入内存" : "已下载")
+          if management {
+            HStack(spacing: 8) {
+              if status.loaded {
+                Button("释放内存") { manager.perform { await $0.unload() } }
+              }
+              Button("移除模型…") { confirmRemoval = true }
+            }
+            .disabled(status.busy || manager.working)
+          }
+        } else {
+          Button(manager.errorMessage == nil ? "下载模型（2.3 GB）" : "重新下载（2.3 GB）") {
+            manager.perform { try await $0.download() }
+          }
+          .disabled(manager.working)
+          Text("从 Hugging Face 下载 mlx-community/Qwen3-4B-4bit。")
+            .font(.system(size: 11)).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else {
+        Text("正在检查模型…")
+      }
+      if let error = manager.errorMessage {
+        Text(error).font(.system(size: 11)).textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Text("下载后可离线文字单聊，不支持附件、工具或群聊。")
+        .font(.system(size: 11)).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .font(.system(size: 13)).foregroundStyle(.primary)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .task { await manager.observe() }
+    .alert("移除 Qwen3 4B？", isPresented: $confirmRemoval) {
+      Button("移除", role: .destructive) { manager.perform { try await $0.remove() } }
+      Button("取消", role: .cancel) {}
+    } message: {
+      Text("所有 Bot 将无法使用此模型，重新下载后可以恢复。已保存的对话会保留。")
     }
   }
 }

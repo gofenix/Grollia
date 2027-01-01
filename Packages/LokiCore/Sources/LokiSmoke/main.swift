@@ -11,6 +11,47 @@ import SwiftData
     }
   }
   @MainActor static func run() async throws {
+    if CommandLine.arguments.dropFirst() == ["local-mlx"] {
+      let engine = LocalMLX.shared
+      let answer = try await engine.generate(messages: [
+        ["role": "user", "content": "只回答一个数字，2 加 3 等于几？"]
+      ])
+      var text = ""
+      for try await chunk in answer { text += chunk }
+      print("Qwen3 local reply: \(text)")
+      guard text.trimmingCharacters(in: .whitespacesAndNewlines) == "5" else {
+        throw RuntimeFailure("Unexpected local model reply")
+      }
+      let consumer = Task {
+        let stream = try await engine.generate(messages: [
+          ["role": "user", "content": "列出从 1 到 200 的所有整数。"]
+        ])
+        for try await chunk in stream where !chunk.isEmpty {
+          withUnsafeCurrentTask { $0?.cancel() }
+          break
+        }
+        return Task.isCancelled
+      }
+      guard try await consumer.value else { throw RuntimeFailure("No streaming token to cancel") }
+      let next = try await engine.generate(messages: [
+        ["role": "user", "content": "我的猫叫小雪。请记住它的名字。"],
+        ["role": "assistant", "content": "好的，我记住了。"],
+        ["role": "user", "content": "我的猫叫什么？只输出名字，不加标点。"]
+      ])
+      var resumed = ""
+      for try await chunk in next { resumed += chunk }
+      print("Qwen3 reply immediately after stop: \(resumed)")
+      guard resumed.trimmingCharacters(in: .whitespacesAndNewlines) == "小雪" else {
+        throw RuntimeFailure("Could not recover Chinese context after stop")
+      }
+      guard !(await engine.status().busy), await engine.status().loaded else {
+        throw RuntimeFailure("Local generation did not stop or weights unexpectedly unloaded")
+      }
+      await engine.unload()
+      guard !(await engine.status().loaded) else { throw RuntimeFailure("Weights not released") }
+      print("PASS local-mlx streaming, cancel, unload")
+      return
+    }
     guard (2...4).contains(CommandLine.arguments.count) else {
       throw RuntimeFailure("Pass a writable working directory")
     }

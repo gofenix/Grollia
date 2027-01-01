@@ -135,11 +135,11 @@ extension SessionStore {
 
   public func shouldSpeakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
     guard thread.kind == .direct, !thread.archived, let agent = thread.agent,
-      agent.runtime != .pi, agent.enabled, agent.proactiveMinutes > 0, !isBusy(thread) else { return false }
+      agent.runtime != .local, agent.runtime != .pi, agent.enabled, agent.proactiveMinutes > 0, !isBusy(thread) else { return false }
     let quiet = TimeInterval(agent.proactiveMinutes * 60)
     guard now.timeIntervalSince(thread.updatedAt) >= quiet else { return false }
     if let last = agent.lastProactiveAt, now.timeIntervalSince(last) < quiet { return false }
-    return thread.orderedMessages.contains { $0.role == .user && !$0.hidden }
+    return thread.orderedMessages.contains { !$0.isLocalChat && $0.role == .user && !$0.hidden }
   }
   /// Persist the proactive prompt as hidden so only the reply appears.
   @discardableResult public func speakUp(_ thread: ChatThread, now: Date = .now) -> Bool {
@@ -148,7 +148,7 @@ extension SessionStore {
     if alignSession(thread, to: agent) {
       guard save() else { return false }
     }
-    let earlier = thread.orderedMessages
+    let earlier = thread.orderedMessages.filter { !$0.isLocalChat }
     let context = SessionContext.transcript(
       earlier.filter { message in
         guard !message.hidden else { return false }

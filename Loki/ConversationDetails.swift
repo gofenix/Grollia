@@ -333,7 +333,7 @@ struct ConversationDetails: View {
       computerCheck = .missingDirectory
     } else if key.runtimes.isEmpty {
       computerCheck = .missingMembers
-    } else if Set(key.runtimes).contains(where: { RuntimeDiscovery.find($0, override: key.binary) == nil }) {
+    } else if Set(key.runtimes).contains(where: { $0 != .local && RuntimeDiscovery.find($0, override: key.binary) == nil }) {
       computerCheck = thread.kind == .group ? .missingMemberCLI : .missingCLI
     } else if key.runtimes.contains(where: { !RuntimeCapabilities.isVerified($0) }) {
       computerCheck = .unverified
@@ -790,7 +790,7 @@ extension RuntimeKind {
   static let hiddenRuntimes: Set<RuntimeKind> = [.claude, .codex]
   var isTemporarilyHidden: Bool { Self.hiddenRuntimes.contains(self) }
 
-  static let chooserOrder: [Self] = [.pi, .opencode, .agy]
+  static let chooserOrder: [Self] = [.pi, .opencode, .agy, .local]
 
   var chooserLabel: String {
     switch self {
@@ -799,6 +799,7 @@ extension RuntimeKind {
     case .codex: "Codex"
     case .opencode: "OpenCode"
     case .agy: "Antigravity"
+    case .local: "本地"
     }
   }
 }
@@ -940,7 +941,7 @@ private struct HarnessModelChooser: View {
       let inspector = inspectors[runtime]
       let cli = ModelKey(runtime: runtime, id: "")
       catalog[cli] = inspector?.configuredDefault
-      if provider != nil { keys.append(cli) }
+      if provider != nil && runtime != .local { keys.append(cli) }
       for model in inspector?.modelChoices ?? [] where !model.id.isEmpty {
         let key = ModelKey(runtime: runtime, id: model.id)
         if provider != nil && catalog[key] == nil { keys.append(key) }
@@ -948,7 +949,7 @@ private struct HarnessModelChooser: View {
       }
       let savedModel = agent.modelSelection(for: runtime).model
       let key = ModelKey(runtime: runtime, id: savedModel)
-      if provider != nil && !savedModel.isEmpty && catalog[key] == nil { keys.insert(key, at: 1) }
+      if provider != nil && !savedModel.isEmpty && catalog[key] == nil { keys.insert(key, at: min(1, keys.count)) }
     }
     let query = filter
     return keys.compactMap { key in
@@ -958,7 +959,7 @@ private struct HarnessModelChooser: View {
         : model?.name ?? key.id
       let item = Row(id: key, name: PickerModelName(name, id: key.id, runtime: key.runtime),
         efforts: model?.efforts ?? (key.id.isEmpty ? inspector?.claude?.efforts ?? [] : []),
-        available: inspector?.binary != nil && inspector?.checking == false && (key.id.isEmpty || model != nil))
+        available: (key.runtime == .local || inspector?.binary != nil) && inspector?.checking == false && (key.id.isEmpty || model != nil))
       return query.isEmpty || name.localizedCaseInsensitiveContains(query)
         || item.help.localizedCaseInsensitiveContains(query) ? item : nil
     }
@@ -1004,6 +1005,7 @@ private struct HarnessModelChooser: View {
               ScrollView {
                 LazyVStack(spacing: 0) {
                   ForEach(list) { item in modelRow(item, highlighted: current?.id == item.id) }
+                  if provider == .local { LocalModelControls().padding(8) }
                   if let notice = notice(list) {
                     Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
                       .frame(maxWidth: .infinity, alignment: .leading).padding(8)
@@ -1042,7 +1044,7 @@ private struct HarnessModelChooser: View {
   private func notice(_ list: [Row]) -> String? {
     if provider == nil && favorites.isEmpty { return "点击模型旁的星标即可收藏。" }
     if checking { return nil }
-    if let provider, let inspector = inspectors[provider] {
+    if let provider, provider != .local, let inspector = inspectors[provider] {
       if let notice = pickerModelNotice(inspector) { return notice }
     }
     return list.isEmpty ? "没有匹配的模型。" : nil

@@ -13,7 +13,7 @@ import Testing
     #expect(RuntimeDiscovery.find(.codex, override: "", path: "", home: "/home", isExecutable: files.contains) == "/home/.local/bin/codex")
     #expect(RuntimeDiscovery.find(.pi, override: "", path: "/apps", home: "/home", isExecutable: files.contains) == "/apps/omp")
     #expect(RuntimeDiscovery.find(.agy, override: "", path: "", home: "/home", isExecutable: files.contains) == nil)
-    for runtime in RuntimeKind.allCases {
+    for runtime in RuntimeKind.allCases where runtime != .local {
       #expect(RuntimeCapabilities.controlReason(runtime, available: false).contains("未找到本地 CLI"))
     }
     #expect(RuntimeCapabilities.controlReason(.claude, available: true).contains("--help"))

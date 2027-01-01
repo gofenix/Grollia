@@ -112,6 +112,9 @@ import SwiftData
   public var noticePreferences: BotNoticePreferences
   public var notificationsDenied = false
   private var postedNoticeKeys: Set<String> = []
+  @ObservationIgnored var generateLocal: LocalChatAdapter.Generate = { messages in
+    try await LocalMLX.shared.generate(messages: messages)
+  }
   private let makeCodex: (String) -> any RuntimeConnection
   private let makeAntigravity: (String) -> any RuntimeConnection
   private let makeOpenCode: (String) -> any RuntimeConnection
@@ -291,7 +294,7 @@ import SwiftData
       let agents = ((try? context.fetch(FetchDescriptor<Agent>(sortBy: [SortDescriptor(\.name)]))) ?? [])
         .filter {
           _ = $0.name // SQL sorts, but renames must invalidate the observed roster.
-          return RuntimeCapabilities.isVerified($0.runtime)
+          return RuntimeCapabilities.supportsWorker($0.runtime)
         }
       let group = ThreadKind.group
       let groupDescriptor = FetchDescriptor<ChatThread>(predicate: #Predicate { $0.kind == group },
@@ -419,8 +422,8 @@ import SwiftData
       }
       try assignMissingBotThreads()
       let marker = "@{"
-      let drafts = FetchDescriptor<ChatThread>(predicate: #Predicate { $0.draft.contains(marker) })
-      let mentions = FetchDescriptor<Message>(predicate: #Predicate { $0.text.contains(marker) })
+      let drafts = FetchDescriptor<ChatThread>(predicate: #Predicate { $0.draft.localizedStandardContains(marker) })
+      let mentions = FetchDescriptor<Message>(predicate: #Predicate { $0.text.localizedStandardContains(marker) })
       var namesByThread: [UUID: [UUID: String]] = [:]
       func names(in thread: ChatThread) -> [UUID: String] {
         if let names = namesByThread[thread.id] { return names }
@@ -482,8 +485,10 @@ import SwiftData
     let bot = Agent(name: String(trimmed.prefix(60)), runtime: runtime)
     bot.defaultWorkdir = directory.isEmpty
       ? FileManager.default.homeDirectoryForCurrentUser.path : directory
-    bot.model = selection.model
-    bot.effort = selection.effort
+    if runtime != .local {
+      bot.model = selection.model
+      bot.effort = selection.effort
+    }
     bot.avatarShape = shape?.rawValue ?? ""
     bot.avatarColor = color?.rawValue ?? ""
     context.insert(bot)
@@ -567,7 +572,17 @@ import SwiftData
         preservingDraft: preservingDraft)
     }
     guard let agent = thread.agent else { return false }
-    if text.split(whereSeparator: \.isWhitespace).first == "/loki" {
+    if let replyingTo, let source = thread.messages.first(where: { $0.id == replyingTo }),
+      source.isLocalChat != (agent.runtime == .local) {
+      errorMessage = "本地和云端会话不能相互引用消息。"
+      return false
+    }
+    let command = text.split(whereSeparator: \.isWhitespace).first == "/loki"
+    if agent.runtime == .local && (command || !pending.isEmpty) {
+      errorMessage = "本地模型仅支持文字单聊，不支持附件或任务指令。"
+      return false
+    }
+    if command {
       guard pending.isEmpty, replyingTo == nil, ExplicitCommand.parse(text) != nil else {
         errorMessage = "请单独发送有效的 /loki 指令。"
         return false
@@ -601,10 +616,15 @@ import SwiftData
     let mentionedAgents = CrossMention.parseAgents(
       in: canonical, agents: roster, excluding: agent.id)
     let mentionedGroups = CrossMention.parseGroups(in: canonical, rooms: groups)
+    if (agent.runtime == .local && (!mentionedAgents.isEmpty || !mentionedGroups.isEmpty))
+      || mentionedAgents.contains(where: { $0.runtime == .local }) {
+      errorMessage = "本地模型仅支持单聊，不能跨会话发送。"
+      return false
+    }
     let task = CrossMention.taskBody(from: visible)
     // For an attachment-only mention, the room name must not become a member selector.
     let roomText = task.isEmpty && pending.isEmpty ? visible : task
-    if mentionedAgents.isEmpty {
+    if mentionedAgents.isEmpty && agent.runtime != .local {
       if !(agent.runtime == .pi && started[thread.id] != nil), alignSession(thread, to: agent), !save() { return false }
       guard directBinary(agent.runtime, in: thread) != nil else { return false }
     }
@@ -618,13 +638,14 @@ import SwiftData
     }
     guard let stored = storeAttachments(pending) else { return false }
     let sequence = nextSequence(in: thread)
-    let user = Message(role: .user, text: visible, sequence: sequence)
+    let user = Message(role: .user, text: agent.runtime == .local ? text : visible, sequence: sequence)
+    if agent.runtime == .local { user.senderRuntime = RuntimeKind.local.rawValue }
     user.attachments = stored
     user.replyToID = replyingTo
     // Guest-only inputs must never enter the host queue, even during synchronous callbacks.
     user.delivery = mentionedAgents.isEmpty ? .pending : .handled
     thread.messages.append(user)
-    if sequence == 0, agent.botThreadID != thread.id { thread.title = String(visible.prefix(60)) }
+    if sequence == 0, agent.runtime != .local, agent.botThreadID != thread.id { thread.title = String(visible.prefix(60)) }
     thread.updatedAt = .now
     if !preservingDraft {
       thread.draft = ""
@@ -648,7 +669,7 @@ import SwiftData
     guard !agents.isEmpty else { return }
     // Send a short excerpt so guests do not restart work from another chat.
     let excerpt = SessionContext.transcript(
-      thread.orderedMessages.filter { !$0.hidden && $0.sequence <= origin.sequence }.suffix(4))
+      thread.orderedMessages.filter { !$0.isLocalChat && !$0.hidden && $0.sequence <= origin.sequence }.suffix(4))
     var failures: [String] = []
     for target in agents {
       guard target.enabled else {
@@ -735,6 +756,40 @@ import SwiftData
       available: workspaceComposerSkills(agentID: agent.id, workingDirectory: thread.workingDirectory))
   }
 
+  /// Rebuild only completed local pairs. A queued input may precede the previous
+  /// assistant in sequence order, so use the persisted source links for pairing.
+  private func startLocalChat(_ input: Message, in thread: ChatThread, agent: Agent) {
+    discardResident(thread)
+    let redacted = Set(((try? context.fetch(FetchDescriptor<WikiRedaction>())) ?? []).map(\.messageID))
+    let local = thread.orderedMessages.filter { $0.isLocalChat && !$0.hidden && !redacted.contains($0.id) }
+    let reset = thread.runtimeSession(for: RuntimeKind.local.rawValue)?.cursor ?? -1
+    let users = Dictionary(uniqueKeysWithValues: local.filter { $0.role == .user }.map { ($0.id, $0) })
+    var history: [[String: String]] = []
+    if !agent.instructions.isEmpty { history.append(["role": "system", "content": agent.instructions]) }
+    for answer in local.filter({ $0.role == .assistant && $0.run?.status == .completed }).suffix(16) {
+      guard let source = answer.sourceMessageIDs?.first, let user = users[source],
+        user.sequence > reset, user.id != input.id else { continue }
+      history.append(["role": "user", "content": user.text])
+      history.append(["role": "assistant", "content": answer.text])
+    }
+    let prompt = SessionContext.composed(input.text, quoting: input.replyToID.flatMap { id in
+      local.first { $0.id == id }
+    }, files: [])
+    let reply = newAssistantMessage(in: thread, agent: agent)
+    reply.sourceMessageIDs = [input.id]
+    let run = Run(status: .running)
+    reply.run = run
+    thread.messages.append(reply)
+    guard save() else { return }
+    let adapter = LocalChatAdapter(history: history, generate: generateLocal)
+    active[thread.id] = adapter
+    started[thread.id] = .now
+    setStage(.thinking, for: reply.id)
+    _ = prepareStreamTurn(for: reply, run: run, in: thread)
+    launch(adapter, binary: "", sessionID: nil, prompt: prompt, images: [], reply: reply,
+      in: thread, session: { _ in })
+  }
+
   func drain(_ thread: ChatThread) {
     guard !shuttingDown, thread.kind == .direct, !thread.archived, let agent = thread.agent,
       agent.runtime == .pi || !isBusy(thread) else { return }
@@ -743,7 +798,16 @@ import SwiftData
     let claimed = Set(thread.messages.filter { !$0.isWorkerTask && $0.run?.status == .running }
       .flatMap { $0.sourceMessageIDs ?? [] })
     let incoming = thread.orderedMessages.filter { $0.delivery == .pending && !claimed.contains($0.id) }
-    guard !incoming.isEmpty, let binary = directBinary(agent.runtime, in: thread) else { return }
+    guard let first = incoming.first else { return }
+    guard incoming.allSatisfy({ $0.isLocalChat == (agent.runtime == .local) }) else {
+      errorMessage = "排队消息的运行环境已改变，请先切换回原模型或撤回消息。"
+      return
+    }
+    if agent.runtime == .local {
+      startLocalChat(first, in: thread, agent: agent)
+      return
+    }
+    guard let binary = directBinary(agent.runtime, in: thread) else { return }
     let runtime = agent.runtime
     let personal = runtime != .pi && currentRouter(runtime, binary: binary).eligible
     if !concurrent, let stream = resident[thread.id], stream.isRouter != personal {
@@ -790,7 +854,7 @@ import SwiftData
         .flatMap { $0.sourceMessageIDs ?? [] })
     let redacted = Set(((try? context.fetch(FetchDescriptor<WikiRedaction>())) ?? []).map(\.messageID))
     let earlier = thread.orderedMessages.filter {
-      !redacted.contains($0.id) && $0.id != reply.id && !inFlight.contains($0.id)
+      !$0.isLocalChat && !redacted.contains($0.id) && $0.id != reply.id && !inFlight.contains($0.id)
         && ($0.delivery != .failed || repliedSourceIDs.contains($0.id))
     }
     let current = messages.joined(separator: "\n\n")
@@ -1357,7 +1421,7 @@ import SwiftData
     let sourceIDs = Set(reply.sourceMessageIDs ?? [])
     var proactiveSource: Message?
     var mayStaySilent = thread.kind == .group
-    if !isWrapUp && !reply.isGuestReply && thread.kind == .direct {
+    if !reply.isLocalChat && !isWrapUp && !reply.isGuestReply && thread.kind == .direct {
       for message in thread.messages where message.isProactive {
         if !isRouter { mayStaySilent = true }
         guard isRouter ? sourceIDs.contains(message.id) : message.role == .user else { continue }
@@ -1663,8 +1727,10 @@ import SwiftData
             reply.sequence
         } else {
           if !reply.hidden { markReplyUnread(reply, in: thread) }
-          thread.contextCursor = turn.cursorEndSequence.map { max(thread.contextCursor, $0) } ?? reply.sequence
-          thread.syncRuntimeCursor()
+          if !reply.isLocalChat {
+            thread.contextCursor = turn.cursorEndSequence.map { max(thread.contextCursor, $0) } ?? reply.sequence
+            thread.syncRuntimeCursor()
+          }
         }
         if resident[thread.id] == nil { active.removeValue(forKey: thread.id) }
         started.removeValue(forKey: thread.id)
@@ -1727,6 +1793,16 @@ import SwiftData
         !worker.isInFlightWorker || worker.hidden || delegationTask(forWorker: worker.id)?.launchRuntime != nil
       }) else { return false }
     let previous = agent.runtime
+    let selection = harness == .local ? HarnessModelSelection(model: RuntimeCapabilities.localModel.id) : selection
+    if previous != harness && (harness == .local || previous == .local),
+      agent.threads.contains(where: { chat in
+        chat.kind == .direct && (isBusy(chat) || chat.messages.contains {
+          $0.delivery == .pending || $0.isInFlightWorker
+        })
+      }) {
+      errorMessage = "切换本地模型前，请先完成或停止这个 Bot 的回复和排队任务。"
+      return false
+    }
     guard previous != harness || selection != agent.modelSelection(for: previous) else { return true }
     migrateSessionKeys(thread, agent: agent, runtime: previous)
     if previous != harness { migrateSessionKeys(thread, agent: agent, runtime: harness) }
@@ -1762,7 +1838,7 @@ import SwiftData
     editing id: UUID? = nil, name: String, prompt: String, dailyMinute: Int?, in thread: ChatThread) -> Bool {
     let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard thread.kind == .direct, !thread.archived, thread.agent != nil,
+    guard thread.kind == .direct, !thread.archived, thread.agent != nil, thread.agent?.runtime != .local,
       !name.isEmpty, !prompt.isEmpty,
       dailyMinute.map({ (0..<1440).contains($0) }) ?? true else { return false }
     var tasks = thread.savedTasks
@@ -1818,7 +1894,7 @@ import SwiftData
   }
   public func runTask(_ id: UUID, in thread: ChatThread) {
     guard !thread.archived, thread.kind == .direct, let agent = thread.agent,
-      let task = thread.savedTasks.first(where: { $0.id == id }),
+      agent.runtime != .local, let task = thread.savedTasks.first(where: { $0.id == id }),
       !hasActiveTask(id, in: thread) else { return }
     makeWorker(task.prompt, sources: [], in: thread, agent: agent).savedTaskID = id
     if save() { drainWorkers() }
@@ -1868,6 +1944,10 @@ import SwiftData
     guard [.failed, .cancelled].contains(reply.run?.status), !thread.archived else { return }
     if thread.kind == .group {
       retryGroupReply(reply, in: thread)
+      return
+    }
+    guard reply.isLocalChat == (thread.agent?.runtime == .local) else {
+      errorMessage = "请切换回原运行环境再重试这条消息。"
       return
     }
     if let originID = reply.crossOriginMessageID {
@@ -2086,7 +2166,11 @@ import SwiftData
       errorMessage = "请先恢复会话并等待当前回复结束。"
       return false
     }
-    if let runtime = thread.sessionRuntime ?? thread.agent?.runtime.rawValue {
+    if thread.agent?.runtime == .local {
+      // A local session only needs a persisted history boundary, never a CLI session.
+      thread.upsertRuntimeSession(.init(runtime: RuntimeKind.local.rawValue, sessionID: "",
+        cursor: nextSequence(in: thread) - 1, continuityKey: ""))
+    } else if let runtime = thread.sessionRuntime ?? thread.agent?.runtime.rawValue {
       thread.removeRuntimeSession(runtime)
     }
     thread.cliSessionID = nil
@@ -2327,7 +2411,7 @@ import SwiftData
   func clearStage(for replyID: UUID) { stages.removeValue(forKey: replyID)?.value = .starting }
   public func createRoom(title: String, agents: [Agent]) -> ChatThread? {
     guard agents.count >= 2, Set(agents.map(\.id)).count == agents.count,
-      agents.allSatisfy({ RuntimeCapabilities.isVerified($0.runtime) }) else {
+      agents.allSatisfy({ RuntimeCapabilities.supportsWorker($0.runtime) }) else {
       errorMessage = "至少选两个不同的、可用运行时上的 Bot。"
       return nil
     }
@@ -2350,7 +2434,7 @@ import SwiftData
       return false
     }
     guard agents.count >= 2, Set(agents.map(\.id)).count == agents.count,
-      agents.allSatisfy({ RuntimeCapabilities.isVerified($0.runtime) }) else {
+      agents.allSatisfy({ RuntimeCapabilities.supportsWorker($0.runtime) }) else {
       errorMessage = "至少选两个不同的、可用运行时上的 Bot。"
       return false
     }
@@ -2398,6 +2482,10 @@ import SwiftData
     replyingTo: UUID?, preservingDraft: Bool, retryTarget: RoomMember? = nil) -> Bool {
     // Canonicalize before selection so duplicate display names stay ambiguous.
     let candidates = retryTarget.map { [$0] } ?? roomRecipients(text, in: room)
+    if candidates.contains(where: { $0.agent?.runtime == .local }) {
+      errorMessage = "本地模型仅支持单聊，请指定其他成员。"
+      return false
+    }
     if pending.contains(where: \.isImage),
       let agent = candidates.compactMap(\.agent).first(where: { !RuntimeCapabilities.acceptsImages($0.runtime) }) {
       errorMessage = "\(agent.name) 暂不支持接收图片，请 @ 支持图片的成员。"
@@ -2754,7 +2842,7 @@ import SwiftData
     }
   }
   func invalidate(_ thread: ChatThread, reply: Message) {
-    guard reply.dispatchedTask == nil, !reply.isGuestReply else { return }
+    guard !reply.isLocalChat, reply.dispatchedTask == nil, !reply.isGuestReply else { return }
     contextUsageByThread.removeValue(forKey: thread.id)
     if thread.kind == .group {
       if let member = thread.members.first(where: { $0.agent?.id == reply.senderAgentID }) {

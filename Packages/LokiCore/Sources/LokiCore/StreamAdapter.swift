@@ -323,6 +323,7 @@ public enum StreamProtocol {
   public func start(binary: String, directory: String, sessionID: String?, prompt: String,
     images: [AttachmentStore.Image],
     session: @escaping (String) -> Void, emit: @escaping (RuntimeEvent) -> Void) throws {
+    guard runtime != .local else { throw RuntimeFailure("本地模型不能通过 CLI 启动。") }
     self.emit = emit
     guard !instructions.contains("\0") else {
       throw RuntimeFailure("Agent instructions contain an unsupported NUL character.")
@@ -394,7 +395,7 @@ public enum StreamProtocol {
       switch runtime {
       case .claude, .pi:
         arguments += RuntimeCapabilities.zeroToolArguments(runtime)
-      case .codex, .opencode, .agy:
+      case .codex, .opencode, .agy, .local:
         if isRouter { throw RuntimeFailure("This runtime does not support Personal Agent routing.") }
       }
     }

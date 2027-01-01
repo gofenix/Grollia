@@ -129,7 +129,8 @@ extension SessionStore {
       guard publishing[item.dedupeKey] == nil, let data = item.publicationData,
         var permit = try? JSONDecoder().decode(PublicationPermit.self, from: data),
         ["scheduled", "publishing", "waitingForCI"].contains(permit.status),
-        let date = permit.plan.publishAt, date <= now, let source = try? publicationSource(item) else { continue }
+        let date = permit.plan.publishAt, date <= now, let source = try? publicationSource(item),
+        fetchAgent(source.botID)?.runtime != .local else { continue }
       do {
         let engine = try publicationEngine(item, now: now)
         guard try destination(permit.plan.authorization) == permit.destination,

@@ -185,7 +185,7 @@ enum ContextHandoff {
   static func items(from messages: [Message], userBody: (Message) -> String = { $0.text },
     includeWorkers: Bool = false) -> [Item] {
     var items: [Item] = []
-    for message in messages where !message.hidden {
+    for message in messages where !message.hidden && !message.isLocalChat {
       if !includeWorkers && message.isWorkerTask { continue }
       let status = message.run?.status.rawValue
       if message.role == .user {

@@ -441,8 +441,9 @@ extension NewBotDefaults {
     let agentsByID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
     func defaults(for thread: WorkspaceThread) -> Self? {
       guard thread.kind == .direct, !thread.archived, let agentID = thread.agentID,
-        let bot = agentsByID[agentID], bot.enabled,
-        let path = binary(bot.runtime) else { return nil }
+        let bot = agentsByID[agentID], bot.enabled else { return nil }
+      if bot.runtime == .local { return Self(runtime: .local, selection: bot.modelSelection(for: .local)) }
+      guard availableRuntimes.contains(bot.runtime), let path = binary(bot.runtime) else { return nil }
       if !thread.binaryPath.isEmpty,
         URL(fileURLWithPath: thread.binaryPath).resolvingSymlinksInPath()
           != URL(fileURLWithPath: path).resolvingSymlinksInPath() { return nil }
@@ -452,7 +453,7 @@ extension NewBotDefaults {
     for thread in recent where thread.id != selected?.id {
       if let value = defaults(for: thread) { return value }
     }
-    let installed = [RuntimeKind.claude, .codex, .opencode, .agy, .pi].first { binary($0) != nil }
-    return Self(runtime: installed ?? .claude, selection: .init())
+    let installed = availableRuntimes.first { binary($0) != nil }
+    return Self(runtime: installed ?? .pi, selection: .init())
   }
 }

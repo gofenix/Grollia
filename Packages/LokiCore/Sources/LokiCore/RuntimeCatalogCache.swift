@@ -225,6 +225,8 @@ final class RuntimeCatalogCache: Sendable {
               : "\(models.count) models advertised by the CLI. Login is CLI-owned and not checked.")
           })
         }
+      case .local:
+        finish(.success(([RuntimeCapabilities.localModel], RuntimeCapabilities.verification(.local))))
       case .claude:
         throw RuntimeFailure("Claude 使用独立的帮助探测。")
       }
