@@ -7,9 +7,10 @@ public struct NewBotDefaults: Equatable {
   /// The workspace supplies direct and group threads in descending update order.
   @MainActor public static func resolve(selected: ChatThread?, recent: [ChatThread],
     binary: (RuntimeKind) -> String? = { RuntimeDiscovery.find($0) }) -> Self {
+    let availableRuntimes: [RuntimeKind] = [.pi, .opencode, .agy]
     func defaults(for thread: ChatThread) -> Self? {
       guard thread.kind == .direct, !thread.archived, let bot = thread.agent, bot.enabled,
-        let path = binary(bot.runtime) else { return nil }
+        availableRuntimes.contains(bot.runtime), let path = binary(bot.runtime) else { return nil }
       // A different executable can have its own model catalog. New bots never inherit overrides.
       if !thread.binaryPath.isEmpty,
         URL(fileURLWithPath: thread.binaryPath).resolvingSymlinksInPath()
@@ -20,7 +21,7 @@ public struct NewBotDefaults: Equatable {
     for thread in recent where thread.id != selected?.id {
       if let value = defaults(for: thread) { return value }
     }
-    let installed = [RuntimeKind.claude, .codex, .opencode, .agy, .pi].first { binary($0) != nil }
-    return Self(runtime: installed ?? .claude, selection: .init())
+    let installed = availableRuntimes.first { binary($0) != nil }
+    return Self(runtime: installed ?? .pi, selection: .init())
   }
 }
