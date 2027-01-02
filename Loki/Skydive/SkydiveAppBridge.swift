@@ -90,6 +90,9 @@ import LokiCore
   }
 
   private func refresh() {
+    Task { [model] in
+      model.usesLocalASR = await LocalMLXASR.shared.isAvailable
+    }
     let status = SkydivePermissionProbe.current()
     let states = [status.microphone, status.speechRecognition, status.screenRecording, status.accessibility]
     for (i, value) in states.enumerated() { model.permissions[i].granted = value == .granted }

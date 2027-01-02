@@ -12,7 +12,8 @@ package struct ASRRequest: Codable, Sendable {
   package var sampleRate: Int?
 }
 
-public actor LocalMLXASR {
+public actor LocalMLXASR: LocalPCMTranscriber {
+  public var isAvailable: Bool { get async { await status().installed } }
   public static let shared = LocalMLXASR()
   private let files: LocalMLXASRFiles
   private let executable: @Sendable () throws -> URL

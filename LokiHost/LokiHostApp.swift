@@ -6,6 +6,7 @@ import UserNotifications
 @main
 enum LokiHostApp {
   static func main() {
+    LocalSpeechDuplexBackend.defaultTranscriber = { LocalMLXASR.shared }
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let delegate = LokiHostDelegate()
@@ -83,6 +84,8 @@ final class LokiHostDelegate: NSObject, NSApplicationDelegate {
     service = nil
     Task { @MainActor in
       await runtime.stop()
+      await LocalMLXASR.shared.unload()
+      await LocalMLX.shared.unload()
       self.runtime = nil
       completion()
     }

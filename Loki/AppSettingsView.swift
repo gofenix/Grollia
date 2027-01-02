@@ -139,6 +139,15 @@ struct AppSettingsView: View {
         Text("MLX · 4 位量化 · 独立后台推理进程。打开本地会话时自动预热，空闲 5 分钟后退出进程并彻底释放内存。")
           .font(.system(size: 11)).foregroundStyle(.secondary)
       }
+      Section {
+        LocalModelControls(management: true, manager: .speech)
+          .padding(.vertical, 8)
+      } header: {
+        Label("本地语音识别 · Qwen3-ASR 0.6B (4-bit)", systemImage: "waveform")
+      } footer: {
+        Text("免系统语音授权与云端密钥，支持 Mac 与手机端中英混说全双工语音识别")
+          .font(.system(size: 11)).foregroundStyle(.secondary)
+      }
     }
     .formStyle(.grouped)
     .fixedSize(horizontal: false, vertical: true)
@@ -323,15 +332,30 @@ enum AppAppearance {
 
 /// One operation across Settings, the model picker and the Bot inspector.
 /// Closing a popover must not interrupt a download or hide its eventual error.
+private protocol ManagedLocalModel: Actor {
+  func status() async -> LocalMLXStatus
+  func download() async throws
+  func cancelDownload() async
+  func unload() async
+  func remove() async throws
+}
+
+extension LocalMLX: ManagedLocalModel {}
+extension LocalMLXASR: ManagedLocalModel {}
+
 @MainActor @Observable final class LocalModelManager {
-  static let shared = LocalModelManager()
+  static let shared = LocalModelManager(LocalMLX.shared)
+  static let speech = LocalModelManager(LocalMLXASR.shared)
+  private let model: any ManagedLocalModel
+  private init(_ model: any ManagedLocalModel) { self.model = model }
+  var isSpeech: Bool { model is LocalMLXASR }
   private(set) var status: LocalMLXStatus?
   private(set) var errorMessage: String?
   private(set) var working = false
   private(set) var cancelling = false
 
   func refresh() async {
-    status = await LocalMLX.shared.status()
+    status = await model.status()
   }
 
   func observe() async {
@@ -341,13 +365,13 @@ enum AppAppearance {
     }
   }
 
-  func perform(_ operation: @escaping @Sendable (LocalMLX) async throws -> Void) {
+  fileprivate func perform(_ operation: @escaping @Sendable (any ManagedLocalModel) async throws -> Void) {
     guard !working else { return }
     working = true
     errorMessage = nil
     Task {
       do {
-        try await operation(.shared)
+        try await operation(model)
       } catch {
         if !cancelling { errorMessage = error.localizedDescription }
       }
@@ -360,14 +384,15 @@ enum AppAppearance {
   func cancel() {
     guard working, !cancelling else { return }
     cancelling = true
-    Task { await LocalMLX.shared.cancelDownload() }
+    Task { await model.cancelDownload() }
   }
 }
 
 struct LocalModelControls: View {
   var management = false
   @State private var confirmRemoval = false
-  private let manager = LocalModelManager.shared
+  var manager = LocalModelManager.shared
+  private var size: String { manager.isSpeech ? "678 MB" : "2.3 GB" }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -392,11 +417,11 @@ struct LocalModelControls: View {
             .disabled(status.busy || manager.working)
           }
         } else {
-          Button(manager.errorMessage == nil ? "下载模型（2.3 GB）" : "重新下载（2.3 GB）") {
+          Button(manager.errorMessage == nil ? "下载模型（\(size)）" : "重新下载（\(size)）") {
             manager.perform { try await $0.download() }
           }
           .disabled(manager.working)
-          Text("从 Hugging Face 下载 mlx-community/Qwen3-4B-4bit。")
+          Text(manager.isSpeech ? "从 Hugging Face 下载 mlx-community/Qwen3-ASR-0.6B-4bit。" : "从 Hugging Face 下载 mlx-community/Qwen3-4B-4bit。")
             .font(.system(size: 11)).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -407,14 +432,14 @@ struct LocalModelControls: View {
         Text(error).font(.system(size: 11)).textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
       }
-      Text("下载后可离线文字单聊，不支持附件、工具或群聊。")
+      Text(manager.isSpeech ? "约 678 MB · 首次识别时载入，空闲 5 分钟后释放内存。" : "下载后可离线文字单聊，不支持附件、工具或群聊。")
         .font(.system(size: 11)).foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
     }
     .font(.system(size: 13)).foregroundStyle(.primary)
     .frame(maxWidth: .infinity, alignment: .leading)
     .task { await manager.observe() }
-    .alert("移除 Qwen3 4B？", isPresented: $confirmRemoval) {
+    .alert(manager.isSpeech ? "移除 Qwen3-ASR 0.6B？" : "移除 Qwen3 4B？", isPresented: $confirmRemoval) {
       Button("移除", role: .destructive) { manager.perform { try await $0.remove() } }
       Button("取消", role: .cancel) {}
     } message: {

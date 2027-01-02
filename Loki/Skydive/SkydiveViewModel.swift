@@ -236,6 +236,7 @@ final class SkydiveViewModel {
   var errorMessage: String?
   var activePulse: SkydiveActionPulse?
   var pendingConfirmation: SkydiveConfirmRequest?
+  var usesLocalASR = false
   var permissions: [SkydivePermissionItem] = SkydivePermissionItem.placeholders()
 
   var openAIKeyInput = ""

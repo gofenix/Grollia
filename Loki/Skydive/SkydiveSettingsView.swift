@@ -204,19 +204,22 @@ struct SkydiveSettingsView: View {
   }
 
   private func permissionRow(_ item: SkydivePermissionItem) -> some View {
-    HStack(alignment: .center, spacing: 10) {
+    let local = item.id == SkydivePermissionItem.speechRecognitionID && model.usesLocalASR
+    let satisfied = local || item.granted
+    let detail = local ? "已使用本地 MLX 识别（免系统授权）" : (item.granted ? "已授权 · \(item.detail)" : "未授权 · \(item.detail)")
+    return HStack(alignment: .center, spacing: 10) {
       Circle()
-        .fill(item.granted ? Theme.Palette.success : Theme.Palette.warning)
+        .fill(satisfied ? Theme.Palette.success : Theme.Palette.warning)
         .frame(width: 8, height: 8)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         Text(item.title)
           .font(.system(size: 13)).foregroundStyle(Theme.Palette.textPrimary)
-        Text(item.granted ? "已授权 · \(item.detail)" : "未授权 · \(item.detail)")
+        Text(detail)
           .font(.system(size: 11)).foregroundStyle(Theme.Palette.textSecondary)
       }
       Spacer(minLength: 0)
-      if !item.granted {
+      if !satisfied {
         Button("前往设置") { openSettings(item) }
           .buttonStyle(.borderless)
           .font(Theme.Typography.meta)
@@ -224,7 +227,7 @@ struct SkydiveSettingsView: View {
       }
     }
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(item.title)，\(item.granted ? "已授权" : "未授权")")
+    .accessibilityLabel("\(item.title)，\(detail)")
   }
 
   private func openSettings(_ item: SkydivePermissionItem) {
