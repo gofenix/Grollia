@@ -9,14 +9,23 @@ Apple Silicon、macOS 27 Golden Gate、Xcode 27.2、macOS 27.2 SDK、Swift 6。
 在 Xcode 打开 `Loki.xcodeproj`，选择 Loki / My Mac，按 ⌘R。
 
 ```sh
-xcodebuild -project Loki.xcodeproj -scheme Loki \
+xcodebuild -project Loki.xcodeproj -scheme Loki -configuration Debug \
   -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath .build/xcode build
 open .build/xcode/Build/Products/Debug/Loki.app
 swift test --package-path Packages/LokiCore
 ```
 
-本地开发使用 ad hoc 签名。SPM package 提供 app 使用的 core module、Swift Testing 和显式集成探针。
+Debug 可在构建目录中用 ad hoc 签名调试。请勿用 Debug 包覆盖「应用程序」里的 Loki。SPM package 提供 app 使用的 core module、Swift Testing 和显式集成探针。
+
+### 正式安装与升级
+
+在仓库根目录运行 `./scripts/release.sh install`。脚本用 Developer ID Application 构建 Release，核对主程序、LokiHost 和 LokiMLXWorker 的签名、团队、标识符和 Hardened Runtime。首次从开发版迁移时，macOS 可能需要重新授权。后续升级会在退出旧版前双向核验签名要求。验证通过后，脚本在同一卷原子替换 `/Applications/Loki.app`，启动新版并删除临时目录，不保留旧版副本。
+
+- 需要团队 `993F5N3HV6` 的 Developer ID Application 证书及私钥。缺少证书会终止流程，不会切换到 Apple Development 或 ad hoc。主程序保留 `com.gofenix.Grollia` 和麦克风输入 entitlement。系统隐私授权仍由 macOS 管理。
+- 仅构建并验证时运行 `./scripts/release.sh build`。产物在 `.build/release-signed/Build/Products/Release/Loki.app`。
+- 仅验签时运行 `./scripts/release.sh verify /Applications/Loki.app`。追加另一个 Loki.app 路径即可双向验证 designated requirement。
+- 脚本锁定 SwiftPM 依赖。已核对当前锁文件中的 MLX CudaBuild 在 macOS 上不执行编译，仅对这一份锁文件跳过命令行插件确认。依赖更新后恢复 Xcode 插件验证。脚本不上传公证，也不修改系统隐私授权。
 
 原窗口的构建回读、Claude Code 任务交互及长会话滚动，见 [macOS UI 验收流程](docs/hardening-acceptance.md#native-macos-ui-verification)。
 

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 struct SkydiveSettingsView: View {
@@ -220,7 +221,16 @@ struct SkydiveSettingsView: View {
       }
       Spacer(minLength: 0)
       if !satisfied {
-        Button("前往设置") { openSettings(item) }
+        let requestMic = item.id == SkydivePermissionItem.microphoneID
+          && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        Button(requestMic ? "允许麦克风" : "前往设置") {
+          guard requestMic else { openSettings(item); return }
+          Task { @MainActor in
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            model.refreshPermissions()
+            if !granted { openSettings(item) }
+          }
+        }
           .buttonStyle(.borderless)
           .font(Theme.Typography.meta)
           .disabled(item.settingsURL == nil)
