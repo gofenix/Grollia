@@ -166,7 +166,10 @@ final class SelectionWatcher: NSObject {
     {
       found = Self.selection(in: responder, window: window)
     }
-    guard var selection = found ?? Self.scan(root, window: window) else { return report(nil) }
+    // Only walk the full view subtree if there is an active drag or an existing quote to track.
+    let shouldScan = found == nil && (dragTimer?.isValid == true || last != nil)
+    guard var selection = found ?? (shouldScan ? Self.scan(root, window: window) : nil)
+    else { return report(nil) }
     let rect = transcript.convert(window.convertFromScreen(selection.rect), from: nil)
     let bounds = transcript.bounds
     let y = transcript.isFlipped ? rect.minY - bounds.minY : bounds.maxY - rect.maxY

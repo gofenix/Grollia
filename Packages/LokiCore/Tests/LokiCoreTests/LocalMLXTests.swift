@@ -1,8 +1,58 @@
 import Foundation
+import MLXLMCommon
 import Testing
 @testable import LokiCore
 
 struct LocalMLXTests {
+  @Test func appendOnlyTurnReusesPromptAndReplyWithoutTrimming() {
+    let plan = LocalMLXPrefixCachePlan(cachedTokens: [1, 2, 3, 4], promptTokens: [1, 2, 3, 4, 5, 6],
+      cacheOffset: 4, canTrim: false)
+    #expect(plan == .reuse(keep: 4, trim: 0))
+  }
+
+  @Test func divergentTurnTrimsEveryLayerToSharedPrefix() {
+    let plan = LocalMLXPrefixCachePlan(cachedTokens: [1, 2, 3, 4], promptTokens: [1, 2, 9],
+      cacheOffset: 4, canTrim: true)
+    #expect(plan == .reuse(keep: 2, trim: 2))
+    let layers = [KVCacheSimple(), KVCacheSimple(), KVCacheSimple()]
+    for layer in layers { layer.offset = 4 }
+    #expect(plan.apply(to: layers) == 2)
+    #expect(layers.map(\.offset) == [2, 2, 2])
+  }
+
+  @Test func matchingPromptAlwaysLeavesOneTokenForLogits() {
+    #expect(LocalMLXPrefixCachePlan(cachedTokens: [1, 2], promptTokens: [1, 2],
+      cacheOffset: 2, canTrim: true) == .reuse(keep: 1, trim: 1))
+    #expect(LocalMLXPrefixCachePlan(cachedTokens: [1, 2], promptTokens: [1],
+      cacheOffset: 2, canTrim: true) == .reuse(keep: 0, trim: 2))
+  }
+
+  @Test func nonTrimmableDivergenceRequiresFullPrefill() {
+    #expect(LocalMLXPrefixCachePlan(cachedTokens: [1, 2], promptTokens: [1, 3],
+      cacheOffset: 2, canTrim: false) == .fresh)
+  }
+
+  @Test func invalidCacheOffsetsRequireFullPrefill() {
+    for offset in [nil, 1, 3] as [Int?] {
+      #expect(LocalMLXPrefixCachePlan(cachedTokens: [1, 2], promptTokens: [1, 2, 3],
+        cacheOffset: offset, canTrim: true) == .fresh)
+    }
+    let layers = [KVCacheSimple(), KVCacheSimple()]
+    layers[0].offset = 2
+    layers[1].offset = 1
+    #expect(LocalMLXPrefixCachePlan.reuse(keep: 2, trim: 0).apply(to: layers) == nil)
+  }
+
+  @Test func qwenHistoryPreservesTheNonThinkingGenerationPrefix() {
+    let system = ["role": "system", "content": "Persona"]
+    let user = ["role": "user", "content": "One"]
+    let reply = ["role": "assistant", "content": "Answer"]
+    let next = ["role": "user", "content": "Two"]
+    let history = LocalMLX.templateMessages([system, user, reply, next])
+    #expect(history == [system, user, ["role": "assistant", "reasoning_content": "",
+      "content": "<think>\n\n</think>\n\nAnswer"], next])
+  }
+
   @Test func preservesInstructionsAndLatestRequest() throws {
     let system = ["role": "system", "content": "中文回答"]
     let user = ["role": "user", "content": "记得吗？"]
@@ -35,6 +85,18 @@ struct LocalMLXTests {
     let asset = LocalMLXFiles.assets[0]
     try Data(repeating: 0, count: Int(asset.bytes)).write(to: file)
     #expect(throws: LocalMLXError.self) { try asset.verify(file) }
+  }
+
+  @Test func fastVerifyFallsBackWhenMissingOrStale() throws {
+    let dir = URL.temporaryDirectory.appending(path: "loki-mlx-fast-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let files = LocalMLXFiles(directory: dir)
+    #expect(throws: LocalMLXError.self) { try files.verifyFast() }
+    // Even with a bogus manifest present, missing/wrong-sized assets must fail.
+    try Data("{\"revision\":\"bad\",\"assets\":[]}".utf8)
+      .write(to: dir.appending(path: ".verified-manifest.json"))
+    #expect(throws: LocalMLXError.self) { try files.verifyFast() }
   }
 }
 

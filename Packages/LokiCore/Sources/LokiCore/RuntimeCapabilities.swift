@@ -452,10 +452,16 @@ public enum RuntimeCapabilities {
     return models.first(where: \.isDefault)
   }
 
-  public static func warmInstalledCatalogs(directory: String, overrides: [RuntimeKind: String] = [:]) {
+  public static func warmInstalledCatalogs(
+    directory: String,
+    runtimes: [RuntimeKind] = [.pi, .opencode, .agy],
+    overrides: [RuntimeKind: String] = [:]
+  ) {
     Task.detached(priority: .utility) {
+      // Let the first interactive window frame paint before spawning CLI catalog probes.
+      try? await Task.sleep(for: .milliseconds(800))
       RuntimeCatalogCache.shared.load()
-      for runtime in [RuntimeKind.codex, .claude, .opencode, .agy, .pi] where runtime != .claude {
+      for runtime in runtimes where runtime != .claude && runtime != .local {
         guard let binary = RuntimeDiscovery.find(runtime, override: overrides[runtime] ?? "") else { continue }
         let key = CacheKey(runtime: runtime, binary: binary, directory: directory)
         try? await Task.sleep(for: .milliseconds(150))

@@ -2,8 +2,6 @@ import AppKit
 import Foundation
 import ImageIO
 import LokiCore
-import Markdown
-import MarkdownView
 import SwiftUI
 
 // Show the first and final text immediately, coalescing intermediate streaming updates.
@@ -49,10 +47,16 @@ struct ReplyMarkdownView: View {
       .onChange(of: source) { _, text in
         guard isStreaming else { return }
         pending = text
+        if !splitter.containsPipe(text) {
+          // SessionStore already batches deltas; avoid double-debouncing normal prose.
+          refreshTask?.cancel()
+          refreshTask = nil
+          displayed = text
+          return
+        }
         guard refreshTask == nil else { return }
-        let delay = splitter.containsPipe(text) ? 80 : 40
         refreshTask = Task { @MainActor in
-          try? await Task.sleep(for: .milliseconds(delay))
+          try? await Task.sleep(for: .milliseconds(80))
           guard !Task.isCancelled else { return }
           displayed = pending
           refreshTask = nil
@@ -296,80 +300,151 @@ struct MarkdownView: View, Equatable {
 
   fileprivate var layout: ReplyLayout? = nil
 
-  var body: some View {
-    let layout = layout ?? (cachesWidth ? ReplySegmentsCache.layout(source) : ReplyLayout(source))
-    let segments = layout.segments
-    let cap = layout.isWide
-      ? Theme.Metrics.structuredReplyMax
-      : ReplyWidth.cap(for: source, cachesWidth: cachesWidth)
-    VStack(alignment: .leading, spacing: 14) {
-      ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-        switch segment {
-        case .markdown(let text): prose(text).frame(maxWidth: .infinity, alignment: .leading)
-        case .table(let table):
-          ReplyTableView(table: table, workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage)
-        case .localImage(let alt, let destination):
-          LocalReplyImage(alt: alt, destination: destination, workspaceRoot: workspaceRoot, open: onOpenImage)
-            .id([workspaceRoot, destination])
+  /// Plain prose with no Markdown syntax or links renders via native SwiftUI Text,
+  /// bypassing block parsing for ordinary conversational turns.
+  private static func isPlainProse(_ text: String) -> Bool {
+    guard !text.isEmpty else { return true }
+    var atLineStart = true
+    var prev: UInt8 = 0
+    for byte in text.utf8 {
+      switch byte {
+      case UInt8(ascii: "`"), UInt8(ascii: "*"), UInt8(ascii: "_"), UInt8(ascii: "~"),
+        UInt8(ascii: "#"), UInt8(ascii: "["), UInt8(ascii: "]"),
+        UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "|"), UInt8(ascii: "\\"):
+        return false
+      case UInt8(ascii: "\n"):
+        atLineStart = true
+        prev = byte
+        continue
+      case UInt8(ascii: "\r"):
+        prev = byte
+        continue
+      case UInt8(ascii: "/"):
+        if prev == UInt8(ascii: "/") { return false } // http:// or https://
+      case UInt8(ascii: ":"):
+        // Guard mailto: / scheme: links or bare paths with colons.
+        if prev == UInt8(ascii: "o") || prev == UInt8(ascii: "p") || prev == UInt8(ascii: "s") {
+          if text.contains("://") || text.contains("mailto:") { return false }
         }
+      default:
+        break
       }
+      if atLineStart {
+        // Guard unordered lists, ordered lists, indented code, and horizontal rules.
+        if byte == UInt8(ascii: "-") || byte == UInt8(ascii: "+") || byte == UInt8(ascii: "\t")
+          || byte == UInt8(ascii: " ") || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+        {
+          return false
+        }
+        atLineStart = false
+      }
+      prev = byte
     }
-    .frame(maxWidth: cap, alignment: .leading)
+    return !text.contains("www.")
   }
 
-  private func prose(_ text: String) -> some View {
-    Self.styledProse
-      .environment(\.replyProseText, text)
-      .environment(\.replyWorkspaceRoot, workspaceRoot)
-      .environment(\.replyCachesProse, cachesWidth)
-      .markdownElementRenderer(.link(LocalFileLinkRenderer(
-        workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage), urlScheme: "loki-file"))
+  private static func plainParagraphs(_ text: String) -> [String] {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.contains("\n\n") else { return [trimmed] }
+    return trimmed.components(separatedBy: "\n\n")
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
   }
-}
-
-// MarkdownView erases the font group when its modifier is constructed. Keep that
-// modifier stable while the reader receives streaming text through the environment.
-private extension MarkdownView {
-  static let styledProse: some View = ReplyProse().markdownFontGroup(ReplyFontGroup.shared)
-    .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "https"))
-    .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "http"))
-    .markdownElementRenderer(.link(ReplyLinkRenderer(), urlScheme: "mailto"))
-}
-
-private extension EnvironmentValues {
-  @Entry var replyProseText = ""
-  @Entry var replyWorkspaceRoot = ""
-  @Entry var replyCachesProse = false
-}
-
-private struct ReplyProse: View {
-  @Environment(\.replyProseText) private var text
-  @Environment(\.replyWorkspaceRoot) private var workspaceRoot
-  @Environment(\.replyCachesProse) private var cachesProse
 
   var body: some View {
     Group {
-      if cachesProse, let cached = ReplyParsedCache.lookup(text, workspaceRoot: workspaceRoot) {
-        MarkdownText(cached)
-      } else {
-        MarkdownReader(text) { parsed in
-          MarkdownText(ReplyParsedCache.rewritten(
-            parsed, text: text, workspaceRoot: workspaceRoot, stores: cachesProse))
+      if Self.isPlainProse(source) {
+        let paragraphs = Self.plainParagraphs(source)
+        VStack(alignment: .leading, spacing: 14) {
+          ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+            Text(paragraph)
+              .font(Theme.Typography.body)
+              .lineSpacing(Theme.Typography.bodyLineSpacing)
+              .foregroundStyle(Theme.Palette.textPrimary)
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
         }
+        .frame(maxWidth: Theme.Metrics.replyMax, alignment: .leading)
+      } else if !cachesWidth, MarkdownViewPlain.isSimpleInline(source) {
+        Text(MarkdownViewPlain.simpleInline(source))
+          .font(Theme.Typography.body)
+          .lineSpacing(Theme.Typography.bodyLineSpacing)
+          .foregroundStyle(Theme.Palette.textPrimary)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: Theme.Metrics.replyMax, alignment: .leading)
+      } else {
+        let layout = layout ?? (cachesWidth ? ReplySegmentsCache.layout(source) : ReplyLayout(source))
+        let segments = layout.segments
+        let cap = layout.isWide
+          ? Theme.Metrics.structuredReplyMax
+          : ReplyWidth.cap(for: source, cachesWidth: cachesWidth)
+        VStack(alignment: .leading, spacing: 14) {
+          ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+            switch segment {
+            case .markdown(let text):
+              NativeMarkdownSegment(
+                text: text, workspaceRoot: workspaceRoot, caches: cachesWidth
+              )
+              .frame(maxWidth: .infinity, alignment: .leading)
+            case .table(let table):
+              ReplyTableView(table: table, workspaceRoot: workspaceRoot, onOpenFile: onOpenFile, onOpenImage: onOpenImage)
+            case .localImage(let alt, let destination):
+              LocalReplyImage(alt: alt, destination: destination, workspaceRoot: workspaceRoot, open: onOpenImage)
+                .id([workspaceRoot, destination])
+            }
+          }
+        }
+        .frame(maxWidth: cap, alignment: .leading)
       }
     }
-      .lineSpacing(Theme.Typography.bodyLineSpacing)
-      .markdownComponentSpacing(14)
-      .markdownListIndent(18)
-      .markdownCodeBlockStyle(ReplyCodeBlockStyle.shared)
-      .markdownBlockQuoteStyle(ReplyBlockQuoteStyle.shared)
-      .markdownTableStyle(ReplyTableStyle.shared)
-      .tint(Theme.Palette.inlineCodeText, for: .inlineCodeBlock)
-      .tint(Theme.Palette.link, for: .link)
+    .environment(\.openURL, replyOpenURL)
+    .tint(Theme.Palette.accent)
+  }
+
+  private var replyOpenURL: OpenURLAction {
+    OpenURLAction { url in
+      if url.scheme == "loki-file" {
+        guard let target = LocalReplyLink.resolve(url, root: workspaceRoot) else { return .discarded }
+        if target.isImage, let onOpenImage {
+          onOpenImage(target.url, target.displayLabel)
+        } else {
+          onOpenFile?(target)
+        }
+        return .handled
+      }
+      if ReplyMarkdown.isAllowedLink(url) { return .systemAction }
+      return .discarded
+    }
   }
 }
 
-@MainActor private enum ReplyParsedCache {
+// MARK: - Native markdown blocks
+
+private indirect enum NativeMarkdownBlock: Equatable, Sendable {
+  case heading(level: Int, text: AttributedString)
+  case paragraph(AttributedString)
+  case code(language: String?, code: String)
+  case list([NativeMarkdownListItem])
+  case quote([NativeMarkdownBlock])
+  case thematicBreak
+}
+
+private struct NativeMarkdownListItem: Equatable, Sendable {
+  enum Kind: Equatable, Sendable {
+    case unordered
+    case ordered(Int)
+    case task(Bool)
+  }
+
+  var indent: Int
+  var kind: Kind
+  var text: AttributedString
+}
+
+@MainActor private enum NativeMarkdownBlockCache {
   private final class Key: NSObject {
     let text: String
     let workspaceRoot: String
@@ -393,8 +468,8 @@ private struct ReplyProse: View {
   }
 
   private final class Entry {
-    let value: MarkdownParseResult
-    init(_ value: MarkdownParseResult) { self.value = value }
+    let blocks: [NativeMarkdownBlock]
+    init(_ blocks: [NativeMarkdownBlock]) { self.blocks = blocks }
   }
 
   private static let cache: NSCache<Key, Entry> = {
@@ -404,70 +479,1059 @@ private struct ReplyProse: View {
     return cache
   }()
 
-  static func lookup(_ text: String, workspaceRoot: String) -> MarkdownParseResult? {
-    cache.object(forKey: Key(text: text, workspaceRoot: workspaceRoot))?.value
-  }
-
-  // A growing tail is never seen twice, so storing it would only evict settled replies.
-  static func rewritten(
-    _ parsed: MarkdownParseResult, text: String, workspaceRoot: String, stores: Bool
-  ) -> MarkdownParseResult {
-    guard stores else { return ReplyMarkupPolicy.applying(to: parsed, workspaceRoot: workspaceRoot).result }
+  static func blocks(_ text: String, workspaceRoot: String, stores: Bool) -> [NativeMarkdownBlock] {
     let key = Key(text: text, workspaceRoot: workspaceRoot)
-    if let entry = cache.object(forKey: key) { return entry.value }
-    let rewrite = ReplyMarkupPolicy.applying(to: parsed, workspaceRoot: workspaceRoot)
-    // An unresolved link may point to a file that has not been written yet.
-    if !rewrite.hasUnresolvedLink {
-      cache.setObject(Entry(rewrite.result), forKey: key, cost: text.utf8.count * 8)
+    if stores, let hit = cache.object(forKey: key) { return hit.blocks }
+    let parsed = NativeMarkdownParser.parse(text, workspaceRoot: workspaceRoot)
+    if stores, !parsed.hasUnresolvedLink {
+      cache.setObject(Entry(parsed.blocks), forKey: key, cost: text.utf8.count * 8)
     }
-    return rewrite.result
+    return parsed.blocks
   }
 }
 
-// Apply the reply link policy before MarkdownView receives the parsed document.
-private struct ReplyMarkupPolicy: MarkupRewriter {
+private struct NativeMarkdownSegment: View {
+  let text: String
   let workspaceRoot: String
-  var hasUnresolvedLink = false
+  let caches: Bool
 
-  static func applying(
-    to parsed: MarkdownParseResult, workspaceRoot: String
-  ) -> (result: MarkdownParseResult, hasUnresolvedLink: Bool) {
-    var rewriter = Self(workspaceRoot: workspaceRoot)
-    var safe = parsed
-    safe.document = rewriter.visit(parsed.document) as? Markdown.Document
-      ?? Markdown.Document([Paragraph(Markdown.Text(parsed.sourceSnapshot.text))])
-    return (safe, rewriter.hasUnresolvedLink)
+  var body: some View {
+    if caches {
+      // Settled / frozen prefix blocks hit the parse cache directly.
+      NativeMarkdownBlocksView(
+        blocks: NativeMarkdownBlockCache.blocks(text, workspaceRoot: workspaceRoot, stores: true))
+    } else if MarkdownViewPlain.isPlainProse(text) {
+      let paragraphs = MarkdownViewPlain.plainParagraphs(text)
+      VStack(alignment: .leading, spacing: 14) {
+        ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+          Text(paragraph)
+            .font(Theme.Typography.body)
+            .lineSpacing(4)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
+    } else if MarkdownViewPlain.isSimpleInline(text) {
+      Text(MarkdownViewPlain.simpleInline(text))
+        .font(Theme.Typography.body)
+        .lineSpacing(4)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      NativeMarkdownBlocksView(
+        blocks: NativeMarkdownBlockCache.blocks(text, workspaceRoot: workspaceRoot, stores: false))
+    }
+  }
+}
+
+// Share the same fast-path predicates without exposing MarkdownView internals.
+private enum MarkdownViewPlain {
+  static func isPlainProse(_ text: String) -> Bool {
+    guard !text.isEmpty else { return true }
+    var atLineStart = true
+    var prev: UInt8 = 0
+    for byte in text.utf8 {
+      switch byte {
+      case UInt8(ascii: "`"), UInt8(ascii: "*"), UInt8(ascii: "_"), UInt8(ascii: "~"),
+        UInt8(ascii: "#"), UInt8(ascii: "["), UInt8(ascii: "]"),
+        UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "|"), UInt8(ascii: "\\"):
+        return false
+      case UInt8(ascii: "\n"):
+        atLineStart = true
+        prev = byte
+        continue
+      case UInt8(ascii: "\r"):
+        prev = byte
+        continue
+      case UInt8(ascii: "/"):
+        if prev == UInt8(ascii: "/") { return false }
+      case UInt8(ascii: ":"):
+        if prev == UInt8(ascii: "o") || prev == UInt8(ascii: "p") || prev == UInt8(ascii: "s") {
+          if text.contains("://") || text.contains("mailto:") { return false }
+        }
+      default:
+        break
+      }
+      if atLineStart {
+        if byte == UInt8(ascii: "-") || byte == UInt8(ascii: "+") || byte == UInt8(ascii: "\t")
+          || byte == UInt8(ascii: " ") || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+        {
+          return false
+        }
+        atLineStart = false
+      }
+      prev = byte
+    }
+    return !text.contains("www.")
   }
 
-  mutating func defaultVisit(_ markup: any Markup) -> (any Markup)? {
-    let children = markup.children
-    let rewritten = children.compactMap { visit($0) }
-    if markup.childCount == rewritten.count,
-      zip(children, rewritten).allSatisfy({ $0.isIdentical(to: $1) })
+  /// Live tail: a single paragraph whose only markup is emphasis or inline code.
+  static func isSimpleInline(_ text: String) -> Bool {
+    guard !text.isEmpty, !isPlainProse(text) else { return false }
+    var atLineStart = true
+    var sawMarkup = false
+    for byte in text.utf8 {
+      switch byte {
+      case UInt8(ascii: "`"), UInt8(ascii: "*"), UInt8(ascii: "_"):
+        sawMarkup = true
+      case UInt8(ascii: "~"), UInt8(ascii: "#"), UInt8(ascii: "["), UInt8(ascii: "]"),
+        UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "|"), UInt8(ascii: "\\"):
+        return false
+      case UInt8(ascii: "\n"):
+        atLineStart = true
+        continue
+      case UInt8(ascii: "\r"):
+        continue
+      default:
+        break
+      }
+      if atLineStart {
+        if byte == UInt8(ascii: "-") || byte == UInt8(ascii: "+") || byte == UInt8(ascii: "\t")
+          || byte == UInt8(ascii: " ") || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+        {
+          return false
+        }
+        atLineStart = false
+      }
+    }
+    return sawMarkup && !text.contains("://") && !text.contains("www.")
+  }
+
+  static func simpleInline(_ text: String) -> AttributedString {
+    (try? AttributedString(
+      markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+      ?? AttributedString(text)
+  }
+
+  static func plainParagraphs(_ text: String) -> [String] {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.contains("\n\n") else { return [trimmed] }
+    return trimmed.components(separatedBy: "\n\n")
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+  }
+}
+
+private struct NativeMarkdownBlocksView: View {
+  let blocks: [NativeMarkdownBlock]
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+        NativeMarkdownBlockView(block: block)
+          .padding(.top, topSpacing(block, isFirst: index == 0))
+          .padding(.bottom, bottomSpacing(block, isLast: index == blocks.count - 1))
+      }
+    }
+  }
+
+  private func topSpacing(_ block: NativeMarkdownBlock, isFirst: Bool) -> CGFloat {
+    guard !isFirst else {
+      switch block {
+      case .heading(let level, _): return headingTop(level)
+      default: return 0
+      }
+    }
+    switch block {
+    case .heading(let level, _): return headingTop(level)
+    case .paragraph, .list, .quote, .code: return 14
+    case .thematicBreak: return 0
+    }
+  }
+
+  private func bottomSpacing(_ block: NativeMarkdownBlock, isLast: Bool) -> CGFloat {
+    switch block {
+    case .heading(let level, _): return headingBottom(level)
+    default: return isLast ? 0 : 0
+    }
+  }
+
+  private func headingTop(_ level: Int) -> CGFloat {
+    switch level {
+    case 1: 10
+    case 2: 8
+    case 3: 6
+    default: 4
+    }
+  }
+
+  private func headingBottom(_ level: Int) -> CGFloat {
+    switch level {
+    case 1: 4
+    case 2: 3
+    default: 2
+    }
+  }
+}
+
+private struct NativeMarkdownBlockView: View {
+  let block: NativeMarkdownBlock
+
+  var body: some View {
+    switch block {
+    case .heading(let level, let text):
+      Text(text)
+        .font(headingFont(level))
+        .foregroundStyle(level >= 5 ? Theme.Palette.textSecondary : Theme.Palette.textPrimary)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    case .paragraph(let text):
+      Text(text)
+        .font(Theme.Typography.body)
+        .lineSpacing(4)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    case .code(let language, let code):
+      ReplyCodeBlockView(code: code, language: language)
+    case .list(let items):
+      VStack(alignment: .leading, spacing: 4) {
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+          NativeMarkdownListRow(item: item)
+        }
+      }
+    case .quote(let inner):
+      HStack(alignment: .top, spacing: 10) {
+        RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+          .fill(Theme.Palette.hairlineStrong)
+          .frame(width: 2.5)
+        NativeMarkdownBlocksView(blocks: inner)
+          .foregroundStyle(Theme.Palette.textSecondary)
+      }
+      .padding(.vertical, 2)
+    case .thematicBreak:
+      Rectangle()
+        .fill(Theme.Palette.hairline)
+        .frame(height: 1)
+        .padding(.vertical, 6)
+    }
+  }
+
+  private func headingFont(_ level: Int) -> Font {
+    switch level {
+    case 1: Theme.Typography.h1
+    case 2: .system(size: 17, weight: .semibold)
+    case 3: .system(size: 15, weight: .semibold)
+    default: .system(size: 13.5, weight: .semibold)
+    }
+  }
+}
+
+private struct NativeMarkdownListRow: View {
+  let item: NativeMarkdownListItem
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      marker
+      Text(item.text)
+        .font(Theme.Typography.body)
+        .lineSpacing(4)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(.leading, CGFloat(item.indent) * 16)
+  }
+
+  @ViewBuilder private var marker: some View {
+    switch item.kind {
+    case .unordered:
+      Text("•").foregroundStyle(Theme.Palette.textTertiary)
+    case .ordered(let number):
+      Text("\(number).")
+        .font(Theme.Typography.body.monospacedDigit())
+        .foregroundStyle(Theme.Palette.textSecondary)
+    case .task(let done):
+      Image(systemName: done ? "checkmark.square.fill" : "square")
+        .font(.system(size: 13))
+        .foregroundStyle(done ? Theme.Palette.accent : Theme.Palette.textTertiary)
+        .accessibilityHidden(true)
+    }
+  }
+}
+
+// MARK: - Native parser
+
+private enum NativeMarkdownParser {
+  struct Result {
+    var blocks: [NativeMarkdownBlock]
+    var hasUnresolvedLink: Bool
+  }
+
+  static func parse(_ source: String, workspaceRoot: String) -> Result {
+    var unresolved = false
+    let lines = source.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+      if line.last == "\r" { return String(line.dropLast()) }
+      return String(line)
+    }
+    let definitions = collectDefinitions(lines)
+    var context = InlineContext(workspaceRoot: workspaceRoot, definitions: definitions, unresolved: false)
+    let blocks = parseBlocks(lines, context: &context)
+    unresolved = context.unresolved
+    return Result(blocks: blocks, hasUnresolvedLink: unresolved)
+  }
+
+  private static func collectDefinitions(_ lines: [String]) -> [String: String] {
+    var definitions: [String: String] = [:]
+    var fence: (Character, Int)?
+    for raw in lines {
+      let content = stripIndent(raw, max: 3).content
+      if let open = fence {
+        if closesFence(content, marker: open.0, length: open.1) { fence = nil }
+        continue
+      }
+      if let opened = openingFence(content) {
+        fence = opened
+        continue
+      }
+      guard content.first == "[", let close = content.firstIndex(of: "]"), close > content.startIndex else { continue }
+      let rest = content[content.index(after: close)...]
+      guard rest.first == ":" else { continue }
+      let label = normalizeLabel(String(content[content.index(after: content.startIndex)..<close]))
+      let destination = rest.dropFirst().trimmingCharacters(in: .whitespaces)
+      guard !label.isEmpty, !destination.isEmpty else { continue }
+      definitions[label] = unquoteDestination(String(destination))
+    }
+    return definitions
+  }
+
+  private static func parseBlocks(_ lines: [String], context: inout InlineContext) -> [NativeMarkdownBlock] {
+    var blocks: [NativeMarkdownBlock] = []
+    var index = 0
+    while index < lines.count {
+      let raw = lines[index]
+      if raw.trimmingCharacters(in: .whitespaces).isEmpty {
+        index += 1
+        continue
+      }
+      let indented = stripIndent(raw, max: 4)
+      if indented.indent >= 4 || raw.first == "\t" {
+        var code: [String] = []
+        while index < lines.count {
+          let line = lines[index]
+          if line.trimmingCharacters(in: .whitespaces).isEmpty {
+            var look = index + 1
+            while look < lines.count, lines[look].trimmingCharacters(in: .whitespaces).isEmpty { look += 1 }
+            if look < lines.count, isIndentedCode(lines[look]) {
+              code.append("")
+              index += 1
+              continue
+            }
+            break
+          }
+          guard isIndentedCode(line) else { break }
+          code.append(dropIndent(line, count: 4))
+          index += 1
+        }
+        blocks.append(.code(language: nil, code: code.joined(separator: "\n")))
+        continue
+      }
+      let content = stripIndent(raw, max: 3).content
+      if let fence = openingFence(content) {
+        index += 1
+        var body: [String] = []
+        while index < lines.count {
+          let line = lines[index]
+          let inner = stripIndent(line, max: 3).content
+          if closesFence(inner, marker: fence.0, length: fence.1) {
+            index += 1
+            break
+          }
+          body.append(line)
+          index += 1
+        }
+        let language = fenceLanguage(content, marker: fence.0, length: fence.1)
+        blocks.append(.code(language: language, code: body.joined(separator: "\n")))
+        continue
+      }
+      if isThematicBreak(content) {
+        blocks.append(.thematicBreak)
+        index += 1
+        continue
+      }
+      if let heading = atxHeading(content) {
+        blocks.append(.heading(level: heading.level, text: context.parse(heading.text)))
+        index += 1
+        continue
+      }
+      if content.first == ">" {
+        var quoted: [String] = []
+        while index < lines.count {
+          let line = lines[index]
+          if line.trimmingCharacters(in: .whitespaces).isEmpty {
+            if index + 1 < lines.count, stripIndent(lines[index + 1], max: 3).content.first == ">" {
+              quoted.append("")
+              index += 1
+              continue
+            }
+            break
+          }
+          let inner = stripIndent(line, max: 3)
+          guard inner.content.first == ">" else { break }
+          quoted.append(stripQuote(inner.content))
+          index += 1
+        }
+        blocks.append(.quote(parseBlocks(quoted, context: &context)))
+        continue
+      }
+      if listMarker(content) != nil {
+        var items: [NativeMarkdownListItem] = []
+        while index < lines.count {
+          let line = lines[index]
+          if line.trimmingCharacters(in: .whitespaces).isEmpty {
+            if index + 1 < lines.count, listMarker(stripIndent(lines[index + 1], max: 8).content) != nil
+              || (items.last != nil && leadingSpaces(lines[index + 1]) >= 2)
+            {
+              index += 1
+              continue
+            }
+            break
+          }
+          let spaces = leadingSpaces(line)
+          let body = String(line.drop(while: { $0 == " " || $0 == "\t" }))
+          if let marker = listMarker(body) {
+            var text = marker.rest
+            index += 1
+            while index < lines.count {
+              let next = lines[index]
+              if next.trimmingCharacters(in: .whitespaces).isEmpty { break }
+              let nextBody = String(next.drop(while: { $0 == " " || $0 == "\t" }))
+              if listMarker(nextBody) != nil { break }
+              if stripIndent(next, max: 3).content.first == ">" { break }
+              if openingFence(stripIndent(next, max: 3).content) != nil { break }
+              if atxHeading(stripIndent(next, max: 3).content) != nil { break }
+              if isThematicBreak(stripIndent(next, max: 3).content) { break }
+              guard leadingSpaces(next) >= spaces + 2, listMarker(nextBody) == nil else { break }
+              text += "\n" + next.trimmingCharacters(in: .whitespaces)
+              index += 1
+            }
+            items.append(NativeMarkdownListItem(
+              indent: max(0, spaces / 2), kind: marker.kind, text: context.parse(text)))
+            continue
+          }
+          break
+        }
+        if !items.isEmpty { blocks.append(.list(items)) }
+        continue
+      }
+      if isLinkDefinitionLine(content) {
+        index += 1
+        continue
+      }
+
+      var paragraph = [content]
+      index += 1
+      while index < lines.count {
+        let line = lines[index]
+        if line.trimmingCharacters(in: .whitespaces).isEmpty { break }
+        let next = stripIndent(line, max: 3).content
+        if openingFence(next) != nil || isThematicBreak(next) || atxHeading(next) != nil
+          || next.first == ">" || listMarker(next) != nil || isLinkDefinitionLine(next)
+        { break }
+        if let setext = setextLevel(next), paragraph.count == 1 {
+          let level = setext
+          blocks.append(.heading(level: level, text: context.parse(paragraph[0])))
+          index += 1
+          paragraph.removeAll()
+          break
+        }
+        paragraph.append(next)
+        index += 1
+      }
+      if !paragraph.isEmpty {
+        blocks.append(.paragraph(context.parse(joinParagraph(paragraph))))
+      }
+    }
+    return blocks
+  }
+
+  private static func joinParagraph(_ lines: [String]) -> String {
+    var result = ""
+    for (offset, line) in lines.enumerated() {
+      if offset > 0 {
+        let previous = lines[offset - 1]
+        let hard = previous.hasSuffix("  ") || previous.hasSuffix("\\")
+        result += hard ? "\n" : " "
+      }
+      var value = line
+      if value.hasSuffix("\\") { value.removeLast() }
+      result += value.trimmingCharacters(in: .whitespaces)
+    }
+    return result
+  }
+
+  private static func atxHeading(_ content: String) -> (level: Int, text: String)? {
+    let hashes = content.prefix { $0 == "#" }.count
+    guard (1...6).contains(hashes) else { return nil }
+    let rest = content.dropFirst(hashes)
+    guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
+    var text = rest.trimmingCharacters(in: .whitespaces)
+    while text.last == "#" { text.removeLast() }
+    return (hashes, text.trimmingCharacters(in: .whitespaces))
+  }
+
+  private static func setextLevel(_ content: String) -> Int? {
+    let trimmed = content.trimmingCharacters(in: .whitespaces)
+    guard trimmed.count >= 1 else { return nil }
+    if trimmed.allSatisfy({ $0 == "=" }) { return 1 }
+    if trimmed.allSatisfy({ $0 == "-" }) { return 2 }
+    return nil
+  }
+
+  private static func isThematicBreak(_ content: String) -> Bool {
+    let marks = content.filter { $0 != " " && $0 != "\t" }
+    guard marks.count >= 3 else { return false }
+    return marks.allSatisfy { $0 == "-" } || marks.allSatisfy { $0 == "*" } || marks.allSatisfy { $0 == "_" }
+  }
+
+  private static func openingFence(_ content: String) -> (Character, Int)? {
+    guard let marker = content.first, marker == "`" || marker == "~" else { return nil }
+    let length = content.prefix { $0 == marker }.count
+    guard length >= 3 else { return nil }
+    if marker == "`", content.dropFirst(length).contains("`") { return nil }
+    return (marker, length)
+  }
+
+  private static func closesFence(_ content: String, marker: Character, length: Int) -> Bool {
+    let run = content.prefix { $0 == marker }.count
+    return run >= length && content.dropFirst(run).allSatisfy(\.isWhitespace)
+  }
+
+  private static func fenceLanguage(_ content: String, marker: Character, length: Int) -> String? {
+    let info = content.dropFirst(length).trimmingCharacters(in: .whitespaces)
+    guard let token = info.split(whereSeparator: \.isWhitespace).first, !token.isEmpty else { return nil }
+    return String(token)
+  }
+
+  private static func listMarker(_ content: String) -> (kind: NativeMarkdownListItem.Kind, rest: String)? {
+    guard let first = content.first else { return nil }
+    var rest: Substring
+    var kind: NativeMarkdownListItem.Kind
+    if first == "-" || first == "*" || first == "+" {
+      rest = content.dropFirst()
+      kind = .unordered
+    } else {
+      let digits = content.prefix(while: \.isNumber)
+      guard (1...9).contains(digits.count), let delimiter = content.dropFirst(digits.count).first,
+        delimiter == "." || delimiter == ")", let number = Int(digits) else { return nil }
+      rest = content.dropFirst(digits.count + 1)
+      kind = .ordered(number)
+    }
+    guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
+    rest = rest.drop(while: { $0 == " " || $0 == "\t" })
+    if rest.hasPrefix("[ ]") || rest.lowercased().hasPrefix("[x]") {
+      let done = rest.lowercased().hasPrefix("[x]")
+      rest = rest.dropFirst(3).drop(while: { $0 == " " || $0 == "\t" })
+      kind = .task(done)
+    }
+    return (kind, String(rest))
+  }
+
+  private static func isLinkDefinitionLine(_ content: String) -> Bool {
+    guard content.first == "[", let close = content.firstIndex(of: "]"), close > content.startIndex else { return false }
+    return content[content.index(after: close)...].first == ":"
+  }
+
+  private static func stripQuote(_ content: String) -> String {
+    var value = content
+    if value.first == ">" { value.removeFirst() }
+    if value.first == " " { value.removeFirst() }
+    return value
+  }
+
+  private static func stripIndent(_ raw: String, max: Int) -> (indent: Int, content: String) {
+    var indent = 0
+    var index = raw.startIndex
+    while index < raw.endIndex, indent < max {
+      let ch = raw[index]
+      if ch == " " { indent += 1 }
+      else if ch == "\t" { indent += 4 }
+      else { break }
+      index = raw.index(after: index)
+    }
+    return (indent, String(raw[index...]))
+  }
+
+  private static func leadingSpaces(_ raw: String) -> Int {
+    var indent = 0
+    for ch in raw {
+      if ch == " " { indent += 1 }
+      else if ch == "\t" { indent += 4 }
+      else { break }
+    }
+    return indent
+  }
+
+  private static func isIndentedCode(_ raw: String) -> Bool {
+    raw.first == "\t" || leadingSpaces(raw) >= 4
+  }
+
+  private static func dropIndent(_ raw: String, count: Int) -> String {
+    var left = count
+    var index = raw.startIndex
+    while index < raw.endIndex, left > 0 {
+      let ch = raw[index]
+      if ch == " " { left -= 1 }
+      else if ch == "\t" { left -= 4 }
+      else { break }
+      index = raw.index(after: index)
+    }
+    return String(raw[index...])
+  }
+
+  private static func normalizeLabel(_ label: String) -> String {
+    label.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+  }
+
+  private static func unquoteDestination(_ value: String) -> String {
+    var text = value
+    if let title = text.firstIndex(of: " ") {
+      let dest = String(text[..<title])
+      if dest.hasPrefix("<"), dest.hasSuffix(">") { return String(dest.dropFirst().dropLast()) }
+      return dest
+    }
+    if text.hasPrefix("<"), text.hasSuffix(">"), text.count >= 2 {
+      text = String(text.dropFirst().dropLast())
+    }
+    return text
+  }
+}
+
+private struct InlineContext {
+  let workspaceRoot: String
+  let definitions: [String: String]
+  var unresolved: Bool
+
+  mutating func parse(_ source: String) -> AttributedString {
+    var parser = NativeInlineParser(source: source, context: self)
+    let result = parser.parse()
+    unresolved = unresolved || parser.context.unresolved
+    return result
+  }
+}
+
+private struct NativeInlineParser {
+  let chars: [Character]
+  var index = 0
+  var context: InlineContext
+  private var closerMemo: [UInt64: Int] = [:]
+
+  init(source: String, context: InlineContext) {
+    self.chars = Array(source)
+    self.context = context
+  }
+
+  mutating func parse(bold: Bool = false, italic: Bool = false, strike: Bool = false, stop: Character? = nil) -> AttributedString {
+    var result = AttributedString()
+    while index < chars.count {
+      if let stop, chars[index] == stop { break }
+      let ch = chars[index]
+      if ch == "\\" {
+        parseEscape(into: &result, bold: bold, italic: italic, strike: strike)
+        continue
+      }
+      if ch == "`" {
+        parseCode(into: &result, bold: bold, italic: italic, strike: strike)
+        continue
+      }
+      if ch == "!", peek(1) == "[" {
+        index += 1
+        if parseLink(into: &result, bold: bold, italic: italic, strike: strike, image: true) { continue }
+        emit("!", into: &result, bold: bold, italic: italic, strike: strike)
+        continue
+      }
+      if ch == "[" {
+        if parseLink(into: &result, bold: bold, italic: italic, strike: strike, image: false) { continue }
+      }
+      if ch == "<", parseAutolink(into: &result, bold: bold, italic: italic, strike: strike) { continue }
+      if startsBareURL() {
+        parseBareURL(into: &result, bold: bold, italic: italic, strike: strike)
+        continue
+      }
+      if ch == "~", peek(1) == "~" {
+        if parseDelimited(marker: "~", length: 2, into: &result, bold: bold, italic: italic, strike: true) { continue }
+      }
+      if ch == "*" || ch == "_" {
+        if parseEmphasis(into: &result, bold: bold, italic: italic, strike: strike) { continue }
+      }
+      emit(String(ch), into: &result, bold: bold, italic: italic, strike: strike)
+      index += 1
+    }
+    return result
+  }
+
+  private mutating func parseEscape(
+    into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) {
+    index += 1
+    guard index < chars.count else {
+      emit("\\", into: &result, bold: bold, italic: italic, strike: strike)
+      return
+    }
+    emit(String(chars[index]), into: &result, bold: bold, italic: italic, strike: strike)
+    index += 1
+  }
+
+  private mutating func parseCode(
+    into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) {
+    let start = index
+    let ticks = runLength("`")
+    var cursor = index
+    while cursor < chars.count {
+      if chars[cursor] == "`" {
+        var length = 0
+        var look = cursor
+        while look < chars.count, chars[look] == "`" {
+          length += 1
+          look += 1
+        }
+        if length == ticks {
+          var code = String(chars[index..<cursor])
+          if code.hasPrefix(" "), code.hasSuffix(" "), code.contains(where: { $0 != " " }) {
+            code = String(code.dropFirst().dropLast())
+          }
+          var piece = AttributedString(code)
+          piece.font = .system(size: Theme.Typography.inlineCodeSize, design: .monospaced)
+            .weight(bold ? .semibold : .regular)
+          piece.backgroundColor = Color.primary.opacity(0.06)
+          if italic { piece.inlinePresentationIntent = .emphasized }
+          if strike { piece.strikethroughStyle = .single }
+          result.append(piece)
+          index = look
+          return
+        }
+        cursor = look
+        continue
+      }
+      cursor += 1
+    }
+    index = start
+    emit("`", into: &result, bold: bold, italic: italic, strike: strike)
+    index += 1
+  }
+
+  private mutating func parseEmphasis(
+    into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) -> Bool {
+    let marker = chars[index]
+    let length = min(3, runLength(marker))
+    guard canOpen(marker: marker, length: length) else { return false }
+    guard let close = findCloser(marker: marker, length: length, from: index + length) else { return false }
+    let innerStart = index + length
+    let nextBold = bold || length >= 2
+    let nextItalic = italic || length == 1 || length == 3
+    var slice = NativeInlineParser(source: String(chars[innerStart..<close]), context: context)
+    let styled = slice.parse(bold: nextBold, italic: nextItalic, strike: strike)
+    context.unresolved = context.unresolved || slice.context.unresolved
+    result.append(styled)
+    index = close + length
+    closerMemo.removeAll()
+    return true
+  }
+
+  private mutating func parseDelimited(
+    marker: Character, length: Int, into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) -> Bool {
+    guard let close = findCloser(marker: marker, length: length, from: index + length) else { return false }
+    let innerStart = index + length
+    var slice = NativeInlineParser(source: String(chars[innerStart..<close]), context: context)
+    let styled = slice.parse(bold: bold, italic: italic, strike: strike)
+    context.unresolved = context.unresolved || slice.context.unresolved
+    result.append(styled)
+    index = close + length
+    return true
+  }
+
+  private mutating func parseLink(
+    into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool, image: Bool
+  ) -> Bool {
+    let start = index
+    guard chars[index] == "[" else { return false }
+    guard let labelEnd = matching(open: "[", close: "]", from: index) else { return false }
+    let label = String(chars[(index + 1)..<labelEnd])
+    var cursor = labelEnd + 1
+    var destination: String?
+    if cursor < chars.count, chars[cursor] == "(" {
+      guard let destEnd = matchingDestination(from: cursor) else { return false }
+      destination = destinationText(from: cursor + 1, to: destEnd)
+      cursor = destEnd + 1
+    } else if cursor < chars.count, chars[cursor] == "[" {
+      guard let refEnd = matching(open: "[", close: "]", from: cursor) else { return false }
+      var ref = String(chars[(cursor + 1)..<refEnd])
+      if ref.isEmpty { ref = label }
+      destination = context.definitions[normalize(ref)]
+      cursor = refEnd + 1
+    } else if let shortcut = context.definitions[normalize(label)] {
+      destination = shortcut
+    } else {
+      return false
+    }
+    guard let destination else { return false }
+    index = cursor
+    var labelParser = NativeInlineParser(source: label, context: context)
+    var styled = labelParser.parse(bold: bold, italic: italic, strike: strike)
+    context.unresolved = context.unresolved || labelParser.context.unresolved
+    if image, styled.characters.isEmpty { styled = AttributedString(label.isEmpty ? "图片" : label) }
+    if let url = resolvedURL(destination) {
+      styled.link = url
+      styled.foregroundColor = Theme.Palette.accent
+      styled.underlineStyle = .single
+      result.append(styled)
+    } else {
+      if looksLocal(destination) { context.unresolved = true }
+      result.append(styled.characters.isEmpty ? AttributedString(label) : styled)
+    }
+    _ = start
+    return true
+  }
+
+  private mutating func parseAutolink(
+    into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) -> Bool {
+    guard let close = chars[index...].firstIndex(of: ">") else { return false }
+    let inner = String(chars[(index + 1)..<close])
+    guard inner.contains(":"), !inner.contains(where: \.isWhitespace) else { return false }
+    let destination = inner.lowercased().hasPrefix("mailto:") || inner.contains("://") ? inner : "mailto:\(inner)"
+    guard let url = resolvedURL(destination) ?? resolvedURL(inner) else { return false }
+    var piece = AttributedString(inner)
+    apply(to: &piece, bold: bold, italic: italic, strike: strike)
+    piece.link = url
+    piece.foregroundColor = Theme.Palette.accent
+    piece.underlineStyle = .single
+    result.append(piece)
+    index = close + 1
+    return true
+  }
+
+  private func startsBareURL() -> Bool {
+    func has(_ prefix: String) -> Bool {
+      let needle = Array(prefix)
+      guard index + needle.count <= chars.count else { return false }
+      for offset in needle.indices where chars[index + offset] != needle[offset] { return false }
+      return index == 0 || !isURLBody(chars[index - 1])
+    }
+    return has("https://") || has("http://") || has("mailto:")
+  }
+
+  private mutating func parseBareURL(
+    into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) {
+    var end = index
+    while end < chars.count, isURLBody(chars[end]) { end += 1 }
+    while end > index, ".,;:!?)]}>".contains(chars[end - 1]) { end -= 1 }
+    let raw = String(chars[index..<end])
+    if let url = resolvedURL(raw) {
+      var piece = AttributedString(raw)
+      apply(to: &piece, bold: bold, italic: italic, strike: strike)
+      piece.link = url
+      piece.foregroundColor = Theme.Palette.accent
+      piece.underlineStyle = .single
+      result.append(piece)
+    } else {
+      emit(raw, into: &result, bold: bold, italic: italic, strike: strike)
+    }
+    index = end
+  }
+
+  private func isURLBody(_ ch: Character) -> Bool {
+    !ch.isWhitespace && ch != "<" && ch != ">" && ch != "[" && ch != "]"
+  }
+
+  private mutating func emit(
+    _ text: String, into result: inout AttributedString, bold: Bool, italic: Bool, strike: Bool
+  ) {
+    var piece = AttributedString(text)
+    apply(to: &piece, bold: bold, italic: italic, strike: strike)
+    result.append(piece)
+  }
+
+  private func apply(to piece: inout AttributedString, bold: Bool, italic: Bool, strike: Bool) {
+    var intent: InlinePresentationIntent = []
+    if bold { intent.insert(.stronglyEmphasized) }
+    if italic { intent.insert(.emphasized) }
+    if !intent.isEmpty { piece.inlinePresentationIntent = intent }
+    if strike { piece.strikethroughStyle = .single }
+  }
+
+  private func peek(_ offset: Int) -> Character? {
+    let next = index + offset
+    return next < chars.count ? chars[next] : nil
+  }
+
+  private func runLength(_ marker: Character) -> Int {
+    var length = 0
+    var cursor = index
+    while cursor < chars.count, chars[cursor] == marker {
+      length += 1
+      cursor += 1
+    }
+    return length
+  }
+
+  private func canOpen(marker: Character, length: Int) -> Bool {
+    let after = index + length
+    guard after <= chars.count else { return false }
+    if after < chars.count, chars[after].isWhitespace { return false }
+    if marker == "_" {
+      let prevWord = index > 0 && (chars[index - 1].isLetter || chars[index - 1].isNumber)
+      let nextWord = after < chars.count && (chars[after].isLetter || chars[after].isNumber)
+      if prevWord && nextWord { return false }
+    }
+    return true
+  }
+
+  private mutating func findCloser(marker: Character, length: Int, from start: Int) -> Int? {
+    let key = (UInt64(start) << 16) | (UInt64(length) << 8) | UInt64(marker.asciiValue ?? 0)
+    if let cached = closerMemo[key] { return cached >= 0 ? cached : nil }
+    var cursor = start
+    var inCode = false
+    var ticks = 0
+    while cursor < chars.count {
+      let ch = chars[cursor]
+      if ch == "\\" {
+        cursor += min(2, chars.count - cursor)
+        continue
+      }
+      if ch == "`" {
+        var run = 0
+        var look = cursor
+        while look < chars.count, chars[look] == "`" {
+          run += 1
+          look += 1
+        }
+        if !inCode {
+          inCode = true
+          ticks = run
+        } else if run == ticks {
+          inCode = false
+        }
+        cursor = look
+        continue
+      }
+      if inCode {
+        cursor += 1
+        continue
+      }
+      if ch == marker {
+        var run = 0
+        var look = cursor
+        while look < chars.count, chars[look] == marker {
+          run += 1
+          look += 1
+        }
+        if run >= length, canClose(marker: marker, at: cursor, length: length) {
+          closerMemo[key] = cursor
+          return cursor
+        }
+        cursor = look
+        continue
+      }
+      cursor += 1
+    }
+    closerMemo[key] = -1
+    return nil
+  }
+
+  private func canClose(marker: Character, at position: Int, length: Int) -> Bool {
+    if position == 0 || chars[position - 1].isWhitespace { return false }
+    if marker == "_" {
+      let after = position + length
+      let prevWord = chars[position - 1].isLetter || chars[position - 1].isNumber
+      let nextWord = after < chars.count && (chars[after].isLetter || chars[after].isNumber)
+      if prevWord && nextWord { return false }
+    }
+    return true
+  }
+
+  private func matching(open: Character, close: Character, from start: Int) -> Int? {
+    var depth = 0
+    var cursor = start
+    while cursor < chars.count {
+      if chars[cursor] == "\\" {
+        cursor += min(2, chars.count - cursor)
+        continue
+      }
+      if chars[cursor] == open { depth += 1 }
+      if chars[cursor] == close {
+        depth -= 1
+        if depth == 0 { return cursor }
+      }
+      cursor += 1
+    }
+    return nil
+  }
+
+  private func matchingDestination(from start: Int) -> Int? {
+    var depth = 0
+    var cursor = start
+    var quote: Character?
+    while cursor < chars.count {
+      let ch = chars[cursor]
+      if ch == "\\" {
+        cursor += min(2, chars.count - cursor)
+        continue
+      }
+      if let current = quote {
+        if ch == current { quote = nil }
+        cursor += 1
+        continue
+      }
+      if ch == "\"" || ch == "'" {
+        quote = ch
+        cursor += 1
+        continue
+      }
+      if ch == "(" { depth += 1 }
+      if ch == ")" {
+        depth -= 1
+        if depth == 0 { return cursor }
+      }
+      cursor += 1
+    }
+    return nil
+  }
+
+  private func destinationText(from start: Int, to end: Int) -> String {
+    var text = String(chars[start..<end]).trimmingCharacters(in: .whitespaces)
+    if text.hasPrefix("<"), let close = text.firstIndex(of: ">") {
+      return String(text[text.index(after: text.startIndex)..<close])
+    }
+    if let space = text.firstIndex(where: \.isWhitespace) {
+      text = String(text[..<space])
+    }
+    return text
+  }
+
+  private func resolvedURL(_ destination: String) -> URL? {
+    let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let url = URL(string: trimmed), ReplyMarkdown.isAllowedLink(url) { return url }
+    if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+      let url = URL(string: encoded), ReplyMarkdown.isAllowedLink(url)
     {
-      return markup
+      return url
     }
-    return markup.withUncheckedChildren(rewritten)
-  }
-
-  mutating func visitHTMLBlock(_ html: HTMLBlock) -> (any Markup)? {
-    Paragraph(Markdown.Text(html.rawHTML))
-  }
-
-  mutating func visitInlineHTML(_ html: InlineHTML) -> (any Markup)? {
-    Markdown.Text(html.rawHTML)
-  }
-
-  mutating func visitLink(_ link: Markdown.Link) -> (any Markup)? {
-    guard let destination = link.destination else { return defaultVisit(link) }
-    if let url = URL(string: destination), ReplyMarkdown.isAllowedLink(url) {
-      return defaultVisit(link)
+    var target = ReplyMarkdown.localFileTarget(trimmed, workspaceRoot: context.workspaceRoot)
+    if target == nil, let decoded = trimmed.removingPercentEncoding, decoded != trimmed {
+      target = ReplyMarkdown.localFileTarget(decoded, workspaceRoot: context.workspaceRoot)
     }
-    var label = link
-    label.destination = ReplyMarkdown.localFileTarget(destination, workspaceRoot: workspaceRoot)
-      .flatMap(LocalReplyLink.encode)
-    if label.destination == nil { hasUnresolvedLink = true }
-    return defaultVisit(label)
+    return target.flatMap(LocalReplyLink.encode).flatMap(URL.init(string:))
+  }
+
+  private func looksLocal(_ destination: String) -> Bool {
+    let value = destination.lowercased()
+    return value.hasPrefix("/") || value.hasPrefix("file:") || value.hasPrefix("./") || value.hasPrefix("../")
+  }
+
+  private func normalize(_ label: String) -> String {
+    label.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
   }
 }
 
@@ -535,9 +1599,13 @@ private final class ReplyLayout {
   private static let listGutter: CGFloat = 28
   private static let inlineCodePad: CGFloat = 8
 
+  private static let bodyFont = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .regular)
+  private static let inlineMonoFont = NSFont.monospacedSystemFont(
+    ofSize: Theme.Typography.inlineCodeSize, weight: .regular)
+
   private static func measure(_ source: String, limit: CGFloat) -> CGFloat {
-    let font = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .regular)
-    let inlineMono = NSFont.monospacedSystemFont(ofSize: Theme.Typography.inlineCodeSize, weight: .regular)
+    let font = bodyFont
+    let inlineMono = inlineMonoFont
     var widest: CGFloat = 0
     var remaining = source.unicodeScalars[...]
     while !remaining.isEmpty {
@@ -599,29 +1667,6 @@ private final class ReplyLayout {
   }
 }
 
-// MARK: - Type
-
-private struct ReplyFontGroup: MarkdownFontGroup {
-  static let shared = Self()
-
-  let body: any CustomCTFontConvertible = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
-  let h1: (any CustomCTFontConvertible)? = NSFont.systemFont(ofSize: 20, weight: .semibold)
-  let h2: (any CustomCTFontConvertible)? = NSFont.systemFont(ofSize: 16, weight: .semibold)
-  let h3: (any CustomCTFontConvertible)? = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
-  let codeBlock: (any CustomCTFontConvertible)? = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-  var blockQuote: (any CustomCTFontConvertible)? { body }
-}
-
-// MARK: - Blocks
-
-private struct ReplyCodeBlockStyle: MarkdownCodeBlockStyle {
-  static let shared = Self()
-
-  func makeBody(configuration: Configuration) -> some View {
-    ReplyCodeBlockView(code: configuration.code, language: configuration.language)
-  }
-}
-
 private struct ReplyCodeBlockView: View {
   let code: String
   let language: String?
@@ -631,6 +1676,7 @@ private struct ReplyCodeBlockView: View {
   @State private var wrapLines = false
   @State private var copied = false
   @State private var copyRevision = 0
+  @State private var asyncHighlight: AttributedString?
 
   var body: some View {
     let descriptor = CodeSyntaxHighlighter.language(language)
@@ -670,8 +1716,7 @@ private struct ReplyCodeBlockView: View {
       .padding(.horizontal, 10).frame(height: 28)
       .background(Theme.Palette.surface.opacity(0.65))
       Hairline()
-      let highlighted = Text(CodeSyntaxHighlighter.highlight(
-        code, language: descriptor.id, isDark: appearance == .dark, prefix: highlightPrefix))
+      let highlighted = Text(highlightedCode(language: descriptor.id))
         .font(.system(size: Theme.Typography.codeSize, design: .monospaced))
         .lineSpacing(3).textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -698,6 +1743,26 @@ private struct ReplyCodeBlockView: View {
       do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
       copied = false
     }
+    .task(id: "\(appearance == .dark)|\(descriptor.id)|\(code.utf8.count)|\(code.hashValue)") {
+      guard code.count > 4000 else {
+        asyncHighlight = nil
+        return
+      }
+      let dark = appearance == .dark
+      let language = descriptor.id
+      let source = code
+      let styled = await Task.detached(priority: .userInitiated) {
+        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        return CodeSyntaxHighlighter.joined(CodeSyntaxHighlighter.highlightLines(lines, language: language, isDark: dark))
+      }.value
+      if !Task.isCancelled { asyncHighlight = styled }
+    }
+  }
+
+  private func highlightedCode(language: String) -> AttributedString {
+    if code.count > 4000 { return asyncHighlight ?? AttributedString(code) }
+    return CodeSyntaxHighlighter.highlight(
+      code, language: language, isDark: appearance == .dark, prefix: highlightPrefix)
   }
 }
 
@@ -860,21 +1925,14 @@ private enum CodeSyntaxHighlighter {
       return AttributedString(text[cursor..<end])
     }
   }
-}
 
-private struct ReplyBlockQuoteStyle: MarkdownBlockQuoteStyle {
-  static let shared = Self()
-
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.content
-      .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
-      .padding(.horizontal, 12).padding(.vertical, 8)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .overlay(alignment: .leading) {
-        Capsule().fill(Theme.Palette.hairlineStrong).frame(width: 3).padding(.vertical, 2)
-      }
-      .background(Theme.Palette.surface.opacity(0.5),
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+  static func joined(_ lines: [AttributedString]) -> AttributedString {
+    var result = AttributedString()
+    for (index, line) in lines.enumerated() {
+      if index > 0 { result.append(AttributedString("\n")) }
+      result.append(line)
+    }
+    return result
   }
 }
 
@@ -1001,6 +2059,8 @@ struct ReplyTableView: View {
 
   private static let wrapColumn: CGFloat = 260
   private static let minColumn: CGFloat = 96
+  private static let bodyFont = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
+  private static let strongFont = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
 
   private func columnWidths(natural: [CGFloat], fitting available: CGFloat) -> [CGFloat] {
     let total = natural.reduce(0, +)
@@ -1011,8 +2071,8 @@ struct ReplyTableView: View {
   private func preparedTable() -> ReplyTableMemo.Content {
     if tableMemo.table == table, tableMemo.workspaceRoot == workspaceRoot,
       let content = tableMemo.content { return content }
-    let body = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
-    let strong = NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold)
+    let body = Self.bodyFont
+    let strong = Self.strongFont
     var natural = Array(repeating: Self.minColumn, count: table.headers.count)
     func measure(_ value: String, column: Int, font: NSFont) -> AttributedString {
       let parsed = inlineText(value)
@@ -1096,19 +2156,24 @@ private struct TableHorizontalScroll<Content: View>: NSViewRepresentable {
     if abs(host.frame.width - next.width) > 0.5 || abs(host.frame.height - next.height) > 0.5 {
       host.frame = CGRect(origin: .zero, size: next)
     }
-    scroll.invalidateIntrinsicContentSize()
+    scroll.updateCachedHeight(next.height)
   }
 }
 
 private final class PreferVerticalOuterScrollView: NSScrollView {
   // When the table fits, forward all wheel input to the transcript.
   var forwardsAllWheels = true
+  private var cachedHeight: CGFloat = 1
+
+  func updateCachedHeight(_ height: CGFloat) {
+    let next = max(1, ceil(height))
+    guard abs(cachedHeight - next) > 0.5 else { return }
+    cachedHeight = next
+    invalidateIntrinsicContentSize()
+  }
 
   override var intrinsicContentSize: NSSize {
-    let height = documentView?.fittingSize.height
-      ?? documentView?.frame.height
-      ?? 1
-    return NSSize(width: NSView.noIntrinsicMetric, height: max(1, ceil(height)))
+    NSSize(width: NSView.noIntrinsicMetric, height: cachedHeight)
   }
 
   override func scrollWheel(with event: NSEvent) {
@@ -1119,64 +2184,6 @@ private final class PreferVerticalOuterScrollView: NSScrollView {
     } else {
       super.scrollWheel(with: event)
     }
-  }
-}
-
-private struct ReplyTableStyle: MarkdownTableStyle {
-  static let shared = Self()
-
-  func makeBody(configuration: Configuration) -> some View {
-    Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-      configuration.table.header
-      ForEach(configuration.table.rows.enumerated(), id: \.offset) { _, row in
-        Hairline()
-        row
-      }
-    }
-    .markdownTableCellPadding(8).padding(12).frame(maxWidth: .infinity, alignment: .leading)
-    .gHairlineBorder(Theme.Metrics.radiusBlock)
-  }
-}
-
-private struct ReplyLinkRenderer: MarkdownLinkRenderer {
-  private func sourceIcon(_ url: URL) -> String {
-    if url.scheme == "mailto" { return "envelope" }
-    let host = url.host?.lowercased() ?? ""
-    func from(_ domain: String) -> Bool { host == domain || host.hasSuffix("." + domain) }
-    if from("github.com") || from("gitlab.com") { return "chevron.left.forwardslash.chevron.right" }
-    if from("youtube.com") || from("youtu.be") { return "play.rectangle" }
-    if from("developer.apple.com") { return "apple.logo" }
-    if from("wikipedia.org") { return "book.closed" }
-    if url.pathExtension.lowercased() == "pdf" { return "doc.richtext" }
-    return "globe"
-  }
-
-  @ViewBuilder func makeBody(configuration: MarkdownLinkRendererConfiguration) -> some View {
-    let url = configuration.url
-    if ReplyMarkdown.isAllowedLink(url) {
-      ReplyLinkView(url: url, symbol: sourceIcon(url)) { configuration.label }
-    } else {
-      configuration.label
-    }
-  }
-}
-
-private struct ReplyLinkView<Label: View>: View {
-  let url: URL
-  let symbol: String
-  @ViewBuilder let label: () -> Label
-
-  var body: some View {
-    Button { NSWorkspace.shared.open(url) } label: {
-      HStack(spacing: 3) {
-        Image(systemName: symbol).font(.system(size: 9)).accessibilityHidden(true)
-        label()
-      }
-      .foregroundStyle(Theme.Palette.link).padding(.horizontal, 3)
-    }
-    .buttonStyle(QuietHoverStyle(radius: 4, fill: Theme.Palette.link.opacity(0.08)))
-    .pointerStyle(.link)
-    .help(url.host ?? url.scheme ?? "")
   }
 }
 
@@ -1195,36 +2202,6 @@ extension LocalReplyLink {
     if info.st_size == 0 { return Data() }
     guard let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
     return data
-  }
-}
-
-private struct LocalFileLinkRenderer: MarkdownLinkRenderer {
-  let workspaceRoot: String
-  let onOpenFile: ((ReplyMarkdown.LocalFileTarget) -> Void)?
-  let onOpenImage: ((URL, String) -> Void)?
-
-  @ViewBuilder func makeBody(configuration: MarkdownLinkRendererConfiguration) -> some View {
-    let url = configuration.url
-    if let target = LocalReplyLink.resolve(url, root: workspaceRoot) {
-      Button {
-        guard LocalReplyLink.resolve(url, root: workspaceRoot) == target else { return }
-        if target.isImage, let onOpenImage {
-          onOpenImage(target.url, target.displayLabel)
-        } else {
-          onOpenFile?(target)
-        }
-      } label: {
-        HStack(spacing: 3) {
-          Image(systemName: target.isImage ? "photo" : "doc.text").font(.system(size: 9.5))
-          configuration.label
-        }
-        .foregroundStyle(Theme.Palette.link)
-      }
-      .buttonStyle(QuietHoverStyle(radius: 4, fill: Theme.Palette.link.opacity(0.08)))
-      .pointerStyle(.link).help(target.url.path)
-    } else {
-      configuration.label
-    }
   }
 }
 

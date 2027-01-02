@@ -19,8 +19,12 @@ final class T3ComposerEditorController {
     setText(text, moveCursorToEnd: true)
   }
 
-  func setText(_ text: String, moveCursorToEnd: Bool) {
-    textView?.setPlainText(text, moveCursorToEnd: moveCursorToEnd)
+  func setText(_ text: String, moveCursorToEnd: Bool, notify: Bool = true) {
+    textView?.setPlainText(text, moveCursorToEnd: moveCursorToEnd, notify: notify)
+  }
+
+  func clearAfterSend() {
+    textView?.setPlainText("", moveCursorToEnd: true, notify: false)
   }
 
   func insertNewlineAtCursor() {
@@ -500,19 +504,48 @@ final class T3NSTextView: NSTextView, @preconcurrency NSTextStorageDelegate {
     }
   }
 
-  func setPlainText(_ text: String, moveCursorToEnd: Bool) {
+  func setPlainText(_ text: String, moveCursorToEnd: Bool, notify: Bool = true) {
+    let coordinator = delegate as? T3ComposerTextView.Coordinator
+    let previousSuppress = coordinator?.isUpdatingFromSwiftUI ?? false
+    if !notify { coordinator?.isUpdatingFromSwiftUI = true }
+    defer { if !notify { coordinator?.isUpdatingFromSwiftUI = previousSuppress } }
     string = text
     applyTypingStyle()
     let cursor = moveCursorToEnd ? text.utf16.count : 0
     setSelectedRange(NSRange(location: cursor, length: 0))
-    didChangeText()
+    if notify {
+      didChangeText()
+    } else {
+      wasEmpty = text.isEmpty
+      pendingEdit = nil
+      syncMeasuredHeight()
+    }
     needsDisplay = true
   }
 
   func syncMeasuredHeight() {
-    guard !hasMarkedText(), !heightPublishScheduled else { return }
+    guard !hasMarkedText() else { return }
+    // Fast path: when TextKit already laid out the glyphs (most single-line edits),
+    // measure inline and skip allocating a Task if height did not change.
+    if let layoutManager, let storage = textStorage,
+      storage.length == 0 || layoutManager.firstUnlaidCharacterIndex() >= storage.length
+    {
+      let height = clampedHeight()
+      guard abs(height - lastPublishedHeight) > 0.5 else { return }
+      lastPublishedHeight = height
+      if !heightPublishScheduled {
+        heightPublishScheduled = true
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { return }
+          self.heightPublishScheduled = false
+          self.onMeasuredHeight(self.lastPublishedHeight)
+        }
+      }
+      return
+    }
+    guard !heightPublishScheduled else { return }
     heightPublishScheduled = true
-    Task { @MainActor [weak self] in
+    DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.heightPublishScheduled = false
       guard !self.hasMarkedText() else { return }

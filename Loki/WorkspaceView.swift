@@ -61,16 +61,10 @@ struct WorkspaceView: View {
   @AppStorage("rosterOrganization") private var rosterOrganizationData = Data()
   @State private var rosterOrganizationCache = RosterOrganizationCache()
   @State private var groupEdit: RosterGroupEdit?
-  @State private var groupName = ""
-  @FocusState private var namingGroup: Bool
   @State private var showArchived = false
   @State private var showRoom = false
   @State private var showConnections = false
   @State private var showNewBot = false
-  @State private var newBotName = ""
-  @State private var newBotAvatar = AvatarStyle(shape: .blob, color: .orange)
-  @FocusState private var namingBot: Bool
-  @State private var chosen: Set<UUID> = []
   // Track split visibility so our custom toggle can always reopen the sidebar.
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @AppStorage("rosterCompact") private var rosterCompact = false
@@ -93,12 +87,12 @@ struct WorkspaceView: View {
     bot.botThreadID.flatMap { id in threads.first { $0.id == id } }
   }
 
-  private func createBot() {
+  private func createBot(name: String, avatar: AvatarStyle) {
     let defaults = NewBotDefaults.resolve(selected: selectedThread, recent: threads, agents: agents)
     let created = workspace.apply(.createBot(
-      name: newBotName, runtime: defaults.runtime,
+      name: name, runtime: defaults.runtime,
       workdir: FileManager.default.homeDirectoryForCurrentUser.path,
-      shape: newBotAvatar.shape.rawValue, color: newBotAvatar.color.rawValue,
+      shape: avatar.shape.rawValue, color: avatar.color.rawValue,
       model: defaults.selection.model, effort: defaults.selection.effort))
     guard created.succeeded, let botID = created.createdID, let bot = workspace.agent(botID) else { return }
     showNewBot = false
@@ -110,10 +104,6 @@ struct WorkspaceView: View {
   }
 
   private func startNewBot() {
-    newBotName = ""
-    newBotAvatar = AvatarStyle(
-      shape: AvatarShape.characterChoices.randomElement() ?? .blob,
-      color: AvatarColor.characterChoices.randomElement() ?? .orange)
     showNewBot = true
   }
 
@@ -169,7 +159,6 @@ struct WorkspaceView: View {
   }
 
   private func openGroupEditor(group: RosterOrganization.Group? = nil, threadID: UUID? = nil) {
-    groupName = group?.name ?? ""
     groupEdit = RosterGroupEdit(groupID: group?.id, threadID: threadID)
   }
 
@@ -338,37 +327,6 @@ struct WorkspaceView: View {
     .help("新建 Bot、群聊或分组")
   }
 
-  private var newBotSheet: some View {
-    let canCreate = !newBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    return VStack(alignment: .leading, spacing: 18) {
-      ZStack {
-        Text("创建 Bot").font(Theme.Typography.h2).frame(maxWidth: .infinity)
-        CloseCircleButton { showNewBot = false }.frame(maxWidth: .infinity, alignment: .trailing)
-      }
-      AvatarPickerPreview(shape: $newBotAvatar.shape, color: $newBotAvatar.color, size: 96)
-      TextField("给你的 Bot 起个名字", text: $newBotName).textFieldStyle(.plain).font(.system(size: 15))
-        .multilineTextAlignment(.center)
-        .focused($namingBot)
-        .defaultFocus($namingBot, true).padding(.horizontal, 12).padding(.vertical, 9)
-        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
-        .gHairlineBorder(Theme.Metrics.radiusRow).accessibilityLabel("Bot 名称")
-        .onSubmit { createBot() }
-      AvatarPicker(shape: $newBotAvatar.shape, color: $newBotAvatar.color, previewSize: 0)
-        .frame(maxWidth: .infinity)
-      HStack(spacing: 12) {
-        Spacer(minLength: 0)
-        Button("取消") { showNewBot = false }
-          .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
-        Button("创建") { createBot() }
-          .keyboardShortcut(.defaultAction).buttonStyle(PrimaryButtonStyle(compact: true))
-          .disabled(!canCreate).opacity(canCreate ? 1 : 0.45)
-      }
-    }
-    .padding(24).frame(width: 440)
-    .background(Theme.Palette.canvas)
-    .onAppear { namingBot = true }
-  }
-
   private func openSearch(in window: NSWindow) {
     guard !searchOpen else { return }
     if let editor = window.firstResponder as? NSTextView {
@@ -506,69 +464,46 @@ struct WorkspaceView: View {
       workspace.syncAllDrafts()
     }
     .sheet(isPresented: $showRoom) {
-      VStack(alignment: .leading, spacing: 14) {
-        Text("创建群聊").font(Theme.Typography.h2)
-        Text("至少选两个 Bot。创建后可在详情「成员」中调整回答顺序；对话中 @ 某个 Bot 可单独提问。")
-          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-        let verified = agents.filter {
+      NewRoomSheetView(
+        agents: agents.filter {
           RuntimeCapabilities.supportsWorker($0.runtime) && !$0.runtime.isTemporarilyHidden
-        }
-        if verified.isEmpty {
-          Text("还没有可用于群聊的 Bot（请先创建 Pi Bot）。")
-            .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-        }
-        if !verified.isEmpty {
-          ScrollView {
-            LazyVStack(spacing: 4) {
-              ForEach(verified) { agent in
-                let checked = chosen.contains(agent.id)
-                Button {
-                  if checked { chosen.remove(agent.id) } else { chosen.insert(agent.id) }
-                } label: {
-                  HStack(spacing: 10) {
-                    AvatarView(style: agent.avatarStyle, size: 28).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                      Text(agent.name).font(Theme.Typography.metaMedium)
-                      Text(agent.domain).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
-                    }
-                    .lineLimit(1)
-                    Spacer()
-                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                      .foregroundStyle(checked ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
-                      .accessibilityHidden(true)
-                  }
-                  .padding(.horizontal, 8).padding(.vertical, 6)
-                  .background(checked ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(QuietHoverStyle(radius: 8))
-                .accessibilityAddTraits(checked ? .isSelected : [])
-              }
-            }
+        },
+        onCancel: { showRoom = false },
+        onCreate: { chosenIDs in
+          let created = workspace.apply(.createRoom(
+            title: "群聊", agentIDs: agents.filter { chosenIDs.contains($0.id) }.map(\.id)))
+          if created.succeeded, let roomID = created.createdID {
+            selection = roomID
+            showRoom = false
           }
-          .frame(maxHeight: 270)
-        }
-        HStack {
-          Button("取消") { showRoom = false }
-            .buttonStyle(QuietChipStyle())
-          Spacer()
-          Button("创建") {
-            let created = workspace.apply(.createRoom(
-              title: "群聊", agentIDs: agents.filter { chosen.contains($0.id) }.map(\.id)))
-            if created.succeeded, let roomID = created.createdID
-            {
-              selection = roomID
-              chosen = []
-              showRoom = false
-            }
-          }
-          .buttonStyle(PrimaryButtonStyle()).disabled(chosen.count < 2)
-        }
-      }
-      .padding(24).frame(width: 460)
-      .background(Theme.Palette.canvas)
+        })
     }
-    .sheet(item: $groupEdit, content: groupEditor)
-    .sheet(isPresented: $showNewBot) { newBotSheet }
+    .sheet(item: $groupEdit) { edit in
+      let initial = edit.groupID.flatMap { id in rosterOrganization.groups.first { $0.id == id }?.name } ?? ""
+      GroupEditorSheetView(
+        edit: edit,
+        initialName: initial,
+        existingGroups: rosterOrganization.groups,
+        onCancel: { groupEdit = nil },
+        onSave: { name in
+          updateRoster {
+            if let groupID = edit.groupID {
+              guard let index = $0.groups.firstIndex(where: { $0.id == groupID }) else { return }
+              $0.groups[index].name = name
+            } else {
+              let group = RosterOrganization.Group(id: UUID(), name: name)
+              $0.groups.append(group)
+              if let id = edit.threadID { $0.groupByThread[id] = group.id }
+            }
+          }
+          groupEdit = nil
+        })
+    }
+    .sheet(isPresented: $showNewBot) {
+      NewBotSheetView(
+        onCancel: { showNewBot = false },
+        onCreate: { name, avatar in createBot(name: name, avatar: avatar) })
+    }
     .overlay {
       if searchOpen {
         SearchCommandPalette(
@@ -767,44 +702,6 @@ struct WorkspaceView: View {
       .padding(.horizontal, 6).padding(.vertical, 7)
   }
 
-  private func groupEditor(_ edit: RosterGroupEdit) -> some View {
-    let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let duplicateName = rosterOrganization.groups.contains {
-      $0.id != edit.groupID && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
-    }
-    return VStack(alignment: .leading, spacing: 14) {
-      Text(edit.groupID == nil ? "新建分组" : "重命名分组").font(Theme.Typography.h2)
-      TextField("分组名称", text: $groupName).textFieldStyle(.plain).font(Theme.Typography.body)
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .gSurface(Theme.Metrics.radiusRow).gHairlineBorder(Theme.Metrics.radiusRow)
-        .focused($namingGroup)
-      if duplicateName {
-        Text("已有同名分组").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
-      }
-      HStack {
-        Spacer()
-        Button("取消") { groupEdit = nil }.keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
-        Button("保存") {
-          updateRoster {
-            if let groupID = edit.groupID {
-              guard let index = $0.groups.firstIndex(where: { $0.id == groupID }) else { return }
-              $0.groups[index].name = name
-            } else {
-              let group = RosterOrganization.Group(id: UUID(), name: name)
-              $0.groups.append(group)
-              if let id = edit.threadID { $0.groupByThread[id] = group.id }
-            }
-          }
-          groupEdit = nil
-        }
-        .keyboardShortcut(.defaultAction).buttonStyle(PrimaryButtonStyle(compact: true))
-        .disabled(name.isEmpty || duplicateName)
-      }
-    }
-    .padding(24).frame(width: 340).background(Theme.Palette.canvas)
-    .defaultFocus($namingGroup, true)
-  }
-
   @ViewBuilder private func conversationActions(
     for entry: WorkspaceRosterEntry, organization: RosterOrganization
   ) -> some View {
@@ -862,6 +759,151 @@ struct WorkspaceView: View {
       _ = workspace.apply(.archive(threadID: thread.id, archived: archived))
       if archived, entry.bot?.id.uuidString == mainBotID { mainBotID = "" }
     }
+  }
+}
+
+private struct NewBotSheetView: View {
+  let onCancel: () -> Void
+  let onCreate: (String, AvatarStyle) -> Void
+  @State private var name = ""
+  @State private var avatar = AvatarStyle(
+    shape: AvatarShape.characterChoices.randomElement() ?? .blob,
+    color: AvatarColor.characterChoices.randomElement() ?? .orange)
+  @FocusState private var namingBot: Bool
+
+  var body: some View {
+    let canCreate = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    VStack(alignment: .leading, spacing: 18) {
+      ZStack {
+        Text("创建 Bot").font(Theme.Typography.h2).frame(maxWidth: .infinity)
+        CloseCircleButton(action: onCancel).frame(maxWidth: .infinity, alignment: .trailing)
+      }
+      AvatarPickerPreview(shape: $avatar.shape, color: $avatar.color, size: 96)
+      TextField("给你的 Bot 起个名字", text: $name).textFieldStyle(.plain).font(.system(size: 15))
+        .multilineTextAlignment(.center)
+        .focused($namingBot)
+        .defaultFocus($namingBot, true).padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
+        .gHairlineBorder(Theme.Metrics.radiusRow).accessibilityLabel("Bot 名称")
+        .onSubmit { if canCreate { onCreate(name, avatar) } }
+      AvatarPicker(shape: $avatar.shape, color: $avatar.color, previewSize: 0)
+        .frame(maxWidth: .infinity)
+      HStack(spacing: 12) {
+        Spacer(minLength: 0)
+        Button("取消", action: onCancel)
+          .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
+        Button("创建") { onCreate(name, avatar) }
+          .keyboardShortcut(.defaultAction).buttonStyle(PrimaryButtonStyle(compact: true))
+          .disabled(!canCreate).opacity(canCreate ? 1 : 0.45)
+      }
+    }
+    .padding(24).frame(width: 440)
+    .background(Theme.Palette.canvas)
+    .onAppear { namingBot = true }
+  }
+}
+
+private struct NewRoomSheetView: View {
+  let agents: [WorkspaceAgent]
+  let onCancel: () -> Void
+  let onCreate: (Set<UUID>) -> Void
+  @State private var chosen: Set<UUID> = []
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("创建群聊").font(Theme.Typography.h2)
+      Text("至少选两个 Bot。创建后可在详情「成员」中调整回答顺序；对话中 @ 某个 Bot 可单独提问。")
+        .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      if agents.isEmpty {
+        Text("还没有可用于群聊的 Bot（请先创建 Pi Bot）。")
+          .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      }
+      if !agents.isEmpty {
+        ScrollView {
+          LazyVStack(spacing: 4) {
+            ForEach(agents) { agent in
+              let checked = chosen.contains(agent.id)
+              Button {
+                if checked { chosen.remove(agent.id) } else { chosen.insert(agent.id) }
+              } label: {
+                HStack(spacing: 10) {
+                  AvatarView(style: agent.avatarStyle, size: 28).accessibilityHidden(true)
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(agent.name).font(Theme.Typography.metaMedium)
+                    Text(agent.domain).font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textSecondary)
+                  }
+                  .lineLimit(1)
+                  Spacer()
+                  Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(checked ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+                    .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .background(checked ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+              }
+              .buttonStyle(QuietHoverStyle(radius: 8))
+              .accessibilityAddTraits(checked ? .isSelected : [])
+            }
+          }
+        }
+        .frame(maxHeight: 270)
+      }
+      HStack {
+        Button("取消", action: onCancel)
+          .buttonStyle(QuietChipStyle())
+        Spacer()
+        Button("创建") { onCreate(chosen) }
+          .buttonStyle(PrimaryButtonStyle()).disabled(chosen.count < 2)
+      }
+    }
+    .padding(24).frame(width: 460)
+    .background(Theme.Palette.canvas)
+  }
+}
+
+private struct GroupEditorSheetView: View {
+  let edit: RosterGroupEdit
+  let existingGroups: [RosterOrganization.Group]
+  let onCancel: () -> Void
+  let onSave: (String) -> Void
+  @State private var groupName: String
+  @FocusState private var namingGroup: Bool
+
+  init(
+    edit: RosterGroupEdit, initialName: String, existingGroups: [RosterOrganization.Group],
+    onCancel: @escaping () -> Void, onSave: @escaping (String) -> Void
+  ) {
+    self.edit = edit
+    self.existingGroups = existingGroups
+    self.onCancel = onCancel
+    self.onSave = onSave
+    _groupName = State(initialValue: initialName)
+  }
+
+  var body: some View {
+    let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let duplicateName = existingGroups.contains {
+      $0.id != edit.groupID && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+    }
+    VStack(alignment: .leading, spacing: 14) {
+      Text(edit.groupID == nil ? "新建分组" : "重命名分组").font(Theme.Typography.h2)
+      TextField("分组名称", text: $groupName).textFieldStyle(.plain).font(Theme.Typography.body)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .gSurface(Theme.Metrics.radiusRow).gHairlineBorder(Theme.Metrics.radiusRow)
+        .focused($namingGroup)
+      if duplicateName {
+        Text("已有同名分组").font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+      }
+      HStack {
+        Spacer()
+        Button("取消", action: onCancel).keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
+        Button("保存") { onSave(name) }
+          .keyboardShortcut(.defaultAction).buttonStyle(PrimaryButtonStyle(compact: true))
+          .disabled(name.isEmpty || duplicateName)
+      }
+    }
+    .padding(24).frame(width: 340).background(Theme.Palette.canvas)
+    .defaultFocus($namingGroup, true)
   }
 }
 

@@ -407,26 +407,33 @@ private struct MenuIndicator: View {
 
 private struct WorkspaceOpenMenu: View {
   let callbacks: T3InspectorCallbacks
-  private static let finderIcon = NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
-  private static let resolvedApps: [(name: String, identifier: String, url: URL?)] = [
-    ("终端", "com.apple.Terminal"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
-    ("Visual Studio Code", "com.microsoft.VSCode"), ("Xcode", "com.apple.dt.Xcode"),
-  ].map { name, identifier in
-    (name, identifier, NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier))
+  @State private var resolvedApps: [(name: String, identifier: String, url: URL?)] = [
+    ("终端", "com.apple.Terminal", nil),
+    ("Cursor", "com.todesktop.230313mzl4w4u92", nil),
+    ("Visual Studio Code", "com.microsoft.VSCode", nil),
+    ("Xcode", "com.apple.dt.Xcode", nil),
+  ]
+
+  private static let cachedApps = AppLookupCache()
+
+  @MainActor
+  private final class AppLookupCache {
+    var loaded = false
+    var apps: [(name: String, identifier: String, url: URL?)] = []
   }
 
   var body: some View {
     HStack(spacing: 0) {
       Button(action: callbacks.onOpenInFinder) {
         HStack(spacing: 8) {
-          Image(nsImage: Self.finderIcon).resizable().frame(width: 16, height: 16)
+          Image(systemName: "macwindow").frame(width: 16).foregroundStyle(Theme.Palette.textSecondary)
             .accessibilityHidden(true)
           Text("在 Finder 中打开")
         }.inspectorRow()
       }
       Menu {
         Button("在 Finder 中打开", systemImage: "folder", action: callbacks.onOpenInFinder)
-        ForEach(Self.resolvedApps, id: \.identifier) { app in
+        ForEach(resolvedApps, id: \.identifier) { app in
           Button("在 \(app.name) 中打开") {
             if let url = app.url { callbacks.onOpenInApp(url) }
           }.disabled(app.url == nil)
@@ -436,6 +443,25 @@ private struct WorkspaceOpenMenu: View {
       } label: {
         MenuIndicator().frame(width: 28, height: 28).contentShape(Rectangle())
       }.menuStyle(.button).menuIndicator(.hidden).accessibilityLabel("打开方式").help("打开方式")
+    }
+    .task {
+      if Self.cachedApps.loaded {
+        resolvedApps = Self.cachedApps.apps
+        return
+      }
+      let targets = [
+        ("终端", "com.apple.Terminal"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
+        ("Visual Studio Code", "com.microsoft.VSCode"), ("Xcode", "com.apple.dt.Xcode"),
+      ]
+      let found = await Task.detached(priority: .utility) {
+        targets.map { name, identifier in
+          (name, identifier, NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier))
+        }
+      }.value
+      guard !Task.isCancelled else { return }
+      Self.cachedApps.apps = found
+      Self.cachedApps.loaded = true
+      resolvedApps = found
     }
   }
 }
@@ -577,7 +603,7 @@ private struct T3InspectorMachineMetricsView: View {
           diskUsedBytes: sample.diskUsedBytes,
           diskTotalBytes: sample.diskTotalBytes)
         if load != next { load = next }
-        try? await Task.sleep(for: .seconds(3))
+        try? await Task.sleep(for: .seconds(5))
       }
     }
   }
@@ -621,12 +647,11 @@ private struct MetricRow: View {
   var body: some View {
     GridRow {
       Text(label).inspectorDetail().frame(width: 46, height: 28, alignment: .leading)
-      GeometryReader { geometry in
-        Capsule().fill(Theme.Palette.inspectorBarTrack)
-          .overlay(alignment: .leading) {
-            Capsule().fill(tint).frame(width: geometry.size.width * progress)
-          }
-      }.frame(minWidth: 22).frame(height: 3)
+      Capsule().fill(Theme.Palette.inspectorBarTrack)
+        .overlay(alignment: .leading) {
+          Capsule().fill(tint).scaleEffect(x: progress, y: 1, anchor: .leading)
+        }
+        .frame(minWidth: 22).frame(height: 3)
       Text(value).inspectorDetail().monospaced().minimumScaleFactor(0.8).layoutPriority(1)
         .gridColumnAlignment(.trailing)
     }

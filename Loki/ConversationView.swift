@@ -33,9 +33,10 @@ struct ConversationView: View {
   @State private var showMembers = false
   @AppStorage("loki.rightInspectorOpen") private var showDetails = true
   @AppStorage("loki.rightInspectorWidth") private var savedDetailsWidth = 288.0
-  @GestureState private var detailsDrag: CGFloat = 0
   @State private var inspectorTab = T3InspectorTab.overview
   @State private var previewedArtifact: ConversationArtifact?
+  @State private var previewedFile: LocalFilePreviewItem?
+  @State private var previewedImage: ImageLightboxItem?
   @State private var follow = true
   @State private var scrollToBottomNonce = 0
   @State private var seenFinishedWorkerIDs: Set<UUID> = []
@@ -68,6 +69,7 @@ struct ConversationView: View {
   @State private var editorController = T3ComposerEditorController()
   @State private var voiceController = T3VoiceDictationController()
   @State private var derivedCache = TranscriptDerivedCache()
+  @State private var rowActions = MessageRowActionSink()
 
   private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
   private var composerDraft: ComposerDraftContent { workspace.composerDraft(in: threadID) }
@@ -89,8 +91,19 @@ struct ConversationView: View {
   }
 
   private func scrollToBottom() {
-    follow = true
-    scrollToBottomNonce &+= 1
+    // `follow` already snaps via TranscriptScroll.onChange. Bumping the nonce as well
+    // would schedule a second back-to-back scroll/layout pass.
+    if follow {
+      scrollToBottomNonce &+= 1
+    } else {
+      follow = true
+    }
+  }
+
+  private func followLatestAfterSend() {
+    unreadDividerSequence = nil
+    // Already pinned to the bottom: the incoming row's size-change anchor keeps follow.
+    if !follow { follow = true }
   }
 
   private func jumpTo(_ messageID: UUID) {
@@ -134,33 +147,12 @@ struct ConversationView: View {
   }
 
   var body: some View {
-    GeometryReader { geometry in
-      let inspectorVisible = showDetails && geometry.size.width >= 680
-      let maxDetailsWidth = max(244, min(400, geometry.size.width - 340))
-      let detailsWidth = min(maxDetailsWidth, max(244, savedDetailsWidth - detailsDrag))
-      HStack(spacing: 0) {
-        chatColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
-        if inspectorVisible {
-          InspectorResizeHandle(dragging: detailsDrag != 0)
-            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-              .updating($detailsDrag) { value, state, _ in state = value.translation.width }
-              .onEnded { value in
-                savedDetailsWidth = min(maxDetailsWidth, max(244, savedDetailsWidth - value.translation.width))
-              })
-            .accessibilityLabel("调整详情栏宽度")
-            .accessibilityValue("\(Int(detailsWidth)) 点")
-            .accessibilityAdjustableAction { direction in
-              switch direction {
-              case .increment: savedDetailsWidth = min(maxDetailsWidth, detailsWidth + 16)
-              case .decrement: savedDetailsWidth = max(244, detailsWidth - 16)
-              @unknown default: break
-              }
-            }
-          rightInspector
-            .frame(width: detailsWidth)
-        }
-      }
-    }
+    ConversationColumnSplit(
+      showDetails: showDetails,
+      savedDetailsWidth: $savedDetailsWidth,
+      chat: chatColumn,
+      inspector: inspectorHost
+    )
     .background(Theme.Palette.canvas)
     .onChange(of: searchJump, initial: true) { _, request in
       guard let request else { return }
@@ -237,6 +229,10 @@ struct ConversationView: View {
         ArtifactPreview(item: artifact, directory: directory)
       }
     }
+    .sheet(item: $previewedFile) { item in
+      LocalFilePreviewSheet(target: item.target, workspaceRoot: thread.workingDirectory)
+    }
+    .sheet(item: $previewedImage) { ImageLightboxSheet(item: $0) }
     .alert("未完成操作", isPresented: Binding(get: { actionError != nil },
       set: { if !$0 { actionError = nil } })) {
       Button("好") { actionError = nil }
@@ -245,7 +241,10 @@ struct ConversationView: View {
     }
     .onDisappear {
       voiceController.cancel()
-      workspace.syncDraft(in: threadID)
+      let draft = composerDraft
+      if draft.text != thread.draft || !draft.attachments.isEmpty || draft.replyToID != nil {
+        workspace.syncDraft(in: threadID)
+      }
       workspace.unwatch(threadID)
     }
   }
@@ -266,7 +265,7 @@ struct ConversationView: View {
     "\(threadID.uuidString)|\(thread.workingDirectory)|\(gitRefreshNonce)"
   }
 
-  private var rightInspector: some View {
+  private var inspectorHost: some View {
     let workerIDs = Set(store.workspaceActiveWorkerIDs(in: threadID))
     let isBusy = store.workspaceIsBusy(threadID)
     let activeWorkers = messages.filter { workerIDs.contains($0.id) }.map { worker in
@@ -297,7 +296,12 @@ struct ConversationView: View {
           isRunning: false,
           canStop: false)
       }
-    let status = inspectorStatus(working: isBusy || !activeWorkers.isEmpty)
+    let working = isBusy || !activeWorkers.isEmpty
+    let status: (label: String, tone: StatusTone) = {
+      if thread.archived { return ("已归档", .idle) }
+      if working { return ("工作中", .warning) }
+      return computerCheckStatus
+    }()
     let modelSummary: String = {
       if let bot {
         let model = bot.model.isEmpty ? "CLI 默认" : bot.model
@@ -327,8 +331,11 @@ struct ConversationView: View {
       },
       localBranches: gitSnapshot.localBranches)
     let members = thread.members.sorted { $0.position < $1.position }.compactMap { $0.agentID.flatMap(workspace.agent) }
-    return T3RightInspector(
-      tab: $inspectorTab,
+    return ConversationInspectorHost(
+      threadID: threadID,
+      store: store,
+      tabValue: inspectorTab,
+      inspectorTab: $inspectorTab,
       isGroup: thread.kind == .group,
       runtime: bot?.runtime,
       modelSummary: modelSummary,
@@ -338,62 +345,30 @@ struct ConversationView: View {
       savedTasks: thread.savedTasks,
       gitInfo: gitInfo,
       activeWorkers: activeWorkers,
-      pastWorkers: pastWorkers,
+      pastWorkers: Array(pastWorkers),
       groupMembers: members,
       contextUsage: usage,
-      machineLoad: nil,
-      callbacks: inspectorCallbacks,
       onClose: { showDetails = false },
-      libraryContent: {
-        ConversationLibraryPane(
-          threadID: threadID, store: store, jumpTo: jumpTo, openArtifact: { previewedArtifact = $0 })
-      },
-      settingsContent: {
-        ConversationSettingsPane(
-          threadID: threadID, store: store, editMembers: { showMembers = true }, jumpTo: jumpTo)
-      })
-  }
-
-  private var inspectorCallbacks: T3InspectorCallbacks {
-    T3InspectorCallbacks(
+      jumpTo: jumpTo,
+      openArtifact: { previewedArtifact = $0 },
+      editMembers: { showMembers = true },
       onOpenComputerSettings: { configuringComputer = true },
       onChooseWorkdir: chooseWorkingDirectory,
-      onOpenInFinder: {
-        guard !thread.workingDirectory.isEmpty else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: (thread.workingDirectory as NSString).expandingTildeInPath, isDirectory: true))
-      },
-      onOpenInApp: { appURL in
-        guard !thread.workingDirectory.isEmpty else { return }
-        let dirURL = URL(fileURLWithPath: (thread.workingDirectory as NSString).expandingTildeInPath, isDirectory: true)
-        NSWorkspace.shared.open([dirURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
-      },
-      onCopyPath: {
-        guard !thread.workingDirectory.isEmpty else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(thread.workingDirectory, forType: .string)
-      },
       onAddRoutine: {
         routineInitialPrompt = composerDraft.text
         teachingRoutine = true
       },
+      onSwitchBranch: switchGitBranch,
+      onRefreshGit: { gitRefreshNonce &+= 1 },
+      onStopWorker: { workerID in _ = workspace.apply(.stopWorker(messageID: workerID)) },
       onRunRoutine: { taskID in _ = workspace.apply(.runTask(threadID: threadID, taskID: taskID)) },
       onToggleRoutinePause: { taskID, paused in
         _ = workspace.apply(.pauseTask(threadID: threadID, taskID: taskID, paused: paused))
       },
-      onSwitchBranch: switchGitBranch,
-      onRefreshGit: { gitRefreshNonce &+= 1 },
-      onStopWorker: { workerID in _ = workspace.apply(.stopWorker(messageID: workerID)) },
-      onJumpToMessage: jumpTo,
       onOpenPersonalAgent: { if bot != nil { personalAgentTab = .subscriptions } },
-      onEditMembers: { showMembers = true },
-      onOpenSettingsTab: { inspectorTab = .settings })
-  }
-
-  private func inspectorStatus(working: Bool) -> (label: String, tone: StatusTone) {
-    if thread.archived { return ("已归档", .idle) }
-    if working { return ("工作中", .warning) }
-    return computerCheckStatus
+      onOpenSettingsTab: { inspectorTab = .settings }
+    )
+    .equatable()
   }
 
   private func chooseWorkingDirectory() {
@@ -499,8 +474,28 @@ struct ConversationView: View {
       }
       let newReplies = follow || latestReply <= readReplySequence ? 0 : visible.reversed()
         .prefix { $0.sequence > readReplySequence }.count(where: \.isTranscriptReply)
-      let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
       let busy = store.workspaceIsBusy(threadID)
+      let _ = refreshRowActions(visible: visible, derived: derived, newest: newest, busy: busy)
+      ConversationEquatableStage(token: ConversationTranscriptStageToken(
+        messages: visible,
+        follow: follow,
+        scrolled: scrolled,
+        scrollToBottomNonce: scrollToBottomNonce,
+        highlightedMessageID: highlightedMessageID,
+        transcriptJump: transcriptJump,
+        composerDockHeight: composerDockHeight,
+        quote: quote,
+        unreadDividerSequence: unreadDividerSequence,
+        readReplySequence: readReplySequence,
+        seenFinishedWorkerIDs: seenFinishedWorkerIDs,
+        requestedWorkerID: requestedWorkerID,
+        queuedIDs: queuedMessages.map(\.id),
+        gitSnapshot: gitSnapshot,
+        workingDirectory: thread.workingDirectory,
+        archived: thread.archived,
+        busy: busy,
+        composerFocused: composerFocused
+      )) {
       ZStack(alignment: .bottom) {
         TranscriptScroll(
           messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
@@ -512,77 +507,42 @@ struct ConversationView: View {
         ) { index, message in
           let context = derived.rows[index]
           let retry = retryAction(for: message, at: index, prompt: context.prompt, newest: newest, busy: busy)
-          VStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) {
-            if context.showsDaySeparator {
-              DaySeparator(date: message.createdAt)
-            }
-            if message.id == unreadDividerID {
-              HStack(spacing: 10) {
-                unreadRule
-                Text("新消息").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.unread)
-                  .padding(.horizontal, 9).padding(.vertical, 3)
-                  .glassEffect(.regular.tint(Theme.Palette.glassTint), in: .capsule)
-                  .gHairlineBorder(999, color: Theme.Palette.unread.opacity(0.28))
-                unreadRule
-              }
-              .padding(.horizontal, Theme.Metrics.gutter)
-              .accessibilityElement(children: .combine)
-            }
-            if let handoff = context.handoff {
-              HStack(spacing: 6) {
-                Image(systemName: "arrow.left.arrow.right").font(.system(size: 10, weight: .medium))
-                Text("上下文交接")
-                T3HarnessMark(runtime: handoff.from.runtime, size: 13)
-                Text(handoff.from.label)
-                Image(systemName: "arrow.right").font(.system(size: 9, weight: .medium))
-                T3HarnessMark(runtime: handoff.to.runtime, size: 13)
-                Text(handoff.to.label)
-              }
-              .lineLimit(1).truncationMode(.middle)
-              .font(Theme.Typography.meta)
-              .foregroundStyle(Theme.Palette.textSecondary)
-              .padding(.horizontal, Theme.Metrics.gutter)
-              .padding(.vertical, 4)
-            }
-            let isNew = message.id == newest && Date.now.timeIntervalSince(message.createdAt) < 2
-            EquatableMessageRow(
-              workspaceRoot: thread.workingDirectory,
-              message: message,
-              agentName: byline(for: message),
-              showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
-                || message.run?.isDemo == true
-                || (message.senderAgentID != nil
-                  && message.senderAgentID != thread.agentID),
-              avatar: message.role == .user ? nil : avatar(for: message),
-              activity: message.run?.status == .running ? store.workspaceActivity(forMessage: message.id) : nil,
-              canRetry: retry != nil,
-              retry: retry,
-              isHighlighted: highlightedMessageID == message.id,
-              canReply: !thread.archived,
-              jumpTo: jumpTo,
-              reply: thread.archived ? nil : {
-                composerDraft.replyToID = message.id
-                composerFocused = true
-                editorController.focus()
-              },
-              recallQueued: nil,
-              openArtifact: { previewedArtifact = $0 },
-              react: { emoji in
-                _ = workspace.apply(.setReaction(messageID: message.id, reaction: message.reaction == emoji ? nil : emoji))
-              }
-            )
-            .equatable()
-            // Keep one identity per row: a newer message must not rebuild a reply that is still streaming.
-            .gEntrance(isNew: isNew)
-          }
-          .padding(.bottom, context.spacingAfter)
+          let isNew = message.id == newest && Date.now.timeIntervalSince(message.createdAt) < 2
+          EquatableTranscriptRow(
+            message: message,
+            isHighlighted: highlightedMessageID == message.id,
+            dateDivider: context.showsDaySeparator,
+            showUnreadDivider: message.id == unreadDividerID,
+            avatar: message.role == .user ? nil : avatar(for: message),
+            byline: byline(for: message),
+            canRetry: retry != nil,
+            workingDirectory: thread.workingDirectory,
+            isDirect: thread.kind == .direct,
+            isArchived: thread.archived,
+            showSpeakerIdentity: thread.kind == .group || message.isWorkerTask
+              || message.run?.isDemo == true
+              || (message.senderAgentID != nil
+                && message.senderAgentID != thread.agentID),
+            activity: message.run?.status == .running ? store.workspaceActivity(forMessage: message.id) : nil,
+            handoff: context.handoff,
+            spacingAfter: context.spacingAfter,
+            actions: rowActions,
+            workspace: workspace
+          )
+          .equatable()
+          // Keep one identity per row: a newer message must not rebuild a reply that is still streaming.
+          .gEntrance(isNew: isNew)
         }
         .onAppear {
           unreadDividerSequence = thread.firstUnreadReplySequence
           if follow && searchJump == nil {
             seenFinishedWorkerIDs.formUnion(finishedWorkerIDs)
-            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
-            _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply))
+            if thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true {
+              _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
+            }
+            if let first = thread.firstUnreadReplySequence, first <= latestReply {
+              _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply))
+            }
           }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LokiScrollToLatest"))) { note in
@@ -592,7 +552,9 @@ struct ConversationView: View {
         .onChange(of: latestReply, initial: true) { _, latest in
           if follow {
             readReplySequence = max(readReplySequence, latest)
-            if searchJump == nil { _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latest)) }
+            if searchJump == nil, let first = thread.firstUnreadReplySequence, first <= latest {
+              _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latest))
+            }
           }
         }
         .onChange(of: thread.firstUnreadReplySequence) { _, first in
@@ -603,15 +565,21 @@ struct ConversationView: View {
         .onChange(of: finishedWorkerIDs, initial: true) { _, ids in
           if follow {
             seenFinishedWorkerIDs.formUnion(ids)
-            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
+            if thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true {
+              _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
+            }
           }
         }
         .onChange(of: follow) { _, following in
           if following {
             readReplySequence = max(readReplySequence, latestReply)
             seenFinishedWorkerIDs.formUnion(finishedWorkerIDs)
-            _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
-            _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply))
+            if thread.hasUnreadTaskUpdate == true || thread.hasUnreadTaskFailure == true {
+              _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID))
+            }
+            if let first = thread.firstUnreadReplySequence, first <= latestReply {
+              _ = workspace.apply(.markRepliesRead(threadID: threadID, through: latestReply))
+            }
           }
         }
         .onChange(of: thread.hasUnreadTaskUpdate) { _, unread in
@@ -634,59 +602,7 @@ struct ConversationView: View {
             .gAnimation(Theme.Motion.pill, value: follow)
         }
         .overlay(alignment: .bottom) {
-          GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-              if !follow, let first = unseenUpdates.first {
-                let labelText: String = {
-                  if unseenUpdates.count > 1 { return "\(unseenUpdates.count) 条新任务动态" }
-                  return first.failed ? "任务失败" : "新任务结果"
-                }()
-                Button {
-                  seenFinishedWorkerIDs.insert(first.id)
-                  jumpTo(first.id)
-                  if unseenUpdates.count <= 1 { _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID)) }
-                } label: {
-                  Label(labelText, systemImage: "arrow.down").font(Theme.Typography.meta)
-                    .foregroundStyle(Theme.Palette.textPrimary)
-                    .padding(.horizontal, 10).frame(height: 32)
-                    .contentShape(Capsule())
-                    .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
-                    .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
-                }
-                .buttonStyle(PressableButtonStyle())
-                .transition(.scale(scale: 0.86).combined(with: .opacity))
-              }
-              if !follow && !visible.isEmpty {
-                Button {
-                  scrollToBottom()
-                } label: {
-                  if newReplies > 0 {
-                    HStack(spacing: 6) {
-                      Circle().fill(Theme.Palette.unread).frame(width: 6, height: 6)
-                      Text(newReplyLabel).font(Theme.Typography.meta)
-                    }
-                      .padding(.horizontal, 10).frame(height: 32)
-                      .foregroundStyle(Theme.Palette.textPrimary).contentShape(Capsule())
-                      .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
-                      .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
-                  } else {
-                    Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold))
-                      .foregroundStyle(Theme.Palette.textPrimary).frame(width: 32, height: 32)
-                      .contentShape(Circle())
-                      .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle)
-                      .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
-                  }
-                }
-                .buttonStyle(PressableButtonStyle()).accessibilityLabel(newReplies > 0 ? newReplyLabel : "回到底部")
-                .help("跳到最新消息")
-                .transition(.scale(scale: 0.86).combined(with: .opacity))
-              }
-            }
-          }
-          .padding(.bottom, composerDockHeight + 8)
-          .gAnimation(Theme.Motion.pop, value: follow)
-          .gAnimation(Theme.Motion.pop, value: newReplies > 0)
-          .gAnimation(Theme.Motion.pop, value: unseenUpdates.isEmpty)
+          transcriptControls(unseenUpdates: unseenUpdates, newReplies: newReplies, hasMessages: !visible.isEmpty)
         }
         .overlay(alignment: .topLeading) {
           if let quote, quote.rect.intersects(CGRect(origin: .zero, size: quote.container)) {
@@ -722,7 +638,7 @@ struct ConversationView: View {
           onSwitchBranch: switchGitBranch,
           onRefreshGit: { gitRefreshNonce &+= 1 },
           onError: { actionError = $0 },
-          onFollowLatest: { scrollToBottom(); unreadDividerSequence = nil }) {
+          onFollowLatest: followLatestAfterSend) {
           if !activeWorkers.isEmpty {
             LiveWorkersCapsule(workers: activeWorkers, threadID: threadID, store: store,
               requestedWorkerID: requestedWorkerID)
@@ -746,11 +662,95 @@ struct ConversationView: View {
           if abs(composerDockHeight - height) > 0.5 { composerDockHeight = height }
         }
       }
+      }
+      .equatable()
     }
   }
 
-  private var unreadRule: some View {
-    Rectangle().fill(Theme.Palette.unread.opacity(0.28)).frame(height: 0.5)
+  private func transcriptControls(
+    unseenUpdates: [FinishedWorker], newReplies: Int, hasMessages: Bool
+  ) -> some View {
+    let newReplyLabel = newReplies == 1 ? "新消息" : "\(newReplies) 条新消息"
+    return GlassEffectContainer(spacing: 8) {
+      HStack(spacing: 8) {
+        if !follow, let first = unseenUpdates.first {
+          let labelText: String = {
+            if unseenUpdates.count > 1 { return "\(unseenUpdates.count) 条新任务动态" }
+            return first.failed ? "任务失败" : "新任务结果"
+          }()
+          Button {
+            seenFinishedWorkerIDs.insert(first.id)
+            jumpTo(first.id)
+            if unseenUpdates.count <= 1 { _ = workspace.apply(.markTaskUpdatesRead(threadID: threadID)) }
+          } label: {
+            Label(labelText, systemImage: "arrow.down").font(Theme.Typography.meta)
+              .foregroundStyle(Theme.Palette.textPrimary)
+              .padding(.horizontal, 10).frame(height: 32)
+              .contentShape(Capsule())
+              .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
+              .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
+          }
+          .buttonStyle(PressableButtonStyle())
+          .transition(.scale(scale: 0.86).combined(with: .opacity))
+        }
+        if !follow && hasMessages {
+          Button {
+            scrollToBottom()
+          } label: {
+            if newReplies > 0 {
+              HStack(spacing: 6) {
+                Circle().fill(Theme.Palette.unread).frame(width: 6, height: 6)
+                Text(newReplyLabel).font(Theme.Typography.meta)
+              }
+                .padding(.horizontal, 10).frame(height: 32)
+                .foregroundStyle(Theme.Palette.textPrimary).contentShape(Capsule())
+                .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .capsule)
+                .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
+            } else {
+              Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.Palette.textPrimary).frame(width: 32, height: 32)
+                .contentShape(Circle())
+                .glassEffect(.regular.tint(Theme.Palette.glassTint).interactive(), in: .circle)
+                .shadow(color: Theme.Palette.composerShadow, radius: 6, y: 2)
+            }
+          }
+          .buttonStyle(PressableButtonStyle()).accessibilityLabel(newReplies > 0 ? newReplyLabel : "回到底部")
+          .help("跳到最新消息")
+          .transition(.scale(scale: 0.86).combined(with: .opacity))
+        }
+      }
+    }
+    .padding(.bottom, composerDockHeight + 8)
+    .gAnimation(Theme.Motion.pop, value: follow)
+    .gAnimation(Theme.Motion.pop, value: newReplies > 0)
+    .gAnimation(Theme.Motion.pop, value: unseenUpdates.isEmpty)
+  }
+
+  private func refreshRowActions(
+    visible: [WorkspaceMessage], derived: TranscriptDerivedCache.Derived, newest: UUID?, busy: Bool
+  ) {
+    rowActions.jumpTo = jumpTo
+    rowActions.openArtifact = { previewedArtifact = $0 }
+    rowActions.openImage = { previewedImage = $0 }
+    rowActions.openFile = { previewedFile = $0 }
+    rowActions.reply = { messageID in
+      guard !thread.archived else { return }
+      composerDraft.replyToID = messageID
+      composerFocused = true
+      editorController.focus()
+    }
+    rowActions.react = { message, emoji in
+      _ = workspace.apply(.setReaction(
+        messageID: message.id, reaction: message.reaction == emoji ? nil : emoji))
+    }
+    var retries: [UUID: () -> Void] = [:]
+    for (index, message) in visible.enumerated() {
+      let prompt = derived.rows.indices.contains(index) ? derived.rows[index].prompt : nil
+      if let retry = retryAction(for: message, at: index, prompt: prompt, newest: newest, busy: busy) {
+        retries[message.id] = retry
+      }
+    }
+    rowActions.retries = retries
   }
 
   private var welcomeHero: some View {
@@ -851,6 +851,223 @@ struct ConversationView: View {
     editorController.setTextAndMoveCursorToEnd(draft.text)
     composerFocused = true
     editorController.focus()
+  }
+}
+
+private struct ConversationTranscriptStageToken: Equatable {
+  var messages: [WorkspaceMessage]
+  var follow: Bool
+  var scrolled: Bool
+  var scrollToBottomNonce: Int
+  var highlightedMessageID: UUID?
+  var transcriptJump: TranscriptJump?
+  var composerDockHeight: CGFloat
+  var quote: QuoteSelection?
+  var unreadDividerSequence: Int?
+  var readReplySequence: Int
+  var seenFinishedWorkerIDs: Set<UUID>
+  var requestedWorkerID: UUID?
+  var queuedIDs: [UUID]
+  var gitSnapshot: GitWorkspaceSnapshot
+  var workingDirectory: String
+  var archived: Bool
+  var busy: Bool
+  var composerFocused: Bool
+}
+
+private struct ConversationEquatableStage<Content: View>: View, Equatable {
+  let token: ConversationTranscriptStageToken
+  @ViewBuilder var content: () -> Content
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.token == rhs.token
+  }
+
+  var body: some View { content() }
+}
+
+/// Owns inspector width, divider drag, and container measurement so those
+/// invalidations never wrap `TranscriptScroll` in a GeometryReader.
+private struct ConversationColumnSplit<Chat: View, Inspector: View>: View {
+  let showDetails: Bool
+  @Binding var savedDetailsWidth: Double
+  let chat: Chat
+  let inspector: Inspector
+  @State private var containerWidth: CGFloat = 0
+  @GestureState private var detailsDrag: CGFloat = 0
+
+  var body: some View {
+    let layoutWidth = containerWidth > 1 ? containerWidth : max(680, savedDetailsWidth + 340)
+    let inspectorVisible = showDetails && (containerWidth <= 1 || containerWidth >= 680)
+    let maxDetailsWidth = max(244, min(400, layoutWidth - 340))
+    let detailsWidth = min(maxDetailsWidth, max(244, savedDetailsWidth - detailsDrag))
+    HStack(spacing: 0) {
+      chat.frame(maxWidth: .infinity, maxHeight: .infinity)
+      if inspectorVisible {
+        InspectorResizeHandle(dragging: detailsDrag != 0)
+          .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .updating($detailsDrag) { value, state, _ in state = value.translation.width }
+            .onEnded { value in
+              savedDetailsWidth = min(maxDetailsWidth, max(244, savedDetailsWidth - value.translation.width))
+            })
+          .accessibilityLabel("调整详情栏宽度")
+          .accessibilityValue("\(Int(detailsWidth)) 点")
+          .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: savedDetailsWidth = min(maxDetailsWidth, detailsWidth + 16)
+            case .decrement: savedDetailsWidth = max(244, detailsWidth - 16)
+            @unknown default: break
+            }
+          }
+        inspector
+          .frame(width: detailsWidth)
+      }
+    }
+    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
+      if abs(containerWidth - width) > 0.5 { containerWidth = width }
+    }
+  }
+}
+
+private struct ConversationInspectorHost: View, Equatable {
+  let threadID: UUID
+  let store: SessionStore
+  let tabValue: T3InspectorTab
+  @Binding var inspectorTab: T3InspectorTab
+  let isGroup: Bool
+  let runtime: RuntimeKind?
+  let modelSummary: String
+  let harnessStatusLabel: String
+  let statusTone: StatusTone
+  let workingDirectory: String
+  let savedTasks: [BotTask]
+  let gitInfo: T3InspectorGitInfo
+  let activeWorkers: [T3InspectorWorkerItem]
+  let pastWorkers: [T3InspectorWorkerItem]
+  let groupMembers: [WorkspaceAgent]
+  let contextUsage: T3InspectorContextUsage?
+  let onClose: () -> Void
+  let jumpTo: (UUID) -> Void
+  let openArtifact: (ConversationArtifact) -> Void
+  let editMembers: () -> Void
+  let onOpenComputerSettings: () -> Void
+  let onChooseWorkdir: () -> Void
+  let onAddRoutine: () -> Void
+  let onSwitchBranch: (String) -> Void
+  let onRefreshGit: () -> Void
+  let onStopWorker: (UUID) -> Void
+  let onRunRoutine: (UUID) -> Void
+  let onToggleRoutinePause: (UUID, Bool) -> Void
+  let onOpenPersonalAgent: () -> Void
+  let onOpenSettingsTab: () -> Void
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.threadID == rhs.threadID
+      && ObjectIdentifier(lhs.store) == ObjectIdentifier(rhs.store)
+      && lhs.tabValue == rhs.tabValue
+      && lhs.isGroup == rhs.isGroup
+      && lhs.runtime == rhs.runtime
+      && lhs.modelSummary == rhs.modelSummary
+      && lhs.harnessStatusLabel == rhs.harnessStatusLabel
+      && toneKey(lhs.statusTone) == toneKey(rhs.statusTone)
+      && lhs.workingDirectory == rhs.workingDirectory
+      && lhs.savedTasks == rhs.savedTasks
+      && lhs.gitInfo == rhs.gitInfo
+      && lhs.activeWorkers == rhs.activeWorkers
+      && lhs.pastWorkers == rhs.pastWorkers
+      && lhs.groupMembers == rhs.groupMembers
+      && lhs.contextUsage == rhs.contextUsage
+  }
+
+  var body: some View {
+    T3RightInspector(
+      tab: $inspectorTab,
+      isGroup: isGroup,
+      runtime: runtime,
+      modelSummary: modelSummary,
+      harnessStatusLabel: harnessStatusLabel,
+      statusTone: statusTone,
+      workingDirectory: workingDirectory,
+      savedTasks: savedTasks,
+      gitInfo: gitInfo,
+      activeWorkers: activeWorkers,
+      pastWorkers: pastWorkers,
+      groupMembers: groupMembers,
+      contextUsage: contextUsage,
+      machineLoad: nil,
+      callbacks: inspectorCallbacks,
+      onClose: onClose,
+      libraryContent: {
+        ConversationLibraryPane(
+          threadID: threadID, store: store, jumpTo: jumpTo, openArtifact: openArtifact)
+      },
+      settingsContent: {
+        ConversationSettingsPane(
+          threadID: threadID, store: store, editMembers: editMembers, jumpTo: jumpTo)
+      })
+  }
+
+  private var inspectorCallbacks: T3InspectorCallbacks {
+    T3InspectorCallbacks(
+      onOpenComputerSettings: onOpenComputerSettings,
+      onChooseWorkdir: onChooseWorkdir,
+      onOpenInFinder: {
+        guard !workingDirectory.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: (workingDirectory as NSString).expandingTildeInPath, isDirectory: true))
+      },
+      onOpenInApp: { appURL in
+        guard !workingDirectory.isEmpty else { return }
+        let dirURL = URL(fileURLWithPath: (workingDirectory as NSString).expandingTildeInPath, isDirectory: true)
+        NSWorkspace.shared.open([dirURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+      },
+      onCopyPath: {
+        guard !workingDirectory.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(workingDirectory, forType: .string)
+      },
+      onAddRoutine: onAddRoutine,
+      onRunRoutine: onRunRoutine,
+      onToggleRoutinePause: onToggleRoutinePause,
+      onSwitchBranch: onSwitchBranch,
+      onRefreshGit: onRefreshGit,
+      onStopWorker: onStopWorker,
+      onJumpToMessage: jumpTo,
+      onOpenPersonalAgent: onOpenPersonalAgent,
+      onEditMembers: editMembers,
+      onOpenSettingsTab: onOpenSettingsTab)
+  }
+
+  nonisolated private static func toneKey(_ tone: StatusTone) -> Int {
+    switch tone {
+    case .ready: 0
+    case .warning: 1
+    case .danger: 2
+    case .idle: 3
+    }
+  }
+}
+
+private struct ConversationModelControlLeaf: View, Equatable {
+  let agent: WorkspaceAgent
+  let thread: WorkspaceThread
+  let store: SessionStore
+  @Binding var openModelPicker: Bool
+  @Binding var openEffortPicker: Bool
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.agent == rhs.agent
+      && lhs.thread.id == rhs.thread.id
+      && lhs.thread.kind == rhs.thread.kind
+      && lhs.thread.archived == rhs.thread.archived
+      && ObjectIdentifier(lhs.store) == ObjectIdentifier(rhs.store)
+  }
+
+  var body: some View {
+    T3ModelAndEffortTrigger(
+      agent: agent, thread: thread, store: store,
+      openModelPicker: $openModelPicker,
+      openEffortPicker: $openEffortPicker)
   }
 }
 
@@ -997,8 +1214,8 @@ private struct TrackedTurnRail: View {
   }
 }
 
-private struct TranscriptHandoff {
-  struct Side {
+private struct TranscriptHandoff: Equatable {
+  struct Side: Equatable {
     let runtime: RuntimeKind
     let model: String
     let label: String
@@ -1213,6 +1430,10 @@ private struct TranscriptScroll<Row: View>: View {
     .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
     .scrollPosition($position)
     .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.15) { ids in
+      // The turn rail is the only reader. Skip writes while it is hidden, and ignore
+      // streaming/layout size changes so token ticks never touch `visibleIDs`.
+      guard userTurns.count >= 4 else { return }
+      guard isUserScroll || scrollTracker.visibleIDs.isEmpty else { return }
       let visible = Set(ids)
       if scrollTracker.visibleIDs != visible { scrollTracker.visibleIDs = visible }
     }
@@ -1421,6 +1642,93 @@ private struct RoomMembersEditor: View {
   }
 }
 
+private struct ComposerDismissedTrigger: Equatable {
+  let kind: ComposerTriggerKind
+  let utf16Range: NSRange
+  let text: String
+}
+
+/// Observes `draft.trigger` so normal keystrokes never rebuild `T3ConversationComposer`.
+private struct T3ConversationTriggerChrome: View {
+  let draft: ComposerDraftContent
+  let archived: Bool
+  let editingQueuedID: UUID?
+  let localChat: Bool
+  let dismissedTrigger: ComposerDismissedTrigger?
+  let triggerLoading: Bool
+  let selectedTriggerIndex: Int
+  let indexedFiles: [WorkspaceFileEntry]
+  let thread: WorkspaceThread
+  let store: SessionStore
+  let fileIndex: WorkspaceFileIndex
+  let onHover: (Int) -> Void
+  let onPick: (T3TriggerOption) -> Void
+  let onResetSelection: () -> Void
+  let onIndexedFiles: ([WorkspaceFileEntry], Bool) -> Void
+  let optionsFor: (ComposerTriggerMatch) -> [T3TriggerOption]
+  let headerFor: (ComposerTriggerKind) -> String
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var match: ComposerTriggerMatch? {
+    guard !archived, editingQueuedID == nil, let match = draft.trigger else { return nil }
+    if localChat && match.kind != .slash { return nil }
+    if let dismissed = dismissedTrigger,
+      dismissed.kind == match.kind,
+      dismissed.utf16Range == match.utf16Range,
+      dismissed.text == draft.text
+    {
+      return nil
+    }
+    return match
+  }
+
+  var body: some View {
+    let match = match
+    let options = match.map(optionsFor) ?? []
+    let triggerOpen = match != nil && (triggerLoading || !options.isEmpty)
+    let clampedIndex = options.isEmpty ? 0 : min(max(0, selectedTriggerIndex), options.count - 1)
+    Group {
+      if triggerOpen, let match {
+        T3ComposerTriggerPopover(
+          header: headerFor(match.kind),
+          options: options,
+          selectedIndex: clampedIndex,
+          isLoading: triggerLoading,
+          emptyMessage: "没有匹配项",
+          agents: store.workspaceClient.catalog.agents,
+          onHover: onHover,
+          onPick: onPick
+        )
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.leading, 4)
+        .transition(reduceMotion ? .identity : .opacity)
+      }
+    }
+    .task(id: mentionQueryKey(match)) {
+      guard let match, match.kind == .mention else {
+        onIndexedFiles([], false)
+        return
+      }
+      let dir = thread.workingDirectory
+      guard !dir.isEmpty else {
+        onIndexedFiles([], false)
+        return
+      }
+      onIndexedFiles(indexedFiles, indexedFiles.isEmpty)
+      let found = await fileIndex.files(in: dir, query: match.query, limit: 25)
+      guard !Task.isCancelled else { return }
+      onIndexedFiles(found, false)
+    }
+    .onChange(of: match?.query) { _, _ in onResetSelection() }
+    .onChange(of: match?.kind) { _, _ in onResetSelection() }
+  }
+
+  private func mentionQueryKey(_ match: ComposerTriggerMatch?) -> String {
+    guard let match, match.kind == .mention else { return "" }
+    return "\(thread.workingDirectory)|\(match.query)"
+  }
+}
+
 private struct T3ConversationComposer<Accessory: View>: View {
   let threadID: UUID
   let store: SessionStore
@@ -1452,11 +1760,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
   private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
 
-  private struct DismissedTrigger: Equatable {
-    let kind: ComposerTriggerKind
-    let utf16Range: NSRange
-    let text: String
-  }
 
   private struct BuiltinSlashCommand: Equatable {
     let command: String
@@ -1478,12 +1781,11 @@ private struct T3ConversationComposer<Accessory: View>: View {
     ]
   }
 
-  @State private var editorHeight: CGFloat = 48
   @State private var attachmentError: String?
   @State private var indexedFiles: [WorkspaceFileEntry] = []
   @State private var triggerLoading = false
   @State private var selectedTriggerIndex = 0
-  @State private var dismissedTrigger: DismissedTrigger?
+  @State private var dismissedTrigger: ComposerDismissedTrigger?
   @State private var editingQueuedID: UUID?
   @State private var stashedDraft: (text: String, attachments: [AttachmentStore.Pending], replyToID: UUID?)?
   @State private var historyIndex: Int?
@@ -1539,11 +1841,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
       return nil
     }
     return match
-  }
-
-  private var mentionFileQueryKey: String {
-    guard let trigger = activeTrigger, trigger.kind == .mention else { return "" }
-    return "\(thread.workingDirectory)|\(trigger.query)"
   }
 
   private func triggerHeader(for kind: ComposerTriggerKind) -> String {
@@ -1730,11 +2027,10 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
 
   var body: some View {
-    let match = activeTrigger
-    let options = match.map(triggerOptions(for:)) ?? []
-    let triggerOpen = match != nil && (triggerLoading || !options.isEmpty)
-    let clampedIndex = options.isEmpty ? 0 : min(max(0, selectedTriggerIndex), options.count - 1)
-    let canSteer = isBusy && store.workspaceCanSteer(threadID) && canSend && pending.isEmpty && replyingTo == nil && editingQueuedID == nil
+    let canSteer = isBusy && store.workspaceCanSteer(threadID) && pending.isEmpty && replyingTo == nil && editingQueuedID == nil
+    let editingQueuedHasAttachments = editingQueuedID.flatMap { id in
+      queuedMessages.first(where: { $0.id == id })
+    }.map { !$0.attachments.isEmpty } ?? false
 
     T3ComposerDock(
       draft: draft,
@@ -1743,12 +2039,13 @@ private struct T3ConversationComposer<Accessory: View>: View {
         if historyIndex != nil { historyIndex = nil }
         draftDidChange()
       },
-      editorHeight: $editorHeight,
       isFocused: $isFocused,
       placeholder: placeholder,
       isEditable: !thread.archived,
       isBusy: isBusy,
-      canSend: canSend,
+      isArchived: thread.archived,
+      hasPendingAttachments: !pending.isEmpty,
+      editingQueuedHasAttachments: editingQueuedHasAttachments,
       queued: queuedItems,
       editingQueuedID: editingQueuedID,
       replyQuote: replyQuote,
@@ -1756,12 +2053,6 @@ private struct T3ConversationComposer<Accessory: View>: View {
       statusHint: statusHint,
       attachmentError: attachmentError,
       footer: footerContext,
-      triggerOpen: triggerOpen,
-      triggerHeader: match.map { triggerHeader(for: $0.kind) } ?? "",
-      triggerOptions: options,
-      triggerSelectedIndex: clampedIndex,
-      triggerLoading: triggerLoading,
-      agents: workspace.catalog.agents,
       voice: voiceController,
       editorController: editorController,
       checkCanPasteImages: pasteboardHasImage,
@@ -1774,23 +2065,10 @@ private struct T3ConversationComposer<Accessory: View>: View {
       onSend: submitOrSave,
       onSteer: steerDraft,
       onTeachRoutine: onTeachRoutine,
-      onAcceptMenu: { acceptTrigger(match: match, options: options, index: clampedIndex) },
-      onMoveMenu: { delta in
-        guard !options.isEmpty else { return }
-        selectedTriggerIndex = (clampedIndex + delta + options.count) % options.count
-      },
+      onAcceptMenu: acceptCurrentTrigger,
+      onMoveMenu: moveCurrentTrigger,
       onHistoryNavigate: navigateHistory,
-      onEscape: {
-        if let match, triggerOpen {
-          dismissedTrigger = DismissedTrigger(kind: match.kind, utf16Range: match.utf16Range, text: draft.text)
-          return true
-        }
-        if editingQueuedID != nil {
-          cancelQueuedEdit()
-          return true
-        }
-        return false
-      },
+      onEscape: escapeComposer,
       onPasteImages: acceptPastedImages,
       onDropFileURLs: dropFiles,
       onChooseImages: { chooseAttachments(imagesOnly: true) },
@@ -1802,49 +2080,61 @@ private struct T3ConversationComposer<Accessory: View>: View {
       onEditQueued: beginQueuedEdit,
       onDeleteQueued: deleteQueued,
       onCancelQueuedEdit: cancelQueuedEdit,
-      onHoverTrigger: { selectedTriggerIndex = $0 },
-      onPickTrigger: { option in
-        guard let match else { return }
-        applyTrigger(option, match: match)
-      },
       onOpenWorkdir: onChooseWorkdir,
       onSelectBranch: onSwitchBranch,
       onRefreshGit: onRefreshGit,
+      isMenuOpen: { currentTriggerOpen() },
       modelControl: {
         if thread.kind == .direct, let agent = bot {
-          T3ModelAndEffortTrigger(
+          ConversationModelControlLeaf(
             agent: agent, thread: thread, store: store,
             openModelPicker: $openModelPicker,
-            openEffortPicker: $openEffortPicker)
+            openEffortPicker: $openEffortPicker
+          )
+          .equatable()
         }
       },
-      accessory: accessory)
+      accessory: accessory,
+      triggerChrome: {
+        T3ConversationTriggerChrome(
+          draft: draft,
+          archived: thread.archived,
+          editingQueuedID: editingQueuedID,
+          localChat: localChat,
+          dismissedTrigger: dismissedTrigger,
+          triggerLoading: triggerLoading,
+          selectedTriggerIndex: selectedTriggerIndex,
+          indexedFiles: indexedFiles,
+          thread: thread,
+          store: store,
+          fileIndex: fileIndex,
+          onHover: { selectedTriggerIndex = $0 },
+          onPick: { option in
+            guard let match = activeTrigger else { return }
+            applyTrigger(option, match: match)
+          },
+          onResetSelection: { selectedTriggerIndex = 0 },
+          onIndexedFiles: { files, loading in
+            if indexedFiles != files { indexedFiles = files }
+            if triggerLoading != loading { triggerLoading = loading }
+          },
+          optionsFor: triggerOptions(for:),
+          headerFor: triggerHeader(for:)
+        )
+      })
     .task(id: localChat) {
       if localChat {
         voiceController.cancel()
         await LocalModelManager.shared.refresh()
+        if LocalModelManager.shared.status?.installed == true {
+          // Preload Qwen weights off MainActor after first paint so the first Enter feels instant.
+          try? await Task.sleep(for: .milliseconds(250))
+          guard !Task.isCancelled else { return }
+          await LocalMLX.shared.prewarm()
+          await LocalModelManager.shared.refresh()
+        }
       }
     }
-    .task(id: mentionFileQueryKey) {
-      guard let trigger = activeTrigger, trigger.kind == .mention else {
-        indexedFiles = []
-        triggerLoading = false
-        return
-      }
-      let dir = thread.workingDirectory
-      guard !dir.isEmpty else {
-        indexedFiles = []
-        triggerLoading = false
-        return
-      }
-      triggerLoading = indexedFiles.isEmpty
-      let found = await fileIndex.files(in: dir, query: trigger.query, limit: 25)
-      guard !Task.isCancelled else { return }
-      indexedFiles = found
-      triggerLoading = false
-    }
-    .onChange(of: match?.query) { _, _ in selectedTriggerIndex = 0 }
-    .onChange(of: match?.kind) { _, _ in selectedTriggerIndex = 0 }
     .onChange(of: draft.externalRevision) { _, _ in
       if !applyingHistory && historyIndex != nil { historyIndex = nil }
       applyingHistory = false
@@ -1882,37 +2172,81 @@ private struct T3ConversationComposer<Accessory: View>: View {
     }
     historyIndex = nil
     savedDraftBeforeHistory = ""
-    workspace.persistDraft(in: threadID)
+    let prompt = draft.text
+    let attachments = pending
+    let replyTo = replyingTo
     let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
-    let attachments = pending.map(WorkspacePendingAttachment.init)
+    // Empty the composer on this turn so the next frame does not wait on SwiftData.
+    pending = []
+    attachmentError = nil
+    replyingTo = nil
+    draft.updateFromEditor("", cursorUTF16: 0)
+    editorController.clearAfterSend()
+    onFollowLatest()
     let result = workspace.apply(.send(
-      threadID: threadID, prompt: draft.text, attachments: attachments, replyTo: replyingTo,
+      threadID: threadID, prompt: prompt,
+      attachments: attachments.map(WorkspacePendingAttachment.init), replyTo: replyTo,
       preservingDraft: false), id: commandID)
     guard result.succeeded else {
+      draft.text = prompt
+      pending = attachments
+      replyingTo = replyTo
+      editorController.setTextAndMoveCursorToEnd(prompt)
       onError(result.errorMessage ?? store.errorMessage ?? "未能发送消息。")
       store.errorMessage = nil
       return
     }
-    pending = []
-    attachmentError = nil
-    replyingTo = nil
-    editorController.setTextAndMoveCursorToEnd("")
-    onFollowLatest()
   }
 
   private func steerDraft() {
     guard canSend else { return }
-    workspace.persistDraft(in: threadID)
+    let prompt = draft.text
     let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
-    let result = workspace.apply(.steer(threadID: threadID, prompt: draft.text), id: commandID)
-    if result.succeeded {
-      historyIndex = nil
-      savedDraftBeforeHistory = ""
-      editorController.setTextAndMoveCursorToEnd("")
-    } else {
+    historyIndex = nil
+    savedDraftBeforeHistory = ""
+    draft.updateFromEditor("", cursorUTF16: 0)
+    editorController.clearAfterSend()
+    let result = workspace.apply(.steer(threadID: threadID, prompt: prompt), id: commandID)
+    if !result.succeeded {
+      draft.text = prompt
+      editorController.setTextAndMoveCursorToEnd(prompt)
       onError(result.errorMessage ?? store.errorMessage ?? "未能补充到当前回复。")
       store.errorMessage = nil
     }
+  }
+
+  private func currentTriggerOpen() -> Bool {
+    guard let match = activeTrigger else { return false }
+    let options = triggerOptions(for: match)
+    return triggerLoading || !options.isEmpty
+  }
+
+  private func acceptCurrentTrigger() -> Bool {
+    guard let match = activeTrigger else { return false }
+    let options = triggerOptions(for: match)
+    let index = options.isEmpty ? 0 : min(max(0, selectedTriggerIndex), options.count - 1)
+    return acceptTrigger(match: match, options: options, index: index)
+  }
+
+  private func moveCurrentTrigger(_ delta: Int) {
+    guard let match = activeTrigger else { return }
+    let options = triggerOptions(for: match)
+    guard !options.isEmpty else { return }
+    let index = min(max(0, selectedTriggerIndex), options.count - 1)
+    selectedTriggerIndex = (index + delta + options.count) % options.count
+  }
+
+  private func escapeComposer() -> Bool {
+    if let match = activeTrigger, currentTriggerOpen() {
+      dismissedTrigger = ComposerDismissedTrigger(
+        kind: match.kind, utf16Range: match.utf16Range, text: draft.text)
+      return true
+    }
+    if editingQueuedID != nil {
+      cancelQueuedEdit()
+      return true
+    }
+    return false
   }
 
   private func acceptTrigger(match: ComposerTriggerMatch?, options: [T3TriggerOption], index: Int) -> Bool {
@@ -2402,51 +2736,110 @@ private struct AttachmentCard: View {
   }
 }
 
-private struct EquatableMessageRow: View, Equatable {
-  let workspaceRoot: String
+/// Holds transcript row callbacks for the current thread. Identity stays stable so
+/// `EquatableTranscriptRow` can skip previous rows when a new message is appended.
+@MainActor final class MessageRowActionSink {
+  var jumpTo: (UUID) -> Void = { _ in }
+  var reply: (UUID) -> Void = { _ in }
+  var retries: [UUID: () -> Void] = [:]
+  var openArtifact: (ConversationArtifact) -> Void = { _ in }
+  var openImage: (ImageLightboxItem) -> Void = { _ in }
+  var openFile: (LocalFilePreviewItem) -> Void = { _ in }
+  var react: (WorkspaceMessage, String) -> Void = { _, _ in }
+
+  func retry(_ message: WorkspaceMessage) { retries[message.id]?() }
+}
+
+private struct EquatableTranscriptRow: View, Equatable {
   let message: WorkspaceMessage
-  let agentName: String
-  let showSpeakerIdentity: Bool
-  let avatar: AvatarStyle?
-  let activity: LiveActivity?
-  let canRetry: Bool
-  let retry: (() -> Void)?
   let isHighlighted: Bool
-  let canReply: Bool
-  let jumpTo: (UUID) -> Void
-  let reply: (() -> Void)?
-  let recallQueued: (() -> Void)?
-  let openArtifact: (ConversationArtifact) -> Void
-  let react: (String) -> Void
+  let dateDivider: Bool
+  let showUnreadDivider: Bool
+  let avatar: AvatarStyle?
+  let byline: String
+  let canRetry: Bool
+  let workingDirectory: String
+  let isDirect: Bool
+  let isArchived: Bool
+  let showSpeakerIdentity: Bool
+  let activity: LiveActivity?
+  let handoff: TranscriptHandoff?
+  let spacingAfter: CGFloat
+  let actions: MessageRowActionSink
+  let workspace: WorkspaceClient
 
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.workspaceRoot == rhs.workspaceRoot
-      && lhs.message == rhs.message
-      && lhs.agentName == rhs.agentName
-      && lhs.showSpeakerIdentity == rhs.showSpeakerIdentity
-      && lhs.avatar == rhs.avatar
-      && lhs.activity == rhs.activity
-      && lhs.canRetry == rhs.canRetry
+    lhs.message == rhs.message
       && lhs.isHighlighted == rhs.isHighlighted
-      && lhs.canReply == rhs.canReply
+      && lhs.dateDivider == rhs.dateDivider
+      && lhs.showUnreadDivider == rhs.showUnreadDivider
+      && lhs.avatar == rhs.avatar
+      && lhs.byline == rhs.byline
+      && lhs.canRetry == rhs.canRetry
+      && lhs.workingDirectory == rhs.workingDirectory
+      && lhs.isDirect == rhs.isDirect
+      && lhs.isArchived == rhs.isArchived
+      && lhs.showSpeakerIdentity == rhs.showSpeakerIdentity
+      && lhs.activity == rhs.activity
+      && lhs.handoff == rhs.handoff
+      && lhs.spacingAfter == rhs.spacingAfter
+      && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
+      && ObjectIdentifier(lhs.workspace) == ObjectIdentifier(rhs.workspace)
   }
 
   var body: some View {
-    MessageView(
-      workspaceRoot: workspaceRoot,
-      message: message,
-      agentName: agentName,
-      showSpeakerIdentity: showSpeakerIdentity,
-      avatar: avatar,
-      activity: activity,
-      retry: retry,
-      isHighlighted: isHighlighted,
-      jumpTo: jumpTo,
-      reply: reply,
-      recallQueued: recallQueued,
-      openArtifact: openArtifact,
-      react: react
-    )
+    VStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) {
+      if dateDivider {
+        DaySeparator(date: message.createdAt)
+      }
+      if showUnreadDivider {
+        HStack(spacing: 10) {
+          Rectangle().fill(Theme.Palette.unread.opacity(0.28)).frame(height: 0.5)
+          Text("新消息").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Palette.unread)
+            .padding(.horizontal, 9).padding(.vertical, 3)
+            .glassEffect(.regular.tint(Theme.Palette.glassTint), in: .capsule)
+            .gHairlineBorder(999, color: Theme.Palette.unread.opacity(0.28))
+          Rectangle().fill(Theme.Palette.unread.opacity(0.28)).frame(height: 0.5)
+        }
+        .padding(.horizontal, Theme.Metrics.gutter)
+        .accessibilityElement(children: .combine)
+      }
+      if let handoff {
+        HStack(spacing: 6) {
+          Image(systemName: "arrow.left.arrow.right").font(.system(size: 10, weight: .medium))
+          Text("上下文交接")
+          T3HarnessMark(runtime: handoff.from.runtime, size: 13)
+          Text(handoff.from.label)
+          Image(systemName: "arrow.right").font(.system(size: 9, weight: .medium))
+          T3HarnessMark(runtime: handoff.to.runtime, size: 13)
+          Text(handoff.to.label)
+        }
+        .lineLimit(1).truncationMode(.middle)
+        .font(Theme.Typography.meta)
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .padding(.horizontal, Theme.Metrics.gutter)
+        .padding(.vertical, 4)
+      }
+      MessageView(
+        workspace: workspace,
+        workspaceRoot: workingDirectory,
+        message: message,
+        agentName: byline,
+        showSpeakerIdentity: showSpeakerIdentity,
+        avatar: avatar,
+        activity: activity,
+        retry: canRetry ? { actions.retry(message) } : nil,
+        isHighlighted: isHighlighted,
+        jumpTo: { actions.jumpTo($0) },
+        reply: isArchived ? nil : { actions.reply(message.id) },
+        recallQueued: nil,
+        openArtifact: { actions.openArtifact($0) },
+        openImage: { actions.openImage($0) },
+        openFile: { actions.openFile($0) },
+        react: { actions.react(message, $0) }
+      )
+    }
+    .padding(.bottom, spacingAfter)
   }
 }
 
@@ -2455,15 +2848,70 @@ struct LocalFilePreviewItem: Identifiable, Equatable {
   let target: ReplyMarkdown.LocalFileTarget
 }
 
-private struct MessageView: View {
+/// Same spoken-text cleanup `MessageView` uses for settled replies, including think-tag stripping.
+private func assistantDisplayText(_ source: String) -> String {
+  var text = source
+  while let start = text.range(of: "<think>", options: [.caseInsensitive]),
+    let end = text.range(of: "</think>", options: [.caseInsensitive], range: start.upperBound..<text.endIndex)
+  {
+    text.removeSubrange(start.lowerBound..<end.upperBound)
+  }
+  if let dangling = text.range(of: "<think>", options: [.caseInsensitive]) {
+    text.removeSubrange(dangling.lowerBound..<text.endIndex)
+  }
+  return text
+}
+
+/// Observes only one running message's stream box. Settled rows never mount this leaf.
+private struct LiveStreamingReplyLeaf: View {
+  let workspace: WorkspaceClient
+  let messageID: UUID
+  let fallbackText: String
   let workspaceRoot: String
-  @State private var previewedFile: LocalFilePreviewItem?
+  var startedAt: Date? = nil
+  var pendingLabel: String = "正在思考"
+  var showsPendingWhenEmpty = false
+  let onOpenImage: (ImageLightboxItem) -> Void
+  let onOpenFile: (LocalFilePreviewItem) -> Void
+
+  var body: some View {
+    let liveText = assistantDisplayText(
+      workspace.liveStreamingText(for: messageID, fallback: fallbackText))
+    if liveText.contains(where: { !$0.isWhitespace }) {
+      ReplyMarkdownView(
+        source: liveText, isStreaming: true, workspaceRoot: workspaceRoot,
+        onOpenImage: { onOpenImage(ImageLightboxItem(url: $0, title: $1, workspaceRoot: workspaceRoot)) },
+        onOpenFile: { onOpenFile(LocalFilePreviewItem(target: $0)) })
+    } else if showsPendingWhenEmpty {
+      PendingReplyStatus(startedAt: startedAt, label: pendingLabel)
+    }
+  }
+}
+
+/// Footer / spoken chrome for a running reply, observing only that message's stream box.
+private struct LiveStreamingSpokenGate<Content: View>: View {
+  let workspace: WorkspaceClient
+  let messageID: UUID
+  let fallbackText: String
+  let snapshotSpoken: Bool
+  @ViewBuilder let content: (Bool) -> Content
+
+  var body: some View {
+    let liveText = assistantDisplayText(
+      workspace.liveStreamingText(for: messageID, fallback: fallbackText))
+    content(snapshotSpoken || liveText.contains(where: { !$0.isWhitespace }))
+  }
+}
+
+private struct MessageView: View {
+  let workspace: WorkspaceClient
+  let workspaceRoot: String
 
   private func replyBody(_ source: String, streaming: Bool) -> some View {
     ReplyMarkdownView(
       source: source, isStreaming: streaming, workspaceRoot: workspaceRoot,
-      onOpenImage: { imagePreview = ImageLightboxItem(url: $0, title: $1, workspaceRoot: workspaceRoot) },
-      onOpenFile: { previewedFile = LocalFilePreviewItem(target: $0) })
+      onOpenImage: { openImage(ImageLightboxItem(url: $0, title: $1, workspaceRoot: workspaceRoot)) },
+      onOpenFile: { openFile(LocalFilePreviewItem(target: $0)) })
   }
 
   let message: WorkspaceMessage
@@ -2478,10 +2926,11 @@ private struct MessageView: View {
   let reply: (() -> Void)?
   let recallQueued: (() -> Void)?
   let openArtifact: (ConversationArtifact) -> Void
+  let openImage: (ImageLightboxItem) -> Void
+  let openFile: (LocalFilePreviewItem) -> Void
   let react: (String) -> Void
 
   @State private var hovering = false
-  @State private var imagePreview: ImageLightboxItem?
 
   private var isUser: Bool { message.role == .user }
   private var stage: RunStage? { activity?.stage }
@@ -2509,7 +2958,7 @@ private struct MessageView: View {
           if let quoted = message.quotedMessage { quoteJump(quoted) }
           if !message.attachments.isEmpty {
             AttachmentStrip(attachments: message.orderedAttachments, trailing: true) { url, title in
-              imagePreview = ImageLightboxItem(url: url, title: title)
+              openImage(ImageLightboxItem(url: url, title: title))
             }
           }
           if !message.text.isEmpty {
@@ -2569,9 +3018,15 @@ private struct MessageView: View {
               .gHairlineBorder(10, color: Theme.Palette.danger.opacity(0.25))
           }
           if message.isWorkerTask {
-            let text = message.run?.status == .completed ? cleanWorkerReplyText : message.text
-            if text.contains(where: { !$0.isWhitespace }) {
-              replyBody(text, streaming: false)
+            if running {
+              LiveStreamingReplyLeaf(
+                workspace: workspace, messageID: message.id, fallbackText: message.text,
+                workspaceRoot: workspaceRoot, onOpenImage: openImage, onOpenFile: openFile)
+            } else {
+              let text = message.run?.status == .completed ? cleanWorkerReplyText : message.text
+              if text.contains(where: { !$0.isWhitespace }) {
+                replyBody(assistantDisplayText(text), streaming: false)
+              }
             }
           } else {
             if !turns.isEmpty {
@@ -2588,19 +3043,37 @@ private struct MessageView: View {
                       thinkingStartedAt: running && bubble.id == turns.last?.id ? activity?.startedAt : nil)
                       .equatable()
                   }
-                  if spoken {
-                    let streaming = running && bubble.id == lastSpokenID
-                    replyBody(bubble.text, streaming: streaming)
-                  } else if running && !hasSpoken && bubble.id == turns.last?.id {
-                    PendingReplyStatus(startedAt: activity?.startedAt, label: activity?.stage.label ?? "正在思考")
+                  if running && bubble.id == turns.last?.id {
+                    LiveStreamingReplyLeaf(
+                      workspace: workspace, messageID: message.id,
+                      fallbackText: bubble.text, workspaceRoot: workspaceRoot,
+                      startedAt: activity?.startedAt,
+                      pendingLabel: activity?.stage.label ?? "正在思考",
+                      showsPendingWhenEmpty: !hasSpoken,
+                      onOpenImage: openImage, onOpenFile: openFile)
+                  } else if spoken {
+                    replyBody(assistantDisplayText(bubble.text), streaming: false)
                   }
                 }
               }
             } else if running {
-              PendingReplyStatus(startedAt: activity?.startedAt, label: activity?.stage.label ?? "正在思考")
+              LiveStreamingReplyLeaf(
+                workspace: workspace, messageID: message.id, fallbackText: message.text,
+                workspaceRoot: workspaceRoot, startedAt: activity?.startedAt,
+                pendingLabel: activity?.stage.label ?? "正在思考",
+                showsPendingWhenEmpty: true, onOpenImage: openImage, onOpenFile: openFile)
             }
           }
-          if hasSpoken && showSpeakerIdentity {
+          if running && !message.isWorkerTask {
+            LiveStreamingSpokenGate(
+              workspace: workspace, messageID: message.id, fallbackText: message.text,
+              snapshotSpoken: hasSpoken
+            ) { spoken in
+              if spoken && showSpeakerIdentity {
+                speakerFooter(running: true)
+              }
+            }
+          } else if hasSpoken && showSpeakerIdentity {
             speakerFooter(running: running)
           }
           if message.isWorkerTask {
@@ -2620,7 +3093,19 @@ private struct MessageView: View {
                 .font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
             }
           }
-          if (message.isWorkerTask || (message.run != nil && message.run?.status != .completed))
+          if running && !message.isWorkerTask {
+            LiveStreamingSpokenGate(
+              workspace: workspace, messageID: message.id, fallbackText: message.text,
+              snapshotSpoken: hasSpoken
+            ) { spoken in
+              if spoken && !showSpeakerIdentity {
+                HStack(spacing: 8) {
+                  statusCaption
+                }
+                .frame(minHeight: 18)
+              }
+            }
+          } else if (message.isWorkerTask || (message.run != nil && message.run?.status != .completed))
             && (!running || !hasSpoken || !showSpeakerIdentity)
             && !(running && !hasSpoken && !separateWorkerBody) {
             HStack(spacing: 8) {
@@ -2642,16 +3127,23 @@ private struct MessageView: View {
   }
 
   var body: some View {
-    // Keep a dedicated row even while hidden so hovering never shifts or obscures text.
+    // Keep a dedicated 22pt row even while unhovered so hovering never shifts or obscures text,
+    // without building Menu/ShareLink subviews for every idle message in the transcript.
     VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
       messageContent
-      actions
-        .padding(.horizontal, 6).frame(height: 22)
-        .background(Theme.Palette.canvas.opacity(0.94), in: Capsule())
-        .overlay { Capsule().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 0.5) }
-        .opacity(hovering || voiceOver ? 1 : 0)
-        .allowsHitTesting(hovering || voiceOver)
-        .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
+      Group {
+        if hovering || voiceOver {
+          actions
+            .padding(.horizontal, 6).frame(height: 22)
+            .background(Theme.Palette.canvas.opacity(0.94), in: Capsule())
+            .overlay { Capsule().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 0.5) }
+            .transition(.opacity)
+        } else {
+          Color.clear.frame(height: 22)
+        }
+      }
+      .frame(height: 22)
+      .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .overlay {
@@ -2668,10 +3160,6 @@ private struct MessageView: View {
     }
     // Include the transcript gutter in the hover and hit-test region.
     .padding(.horizontal, Theme.Metrics.gutter)
-    .sheet(item: $previewedFile) { item in
-      LocalFilePreviewSheet(target: item.target, workspaceRoot: workspaceRoot)
-    }
-    .sheet(item: $imagePreview) { ImageLightboxSheet(item: $0) }
     .gAnimation(Theme.Motion.ease(isHighlighted ? 0.20 : 0.45), value: isHighlighted)
     .contentShape(Rectangle())
     .onHover { hovering = $0 }

@@ -194,6 +194,49 @@ public struct WorkspaceMessage: Identifiable, Equatable, Sendable, Codable {
   }
   public var liveBubbles: [ReplyBubble] { bubbles.map(\.replyBubble) }
   public var liveTraceRows: [TraceRow] { traceRows.map(\.traceRow) }
+
+  /// Short-circuit on cheap scalar fields and UTF-8 counts before deep value comparisons.
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.id == rhs.id,
+      lhs.sequence == rhs.sequence,
+      lhs.role == rhs.role,
+      lhs.kind == rhs.kind,
+      lhs.hidden == rhs.hidden,
+      lhs.reaction == rhs.reaction,
+      lhs.delivery == rhs.delivery,
+      lhs.delegationStatus == rhs.delegationStatus,
+      lhs.run?.status == rhs.run?.status,
+      lhs.run?.duration == rhs.run?.duration,
+      lhs.text.utf8.count == rhs.text.utf8.count,
+      lhs.thinking.utf8.count == rhs.thinking.utf8.count,
+      lhs.bubbles.count == rhs.bubbles.count,
+      lhs.traceRows.count == rhs.traceRows.count,
+      lhs.attachments.count == rhs.attachments.count
+    else { return false }
+    return lhs.createdAt == rhs.createdAt
+      && lhs.senderName == rhs.senderName
+      && lhs.senderRuntime == rhs.senderRuntime
+      && lhs.senderModel == rhs.senderModel
+      && lhs.senderAgentID == rhs.senderAgentID
+      && lhs.isProactive == rhs.isProactive
+      && lhs.replyToID == rhs.replyToID
+      && lhs.dispatchedTask == rhs.dispatchedTask
+      && lhs.savedTaskID == rhs.savedTaskID
+      && lhs.hasRejectedArtifacts == rhs.hasRejectedArtifacts
+      && lhs.sourceMessageIDs == rhs.sourceMessageIDs
+      && lhs.previousWorkerID == rhs.previousWorkerID
+      && lhs.isTranscriptReply == rhs.isTranscriptReply
+      && lhs.run == rhs.run
+      && lhs.quotedMessage == rhs.quotedMessage
+      && lhs.attachments == rhs.attachments
+      && lhs.artifacts == rhs.artifacts
+      && lhs.bubbles == rhs.bubbles
+      && lhs.traceRows == rhs.traceRows
+      && lhs.text == rhs.text
+      && lhs.thinking == rhs.thinking
+      && lhs.displayReplyText == rhs.displayReplyText
+      && lhs.quotePreviewText == rhs.quotePreviewText
+  }
 }
 
 public struct WorkspaceThread: Identifiable, Equatable, Sendable, Codable {

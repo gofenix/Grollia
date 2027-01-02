@@ -164,6 +164,9 @@ private struct LokiRootView<Content: View>: View {
       }
     }
     automation = Task { @MainActor in
+      // Allow the first workspace frame to render before starting background sweeps.
+      try? await Task.sleep(for: .milliseconds(400))
+      guard !Task.isCancelled else { return }
       await subscriptionBridge?.start()
       store.resumePendingWork()
       store.checkInitiative()

@@ -376,16 +376,17 @@ struct T3ComposerTriggerPopover: View {
   }
 }
 
-struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
+struct T3ComposerDock<ModelControl: View, Accessory: View, TriggerChrome: View>: View {
   let draft: ComposerDraftContent
   let externalRevision: UInt64
   let onNativeEdit: () -> Void
-  @Binding var editorHeight: CGFloat
   @Binding var isFocused: Bool
   var placeholder: String
   var isEditable: Bool = true
   var isBusy: Bool = false
-  var canSend: Bool = false
+  var isArchived: Bool = false
+  var hasPendingAttachments: Bool = false
+  var editingQueuedHasAttachments: Bool = false
   var queued: [T3QueuedMessageItem] = []
   var editingQueuedID: UUID? = nil
   var replyQuote: T3ComposerReplyQuote? = nil
@@ -394,13 +395,6 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var statusHint: String? = nil
   var attachmentError: String? = nil
   var footer: T3ComposerFooterContext
-  var triggerOpen: Bool = false
-  var triggerHeader: String = ""
-  var triggerOptions: [T3TriggerOption] = []
-  var triggerSelectedIndex: Int = 0
-  var triggerLoading: Bool = false
-  var triggerEmptyMessage: String = "没有匹配项"
-  var agents: [WorkspaceAgent] = []
   var voice: T3VoiceDictationController
   var editorController: T3ComposerEditorController? = nil
   var checkCanPasteImages: () -> Bool = { false }
@@ -430,18 +424,17 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
   var onEditQueued: (UUID) -> Void = { _ in }
   var onDeleteQueued: (UUID) -> Void = { _ in }
   var onCancelQueuedEdit: () -> Void = {}
-  var onHoverTrigger: (Int) -> Void = { _ in }
-  var onPickTrigger: (T3TriggerOption) -> Void = { _ in }
   var onOpenWorkdir: () -> Void = {}
   var onSelectBranch: (String) -> Void = { _ in }
   var onRefreshGit: () -> Void = {}
+  var isMenuOpen: () -> Bool = { false }
   @ViewBuilder var modelControl: () -> ModelControl
   @ViewBuilder var accessory: () -> Accessory
+  @ViewBuilder var triggerChrome: () -> TriggerChrome
 
   @State private var showActions = false
   @State private var canPasteImages = false
   @State private var dropping = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var queuesOnSend: Bool { isBusy && !allowsConcurrentSend }
 
@@ -458,21 +451,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         .frame(height: 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottomLeading) {
-          if triggerOpen {
-            T3ComposerTriggerPopover(
-              header: triggerHeader,
-              options: triggerOptions,
-              selectedIndex: triggerSelectedIndex,
-              isLoading: triggerLoading,
-              emptyMessage: triggerEmptyMessage,
-              agents: agents,
-              onHover: onHoverTrigger,
-              onPick: onPickTrigger
-            )
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.leading, 4)
-            .transition(reduceMotion ? .identity : .opacity)
-          }
+          triggerChrome()
         }
         .zIndex(20)
       VStack(spacing: 8) {
@@ -555,18 +534,15 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         pendingStrip
       }
 
-      T3ComposerTextView(
+      T3ComposerEditorHeightHost(
         draft: draft,
         externalRevision: externalRevision,
         onNativeEdit: onNativeEdit,
-        measuredHeight: $editorHeight,
         isFocused: $isFocused,
         placeholder: placeholder,
         isEditable: isEditable,
-        minHeight: 48,
-        maxHeight: 208,
         controller: editorController,
-        isMenuOpen: { triggerOpen && (triggerLoading || !triggerOptions.isEmpty) },
+        isMenuOpen: isMenuOpen,
         onSubmit: onSubmit,
         onAcceptMenu: onAcceptMenu,
         onMoveMenu: onMoveMenu,
@@ -575,13 +551,12 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
         onPasteImages: onPasteImages,
         onDropFileURLs: onDropFileURLs
       )
-      .frame(height: editorHeight)
       .frame(maxWidth: .infinity)
 
       HStack(spacing: 8) {
         if !textOnly { paperclipButton }
         Spacer(minLength: 8)
-        modelControl()
+        T3ComposerModelControlLeaf { modelControl() }
         if !textOnly {
           T3ComposerVoiceButton(
             controller: voice,
@@ -589,38 +564,19 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
             onCommitTranscript: commitTranscript
           )
         }
-        if queuesOnSend && canSteer && canSend && editingQueuedID == nil {
-          Button(action: onSteer) {
-            Label("补充", systemImage: "arrow.turn.down.right")
-              .font(Theme.Typography.metaMedium)
-              .fixedSize()
-          }
-          .buttonStyle(QuietChipStyle())
-          .frame(height: 28)
-          .help("立即补充到当前回复")
-          .accessibilityLabel("立即补充到当前回复")
-        }
-        if isBusy {
-          Button(action: onStop) {
-            Image(systemName: "stop.fill")
-              .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(Color.white)
-              .frame(width: 30, height: 30)
-          }
-          .buttonStyle(PressableButtonStyle())
-          .background(Theme.Palette.stopRed, in: Circle())
-          .help("停止这次回复")
-          .accessibilityLabel("停止这次回复")
-        }
-        if !queuesOnSend || canSend || editingQueuedID != nil {
-          Button(action: onSend) {
-            T3ComposerSendGlyph(canSend: canSend, isEditing: editingQueuedID != nil)
-          }
-          .buttonStyle(PressableButtonStyle())
-          .disabled(!canSend)
-          .accessibilityLabel(editingQueuedID != nil ? "保存修改" : (queuesOnSend ? "加入队列" : "发送"))
-          .help(editingQueuedID != nil ? "保存排队消息（Return）" : (queuesOnSend ? "加入队列（Return，⇧Return 换行）" : "发送（Return，⇧Return 换行）"))
-        }
+        T3ComposerTrailingActionsHost(
+          draft: draft,
+          archived: isArchived,
+          hasPendingAttachments: hasPendingAttachments,
+          editingQueuedHasAttachments: editingQueuedHasAttachments,
+          queuesOnSend: queuesOnSend,
+          canSteerAvailable: canSteer,
+          isBusy: isBusy,
+          editingQueuedID: editingQueuedID,
+          onSteer: onSteer,
+          onStop: onStop,
+          onSend: onSend
+        )
       }
       .frame(height: 36)
 
@@ -670,10 +626,6 @@ struct T3ComposerDock<ModelControl: View, Accessory: View>: View {
     }
     .gAnimation(Theme.Motion.snappy, value: isFocused)
     .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: targeted)
-    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: triggerOpen)
-    .onAppear {
-      if editorHeight < 48 { editorHeight = 48 }
-    }
   }
 
   private var paperclipButton: some View {
@@ -928,5 +880,194 @@ private struct T3ComposerSendGlyph: View {
       .contentShape(Circle())
       .opacity(canSend ? 1 : 0.35)
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
+  }
+}
+
+/// Owns editor height so a newline never re-evaluates `T3ComposerDock.body`.
+private struct T3ComposerEditorHeightHost: View {
+  let draft: ComposerDraftContent
+  let externalRevision: UInt64
+  let onNativeEdit: () -> Void
+  @Binding var isFocused: Bool
+  var placeholder: String
+  var isEditable: Bool
+  var controller: T3ComposerEditorController?
+  var isMenuOpen: () -> Bool
+  var onSubmit: () -> Void
+  var onAcceptMenu: () -> Bool
+  var onMoveMenu: (Int) -> Void
+  var onHistoryNavigate: (Int) -> Bool
+  var onEscape: () -> Bool
+  var onPasteImages: () -> Bool
+  var onDropFileURLs: ([URL]) -> Bool
+  @State private var measuredHeight: CGFloat = 48
+
+  var body: some View {
+    T3ComposerEditorLeaf(
+      draft: draft,
+      externalRevision: externalRevision,
+      onNativeEdit: onNativeEdit,
+      measuredHeight: $measuredHeight,
+      isFocused: $isFocused,
+      placeholder: placeholder,
+      isEditable: isEditable,
+      controller: controller,
+      isMenuOpen: isMenuOpen,
+      onSubmit: onSubmit,
+      onAcceptMenu: onAcceptMenu,
+      onMoveMenu: onMoveMenu,
+      onHistoryNavigate: onHistoryNavigate,
+      onEscape: onEscape,
+      onPasteImages: onPasteImages,
+      onDropFileURLs: onDropFileURLs
+    )
+    .equatable()
+    .frame(height: measuredHeight)
+    .onAppear {
+      if measuredHeight < 48 { measuredHeight = 48 }
+    }
+  }
+}
+
+/// Native editor host. Equality ignores send-button state so 0→1 keystrokes do not
+/// rebuild `T3ComposerTextView`.
+private struct T3ComposerEditorLeaf: View, Equatable {
+  let draft: ComposerDraftContent
+  let externalRevision: UInt64
+  let onNativeEdit: () -> Void
+  @Binding var measuredHeight: CGFloat
+  @Binding var isFocused: Bool
+  var placeholder: String
+  var isEditable: Bool
+  var controller: T3ComposerEditorController?
+  var isMenuOpen: () -> Bool
+  var onSubmit: () -> Void
+  var onAcceptMenu: () -> Bool
+  var onMoveMenu: (Int) -> Void
+  var onHistoryNavigate: (Int) -> Bool
+  var onEscape: () -> Bool
+  var onPasteImages: () -> Bool
+  var onDropFileURLs: ([URL]) -> Bool
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.draft === rhs.draft
+      && lhs.externalRevision == rhs.externalRevision
+      && lhs.placeholder == rhs.placeholder
+      && lhs.isEditable == rhs.isEditable
+  }
+
+  var body: some View {
+    T3ComposerTextView(
+      draft: draft,
+      externalRevision: externalRevision,
+      onNativeEdit: onNativeEdit,
+      measuredHeight: $measuredHeight,
+      isFocused: $isFocused,
+      placeholder: placeholder,
+      isEditable: isEditable,
+      minHeight: 48,
+      maxHeight: 208,
+      controller: controller,
+      isMenuOpen: isMenuOpen,
+      onSubmit: onSubmit,
+      onAcceptMenu: onAcceptMenu,
+      onMoveMenu: onMoveMenu,
+      onHistoryNavigate: onHistoryNavigate,
+      onEscape: onEscape,
+      onPasteImages: onPasteImages,
+      onDropFileURLs: onDropFileURLs
+    )
+  }
+}
+
+/// Pass-through so a parent rebuild caused by `canSend` still diffs the model picker
+/// as its own leaf. The conversation composer marks the trigger Equatable.
+private struct T3ComposerModelControlLeaf<Content: View>: View {
+  @ViewBuilder var content: () -> Content
+
+  var body: some View { content() }
+}
+
+/// Observes only empty↔non-empty draft changes so send chrome updates without rebuilding the dock.
+private struct T3ComposerTrailingActionsHost: View {
+  let draft: ComposerDraftContent
+  var archived: Bool
+  var hasPendingAttachments: Bool
+  var editingQueuedHasAttachments: Bool
+  var queuesOnSend: Bool
+  var canSteerAvailable: Bool
+  var isBusy: Bool
+  var editingQueuedID: UUID?
+  var onSteer: () -> Void
+  var onStop: () -> Void
+  var onSend: () -> Void
+
+  private var canSend: Bool {
+    if archived { return false }
+    let hasText = draft.hasNonEmptyText
+    if editingQueuedID != nil { return hasText || editingQueuedHasAttachments }
+    return hasText || hasPendingAttachments
+  }
+
+  var body: some View {
+    T3ComposerTrailingActions(
+      queuesOnSend: queuesOnSend,
+      canSteer: canSteerAvailable && canSend,
+      canSend: canSend,
+      isBusy: isBusy,
+      editingQueuedID: editingQueuedID,
+      onSteer: onSteer,
+      onStop: onStop,
+      onSend: onSend
+    )
+  }
+}
+
+/// Send / steer / stop cluster. Empty→non-empty typing invalidates only this leaf.
+private struct T3ComposerTrailingActions: View {
+  var queuesOnSend: Bool
+  var canSteer: Bool
+  var canSend: Bool
+  var isBusy: Bool
+  var editingQueuedID: UUID?
+  var onSteer: () -> Void
+  var onStop: () -> Void
+  var onSend: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if queuesOnSend && canSteer && canSend && editingQueuedID == nil {
+        Button(action: onSteer) {
+          Label("补充", systemImage: "arrow.turn.down.right")
+            .font(Theme.Typography.metaMedium)
+            .fixedSize()
+        }
+        .buttonStyle(QuietChipStyle())
+        .frame(height: 28)
+        .help("立即补充到当前回复")
+        .accessibilityLabel("立即补充到当前回复")
+      }
+      if isBusy {
+        Button(action: onStop) {
+          Image(systemName: "stop.fill")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .frame(width: 30, height: 30)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .background(Theme.Palette.stopRed, in: Circle())
+        .help("停止这次回复")
+        .accessibilityLabel("停止这次回复")
+      }
+      if !queuesOnSend || canSend || editingQueuedID != nil {
+        Button(action: onSend) {
+          T3ComposerSendGlyph(canSend: canSend, isEditing: editingQueuedID != nil)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(!canSend)
+        .accessibilityLabel(editingQueuedID != nil ? "保存修改" : (queuesOnSend ? "加入队列" : "发送"))
+        .help(editingQueuedID != nil ? "保存排队消息（Return）" : (queuesOnSend ? "加入队列（Return，⇧Return 换行）" : "发送（Return，⇧Return 换行）"))
+      }
+    }
   }
 }

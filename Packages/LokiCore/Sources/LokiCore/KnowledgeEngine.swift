@@ -319,8 +319,11 @@ enum KnowledgeEngineError: Error, Equatable {
   }
 
   func rebuildIndex() {
-    for entry in allIndex() { context.delete(entry) }
-    for fact in allFacts() where fact.status == .confirmed {
+    let existing = allIndex()
+    let confirmed = allFacts().filter { $0.status == .confirmed }
+    guard !existing.isEmpty || !confirmed.isEmpty else { return }
+    for entry in existing { context.delete(entry) }
+    for fact in confirmed {
       context.insert(
         WikiIndexEntry(
           factID: fact.id, version: fact.currentVersion,
@@ -335,8 +338,12 @@ enum KnowledgeEngineError: Error, Equatable {
 
   func bootstrap() {
     guard available else { return }
-    rebuildIndex()
-    retryPendingMagpieDeletes()
+    let hasFacts = ((try? context.fetchCount(FetchDescriptor<WikiFact>())) ?? 0) > 0
+    let hasIndex = ((try? context.fetchCount(FetchDescriptor<WikiIndexEntry>())) ?? 0) > 0
+    if hasFacts || hasIndex { rebuildIndex() }
+    if ((try? context.fetchCount(FetchDescriptor<WikiTombstone>())) ?? 0) > 0 {
+      retryPendingMagpieDeletes()
+    }
   }
 
   func exportTombstones() -> [WikiTombstoneExport] {

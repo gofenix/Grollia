@@ -97,7 +97,7 @@ import SwiftData
       if catalog { runtime.catalogDirty = true }
       if let threadID {
         runtime.dirtyThreads.insert(threadID)
-        if catalog {
+        if catalog || messageID == nil {
           runtime.fullRebuildThreads.insert(threadID)
           runtime.dirtyMessagesByThread.removeValue(forKey: threadID)
         } else if let messageID {
@@ -168,6 +168,7 @@ import SwiftData
   @ObservationIgnored var shuttingDown = false {
     didSet {
       if shuttingDown {
+        flushPendingSave()
         shutdownControlBridge()
         for engine in publishing.values { engine.stopWriting() }
         WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
@@ -192,6 +193,7 @@ import SwiftData
   private enum RouterPhase { case prefix, prose, marker }
   private final class StreamTurn {
     let id: UUID
+    let threadID: UUID
     let run: Run
     let isWorker: Bool
     let isWrapUp: Bool
@@ -204,9 +206,10 @@ import SwiftData
     var routerPhase = RouterPhase.prefix
     var hasSpoken = false
     var lastCheckpoint: Date?
-    init(reply: Message, run: Run, isWorker: Bool, isWrapUp: Bool, isRouter: Bool,
+    init(reply: Message, threadID: UUID, run: Run, isWorker: Bool, isWrapUp: Bool, isRouter: Bool,
       mayStaySilent: Bool, proactiveSource: Message?) {
       id = reply.id
+      self.threadID = threadID
       self.run = run
       self.isWorker = isWorker
       self.isWrapUp = isWrapUp
@@ -250,14 +253,31 @@ import SwiftData
     let thinking: Bool
     var text: String
   }
+  // Keep appending outside SwiftData until a checkpoint or structural event. The
+  // uncommitted suffix is also the exact text to add to the current trace segment.
+  final class LiveText {
+    let threadID: UUID
+    let reply: Message
+    let run: Run
+    var text: String
+    var suffix = ""
+    init(threadID: UUID, reply: Message, run: Run) {
+      self.threadID = threadID
+      self.reply = reply
+      self.run = run
+      text = reply.text
+    }
+  }
+  @ObservationIgnored private(set) var streamOverlay: [UUID: LiveText] = [:]
   private struct BufferedReply {
+    let threadID: UUID
     let reply: Message
     let run: Run
     var deltas: [BufferedDelta] = []
   }
   @ObservationIgnored private var pendingStream: [UUID: BufferedReply] = [:]
   @ObservationIgnored private var streamUIFlushScheduled = false
-  private let streamUIInterval: TimeInterval = 0.12
+  private let streamUIInterval: TimeInterval = 0.05
   private let flushInterval: TimeInterval = 2
   @ObservationIgnored var composerDrafts: [UUID: ComposerDraftContent] = [:]
   /// An empty in-memory draft is authoritative and must not resurrect the saved draft.
@@ -310,6 +330,7 @@ import SwiftData
   }
 
   public func seedIfNeeded() throws {
+    guard flushPendingSave() else { return }
     let stamp = startupMigrationStamp()
     let hasAgents = try context.fetchCount(FetchDescriptor<Agent>()) > 0
     let migrateHistory = !hasAgents || stamp.map {
@@ -485,6 +506,7 @@ import SwiftData
       return nil
     }
     let directory = workdir.trimmingCharacters(in: .whitespacesAndNewlines)
+    let canInsert = !context.hasChanges || hasPendingDeferredSave
     let bot = Agent(name: String(trimmed.prefix(60)), runtime: runtime)
     bot.defaultWorkdir = directory.isEmpty
       ? FileManager.default.homeDirectoryForCurrentUser.path : directory
@@ -499,7 +521,14 @@ import SwiftData
     thread.workingDirectory = bot.defaultWorkdir
     context.insert(thread)
     bot.botThreadID = thread.id
-    guard save() else { return nil }
+    if canInsert, let state = WorkspaceRuntimeRegistry.existing(for: self),
+      state.lastCatalog != nil, !state.catalogDirty {
+      if deferringWorkspaceSave {
+        scheduleDeferredSave()
+      } else if !commitSave(alreadyPublished: true) { return nil }
+      mentionRoster.invalidate()
+      publishCreatedBot(bot, thread: thread, runtime: state)
+    } else if !save() { return nil }
     return bot
   }
 
@@ -575,13 +604,14 @@ import SwiftData
         preservingDraft: preservingDraft)
     }
     guard let agent = thread.agent else { return false }
+    let runtime = agent.runtime
     if let replyingTo, let source = thread.messages.first(where: { $0.id == replyingTo }),
-      source.isLocalChat != (agent.runtime == .local) {
+      source.isLocalChat != (runtime == .local) {
       errorMessage = "本地和云端会话不能相互引用消息。"
       return false
     }
     let command = text.split(whereSeparator: \.isWhitespace).first == "/loki"
-    if agent.runtime == .local && (command || !pending.isEmpty) {
+    if runtime == .local && (command || !pending.isEmpty) {
       errorMessage = "本地模型仅支持文字单聊，不支持附件或任务指令。"
       return false
     }
@@ -609,55 +639,77 @@ import SwiftData
         return false
       }
     }
-    let roster = (try? context.fetch(FetchDescriptor<Agent>())) ?? []
-    let groups = ((try? context.fetch(FetchDescriptor<ChatThread>())) ?? []).filter {
-      $0.kind == .group && !$0.archived
+    let hasMention = text.contains("@")
+    let visible: String
+    let mentionedAgents: [Agent]
+    let mentionedGroups: [ChatThread]
+    if hasMention {
+      let roster = (try? context.fetch(FetchDescriptor<Agent>())) ?? []
+      let groups = ((try? context.fetch(FetchDescriptor<ChatThread>())) ?? []).filter {
+        $0.kind == .group && !$0.archived
+      }
+      let canonical = CrossMention.canonicalized(text, agents: roster, groups: groups)
+      let visibleNames = RoomPolicy.unambiguousNames(roster)
+      visible = RoomPolicy.readable(canonical, names: visibleNames)
+      mentionedAgents = CrossMention.parseAgents(
+        in: canonical, agents: roster, excluding: agent.id)
+      mentionedGroups = CrossMention.parseGroups(in: canonical, rooms: groups)
+    } else {
+      visible = text
+      mentionedAgents = []
+      mentionedGroups = []
     }
-    let canonical = CrossMention.canonicalized(text, agents: roster, groups: groups)
-    let visibleNames = RoomPolicy.unambiguousNames(roster)
-    let visible = RoomPolicy.readable(canonical, names: visibleNames)
-    let mentionedAgents = CrossMention.parseAgents(
-      in: canonical, agents: roster, excluding: agent.id)
-    let mentionedGroups = CrossMention.parseGroups(in: canonical, rooms: groups)
-    if (agent.runtime == .local && (!mentionedAgents.isEmpty || !mentionedGroups.isEmpty))
+    if (runtime == .local && (!mentionedAgents.isEmpty || !mentionedGroups.isEmpty))
       || mentionedAgents.contains(where: { $0.runtime == .local }) {
       errorMessage = "本地模型仅支持单聊，不能跨会话发送。"
       return false
     }
-    let task = CrossMention.taskBody(from: visible)
+    let task = hasMention ? CrossMention.taskBody(from: visible) : visible
     // For an attachment-only mention, the room name must not become a member selector.
     let roomText = task.isEmpty && pending.isEmpty ? visible : task
-    if mentionedAgents.isEmpty && agent.runtime != .local {
-      if !(agent.runtime == .pi && started[thread.id] != nil), alignSession(thread, to: agent), !save() { return false }
-      guard directBinary(agent.runtime, in: thread) != nil else { return false }
+    let hostSend = mentionedAgents.isEmpty && runtime != .local
+    // Capture the published tail before alignment can dirty the thread.
+    let prior = context.hasChanges && !hasPendingDeferredSave
+      ? nil : WorkspaceRuntimeRegistry.existing(for: self)?.cleanConversation(thread.id)
+    let aligned = hostSend && !(runtime == .pi && started[thread.id] != nil)
+      && alignSession(thread, to: agent)
+    func rejectInput() -> Bool {
+      // Retire stale sessions even if validation fails. Accepted inputs save this with the turn.
+      if aligned { save() }
+      return false
     }
+    if hostSend, directBinary(runtime, in: thread) == nil { return rejectInput() }
     if pending.contains(where: \.isImage) {
       let recipients = mentionedAgents.isEmpty ? [agent] : mentionedAgents
       let members = mentionedGroups.flatMap { roomRecipients(roomText, in: $0).compactMap(\.agent) }
       if let unsupported = (recipients + members).first(where: { !RuntimeCapabilities.acceptsImages($0.runtime) }) {
         errorMessage = "\(unsupported.name) 暂不支持接收图片，请切换支持图片的运行时。"
-        return false
+        return rejectInput()
       }
     }
-    guard let stored = storeAttachments(pending) else { return false }
-    let sequence = nextSequence(in: thread)
-    let user = Message(role: .user, text: agent.runtime == .local ? text : visible, sequence: sequence)
-    if agent.runtime == .local { user.senderRuntime = RuntimeKind.local.rawValue }
+    guard let stored = storeAttachments(pending) else { return rejectInput() }
+    let sequence = prior.map { ($0.messages.last?.sequence ?? -1) + 1 } ?? nextSequence(in: thread)
+    let user = Message(role: .user, text: runtime == .local ? text : visible, sequence: sequence)
+    if runtime == .local { user.senderRuntime = RuntimeKind.local.rawValue }
     user.attachments = stored
     user.replyToID = replyingTo
     // Guest-only inputs must never enter the host queue, even during synchronous callbacks.
     user.delivery = mentionedAgents.isEmpty ? .pending : .handled
-    thread.messages.append(user)
-    if sequence == 0, agent.runtime != .local, agent.botThreadID != thread.id { thread.title = String(visible.prefix(60)) }
+    insertDirectMessage(user, in: thread)
+    if sequence == 0, runtime != .local, agent.botThreadID != thread.id { thread.title = String(visible.prefix(60)) }
     thread.updatedAt = .now
     if !preservingDraft {
       thread.draft = ""
       composerDrafts[thread.id]?.text = ""
     }
-    guard save() else {
+    // Stage the origin before any guest or room can call back.
+    let direct = mentionedAgents.isEmpty && mentionedGroups.isEmpty
+    let saved = direct ? drain(thread, unsavedInput: user, prior: prior) : save()
+    guard saved else {
       for attachment in stored { AttachmentStore.remove(attachment) }
       return false
     }
+    if direct { return true }
     // An addressed guest answers directly instead of routing through the host.
     deliverGuests(from: user, in: thread, host: agent, agents: mentionedAgents, task: task)
     for room in mentionedGroups {
@@ -665,6 +717,12 @@ import SwiftData
     }
     if mentionedAgents.isEmpty { drain(thread) }
     return true
+  }
+
+  // Set the to-one side so appending does not read and write the entire relationship array.
+  private func insertDirectMessage(_ message: Message, in thread: ChatThread) {
+    context.insert(message)
+    message.thread = thread
   }
 
   private func deliverGuests(from origin: Message, in thread: ChatThread, host: Agent,
@@ -761,29 +819,49 @@ import SwiftData
 
   /// Rebuild only completed local pairs. A queued input may precede the previous
   /// assistant in sequence order, so use the persisted source links for pairing.
-  private func startLocalChat(_ input: Message, in thread: ChatThread, agent: Agent) {
+  private func startLocalChat(_ input: Message, in thread: ChatThread, agent: Agent,
+    prior: WorkspaceConversation?, replySequence: Int?) -> Bool {
     discardResident(thread)
     let redacted = Set(((try? context.fetch(FetchDescriptor<WikiRedaction>())) ?? []).map(\.messageID))
-    let local = thread.orderedMessages.filter { $0.isLocalChat && !$0.hidden && !redacted.contains($0.id) }
     let reset = thread.runtimeSession(for: RuntimeKind.local.rawValue)?.cursor ?? -1
-    let users = Dictionary(uniqueKeysWithValues: local.filter { $0.role == .user }.map { ($0.id, $0) })
     var history: [[String: String]] = []
     if !agent.instructions.isEmpty { history.append(["role": "system", "content": agent.instructions]) }
-    for answer in local.filter({ $0.role == .assistant && $0.run?.status == .completed }).suffix(16) {
-      guard let source = answer.sourceMessageIDs?.first, let user = users[source],
-        user.sequence > reset, user.id != input.id else { continue }
-      history.append(["role": "user", "content": user.text])
-      history.append(["role": "assistant", "content": answer.text])
+    let prompt: String
+    if let prior, input.replyToID == nil, let indices = workspaceRuntime.messageIndexByThread[thread.id] {
+      func visible(_ message: WorkspaceMessage) -> Bool {
+        message.senderRuntime == RuntimeKind.local.rawValue && !message.hidden && !redacted.contains(message.id)
+      }
+      let recent = prior.messages.reversed().lazy.filter {
+        $0.role == .assistant && $0.run?.status == .completed && visible($0)
+      }.prefix(16)
+      let inputID = input.id
+      for answer in recent.reversed() {
+        guard let source = answer.sourceMessageIDs?.first, let index = indices[source] else { continue }
+        let user = prior.messages[index]
+        guard user.role == .user, visible(user), user.sequence > reset, user.id != inputID else { continue }
+        history.append(["role": "user", "content": user.text])
+        history.append(["role": "assistant", "content": answer.text])
+      }
+      prompt = input.text
+    } else {
+      let local = thread.orderedMessages.filter { $0.isLocalChat && !$0.hidden && !redacted.contains($0.id) }
+      let users = Dictionary(uniqueKeysWithValues: local.filter { $0.role == .user }.map { ($0.id, $0) })
+      for answer in local.filter({ $0.role == .assistant && $0.run?.status == .completed }).suffix(16) {
+        guard let source = answer.sourceMessageIDs?.first, let user = users[source],
+          user.sequence > reset, user.id != input.id else { continue }
+        history.append(["role": "user", "content": user.text])
+        history.append(["role": "assistant", "content": answer.text])
+      }
+      prompt = SessionContext.composed(input.text, quoting: input.replyToID.flatMap { id in
+        local.first { $0.id == id }
+      }, files: [])
     }
-    let prompt = SessionContext.composed(input.text, quoting: input.replyToID.flatMap { id in
-      local.first { $0.id == id }
-    }, files: [])
-    let reply = newAssistantMessage(in: thread, agent: agent)
+    let reply = newAssistantMessage(in: thread, agent: agent, sequence: replySequence)
     reply.sourceMessageIDs = [input.id]
     let run = Run(status: .running)
     reply.run = run
-    thread.messages.append(reply)
-    guard save() else { return }
+    insertDirectMessage(reply, in: thread)
+    guard save() else { return false }
     let adapter = LocalChatAdapter(history: history, generate: generateLocal)
     active[thread.id] = adapter
     started[thread.id] = .now
@@ -791,26 +869,38 @@ import SwiftData
     _ = prepareStreamTurn(for: reply, run: run, in: thread)
     launch(adapter, binary: "", sessionID: nil, prompt: prompt, images: [], reply: reply,
       in: thread, session: { _ in })
+    return true
   }
 
-  func drain(_ thread: ChatThread) {
+  @ObservationIgnored private var stagingKnowledgeInjection = false
+
+  @discardableResult
+  func drain(_ thread: ChatThread, unsavedInput: Message? = nil,
+    prior: WorkspaceConversation? = nil) -> Bool {
+    // A busy host still queues its input in the same transaction.
+    func saveQueuedInput() -> Bool { unsavedInput == nil || save() }
+    let replySequence = unsavedInput.map { $0.sequence + 1 }
     guard !shuttingDown, thread.kind == .direct, !thread.archived, let agent = thread.agent,
-      agent.runtime == .pi || !isBusy(thread) else { return }
+      agent.runtime == .pi || !isBusy(thread) else { return saveQueuedInput() }
     let concurrent = agent.runtime == .pi && started[thread.id] != nil
     // Inputs stay pending until completion. Never give A's sources to B as new work.
-    let claimed = Set(thread.messages.filter { !$0.isWorkerTask && $0.run?.status == .running }
-      .flatMap { $0.sourceMessageIDs ?? [] })
-    let incoming = thread.orderedMessages.filter { $0.delivery == .pending && !claimed.contains($0.id) }
-    guard let first = incoming.first else { return }
+    let incoming: [Message]
+    if let unsavedInput, prior != nil, workspaceRuntime.pendingCountByThread[thread.id] == 0 {
+      incoming = [unsavedInput]
+    } else {
+      let claimed = Set(thread.messages.filter { !$0.isWorkerTask && $0.run?.status == .running }
+        .flatMap { $0.sourceMessageIDs ?? [] })
+      incoming = thread.orderedMessages.filter { $0.delivery == .pending && !claimed.contains($0.id) }
+    }
+    guard let first = incoming.first else { return saveQueuedInput() }
     guard incoming.allSatisfy({ $0.isLocalChat == (agent.runtime == .local) }) else {
       errorMessage = "排队消息的运行环境已改变，请先切换回原模型或撤回消息。"
-      return
+      return saveQueuedInput()
     }
     if agent.runtime == .local {
-      startLocalChat(first, in: thread, agent: agent)
-      return
+      return startLocalChat(first, in: thread, agent: agent, prior: prior, replySequence: replySequence)
     }
-    guard let binary = directBinary(agent.runtime, in: thread) else { return }
+    guard let binary = directBinary(agent.runtime, in: thread) else { return saveQueuedInput() }
     let runtime = agent.runtime
     let personal = runtime != .pi && currentRouter(runtime, binary: binary).eligible
     if !concurrent, let stream = resident[thread.id], stream.isRouter != personal {
@@ -832,13 +922,13 @@ import SwiftData
       thread.contextCursor = -1
       history = HandoffHistory(messages: [], runtime: runtime, sessionID: nil)
     }
-    let reply = newAssistantMessage(in: thread, agent: agent)
+    let reply = newAssistantMessage(in: thread, agent: agent, sequence: replySequence)
     reply.sourceMessageIDs = incoming.map(\.id)
     let run = Run(status: .running)
     run.cliSessionID = concurrent ? nil : thread.cliSessionID
     reply.isProactive = incoming.allSatisfy(\.isProactive)
     reply.run = run
-    thread.messages.append(reply)
+    insertDirectMessage(reply, in: thread)
     setStage(.thinking, for: reply.id)
     let attachments = incoming.flatMap(\.attachments)
     let messages = incoming.map { message in
@@ -894,14 +984,21 @@ import SwiftData
     if let skills = invokedSkills(incoming.map(\.text).joined(separator: "\n"), agent: agent, thread: thread) {
       parts.append(skills)
     }
-    let request = knowledgeAttachTurn(parts.joined(separator: "\n\n"), agent: agent,
-      thread: thread, run: run, query: current, resident: run.cliSessionID != nil,
-      skills: !personal, sessionID: run.cliSessionID ?? run.id.uuidString)
+    // recordKnowledgeInjection normally saves immediately. Stage its receipt with the
+    // run and handoff instead, before any adapter can observe this turn.
+    let request: String
+    do {
+      stagingKnowledgeInjection = true
+      defer { stagingKnowledgeInjection = false }
+      request = knowledgeAttachTurn(parts.joined(separator: "\n\n"), agent: agent,
+        thread: thread, run: run, query: current, resident: run.cliSessionID != nil,
+        skills: !personal, sessionID: run.cliSessionID ?? run.id.uuidString)
+    }
     if concurrent {
-      guard save() else { clearStage(for: reply.id); return }
+      guard save() else { clearStage(for: reply.id); return false }
       startTurn(request, reply: reply, run: run, in: thread, agent: agent,
         images: AttachmentStore.images(of: attachments), binary: binary, concurrentPi: true)
-      return
+      return true
     }
     let instructions = knowledgeSystemInstructions(for: agent)
     let adapter = resident[thread.id] == nil || thread.cliSessionID == nil
@@ -917,11 +1014,12 @@ import SwiftData
         plan: plan, history: unseen)
       if codex == nil { input = plan.inline + "\n\nUser message:\n" + request }
     }
-    // Save the run and delivery together before handing data to any process.
+    // Stage the run and delivery together before handing data to the adapter.
+    // UI sends commit after returning to the main loop.
     guard save() else {
       presentedResults.removeValue(forKey: reply.id)
       clearStage(for: reply.id)
-      return
+      return false
     }
     func configure(_ codex: CodexAdapter) {
       codex.canReadHistory = thread.runtimeSession(for: runtime.rawValue)?.supportsHistoryRead == true
@@ -965,7 +1063,7 @@ import SwiftData
         if active[thread.id] != nil {
           started[thread.id] = .now
           _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: false)
-          return
+          return true
         }
       } catch {
         discardResident(thread)
@@ -980,13 +1078,14 @@ import SwiftData
         }
         try stream.beginTurn(prompt: input, images: images, emit: eventHandler(for: reply, in: thread))
         started[thread.id] = .now
-        return
+        return true
       } catch {
         discardResident(thread)
       }
     }
     startTurn(input, reply: reply, run: run, in: thread, agent: agent,
       images: images, binary: binary, runtime: runtime, asRouter: personal, prepared: adapter)
+    return true
   }
 
   /// Include pending tasks and budgeted results the target CLI session has not seen.
@@ -1027,8 +1126,8 @@ import SwiftData
     return "Background tasks in this conversation:\n" + summaries.joined(separator: "\n\n")
   }
 
-  func newAssistantMessage(in thread: ChatThread, agent: Agent) -> Message {
-    let message = Message(role: .assistant, text: "", sequence: nextSequence(in: thread))
+  func newAssistantMessage(in thread: ChatThread, agent: Agent, sequence: Int? = nil) -> Message {
+    let message = Message(role: .assistant, text: "", sequence: sequence ?? nextSequence(in: thread))
     message.senderName = agent.name
     message.senderModel = agent.model.isEmpty ? nil : agent.model
     message.senderRuntime = agent.runtime.rawValue
@@ -1431,7 +1530,7 @@ import SwiftData
         if proactiveSource.map({ $0.sequence < message.sequence }) ?? true { proactiveSource = message }
       }
     }
-    let turn = StreamTurn(reply: reply, run: run, isWorker: isWorker, isWrapUp: isWrapUp, isRouter: isRouter,
+    let turn = StreamTurn(reply: reply, threadID: thread.id, run: run, isWorker: isWorker, isWrapUp: isWrapUp, isRouter: isRouter,
       mayStaySilent: mayStaySilent, proactiveSource: proactiveSource)
     if thread.kind == .direct, reply.senderRuntime == RuntimeKind.pi.rawValue, !isWorker, !isGuestReply {
       turn.cursorEndSequence = thread.messages.filter { sourceIDs.contains($0.id) }.map(\.sequence).max()
@@ -1544,11 +1643,13 @@ import SwiftData
     case .usage(let usage):
       if concurrent || (isWorker && reply.senderRuntime == RuntimeKind.pi.rawValue) { return }
       contextUsageByThread[thread.id] = usage
-      markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: nil)
+      // Usage is independently observable and does not mutate the transcript.
       bumpWorkspaceLiveTick()
       return
     case .thinking: break
-    default: flushStreamUI()
+    default:
+      flushStreamUI()
+      settleLiveText(for: replyID)
     }
     switch event {
     case .text, .usage: return // Handled without the terminal-event bookkeeping above.
@@ -1974,6 +2075,7 @@ import SwiftData
     if save() { drain(thread) }
   }
   public func resumePendingWork() {
+    guard flushPendingSave() else { return }
     guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
     for thread in threads {
       if thread.kind == .group { drainGroup(thread, recovering: true) }
@@ -1985,6 +2087,8 @@ import SwiftData
   }
   public func cancelAll() {
     flushStreamUI()
+    settleLiveText()
+    flushPendingSave()
     WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
     shuttingDown = true
     for task in groupTasks.values { task.cancel() }
@@ -2066,6 +2170,7 @@ import SwiftData
   }
   private func stopConversation(in thread: ChatThread, preserveHost: Bool = false) {
     flushStreamUI()
+    settleLiveText(in: thread.id)
     let sideOnly = started[thread.id] == nil && thread.messages.contains { concurrentPiTurns[$0.id] != nil }
     if !preserveHost && !sideOnly {
       groupTasks[thread.id]?.cancel()
@@ -2134,6 +2239,7 @@ import SwiftData
   /// Only inputs not yet given to a runtime may move back to the composer.
   /// A nonempty draft never gets overwritten by a recall.
   @discardableResult public func recallQueuedMessage(_ id: UUID, in thread: ChatThread) -> Bool {
+    guard flushPendingSave() else { return false }
     guard !thread.archived, queuedMessageIDs(in: thread).contains(id),
       let message = thread.messages.first(where: { $0.id == id }) else {
       errorMessage = "这条消息已开始处理，不能收回。"
@@ -2165,6 +2271,7 @@ import SwiftData
   }
 
   func freshSession(in thread: ChatThread) -> Bool {
+    guard flushPendingSave() else { return false }
     guard !thread.archived, !isBusy(thread) else {
       errorMessage = "请先恢复会话并等待当前回复结束。"
       return false
@@ -2191,6 +2298,7 @@ import SwiftData
   }
 
   func editQueue(_ edit: QueueEdit, messageID: UUID, in thread: ChatThread) -> Bool {
+    guard flushPendingSave() else { return false }
     let ids = queuedMessageIDs(in: thread)
     let queue = thread.orderedMessages.filter { ids.contains($0.id) }
     guard !thread.archived, let index = queue.firstIndex(where: { $0.id == messageID }) else {
@@ -2462,6 +2570,7 @@ import SwiftData
     save()
   }
   public func archive(_ thread: ChatThread, archived: Bool) {
+    guard flushPendingSave() else { return }
     thread.archived = archived
     if archived {
       discardControlEvents(threadID: thread.id)
@@ -2737,6 +2846,7 @@ import SwiftData
     return silencePrefixes.removeValue(forKey: reply.id)
   }
   func clearStreamTurn(_ reply: Message) {
+    settleLiveText(for: reply.id, finished: true)
     silentTurnIDs.remove(reply.id)
     streamTurns.removeValue(forKey: ObjectIdentifier(reply))
   }
@@ -2750,7 +2860,7 @@ import SwiftData
         buffer.deltas.append(BufferedDelta(thinking: thinking, text: delta))
       }
     }
-    append(to: &pendingStream[turn.id, default: BufferedReply(reply: reply, run: turn.run)])
+    append(to: &pendingStream[turn.id, default: BufferedReply(threadID: turn.threadID, reply: reply, run: turn.run)])
     scheduleStreamUIFlush()
   }
   /// Tests flush inline by default so in-turn assertions see current state.
@@ -2778,13 +2888,56 @@ import SwiftData
       self.flushStreamUI()
     }
   }
+  func materializeLiveText(_ live: LiveText) {
+    guard !live.suffix.isEmpty else { return }
+    appendText(live.suffix, to: live.run)
+    live.reply.text = live.text
+    live.suffix = ""
+    if let thread = live.reply.thread {
+      live.run.duration = max(0, Date.now.timeIntervalSince(clock(for: live.reply, in: thread)))
+    }
+  }
+
+  func settleLiveText(for id: UUID, finished: Bool = false) {
+    let live = streamOverlay.removeValue(forKey: id)
+    guard live != nil || finished else { return }
+    let runtime = WorkspaceRuntimeRegistry.existing(for: self)
+    if let live {
+      materializeLiveText(live)
+      runtime?.dirtyThreads.insert(live.threadID)
+      runtime?.dirtyMessagesByThread[live.threadID, default: []].insert(id)
+      runtime?.savedMessages[id] = live.reply
+    }
+    // A leaf can have subscribed before the first text arrived.
+    runtime?.forEachClient { $0.clearLiveStreamingText(for: id) }
+  }
+
+  func settleLiveText(in threadID: UUID? = nil) {
+    for (id, live) in streamOverlay where threadID == nil || live.threadID == threadID {
+      settleLiveText(for: id)
+    }
+  }
+
   /// Coalesce SwiftData updates while preserving the order of text and thinking.
   func flushStreamUI() {
     guard !pendingStream.isEmpty else { return }
     let pending = pendingStream
     pendingStream = [:]
     let now = Date.now
-    for entry in pending.values {
+    let runtime = WorkspaceRuntimeRegistry.existing(for: self)
+    var changedTranscript = false
+    for (id, entry) in pending {
+      if entry.deltas.count == 1, let delta = entry.deltas.first, !delta.thinking,
+        let runtime, runtime.hasClients, entry.run.status == .running {
+        let live = streamOverlay[id] ?? LiveText(threadID: entry.threadID, reply: entry.reply, run: entry.run)
+        live.text += delta.text
+        live.suffix += delta.text
+        streamOverlay[id] = live
+        runtime.forEachClient { $0.setLiveStreamingText(live.text, for: id) }
+        continue
+      }
+      changedTranscript = true
+      settleLiveText(for: id)
       var spoken = ""
       var thinking = ""
       for delta in entry.deltas {
@@ -2805,7 +2958,7 @@ import SwiftData
         markWorkspaceDirty(catalog: true, threadID: nil, messageID: entry.reply.id)
       }
     }
-    bumpWorkspaceLiveTick()
+    if changedTranscript { bumpWorkspaceLiveTick() }
   }
 
   /// Remove a reasoning placeholder if the completed run never filled it.
@@ -2932,103 +3085,117 @@ import SwiftData
       agent, directory: thread.workingDirectory, binary: thread.binaryPath, runtime: runtime, legacySelection: legacySelection)
     return base + (RuntimeCapabilities.supportsPersonalAgent(runtime) ? ":router-v1" : "")
   }
+  @ObservationIgnored var deferringWorkspaceSave = false
+  @ObservationIgnored private var deferredSaveTask: Task<Void, Never>?
+  @ObservationIgnored private(set) var hasPendingDeferredSave = false
+
+  func scheduleDeferredSave() {
+    hasPendingDeferredSave = true
+    guard deferredSaveTask == nil else { return }
+    deferredSaveTask = Task { @MainActor [weak self] in
+      // Leave keyDown and allow the first frame (and local inference) to start.
+      do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+      guard !Task.isCancelled else { return }
+      self?.flushPendingSave()
+    }
+  }
+
+  @discardableResult func flushPendingSave() -> Bool {
+    guard hasPendingDeferredSave else { return true }
+    return commitSave(alreadyPublished: true)
+  }
+
   @discardableResult public func save(streamingCheckpoint: (threadID: UUID, messageID: UUID)? = nil) -> Bool {
-    do {
-      WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: false)
-      let hasContextChanges = context.hasChanges
-      var changesRoster = false
-      var catalogDirty = false
-      var dirtyThreads: Set<UUID> = []
-      var dirtyMessages: Set<UUID> = []
-      var unknownThreadChange = false
-      if hasContextChanges {
-        let inserted = context.insertedModelsArray
-        let changed = context.changedModelsArray
-        let deleted = context.deletedModelsArray
-        changesRoster = inserted.contains { $0 is Agent || $0 is ChatThread }
-          || deleted.contains { $0 is Agent || $0 is ChatThread }
-        if WorkspaceRuntimeRegistry.existing(for: self) != nil {
-          func inspect(_ model: any PersistentModel, isMessageMutation: Bool) {
-            if model is Agent {
-              catalogDirty = true
-            } else if let thread = model as? ChatThread {
-              catalogDirty = true
-              dirtyThreads.insert(thread.id)
-            } else if let member = model as? RoomMember {
-              catalogDirty = true
-              if let id = member.room?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
-            } else if let message = model as? Message {
-              dirtyMessages.insert(message.id)
-              if isMessageMutation { catalogDirty = true }
-              if let id = message.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
-            } else if let run = model as? Run {
-              if isMessageMutation { catalogDirty = true }
-              if let msg = run.message {
-                dirtyMessages.insert(msg.id)
-                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
-              } else {
-                unknownThreadChange = true
-              }
-            } else if let segment = model as? TraceSegment {
-              if let msg = segment.run?.message {
-                dirtyMessages.insert(msg.id)
-                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
-              } else {
-                unknownThreadChange = true
-              }
-            } else if let step = model as? ToolStep {
-              if let msg = step.run?.message {
-                dirtyMessages.insert(msg.id)
-                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
-              } else {
-                unknownThreadChange = true
-              }
-            } else if let attachment = model as? Attachment {
-              if let msg = attachment.message {
-                dirtyMessages.insert(msg.id)
-                if let id = msg.thread?.id { dirtyThreads.insert(id) } else { unknownThreadChange = true }
-              } else {
-                unknownThreadChange = true
-              }
-            }
-          }
-          for model in inserted { inspect(model, isMessageMutation: true) }
-          for model in deleted { inspect(model, isMessageMutation: true) }
-          for model in changed {
-            // Only updates to this streaming reply and its run leave the catalog unchanged.
-            let id = (model as? Message)?.id ?? (model as? Run)?.message?.id
-            inspect(model, isMessageMutation: id == nil || id != streamingCheckpoint?.messageID)
-          }
-        }
-        try context.save()
-        if let runtime = WorkspaceRuntimeRegistry.existing(for: self),
-          catalogDirty || !dirtyThreads.isEmpty || !dirtyMessages.isEmpty || unknownThreadChange {
-          if catalogDirty { runtime.catalogDirty = true }
-          runtime.dirtyThreads.formUnion(dirtyThreads)
-          if let cp = streamingCheckpoint, !catalogDirty, !unknownThreadChange,
-            dirtyThreads == [cp.threadID], dirtyMessages == [cp.messageID] {
-            runtime.dirtyMessagesByThread[cp.threadID, default: []].insert(cp.messageID)
-          } else if unknownThreadChange {
-            runtime.dirtyThreads.formUnion(runtime.watchedThreadIDs)
-            runtime.dirtyThreads.formUnion(runtime.lastConversations.keys)
-            runtime.fullRebuildThreads.formUnion(runtime.dirtyThreads)
-            runtime.dirtyMessagesByThread.removeAll(keepingCapacity: true)
-            runtime.messageSnapshotCache.removeAll(keepingCapacity: true)
-            runtime.estimatedUsageCache.removeAll(keepingCapacity: true)
-          } else {
-            runtime.fullRebuildThreads.formUnion(dirtyThreads)
-            for id in dirtyThreads {
-              runtime.dirtyMessagesByThread.removeValue(forKey: id)
-              runtime.estimatedUsageCache.removeValue(forKey: id)
-            }
-            for id in dirtyMessages { runtime.messageSnapshotCache.removeValue(forKey: id) }
-          }
-          workspaceMutationToken &+= 1
+    if stagingKnowledgeInjection { return true }
+    if deferringWorkspaceSave, streamingCheckpoint == nil {
+      guard context.hasChanges else { return true }
+      let runtime = workspaceRuntime
+      let changes = workspaceChanges(runtime)
+      if changes.structural { mentionRoster.invalidate() }
+      if runtime.record(changes, checkpoint: nil) { workspaceMutationToken &+= 1 }
+      scheduleDeferredSave()
+      return true
+    }
+    if let checkpoint = streamingCheckpoint {
+      if let live = streamOverlay[checkpoint.messageID] { materializeLiveText(live) }
+    } else {
+      // Explicit saves are durability boundaries even when the only pending
+      // data is in a text box. The deferred Enter commit has its own path.
+      for live in streamOverlay.values { materializeLiveText(live) }
+    }
+    return commitSave(alreadyPublished: false, streamingCheckpoint: streamingCheckpoint)
+  }
+
+  private func workspaceChanges(_ runtime: WorkspaceRuntime) -> WorkspaceChanges {
+    var changes = WorkspaceChanges(inserted: context.insertedModelsArray,
+      changed: context.changedModelsArray, deleted: context.deletedModelsArray)
+    // A synchronous event can finish a turn before its deferred commit. Its
+    // inserted models are now updates to the already-published placeholders.
+    if hasPendingDeferredSave {
+      for id in changes.appends {
+        if let threadID = changes.messages[id]?.thread?.id,
+          runtime.messageIndexByThread[threadID]?[id] != nil {
+          changes.appends.remove(id)
         }
       }
-      if changesRoster { mentionRoster.invalidate() }
+    }
+    return changes
+  }
+
+  private func commitSave(alreadyPublished: Bool,
+    streamingCheckpoint: (threadID: UUID, messageID: UUID)? = nil) -> Bool {
+    deferredSaveTask?.cancel()
+    deferredSaveTask = nil
+    let runtime = WorkspaceRuntimeRegistry.existing(for: self)
+    do {
+      if context.hasChanges {
+        let changesRoster = context.insertedModelsArray.contains { $0 is Agent || $0 is ChatThread }
+          || context.deletedModelsArray.contains { $0 is Agent || $0 is ChatThread }
+        let changes = alreadyPublished ? nil : runtime.map { workspaceChanges($0) }
+        try context.save()
+        if changesRoster { mentionRoster.invalidate() }
+        #if DEBUG
+        runtime?.contextSaveCount += 1
+        #endif
+        if let runtime, let changes {
+          if let checkpoint = streamingCheckpoint, streamOverlay[checkpoint.messageID] != nil,
+            !changes.structural, !changes.unknownOwner, changes.appends.isEmpty,
+            changes.threads == [checkpoint.threadID], changes.messages.count == 1,
+            changes.messages[checkpoint.messageID] != nil {
+            // Checkpoints persist the suffix without waking the transcript.
+            runtime.dirtyMessagesByThread[checkpoint.threadID, default: []].insert(checkpoint.messageID)
+          } else if runtime.record(changes, checkpoint: streamingCheckpoint) {
+            workspaceMutationToken &+= 1
+          }
+        }
+      }
+      hasPendingDeferredSave = false
+      runtime?.pendingCommands.removeAll()
+      runtime?.flushPendingJournalIfNeeded(blocking: false)
       return true
     } catch {
+      if hasPendingDeferredSave, let runtime {
+        rollBackPendingCommands(runtime)
+        for case let reply as Message in context.insertedModelsArray
+        where reply.run?.status == .running {
+          if let id = reply.thread?.id, let turn = streamTurns[ObjectIdentifier(reply)] {
+            streamTurns.removeValue(forKey: ObjectIdentifier(reply))
+            if let side = concurrentPiTurns.removeValue(forKey: turn.id) {
+              side.cancel()
+            } else if turn.isWorker || reply.isGuestReply {
+              stopWorkerProcess(turn.id)
+            } else {
+              discardResidents(for: id)
+              active.removeValue(forKey: id)?.cancel()
+              started.removeValue(forKey: id)
+            }
+          }
+        }
+      }
+      hasPendingDeferredSave = false
+      pendingStream.removeAll()
+      for id in streamOverlay.keys { runtime?.forEachClient { $0.clearLiveStreamingText(for: id) } }
+      streamOverlay.removeAll()
       context.rollback()
       streamTurns.removeAll()
       activeReplyByID.removeAll()
@@ -3044,7 +3211,7 @@ import SwiftData
         runtime.dirtyThreads.formUnion(runtime.watchedThreadIDs)
         runtime.dirtyThreads.formUnion(runtime.lastConversations.keys)
         runtime.fullRebuildThreads.formUnion(runtime.dirtyThreads)
-        runtime.dirtyMessagesByThread.removeAll(keepingCapacity: true)
+        runtime.clearPendingMessages()
         runtime.messageSnapshotCache.removeAll(keepingCapacity: true)
         runtime.estimatedUsageCache.removeAll(keepingCapacity: true)
         workspaceMutationToken &+= 1

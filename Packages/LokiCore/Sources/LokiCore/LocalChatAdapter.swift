@@ -18,6 +18,8 @@ import Foundation
     images: [AttachmentStore.Image], session: @escaping (String) -> Void,
     emit: @escaping (RuntimeEvent) -> Void) throws {
     guard images.isEmpty else { throw RuntimeFailure("本地模型仅支持文字。") }
+    // Preserve the caller's filtered history and verbatim instructions. Model-specific
+    // formatting belongs after history bounding, never in persisted chat content.
     let messages = history + [["role": "user", "content": prompt]]
     task = Task { [generate] in
       do {

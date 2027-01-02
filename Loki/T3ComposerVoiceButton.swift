@@ -13,7 +13,7 @@ final class T3VoiceDictationController {
 
   private(set) var state: State = .idle
 
-  @ObservationIgnored private let recognizer = SFSpeechRecognizer(locale: .current)
+  @ObservationIgnored private lazy var recognizer = SFSpeechRecognizer(locale: .current)
   @ObservationIgnored private var engine: AVAudioEngine?
   @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
   @ObservationIgnored private var task: SFSpeechRecognitionTask?

@@ -9,7 +9,7 @@ import Testing
 private let environment = ProcessInfo.processInfo.environment
 
 /// Run with `LOKI_RUN_PERF=1 swift test --package-path Packages/LokiCore --filter PerfBenchmarksTests`.
-/// The timings are informational. Assertions check the work, not the machine's speed.
+/// Timings are informational except for the opt-in warm Enter and live stream budgets.
 @Suite(.serialized, .enabled(if: (environment["LOKI_RUN_PERF"] ?? environment["IORI_RUN_PERF"]) == "1",
   "Run separately so benchmark work on MainActor cannot delay runtime deadline tests."))
 @MainActor struct PerfBenchmarksTests {
@@ -284,6 +284,237 @@ private let environment = ProcessInfo.processInfo.environment
       $0.models == ["sonnet", "opus"] && $0.efforts == ["low", "medium", "high"]
         && $0.supportsAppendSystemPrompt
     })
+  }
+
+  @Test func workspaceSendIncremental200Messages() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "LokiSendPerf-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let container = try Persistence.makeContainer(at: root.appending(path: "benchmark.store"))
+    let context = container.mainContext
+    let store = SessionStore(context: context)
+    // No inference or runtime callbacks are included in the synchronous Enter measurement.
+    store.generateLocal = { _ in AsyncThrowingStream { $0.finish() } }
+    let thread = addThread(0, messages: 200, in: context, runtime: .local)
+    let id = thread.id
+    let seed = thread.orderedMessages
+    for message in seed {
+      message.senderRuntime = RuntimeKind.local.rawValue
+      if message.role == .assistant {
+        message.run = Run(status: .completed)
+        message.sourceMessageIDs = [seed[message.sequence - 1].id]
+      } else { message.delivery = .handled }
+    }
+    let other = addThread(1, messages: 2, in: context)
+    try context.save()
+
+    let client = WorkspaceClient(store: store)
+    let runtime = store.workspaceRuntime
+    defer { runtime.flushPendingJournalIfNeeded(blocking: true) }
+    let initial = try #require(client.conversation(id))
+    _ = client.conversation(other.id)
+    _ = store.workspaceContextUsage(for: id)
+    _ = store.workspaceIsBusy(id)
+    let otherChanges = Mutex(0)
+    withObservationTracking { _ = client.conversation(other.id) }
+      onChange: { otherChanges.withLock { $0 += 1 } }
+    var expected = seed.map(\.text)
+    var samples: [Duration] = []
+    var quarters = try #require(runtime.estimatedUsageCache[id]?.quarters)
+    for index in 0..<24 {
+      let prompt = "send-\(index)"
+      let command = WorkspaceCommandBody.send(threadID: id, prompt: prompt, attachments: [],
+        replyTo: nil, preservingDraft: false)
+      #if DEBUG
+      let saves = runtime.contextSaveCount
+      let snapshots = runtime.messageSnapshotCount
+      let builds = runtime.catalogBuildCount
+      #endif
+      let start = ContinuousClock.now
+      let result = client.apply(command)
+      samples.append(ContinuousClock.now - start)
+      try #require(result.succeeded)
+      #if DEBUG
+      #expect(runtime.contextSaveCount == saves)
+      #expect(runtime.messageSnapshotCount == snapshots + 2)
+      #expect(runtime.catalogBuildCount == builds)
+      #endif
+      let sent = try #require(client.conversation(id))
+      #expect(sent.messages.count == expected.count + 2)
+      #expect(sent.messages[expected.count].text == prompt)
+      #expect(sent.messages.last?.run?.status == .running)
+      #expect(sent.thread.preview == prompt)
+      #expect(sent.thread.messageCount == sent.messages.count)
+      #expect(client.catalog.threads.first == sent.thread)
+      #expect(sent.cursor == client.cursor)
+      quarters += prompt.utf8.count
+      #expect(runtime.estimatedUsageCache[id]?.quarters == quarters)
+
+      // Check the actual SQLite boundary before completion can save the run itself.
+      try #require(store.flushPendingSave())
+      #if DEBUG
+      #expect(runtime.contextSaveCount == saves + 1)
+      #expect(runtime.catalogBuildCount == builds)
+      #endif
+      let reader = SessionStore(context: ModelContext(container))
+      let savedUser = try #require(reader.fetchMessage(sent.messages[expected.count].id))
+      #expect(savedUser.text == prompt)
+      let savedReply = try #require(reader.fetchMessage(sent.messages[expected.count + 1].id))
+      #expect(savedReply.run?.status == .running)
+
+      // Drive completion explicitly outside the timing window, then repeat on a warm thread.
+      store.active[id]?.cancel()
+      let replyID = try #require(sent.messages.last?.id)
+      let reply = try #require(store.activeReplyByID[replyID])
+      let answer = "reply-\(index)"
+      store.apply(.text(answer), reply: reply, thread: thread)
+      store.apply(.done, reply: reply, thread: thread)
+      store.publishWorkspaceSnapshotIfDirty()
+      #expect(client.pull())
+      expected += [prompt, answer]
+      quarters += answer.utf8.count
+      #expect(runtime.estimatedUsageCache[id]?.quarters == quarters)
+      #expect(client.messages(in: id).last?.run?.status == .completed)
+      #expect(sent.messages.last?.run?.status == .running)
+    }
+    samples.sort()
+    let median = samples[samples.count / 2]
+    Self.report("workspace_send_incremental_200msgs_ms", median)
+    Self.report("workspace_send_incremental_200msgs_p95_ms", samples[samples.count * 95 / 100], detail: true)
+    #expect(median < Duration.milliseconds(2))
+    #expect(otherChanges.withLock { $0 } == 0)
+    #expect(initial.messages.count == 200)
+    #expect(client.messages(in: id).map(\.text) == expected)
+    let reopened = SessionStore(context: ModelContext(container))
+    let persisted = try #require(reopened.fetchThread(id))
+    #expect(persisted.orderedMessages.map(\.text) == expected)
+    #expect(persisted.messages.allSatisfy { $0.role != .user || $0.delivery == .handled })
+  }
+
+  @Test func workspaceLiveStreamWithoutThreadInvalidations() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    store.coalescesStreamUI = true
+    let thread = addThread(0, messages: 200, in: container.mainContext)
+    let reply = Message(role: .assistant, text: "", sequence: 200)
+    reply.run = Run(status: .running)
+    thread.messages.append(reply)
+    try container.mainContext.save()
+    let client = WorkspaceClient(store: store)
+    let id = thread.id, messageID = reply.id, otherID = UUID()
+    let initial = try #require(client.conversation(id))
+    let cursor = client.cursor
+    let threadChanges = Mutex(0), otherChanges = Mutex(0), leafChanges = Mutex(0)
+    withObservationTracking { _ = client.conversation(id) }
+      onChange: { threadChanges.withLock { $0 += 1 } }
+    withObservationTracking {
+      _ = client.liveStreamingText(for: otherID, fallback: "")
+      _ = client.catalog
+      _ = client.cursor
+    } onChange: { otherChanges.withLock { $0 += 1 } }
+    var elapsed = Duration.zero
+    for _ in 0..<50 {
+      withObservationTracking { _ = client.liveStreamingText(for: messageID, fallback: "") }
+        onChange: { leafChanges.withLock { $0 += 1 } }
+      store.apply(.text("字"), reply: reply, thread: thread)
+      let start = ContinuousClock.now
+      store.flushStreamUI()
+      elapsed += ContinuousClock.now - start
+    }
+    Self.report("workspace_live_stream_50flushes_ms", elapsed)
+    #expect(elapsed < .milliseconds(1))
+    #expect(leafChanges.withLock { $0 } == 50)
+    #expect(threadChanges.withLock { $0 } == 0)
+    #expect(otherChanges.withLock { $0 } == 0)
+    #expect(store.workspaceDeltas(since: cursor).deltas.isEmpty)
+    #expect(store.workspaceCursor == cursor)
+    let expected = String(repeating: "字", count: 50)
+    #expect(client.liveStreamingText(for: messageID, fallback: "") == expected)
+    #expect(client.messages(in: id).last?.text == expected)
+    #expect(store.workspaceConversation(id)?.messages.last?.text == expected)
+    #expect(initial.messages.last?.text == "")
+    try #require(store.save(streamingCheckpoint: (id, messageID)))
+    store.publishWorkspaceSnapshotIfDirty(includeLiveText: false)
+    #expect(client.pull())
+    #expect(threadChanges.withLock { $0 } == 0)
+    store.apply(.toolUse(callID: "read", name: "Read", summary: "file"), reply: reply, thread: thread)
+    store.publishWorkspaceSnapshotIfDirty(includeLiveText: false)
+    #expect(client.pull())
+    #expect(threadChanges.withLock { $0 } == 1)
+    #expect(client.liveStreamingText(for: messageID, fallback: "settled") == "settled")
+    #expect(client.conversation(id)?.messages.last?.text == expected)
+    store.apply(.text("!"), reply: reply, thread: thread)
+    store.apply(.done, reply: reply, thread: thread)
+    store.publishWorkspaceSnapshotIfDirty(includeLiveText: false)
+    #expect(client.pull())
+    #expect(client.liveStreamingText(for: messageID, fallback: "done") == "done")
+    #expect(client.conversation(id)?.messages.last?.text == expected + "!")
+    #expect(client.conversation(id)?.messages.last?.run?.status == .completed)
+  }
+
+  @Test func workspaceCreateBotWithoutCatalogRebuild() throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    for index in 0..<20 { _ = addThread(index, messages: 50, in: container.mainContext) }
+    try container.mainContext.save()
+    let client = WorkspaceClient(store: store)
+    let before = client.catalog
+    #if DEBUG
+    let builds = store.workspaceRuntime.catalogBuildCount
+    let saves = store.workspaceRuntime.contextSaveCount
+    #endif
+    let start = ContinuousClock.now
+    let result = client.apply(.createBot(name: "New", runtime: .local, workdir: "/tmp",
+      shape: nil, color: nil, model: "", effort: ""))
+    Self.report("workspace_create_bot_20threads_ms", ContinuousClock.now - start)
+    let agentID = try #require(result.createdID)
+    let homeID = try #require(client.agent(agentID)?.botThreadID)
+    #expect(client.catalog.threads.first?.id == homeID)
+    #expect(Array(client.catalog.threads.dropFirst()) == before.threads)
+    #expect(client.catalog.agents.last?.id == agentID)
+    #expect(client.catalog.cursor == client.cursor)
+    #if DEBUG
+    #expect(store.workspaceRuntime.contextSaveCount == saves)
+    #endif
+    try #require(store.flushPendingSave())
+    #if DEBUG
+    #expect(store.workspaceRuntime.catalogBuildCount == builds)
+    #expect(store.workspaceRuntime.contextSaveCount == saves + 1)
+    #endif
+    let reader = SessionStore(context: ModelContext(container))
+    #expect(reader.fetchThread(homeID)?.agent?.id == agentID)
+  }
+
+  @Test func workspaceDeferredSaveCoalescesAndCommitsAutomatically() async throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    let client = WorkspaceClient(store: store)
+    let before = client.cursor
+    #if DEBUG
+    let saves = store.workspaceRuntime.contextSaveCount
+    #endif
+    for name in ["One", "Two"] {
+      let command = WorkspaceCommandBody.createBot(name: name, runtime: .local, workdir: "/tmp",
+        shape: nil, color: nil, model: "", effort: "")
+      let id = UUID()
+      try #require(client.apply(command, id: id).succeeded)
+      #expect(client.apply(command, id: id).duplicate)
+    }
+    #expect(client.cursor.revision == before.revision + 2)
+    #expect(client.catalog.agents.count == 2)
+    #expect(store.hasPendingDeferredSave)
+    #expect(store.workspaceRuntime.pendingCommands.count == 2)
+    #expect(try ModelContext(container).fetchCount(FetchDescriptor<Agent>()) == 0)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while store.hasPendingDeferredSave && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(!store.hasPendingDeferredSave)
+    #expect(store.workspaceRuntime.pendingCommands.isEmpty)
+    #expect(try ModelContext(container).fetchCount(FetchDescriptor<Agent>()) == 2)
+    #expect(store.workspaceCursor == client.cursor)
+    #if DEBUG
+    #expect(store.workspaceRuntime.contextSaveCount == saves + 1)
+    #endif
   }
 
   @Test func workspaceSnapshotDuringStreaming() throws {

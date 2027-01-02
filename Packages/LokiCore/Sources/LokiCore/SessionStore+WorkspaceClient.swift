@@ -8,6 +8,11 @@ import SwiftData
     init(_ value: WorkspaceConversation?) { self.value = value }
   }
 
+  @MainActor @Observable fileprivate final class LiveMessageStreamBox {
+    var text: String?
+  }
+
+  @ObservationIgnored private var liveStreamBoxes: [UUID: LiveMessageStreamBox] = [:]
   @ObservationIgnored private var threadBoxes: [UUID: ThreadBox] = [:]
   public let store: SessionStore
   public private(set) var catalog: WorkspaceCatalog
@@ -24,6 +29,7 @@ import SwiftData
     store.refreshWorkspaceAfterExternalChange()
     catalog = store.workspaceCatalog()
     cursor = store.workspaceCursor
+    store.workspaceRuntime.attach(self)
     startObserving()
   }
 
@@ -50,6 +56,27 @@ import SwiftData
     return box
   }
 
+  private func liveStreamBox(for id: UUID) -> LiveMessageStreamBox {
+    if let box = liveStreamBoxes[id] { return box }
+    let box = LiveMessageStreamBox()
+    liveStreamBoxes[id] = box
+    return box
+  }
+
+  /// Returns the live streaming text for a running message if an active stream overlay exists,
+  /// observing ONLY that single message's stream box (never invalidating ThreadBox or other rows).
+  public func liveStreamingText(for messageID: UUID, fallback: String) -> String {
+    liveStreamBox(for: messageID).text ?? fallback
+  }
+
+  func setLiveStreamingText(_ text: String, for messageID: UUID) {
+    liveStreamBox(for: messageID).text = text
+  }
+
+  func clearLiveStreamingText(for messageID: UUID) {
+    liveStreamBoxes.removeValue(forKey: messageID)?.text = nil
+  }
+
   public func conversation(_ id: UUID) -> WorkspaceConversation? {
     let value = threadBox(for: id).value
     if watchedThreads.insert(id).inserted {
@@ -62,21 +89,22 @@ import SwiftData
   }
 
   private func updateConversation(_ id: UUID, _ incoming: WorkspaceConversation?) {
-    func changed(_ existing: WorkspaceConversation?) -> Bool {
-      existing?.cursor != incoming?.cursor || existing?.messages.count != incoming?.messages.count
-        || existing != incoming
-    }
-    if changed(conversations[id]) { conversations[id] = incoming }
-    if let box = threadBoxes[id], changed(box.value) { box.value = incoming }
+    // A conversation revision is immutable, including during delta replay.
+    if conversations[id]?.cursor != incoming?.cursor { conversations[id] = incoming }
+    if let box = threadBoxes[id], box.value?.cursor != incoming?.cursor { box.value = incoming }
   }
 
   public func unwatch(_ id: UUID) {
     guard watchedThreads.remove(id) != nil else { return }
     store.workspaceRuntime.watchedThreadIDs = watchedThreads
+    store.publishLiveText(in: id)
+    pull()
   }
 
   public func messages(in threadID: UUID) -> [WorkspaceMessage] {
-    conversation(threadID)?.messages ?? []
+    guard let value = conversation(threadID) else { return [] }
+    // Polling callers get current text without subscribing the transcript to leaf updates.
+    return store.includingLiveText(value).messages
   }
 
   public func roster(archived: Bool) -> [WorkspaceRosterEntry] {
@@ -89,7 +117,7 @@ import SwiftData
 
   @discardableResult
   public func apply(_ body: WorkspaceCommandBody, id: UUID = UUID()) -> WorkspaceCommandResult {
-    let result = store.applyWorkspaceCommand(WorkspaceCommand(id: id, body: body))
+    let result = store.applyWorkspaceCommand(WorkspaceCommand(id: id, body: body), fromUI: true)
     pull(from: store.workspaceCursor)
     return result
   }
@@ -109,6 +137,7 @@ import SwiftData
   }
 
   public func syncAllDrafts() {
+    store.flushPendingSave()
     for thread in catalog.threads {
       store.persistWorkspaceDraft(in: thread.id)
       if let model = store.fetchThread(thread.id) { store.syncComposerDraft(in: model) }
@@ -143,6 +172,7 @@ import SwiftData
   }
 
   private func reloadSnapshot() {
+    store.flushPendingSave()
     let nextCatalog = store.workspaceCatalog()
     if catalog != nextCatalog { catalog = nextCatalog }
     let nextCursor = store.workspaceCursor
@@ -154,37 +184,36 @@ import SwiftData
   }
 
   private func apply(_ batch: WorkspaceDeltaBatch) {
-    var nextCatalog = catalog
-    var catalogChanged = false
+    // Catalog deltas already contain the sorted, authoritative thread summaries.
+    // Pure text ticks bypass this path entirely.
+    var nextCatalog: WorkspaceCatalog?
     for delta in batch.deltas {
       switch delta {
-      case .catalog(let incoming):
-        nextCatalog = incoming
-        catalogChanged = true
-      case .conversation(let conversation):
-        let id = conversation.thread.id
-        updateConversation(id, conversation)
-        if let index = nextCatalog.threads.firstIndex(where: { $0.id == id }),
-          nextCatalog.threads[index] != conversation.thread {
-          nextCatalog.threads[index] = conversation.thread
-          catalogChanged = true
-        }
-      case .draft:
-        break
+      case .catalog(let incoming): nextCatalog = incoming
+      case .conversation(let conversation): updateConversation(conversation.thread.id, conversation)
+      case .draft: break
       }
     }
-    if catalogChanged {
+    if var nextCatalog {
       nextCatalog.cursor = batch.to
-      if catalog != nextCatalog { catalog = nextCatalog }
-      let ids = Set(nextCatalog.threads.map(\.id))
-      for id in conversations.keys where !ids.contains(id) { updateConversation(id, nil) }
+      catalog = nextCatalog
+      let runtime = store.workspaceRuntime
+      if runtime.membershipRevision > batch.from.revision {
+        for id in conversations.keys where !runtime.catalogThreadIDs.contains(id) {
+          updateConversation(id, nil)
+        }
+        // Existing watches are already kept current by their conversation deltas.
+        // A catalog insertion can only resolve a previously missing watch.
+        for id in watchedThreads {
+          if !runtime.catalogThreadIDs.contains(id) {
+            updateConversation(id, nil)
+          } else if threadBoxes[id]?.value == nil {
+            updateConversation(id, store.workspaceConversation(id))
+          }
+        }
+      }
     }
     if cursor != batch.to { cursor = batch.to }
-    for id in watchedThreads where conversations[id] == nil {
-      if let conversation = store.workspaceConversation(id) {
-        updateConversation(id, conversation)
-      }
-    }
   }
 
   private func scheduleWatchedSync() {
@@ -217,7 +246,7 @@ import SwiftData
     } onChange: { [weak self] in
       Task { @MainActor in
         guard let self, self.observationGeneration == gen, !self.store.shuttingDown else { return }
-        self.store.publishWorkspaceSnapshotIfDirty()
+        self.store.publishWorkspaceSnapshotIfDirty(includeLiveText: false)
         self.pull()
         self.observeOnce()
       }
