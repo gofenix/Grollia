@@ -68,7 +68,7 @@ public struct ScreenAXNode: Codable, Sendable, Equatable {
   }
 }
 
-public struct MacObservation: Sendable, Equatable {
+public struct MacObservation: Codable, Sendable, Equatable {
   public let observationID, timestampMs: UInt64
   public let displayID: UInt32
   public let displayWidthPt, displayHeightPt, scaleFactor: Double

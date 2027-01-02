@@ -102,7 +102,9 @@ private actor DisplaySource: ScreenFrameSource {
             !display.frame.isEmpty else { output.finish(); return frames }
       let windows = content.windows.filter { ids.contains($0.windowID) }
       let bounds = display.frame
-      let masks = windows.map {
+      // The transparent pulse window spans all screens. Exclude its pixels via
+      // ScreenCaptureKit only, or its bounds would mask every tile.
+      let masks = windows.filter { !$0.frame.contains(bounds) }.map {
         CGRect(x: ($0.frame.minX - bounds.minX) / bounds.width,
                y: ($0.frame.minY - bounds.minY) / bounds.height,
                width: $0.frame.width / bounds.width, height: $0.frame.height / bounds.height)

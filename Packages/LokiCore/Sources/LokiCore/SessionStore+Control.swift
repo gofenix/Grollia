@@ -2,6 +2,7 @@ import Foundation
 import SwiftData
 
 extension SessionStore {
+
   func configureColleague(_ stream: StreamAdapter, thread: ChatThread, run: Run, bot: Agent,
     jobID: UUID?, isWorker: Bool) {
     stream.piDirectory = controlBridgeBaseDirectory.appending(path: "PiSessions")
@@ -30,7 +31,7 @@ extension SessionStore {
     stream.extraEnvironment = environment
   }
 
-  private func handleControl(_ action: BotControlAction, owner: BotControlContext) async -> BotControlResponse {
+  @MainActor func handleControl(_ action: BotControlAction, owner: BotControlContext) async -> BotControlResponse {
     func fail(_ reason: String) -> BotControlResponse { .init(exitCode: 1, error: reason) }
     guard !shuttingDown, let thread = fetchThread(owner.threadID), !thread.archived,
       let bot = thread.agent, bot.id == owner.botID else { return fail("Thread unavailable") }
@@ -48,6 +49,10 @@ extension SessionStore {
 
     switch action {
     case .desktop(let desktop):
+      if let skydiveThreadID {
+        guard owner.threadID == skydiveThreadID else { return fail("Desktop belongs to another thread") }
+        if case .resume = desktop { return fail("Resume from the floating panel") }
+      }
       return await desktopArbiter.control(desktop, observe: desktopObserveHandler)
     case .jobStart(let goal, let priority):
       let level: DelegationPriority?

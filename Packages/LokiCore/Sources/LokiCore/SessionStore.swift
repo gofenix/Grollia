@@ -144,6 +144,7 @@ import SwiftData
   @ObservationIgnored var streamEnvironment = ProcessInfo.processInfo.environment
   var resident: [UUID: StreamAdapter] = [:]
   let controlBridgeBaseDirectory: URL
+  @ObservationIgnored var skydiveThreadID: UUID?
   public let desktopArbiter = MacExecutionArbiter()
   @ObservationIgnored public var desktopObserveHandler: DesktopObserveHandler?
   @ObservationIgnored var controlBridge: LokiControlBridge?

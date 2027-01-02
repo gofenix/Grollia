@@ -51,6 +51,12 @@ public struct SkydiveKeychainStore: SkydiveKeyStore {
 
     public func key(for provider: SkydiveVoiceProvider) throws -> String? {
         guard provider != .localSpeech else { return nil }
+        if let stored = try storedKey(for: provider) { return stored }
+        return ProcessInfo.processInfo.environment[provider == .openAIRealtime ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]
+    }
+
+    public func storedKey(for provider: SkydiveVoiceProvider) throws -> String? {
+        guard provider != .localSpeech else { return nil }
         var request = query(provider)
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -58,7 +64,7 @@ public struct SkydiveKeychainStore: SkydiveKeyStore {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw VoiceError.keychain(status) }
         if let data = result as? Data, let value = String(data: data, encoding: .utf8),
            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return value }
-        return ProcessInfo.processInfo.environment[provider == .openAIRealtime ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]
+        return nil
     }
 
     public func setKey(_ key: String?, for provider: SkydiveVoiceProvider) throws {

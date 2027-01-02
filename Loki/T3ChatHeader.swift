@@ -2,6 +2,10 @@ import LokiCore
 import SwiftUI
 
 struct T3ChatHeader: View {
+  let store: SessionStore
+  let threadID: UUID
+  let supportsVoice: Bool
+  @State private var showVoiceHint = false
   let title: String
   var botName: String? = nil
   let avatar: AvatarStyle?
@@ -41,6 +45,20 @@ struct T3ChatHeader: View {
       }
       Spacer(minLength: 0)
       HStack(spacing: 2) {
+        let voice = SkydiveAppBridge.shared
+        icon("waveform.circle", voice.model.isSessionActive ? "结束实时语音" : "实时语音",
+          active: voice.model.isSessionActive) {
+          if supportsVoice || voice.model.isSessionActive {
+            voice.toggle(store: store, threadID: threadID)
+          } else {
+            showVoiceHint = true
+          }
+        }
+        .popover(isPresented: $showVoiceHint, arrowEdge: .bottom) {
+          Text("实时语音需要 Pi 单聊。请在 Bot 设置中选择 Pi，或打开已有的 Pi 单聊。")
+            .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+            .frame(width: 224, alignment: .leading).padding(14)
+        }
         icon("books.vertical", "资料库", active: isInspectorOpen && activeInspectorTab == .library) {
           onSelectTab(.library)
         }

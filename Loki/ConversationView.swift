@@ -440,6 +440,7 @@ struct ConversationView: View {
   private var chatColumn: some View {
     VStack(spacing: 0) {
       T3ChatHeader(
+        store: store, threadID: threadID, supportsVoice: bot?.runtime == .pi && thread.kind == .direct,
         title: thread.title,
         botName: bot?.name,
         avatar: bot?.avatarStyle,

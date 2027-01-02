@@ -129,7 +129,11 @@ public final class MacPhysicalTakeoverMonitor: Sendable {
     }
   }
 
+  private let stopped = Mutex(false)
+
   public init() {}
+
+  public func stop() { stopped.withLock { $0 = true } }
 
   public func start(
     active: @escaping @Sendable () -> Bool,
@@ -161,11 +165,11 @@ public final class MacPhysicalTakeoverMonitor: Sendable {
         CGEvent.tapEnable(tap: tap, enable: true)
         ready.resume(returning: true)
         withExtendedLifetime(listener) {
-          while self != nil && CFMachPortIsValid(tap) {
+          while self?.stopped.withLock({ !$0 }) == true && CFMachPortIsValid(tap) {
             CFRunLoopRunInMode(.defaultMode, 0.5, false)
           }
           CFMachPortInvalidate(tap)
-          if self != nil { callback(.permissionRevoked) }
+          if self?.stopped.withLock({ !$0 }) == true { callback(.permissionRevoked) }
         }
       }
     }

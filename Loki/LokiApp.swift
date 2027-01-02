@@ -220,6 +220,15 @@ private struct LokiRootView<Content: View>: View {
     }
   }
 
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard SkydiveAppBridge.shared.needsShutdown else { return .terminateNow }
+    Task {
+      await SkydiveAppBridge.shared.shutdown()
+      sender.reply(toApplicationShouldTerminate: true)
+    }
+    return .terminateLater
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
     DistributedNotificationCenter.default().removeObserver(self)
     automation?.cancel()

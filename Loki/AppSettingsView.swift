@@ -58,6 +58,8 @@ struct AppSettingsView: View {
         .tabItem { Label("通用", systemImage: "gearshape") }
       localTab
         .tabItem { Label("本地模型", systemImage: "cpu") }
+      SkydiveSettingsView(model: SkydiveAppBridge.shared.model)
+        .tabItem { Label("实时语音", systemImage: "waveform.circle") }
       notificationsTab
         .tabItem { Label("通知", systemImage: "bell.badge") }
     }
