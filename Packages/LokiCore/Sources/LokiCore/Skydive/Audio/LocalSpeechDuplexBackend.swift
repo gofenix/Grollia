@@ -1,6 +1,31 @@
 import AVFoundation
 import Speech
 
+public struct SentenceSpeechChunker: Sendable {
+    private var pending = ""
+
+    public init() {}
+
+    public mutating func append(_ delta: String) -> [String] {
+        var chunks: [String] = []
+        for character in delta {
+            pending.append(character)
+            if character.isNewline || "。！？.!?".contains(character), let text = finish() {
+                chunks.append(text)
+            }
+        }
+        return chunks
+    }
+
+    public mutating func finish() -> String? {
+        let text = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+        pending.removeAll(keepingCapacity: true)
+        return text.isEmpty ? nil : text
+    }
+
+    public mutating func reset() { pending.removeAll() }
+}
+
 protocol LocalSpeechOutput: AnyObject {
     func speak(_ text: String, config: SkydiveVoiceConfig)
     var isSpeaking: Bool { get }
@@ -31,6 +56,7 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
     private var output: (any LocalSpeechOutput)?
     private var recognitionGeneration: UInt64 = 0
     public private(set) var speechGeneration: UInt64 = 0
+    private var chunker = SentenceSpeechChunker()
     private var speaking: UInt64?
     public var activeSpeechGeneration: UInt64? { output?.isSpeaking == true ? speaking : nil }
     private var finishing: [UInt64: (SFSpeechRecognitionTask, String)] = [:]
@@ -153,6 +179,18 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
         if !text.isEmpty { sink.yield(.userTranscriptFinal(text)) }
     }
 
+    // AVSpeechSynthesizer owns the FIFO of completed utterances. Keep only
+    // the unfinished clause here so stop(.immediate) clears the entire queue.
+    public func enqueueStreamingDelta(_ delta: String) {
+        guard !Task.isCancelled else { return }
+        for sentence in chunker.append(delta) { speakLocalText(sentence) }
+    }
+
+    public func finishStreamingSpeech() {
+        guard !Task.isCancelled else { chunker.reset(); return }
+        if let tail = chunker.finish() { speakLocalText(tail) }
+    }
+
     public func speakLocalText(_ text: String) {
         guard !text.isEmpty else { return }
         if output == nil { output = SystemSpeechOutput() }
@@ -162,6 +200,7 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
 
     public func cancelAndTruncate(itemID: String?, audioEndMs: Int) {
         speechGeneration &+= 1
+        chunker.reset()
         speaking = nil
         output?.stop()
     }

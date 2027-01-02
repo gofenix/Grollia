@@ -5,6 +5,7 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
     private let sink: AsyncStream<DuplexVoiceEvent>.Continuation
     private let socket: any DuplexWebSocketTransport
     private let keys: any SkydiveKeyStore
+    private var screens = ScreenFrameSender()
     private var reader: Task<Void, Never>?
     private var session = UUID()
     private var response: String?
@@ -34,7 +35,7 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
             "modalities": ["audio", "text"], "instructions": systemContext,
             "voice": config.voiceName.isEmpty ? "alloy" : config.voiceName,
             "input_audio_format": "pcm16", "output_audio_format": "pcm16",
-            "input_audio_transcription": ["model": "whisper-1"],
+            "input_audio_transcription": ["model": "gpt-4o-mini-transcribe"],
             "turn_detection": ["type": "server_vad", "interrupt_response": false] as JSONMap,
             "tools": try tools.map { try $0.declaration().merging(["type": "function"]) { _, new in new } }
         ]
@@ -56,8 +57,11 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
 
     public func disconnect() async {
         session = UUID()
+        let previous = screens
+        screens = ScreenFrameSender()
         reader?.cancel()
         reader = nil
+        await previous.close()
         await socket.disconnect()
         sink.yield(.disconnected(nil))
     }
@@ -67,18 +71,24 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
         try await socket.send(jsonString(["type": "input_audio_buffer.append", "audio": pcm16.base64EncodedString()]))
     }
 
-    private func message(_ content: [JSONMap]) async throws {
+    private static func message(_ content: [JSONMap]) throws -> String {
         let item: JSONMap = ["type": "message", "role": "user", "content": content]
-        try await socket.send(jsonString(["type": "conversation.item.create", "item": item]))
+        return try jsonString(["type": "conversation.item.create", "item": item])
     }
 
     public func sendScreenFrame(jpegData: Data, observationID: UInt64, summary: String?) async throws {
-        try await message([["type": "input_text", "text": "Observation \(observationID) \(summary ?? "")"],
-                           ["type": "input_image", "image_url": "data:image/jpeg;base64," + jpegData.base64EncodedString()]])
+        try await screens.send(observationID) { [socket] in
+            let text = "Observation \(observationID) " + (summary ?? "").prefix(2048)
+            let content = [
+                ["type": "input_text", "text": text],
+                ["type": "input_image", "image_url": "data:image/jpeg;base64," + jpegData.base64EncodedString()]
+            ]
+            try await socket.send(Self.message(content))
+        }
     }
 
     public func sendTextContext(_ text: String, triggerResponse: Bool) async throws {
-        try await message([["type": "input_text", "text": text]])
+        try await socket.send(Self.message([["type": "input_text", "text": text]]))
         if triggerResponse { try await socket.send(#"{"type":"response.create"}"#) }
     }
 
@@ -115,7 +125,7 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
         case "session.updated": sink.yield(.connected)
         case "error": sink.yield(.error((map["error"] as? JSONMap)?["message"] as? String ?? "Realtime error"))
         case "conversation.item.input_audio_transcription.delta":
-            if let delta { sink.yield(.userTranscriptDelta(delta)) }
+            if let delta, !delta.isEmpty { sink.yield(.userTranscriptDelta(delta)) }
         case "conversation.item.input_audio_transcription.completed":
             if let transcript { sink.yield(.userTranscriptFinal(transcript)) }
         default: break
@@ -154,5 +164,52 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
             }
         default: break
         }
+    }
+}
+
+// Both providers share a single-slot image queue per connection. Superseded
+// callers return before base64 encoding. Audio never waits on this actor.
+actor ScreenFrameSender {
+    private var newest: UInt64?
+    private var busy = false
+    private var closed = false
+    private var pending: CheckedContinuation<Bool, Never>?
+
+    func send(_ id: UInt64, write: @Sendable () async throws -> Void) async throws {
+        guard !closed, newest.map({ id > $0 }) ?? true else { return }
+        newest = id
+        if busy {
+            let selected = await withCheckedContinuation { next in
+                pending?.resume(returning: false)
+                pending = next
+            }
+            guard selected else { return }
+        }
+        busy = true
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+        defer {
+            Task {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                advance()
+            }
+        }
+        guard !closed, newest == id else { return }
+        try Task.checkCancellation()
+        try await write()
+    }
+
+    private func advance() {
+        if let pending {
+            self.pending = nil
+            pending.resume(returning: true)
+        } else {
+            busy = false
+        }
+    }
+
+    func close() {
+        closed = true
+        pending?.resume(returning: false)
+        pending = nil
     }
 }

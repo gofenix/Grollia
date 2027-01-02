@@ -29,13 +29,17 @@ public struct LocalVoiceActivityDetector: Sendable {
     private let threshold: Double
     private let onset, release, frameBytes: Int
     private var run = 0
+    private var wasPlaying = false
+    private var echoEnvelope = 0.0
+    /// Audio duration of the last confirmed onset, excluding device and scheduling latency.
+    public private(set) var lastOnsetLatencyMs = 0
     private var calibrated = 0
     public private(set) var noiseFloor = 0.0
     public private(set) var isSpeaking = false
     public private(set) var rms = 0.0
 
     public init(sampleRate: Int = 16000, threshold: Double = 0.015, preBufferMs: Int = 250,
-                minSpeechFrames: Int = 3, minSilenceFrames: Int = 35) {
+                minSpeechFrames: Int = 2, minSilenceFrames: Int = 35) {
         precondition(sampleRate == 16000 || sampleRate == 24000)
         frameBytes = sampleRate / 50
         self.threshold = max(0.0001, threshold)
@@ -59,14 +63,27 @@ public struct LocalVoiceActivityDetector: Sendable {
         guard pcm.count == frameBytes else { return nil }
         ring.append(pcm)
         rms = Self.energy(pcm)
-        let gate = max(threshold, noiseFloor * 2.5) * (isPlaying ? 1.45 : 1)
+        if isPlaying != wasPlaying {
+            if !isSpeaking { run = 0 }
+            echoEnvelope = 0
+            wasPlaying = isPlaying
+        }
+        // Estimate residual playback from sub-gate mic frames only. Freeze during
+        // a candidate onset so a loud interruption cannot raise its own gate.
+        let floor = max(threshold, noiseFloor * 2.5)
+        let gate = isPlaying ? max(floor, echoEnvelope) * 1.45 : floor
         let voiced = rms >= gate * (isSpeaking ? 0.75 : 1)
+        if !voiced && !isSpeaking && isPlaying {
+            echoEnvelope = max(rms, echoEnvelope * 0.95)
+        }
         if !voiced && !isSpeaking && !isPlaying {
             calibrated = min(30, calibrated + 1)
             noiseFloor += (rms - noiseFloor) * (calibrated < 30 ? 1 / Double(calibrated) : 0.01)
         }
         run = voiced == isSpeaking ? 0 : run + 1
-        guard run >= (isSpeaking ? release : onset) else { return nil }
+        let confirmation = isPlaying ? max(4, onset) : onset
+        guard run >= (isSpeaking ? release : confirmation) else { return nil }
+        if !isSpeaking { lastOnsetLatencyMs = run * 10 }
         isSpeaking.toggle()
         run = 0
         return isSpeaking ? .speechStarted(preBufferedPCM: ring.pcm, timestampMs: timestampMs)

@@ -10,7 +10,27 @@ private actor MockVoiceSocket: DuplexWebSocketTransport {
     private var pending: CheckedContinuation<String, Error>?
     private var closed = false
     func connect(_ request: URLRequest) { self.request = request; closed = false }
-    func send(_ text: String) { sent.append(text) }
+    private var blockNextSend = false
+    private var blocked: CheckedContinuation<Void, Never>?
+    private let signal = AsyncStream<Void>.makeStream()
+    func pauseNextSend() -> AsyncStream<Void> {
+        blockNextSend = true
+        return signal.stream
+    }
+    func resumeSend() {
+        blocked?.resume()
+        blocked = nil
+    }
+    func send(_ text: String) async {
+        sent.append(text)
+        if blockNextSend {
+            blockNextSend = false
+            await withCheckedContinuation {
+                blocked = $0
+                signal.continuation.yield(())
+            }
+        }
+    }
     func receive() async throws -> String {
         if closed { throw VoiceError.disconnected }
         if !frames.isEmpty { return frames.removeFirst() }
@@ -58,16 +78,16 @@ struct SkydiveAudioAndVoiceTests {
                 #expect(vad.process(echo, timestampMs: UInt64(i * 10), isPlaying: true) == nil)
             }
             let loud = frame(3000, rate: rate)
-            for i in 35..<38 {
+            for i in 35..<39 {
                 history.append(loud)
                 let event = vad.process(loud, timestampMs: UInt64(i * 10), isPlaying: true)
-                if i < 37 { #expect(event == nil) }
+                if i < 38 { #expect(event == nil) }
                 else {
-                    #expect(event == .speechStarted(preBufferedPCM: Data(history.suffix(rate / 2)), timestampMs: 370))
+                    #expect(event == .speechStarted(preBufferedPCM: Data(history.suffix(rate / 2)), timestampMs: 380))
                 }
             }
-            for i in 38..<41 { #expect(vad.process(frame(0, rate: rate), timestampMs: UInt64(i * 10)) == nil) }
-            #expect(vad.process(frame(0, rate: rate), timestampMs: 410) == .speechEnded(timestampMs: 410))
+            for i in 39..<42 { #expect(vad.process(frame(0, rate: rate), timestampMs: UInt64(i * 10)) == nil) }
+            #expect(vad.process(frame(0, rate: rate), timestampMs: 420) == .speechEnded(timestampMs: 420))
         }
     }
 
@@ -185,10 +205,19 @@ struct SkydiveAudioAndVoiceTests {
         #expect(await events.next() == .toolCall(callID: "x", name: "search", argumentsJSON: "{}"))
         try await backend.sendToolResult(callID: "x", outputJSON: "{}")
         await ws.inject(call)
+        await ws.inject(#"{"type":"conversation.item.input_audio_transcription.delta","delta":""}"#)
+        await ws.inject(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"do"}"#)
+        await ws.inject(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"ne"}"#)
+        #expect(await events.next() == .userTranscriptDelta("do"))
+        #expect(await events.next() == .userTranscriptDelta("ne"))
         await ws.inject(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"done"}"#)
         #expect(await events.next() == .userTranscriptFinal("done"))
         let sent = try await ws.sent.map(parseMap)
         let image = (sent[1]["item"] as? JSONMap)?["content"] as? [JSONMap]
+        #expect(sent[1]["type"] as? String == "conversation.item.create")
+        #expect(image?.first?["type"] as? String == "input_text")
+        #expect(image?.first?["text"] as? String == "Observation 42 page")
+        #expect(image?.last?["type"] as? String == "input_image")
         #expect(image?.last?["image_url"] as? String == "data:image/jpeg;base64,AQ==")
         #expect(sent[3]["type"] as? String == "response.create")
         #expect((sent[4]["item"] as? JSONMap)?["type"] as? String == "function_call_output")
@@ -205,5 +234,86 @@ struct SkydiveAudioAndVoiceTests {
         #expect(await backend.activeSpeechGeneration == nil)
         #expect(await backend.speechGeneration == 1)
         #expect(fake.state.withLock { $0 } == ["hello", "stop"])
+    }
+
+    @Test func fastOnsetAndPlaybackEnvelope() {
+        for playing in [false, true] {
+            var vad = LocalVoiceActivityDetector(threshold: 0.02)
+            if playing {
+                for index in 0..<10 {
+                    let echo: Int16 = index == 0 ? 800 : 1100
+                    #expect(vad.process(frame(echo), timestampMs: UInt64(index * 10), isPlaying: true) == nil)
+                }
+            }
+            let count = playing ? 4 : 2
+            for index in 1...count {
+                let event = vad.process(frame(4000), timestampMs: UInt64(100 + index * 10), isPlaying: playing)
+                if index < count { #expect(event == nil) }
+                else { #expect(event != nil) }
+            }
+            #expect(vad.lastOnsetLatencyMs == count * 10)
+            #expect(vad.lastOnsetLatencyMs <= 60)
+        }
+    }
+
+    @Test func screenBackpressureDoesNotQueueAudio() async throws {
+        for provider in [SkydiveVoiceProvider.geminiLive, .openAIRealtime] {
+            let ws = MockVoiceSocket()
+            let keys = InMemorySkydiveKeyStore([provider: "mock"])
+            let backend: any DuplexVoiceBackend
+            if provider == .geminiLive { backend = GeminiLiveVoiceBackend(transport: ws, keyStore: keys) }
+            else { backend = OpenAIRealtimeVoiceBackend(transport: ws, keyStore: keys) }
+            try await backend.connect(config: .init(provider: provider), systemContext: "", tools: [])
+            var signal = await ws.pauseNextSend().makeAsyncIterator()
+            async let first: Void = backend.sendScreenFrame(jpegData: Data([1]), observationID: 1, summary: nil)
+            _ = await signal.next()
+            async let last: Void = backend.sendScreenFrame(jpegData: Data([3]), observationID: 3, summary: nil)
+            try await backend.sendScreenFrame(jpegData: Data([2]), observationID: 2, summary: nil)
+            try await backend.sendAudioChunk(Data([0, 1]), sampleRate: provider == .geminiLive ? 16000 : 24000)
+            let before = await ws.sent
+            #expect(before.count == 3)
+            #expect(before.last?.contains("AAE=") == true)
+            await ws.resumeSend()
+            _ = try await (first, last)
+            let sent = await ws.sent
+            #expect(sent.count == 4)
+            #expect(sent.last?.contains("Aw==") == true)
+            await backend.disconnect()
+        }
+    }
+
+    @Test func sentenceBoundariesAndInterruption() async {
+        var chunks = SentenceSpeechChunker()
+        #expect(chunks.append("你好") == [])
+        #expect(chunks.append("。继续！ Ready? Next. Yes!\n后") == ["你好。", "继续！", "Ready?", "Next.", "Yes!"])
+        #expect(chunks.append("面？line\ntail") == ["后面？", "line"])
+        #expect(chunks.finish() == "tail")
+        #expect(chunks.finish() == nil)
+
+        let fake = FakeSpeech()
+        let backend = LocalSpeechDuplexBackend(output: fake)
+        await backend.enqueueStreamingDelta("你好。未")
+        #expect(fake.state.withLock { $0 } == ["你好。"])
+        await backend.enqueueStreamingDelta("完！ Ready? discard")
+        await backend.cancelAndTruncate(itemID: nil, audioEndMs: 0)
+        await backend.finishStreamingSpeech()
+        #expect(await backend.speechGeneration == 1)
+        await backend.enqueueStreamingDelta("fresh")
+        await backend.finishStreamingSpeech()
+        #expect(fake.state.withLock { $0 } == ["你好。", "未完！", "Ready?", "stop", "fresh"])
+    }
+
+    @Test func legacyVoiceSettings() throws {
+        let old = #"{"provider":"geminiLive","openAIModel":"old","geminiModel":"live","voiceName":"v","vadThreshold":0.03,"preBufferMs":180,"localeIdentifier":"zh_CN"}"#
+        var config = try JSONDecoder().decode(SkydiveVoiceConfig.self, from: Data(old.utf8))
+        #expect(config == SkydiveVoiceConfig(provider: .geminiLive, openAIModel: "old", geminiModel: "live",
+                                             voiceName: "v", vadThreshold: 0.03, preBufferMs: 180, localeIdentifier: "zh_CN"))
+        #expect(config.controlModeRaw == "fullControl" && config.scopedBundleID == nil)
+        #expect(config.fastPathEnabled && config.globalHotkeyEnabled && config.showScreenBorder && config.showAnimatedCursor)
+        config.controlModeRaw = "guideOnly"
+        config.scopedBundleID = "com.example.app"
+        config.fastPathEnabled = false
+        let encoded = try JSONEncoder().encode(config)
+        #expect(try JSONDecoder().decode(SkydiveVoiceConfig.self, from: encoded) == config)
     }
 }

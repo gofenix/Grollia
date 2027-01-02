@@ -5,6 +5,7 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
     private let sink: AsyncStream<DuplexVoiceEvent>.Continuation
     private let socket: any DuplexWebSocketTransport
     private let keys: any SkydiveKeyStore
+    private var screens = ScreenFrameSender()
     private var reader: Task<Void, Never>?
     private var session = UUID()
     private var calls = [String: String]()
@@ -54,25 +55,38 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
 
     public func disconnect() async {
         session = UUID()
+        let previous = screens
+        screens = ScreenFrameSender()
         reader?.cancel()
         reader = nil
+        await previous.close()
         await socket.disconnect()
         sink.yield(.disconnected(nil))
     }
 
-    private func media(_ data: Data, mime: String) async throws {
+    private static func media(_ data: Data, mime: String) throws -> String {
         let chunk = ["mimeType": mime, "data": data.base64EncodedString()]
-        try await socket.send(jsonString(["realtimeInput": ["mediaChunks": [chunk]]]))
+        return try jsonString(["realtimeInput": ["mediaChunks": [chunk]]])
     }
 
     public func sendAudioChunk(_ pcm16: Data, sampleRate: Int) async throws {
         guard sampleRate == 16000, pcm16.count.isMultiple(of: 2) else { throw VoiceError.audioFormat }
-        try await media(pcm16, mime: "audio/pcm;rate=16000")
+        try await socket.send(Self.media(pcm16, mime: "audio/pcm;rate=16000"))
     }
 
     public func sendScreenFrame(jpegData: Data, observationID: UInt64, summary: String?) async throws {
-        try await media(jpegData, mime: "image/jpeg")
-        if let summary { try await sendTextContext("Observation \(observationID) \(summary)", triggerResponse: false) }
+        let token = session
+        try await screens.send(observationID) { [socket, weak self] in
+            try await socket.send(Self.media(jpegData, mime: "image/jpeg"))
+            if let summary {
+                try await self?.sendSummary(summary, observationID: observationID, token: token)
+            }
+        }
+    }
+
+    private func sendSummary(_ summary: String, observationID: UInt64, token: UUID) async throws {
+        guard session == token else { return }
+        try await sendTextContext("Observation \(observationID) \(summary)", triggerResponse: false)
     }
 
     public func sendTextContext(_ text: String, triggerResponse: Bool) async throws {
