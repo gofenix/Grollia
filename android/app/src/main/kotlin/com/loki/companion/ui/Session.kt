@@ -97,6 +97,7 @@ object Session {
     internal fun homeJob(bot: Bot, action: String, id: String, text: String? = null) =
         macOnline && inbox.synced && connection?.channel?.controlJob(action, id, text, bot.id, bot.local) == true
 
+    val endpoint get() = connection?.api?.base?.let { "${it.host}:${it.port}" }.orEmpty()
     val hub: HubChannelClient? get() = connection?.channel
 
     fun refresh() = connection?.channel?.sync() == true
@@ -124,6 +125,7 @@ object Session {
 
     private fun applyFeed(link: Connection, event: String, data: JsonObject) {
         if (connection !== link) return
+        if (status != "Reconnecting") status = "Connected"
         if (event == "sync.unsupported") unsupported = true
         if (event == "bots.snapshot") {
             unsupported = false
@@ -133,7 +135,7 @@ object Session {
         val before = inbox.watermarks
         val oldBots = inbox.bots
         val updated = inbox.apply(event, data)
-        if (event == "bots.snapshot" || event.startsWith("history.")) cacheHistory(link)
+        if (event == "bots.snapshot" || event.startsWith("history.") || event.startsWith("jobs.")) cacheHistory(link)
         if (event == "bots.snapshot") {
             val scopes = inbox.bots.associate { it.id to it.local }
             recent.keys.retainAll(scopes.keys)
@@ -254,13 +256,13 @@ object Session {
             if (connection === link) {
                 if (state.startsWith("Hub rejected request")) control.reset(state)
                 else status = state
-                if (state == "Connected") {
-                    transport = if (api.onTail()) "Tailscale" else "LAN"
+                if (state == "Connected" && transport == null) {
+                    transport = api.transportName()
                     scope.launch {
                         runCatching { api.discover() }.onSuccess {
                             withContext(Dispatchers.Main) {
                                 if (connection === link) {
-                                    if (status == "Connected") transport = if (api.onTail()) "Tailscale" else "LAN"
+                                    if (status == "Connected") transport = api.transportName()
                                     persist(link)
                                 }
                             }
@@ -280,6 +282,7 @@ object Session {
         cached?.let(inbox::hydrate)
         inbox.restore(saved.outbox, saved.marks)
         saved.outbox.forEach { cachePhotos(link, it) }
+        transport = null
         connection = link
         paired = true
         mac = pair.paired_with.device_name

@@ -10,15 +10,17 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The JVM
 
 ## Home Lab feed
 
-Enable Home Lab on Mac and explicitly share the direct conversations that should appear on this phone. Select a bot to chat. Tasks and results appear alongside messages. Tap a task for controls or use + to reach Mac control. All chat and task requests specify the thread and local/remote scope. Older hubs require an upgrade for this flow.
+Enable Home Lab on Mac and explicitly share the direct conversations that should appear on this phone. Open the menu or swipe right from the middle of the left edge to switch bots, inspect the current connection, change appearance or manage live jobs. Dark is the default. Expand the task strip in a chat to pause, resume, steer or cancel a task. All chat and task requests specify the thread and local/remote scope. Older hubs require an upgrade for this flow.
 
 The phone requests sync on each Home Lab join and when the Mac returns. The Mac sends the shared catalog, paginated history and live changes. It retains canonical history. Android stores per-thread completion watermarks so the first sync stays quiet and subsequent reconnects can surface new deliveries. Background message notifications show the bot name and a short preview by default. Settings can hide the body. The public lock-screen version always uses generic text. Force-stopped apps catch up when reopened.
 
 ## Chat input
 
-Tap the microphone on an empty composer to dictate with the device speech service. Settings can enable read-aloud for the open chat. Dictating or sending interrupts playback. Speech recognition and synthesis depend on installed Android services.
+Tap the microphone on an empty composer to dictate. The app streams 16 kHz mono PCM16 to the paired Mac in one-second chunks. Tap Done to commit the final partial chunk and insert the Mac ASR transcript into the draft. Cancel discards the request. This requires a Hub and Mac supporting voice.transcribe_* and voice.transcript. Only optional read-aloud uses Android text-to-speech.
 
-Use + to pick an image or take a camera preview. Each message supports up to four JPEGs (1280 px maximum edge, quality 78, under 600 KiB each). Pending photos share the encrypted outbox, with an 8 MiB total encoded image budget. The last 24 sent photos are cached in memory only.
+Tap Voice for a foreground duplex call. Connected headsets take priority, with speakerphone as the default otherwise. Tap the audio control to cycle available call routes. Leaving the call releases the microphone, communication route and audio focus.
+
+Use + to pick an image or take a photo. Each message supports up to four JPEGs (1280 px maximum edge, quality 78, under 600 KiB each). Pending photos share the encrypted outbox, with an 8 MiB total encoded image budget. The app keeps up to 24 recent sent images in memory and up to 50 prepared JPEGs (15 MiB) in its private cache.
 
 ## Session behavior
 

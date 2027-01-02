@@ -1,6 +1,13 @@
 package com.loki.companion.ui
 
 import androidx.compose.foundation.*
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.content.edit
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
@@ -34,21 +41,90 @@ internal val fill @Composable get() = MaterialTheme.colorScheme.surfaceVariant
 internal val paper @Composable get() = MaterialTheme.colorScheme.surface
 internal val stopRed = Color(0xffd44343)
 
+internal enum class Appearance {
+    Dark, Light, System;
+    fun dark(systemDark: Boolean) = this == Dark || (this == System && systemDark)
+    companion object {
+        fun read(value: String?) = entries.firstOrNull { it.name == value } ?: Dark
+    }
+}
+
+private val LocalAppearance = staticCompositionLocalOf<MutableState<Appearance>> { error("LokiTheme required") }
+internal val lineColor @Composable get() = MaterialTheme.colorScheme.outlineVariant
+internal val elevated @Composable get() = MaterialTheme.colorScheme.surfaceContainer
+internal val ice @Composable get() = if (paper.luminance() < .5f) Color(0xFFBDE5FF) else Color(0xFF316881)
+
 @Composable internal fun LokiTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val fg = Color(if (dark) 0xfff3f3f3 else 0xff171717)
-    val bg = Color(if (dark) 0xff101010 else 0xffffffff)
+    val prefs = LocalContext.current.chatPrefs
+    val choice = remember { mutableStateOf(Appearance.read(prefs.getString("appearance", null))) }
+    val dark = choice.value.dark(isSystemInDarkTheme())
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+    val fg = Color(if (dark) 0xfff4f4f6 else 0xff0e0e12)
+    val bg = Color(if (dark) 0xff09090b else 0xfff9f9fb)
+    val secondaryInk = Color(if (dark) 0xff9a9aa6 else 0xff6e6e7a)
+    val card = Color(if (dark) 0xff1b1b21 else 0xffffffff)
+    val layer = Color(if (dark) 0xff131317 else 0xffffffff)
+    val line = if (dark) Color.White.copy(.08f) else Color.Black.copy(.07f)
     val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(
         primary = fg, onPrimary = bg, surface = bg, onSurface = fg, background = bg, onBackground = fg,
-        onSurfaceVariant = Color(if (dark) 0xffa6a6a6 else 0xff686868),
-        surfaceVariant = Color(if (dark) 0xff232323 else 0xfff4f4f4),
-        outlineVariant = Color(if (dark) 0xff333333 else 0xffe7e7e7),
-        surfaceTint = bg, secondaryContainer = fg, onSecondaryContainer = bg
+        onSurfaceVariant = secondaryInk, surfaceVariant = card, surfaceContainer = layer,
+        surfaceContainerHigh = card, surfaceContainerHighest = card, surfaceContainerLow = layer,
+        outlineVariant = line, outline = secondaryInk, surfaceTint = Color.Transparent,
+        secondary = fg, onSecondary = bg, secondaryContainer = card, onSecondaryContainer = fg,
+        primaryContainer = card, onPrimaryContainer = fg, tertiary = fg, onTertiary = bg
     )
-    MaterialTheme(scheme) { Surface(Modifier.fillMaxSize(), content = content) }
+    CompositionLocalProvider(LocalAppearance provides choice) {
+        MaterialTheme(scheme) { Surface(Modifier.fillMaxSize(), content = content) }
+    }
+}
+
+@Composable internal fun ThemeSwitch() {
+    val selected = LocalAppearance.current
+    val prefs = LocalContext.current.chatPrefs
+    Row(Modifier.fillMaxWidth().background(ink.copy(.05f), CircleShape).padding(3.dp)) {
+        Appearance.entries.forEach { mode ->
+            val active = mode == selected.value
+            val bg by animateColorAsState(if (active) ink else Color.Transparent, label = "Choice")
+            Box(Modifier.weight(1f).height(38.dp).clip(CircleShape).background(bg)
+                .semantics { this.selected = active }.clickable(role = Role.RadioButton) {
+                    selected.value = mode
+                    prefs.edit { putString("appearance", mode.name) }
+                }, contentAlignment = Alignment.Center) {
+                Text(when (mode) {
+                    Appearance.Dark -> t("Dark", "深色")
+                    Appearance.Light -> t("Light", "浅色")
+                    Appearance.System -> t("System", "跟随系统")
+                }, color = if (active) paper else muted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+@Composable internal fun LiveDot(pulse: Boolean = true, color: Color = ice) {
+    val intensity = if (pulse) rememberInfiniteTransition(label = "Live").animateFloat(.45f, 1f,
+        infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "Glow").value else 1f
+    Canvas(Modifier.size(14.dp)) {
+        drawCircle(color.copy(.15f * intensity))
+        drawCircle(color.copy(.6f + .4f * intensity), 3.2.dp.toPx())
+    }
 }
 
 internal enum class Glyph(val commands: String) {
+    Menu("M3 7H21 M3 16H15"),
+    Retry("M4 10A8 8 0 1 1 5 17 M4 4V10H10"),
+    Down("M12 4V20 M5 13L12 20L19 13"),
+    Speaker("M3 9H7L12 5V19L7 15H3Z M16 8Q20 12 16 16 M19 5Q25 12 19 19"),
+    Bluetooth("M6 6L17 17L11 22V2L17 7L6 18"),
+    Phone("M5 3H9L10 8L8 10Q10 14 14 16L16 14L21 15V19Q21 22 17 21Q5 18 3 7Q2 3 5 3Z"),
+    Mute("M3 3L21 21 M9 5A3 3 0 0 1 15 5V10 M9 10V12Q9 15 13 15 M5 11A7 7 0 0 0 17 16 M19 11V13 M12 18V22"),
+    Hangup("M2 15V12Q12 3 22 12V15L17 16L16 12Q12 10 8 12L7 16Z"),
     Waveform("M3 10V14 M7.5 6V18 M12 3V21 M16.5 7V17 M21 10V14"),
     Copy("M9 8H19Q21 8 21 10V19Q21 21 19 21H10Q8 21 8 19V10Q8 8 9 8Z M15 5V4Q15 3 13 3H5Q3 3 3 5V13Q3 15 5 15"),
     Mic("M9 5A3 3 0 0 1 15 5V11A3 3 0 0 1 9 11Z M5 10V11A7 7 0 0 0 19 11V10 M12 18V22"),
@@ -123,4 +199,27 @@ internal enum class Glyph(val commands: String) {
 
 @Composable internal fun Group(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(fill), content = content)
+}
+
+
+// Floating dialogs can be shifted below a display cutout while still measuring
+// the full screen height. Let Compose apply safe insets inside the window.
+@Composable internal fun FullScreenWindow() {
+    val view = LocalView.current
+    LaunchedEffect(view) {
+        (view.parent as? DialogWindowProvider)?.window?.let {
+            WindowCompat.setDecorFitsSystemWindows(it, false)
+            it.attributes = it.attributes.apply {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    setFitInsetsTypes(0)
+                    layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            it.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+            WindowCompat.getInsetsController(it, view).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
+    }
 }

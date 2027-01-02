@@ -63,6 +63,22 @@ class HomeJobEventTest {
         assertTrue(inbox.timelines["a"]!!.jobs.isEmpty())
     }
 
+    @Test fun scopedJobEventsUpdateOnlyTheOwningBot() {
+        val inbox = Inbox()
+        inbox.catalog()
+        inbox.page(jobs = job("running"))
+        inbox.page("b")
+        inbox.feed("jobs.event", """{"thread_id":"a","job_id":"j","status":"paused"}""")
+        val active = inbox.active(inbox.bots.first { it.id == "a" }).single()
+        assertEquals("paused", active.status)
+        assertEquals("Travel", active.title)
+        inbox.feed("jobs.event", job("running"))
+        assertEquals(active, inbox.timelines.getValue("a").jobs.single())
+        assertTrue(inbox.timelines.getValue("b").jobs.isEmpty())
+        inbox.feed("jobs.snapshot", """{"thread_id":"a","jobs":[]}""")
+        assertTrue(inbox.timelines.getValue("a").jobs.isEmpty())
+    }
+
     @Test fun reorderMultiPageAndRestartWithCatchupDoNotNotifyForOldHistory() {
         val inbox = Inbox()
         inbox.catalog()

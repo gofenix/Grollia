@@ -10,21 +10,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,6 +24,7 @@ import androidx.compose.ui.unit.*
 import com.loki.companion.R
 
 import android.Manifest
+import kotlinx.coroutines.launch
 import android.content.Intent
 import android.net.Uri
 import android.os.*
@@ -77,7 +70,11 @@ class MainActivity : ComponentActivity() {
                         else -> {
                             val hub = Session.hub
                             var call by remember(hub) { mutableStateOf<String?>(null) }
-                            Connected(onOpenVoiceCall = { call = Session.inbox.selected })
+                            val feedback = LocalHapticFeedback.current
+                            Connected(call != null) {
+                                feedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                call = Session.inbox.selected
+                            }
                             call?.let { threadId ->
                                 if (hub != null) DuplexVoiceSheet(hub, threadId) { call = null }
                             }
@@ -137,83 +134,175 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun Connected(onOpenVoiceCall: () -> Unit) {
+    @Composable private fun Connected(inCall: Boolean, onOpenVoiceCall: () -> Unit) {
         val haptic = LocalHapticFeedback.current
         val inbox = Session.inbox
         val bot = inbox.bots.firstOrNull { it.id == inbox.selected }
-        var page by remember { mutableStateOf("bots") }
+        var page by rememberSaveable { mutableStateOf("chat") }
+        var from by rememberSaveable { mutableStateOf("chat") }
+        var details by remember { mutableStateOf(false) }
+        val drawer = rememberDrawerState(DrawerValue.Closed)
+        val scope = rememberCoroutineScope()
+        fun navigate(screen: String) {
+            page = screen
+            scope.launch { drawer.close() }
+        }
         fun open(id: String) {
             inbox.selected = id
             Session.markRead(id)
-            page = "chat"
+            navigate("chat")
         }
-        LaunchedEffect(destination, inbox.synced, bot) {
-            if (inbox.synced) {
+        LaunchedEffect(destination, inbox.synced, inbox.bots, inbox.selected) {
+            if (inbox.synced && destination != null) {
                 destination?.let { id -> if (inbox.bots.any { it.id == id }) open(id) }
                 destination = null
             }
-            if (page == "chat" && inbox.selected == null) page = "bots"
+            if (inbox.selected == null) inbox.bots.firstOrNull()?.let {
+                inbox.selected = it.id
+                if (page == "chat") Session.markRead(it.id)
+            }
         }
-        var from by rememberSaveable { mutableStateOf("chat") }
-        fun control() { from = page; page = "control" }
-        fun back() {
-            page = if (page == "control" && (from != "chat" || bot != null)) from else "bots"
-            if (page == "bots") inbox.selected = null
-        }
-        BackHandler(page != "bots") { back() }
+        fun control() { from = page; navigate("control") }
+        fun back() { page = if (page == "control") from else "chat" }
+        BackHandler(page != "chat" && drawer.isClosed) { back() }
         val chat = page == "chat"
-        val home = page == "bots"
-        val settings = t("Settings", "设置")
+        val settings = t("Pairing & settings", "配对与设置")
         val controlTitle = t("Control Mac", "控制 Mac")
         val status = when {
             Session.status == "Reconnecting" -> t("Reconnecting…", "重新连接中…")
-            Session.status == "Pairing…" -> t("Connecting…", "连接中…")
-            Session.status == "Home Lab request failed" -> t("Request failed", "请求失败")
-            Session.status == "Invalid Hub message" -> t("Invalid response", "响应异常")
             !Session.macOnline -> t("Mac offline", "Mac 离线")
             else -> ""
         }
-        Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Tool(if (home) settings else t("Back", "返回"), { if (home) page = "settings" else back() }) {
-                Symbol(if (home) Glyph.Gear else Glyph.Back, 22)
-            }
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(when (page) { "bots" -> "Loki"; "chat" -> bot?.title.orEmpty(); "settings" -> settings; else -> controlTitle },
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                if (chat && status.isNotEmpty()) Text(status, fontSize = 12.sp, color = muted)
-            }
-            when {
-                Session.held && page == "control" -> Tool(t("Resume control", "恢复控制"), Session::resume) {
-                    Symbol(Glyph.Resume, color = stopRed)
-                }
-                Session.activeRemoteControl -> Tool(t("Emergency stop", "紧急停止"), {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    Session.stop()
-                }) { Box(Modifier.size(16.dp).background(stopRed, RoundedCornerShape(4.dp))) }
-                chat -> Tool(t("Voice call", "语音通话"), onOpenVoiceCall) { Symbol(Glyph.Waveform, 22) }
-                else -> Spacer(Modifier.size(44.dp))
-            }
+        val transport = when (Session.transport) {
+            "Tailscale" -> "Tailscale"
+            "HTTPS" -> t("HTTPS tunnel", "HTTPS 隧道")
+            "LAN" -> t("LAN", "局域网")
+            else -> t("Connecting…", "连接中…")
         }
-        AnimatedContent(page to bot?.id, transitionSpec = {
-            (fadeIn(tween(160)) + slideInHorizontally(tween(180)) { it / 24 }) togetherWith fadeOut(tween(100))
-        }, label = "Navigation") { (screen, id) ->
-            when (screen) {
-                "bots" -> BotList(inbox, status, ::open)
-                "chat" -> inbox.bots.firstOrNull { it.id == id }?.let { Chat(it) { control() } }
-                "settings" -> Preferences(status) { control() }
-                else -> Control()
+        if (details) AlertDialog({ details = false }, containerColor = elevated,
+            title = { Text(Session.mac) }, text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(status.ifEmpty { t("Connected", "已连接") })
+                    Text(transport)
+                    Text(Session.endpoint, color = muted)
+                }
+            }, confirmButton = { TextButton({ details = false }) { Text(t("Done", "完成")) } })
+        // Reserve a thumb-height strip for the drawer. System back remains
+        // available above, below, and on the entire opposite edge.
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val drawerEdge = if (chat && drawer.isClosed) Modifier.systemGestureExclusion { coordinates ->
+            with(density) {
+                val middle = coordinates.size.height * .62f
+                androidx.compose.ui.geometry.Rect(0f, middle - 96.dp.toPx(), 32.dp.toPx(), middle + 96.dp.toPx())
+            }
+        } else Modifier
+        ModalNavigationDrawer(drawerState = drawer, modifier = drawerEdge,
+            gesturesEnabled = chat || drawer.isOpen, drawerContent = {
+            ModalDrawerSheet(drawer, drawerContainerColor = elevated, drawerContentColor = ink,
+                windowInsets = WindowInsets(0, 0, 0, 0), modifier = Modifier.fillMaxWidth(.89f)) {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(painterResource(R.drawable.loki), null, Modifier.size(34.dp), tint = ink)
+                            Text("Loki", fontSize = 26.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.8).sp)
+                        }
+                        Row(Modifier.padding(top = 18.dp).clip(CircleShape).background(ink.copy(.055f))
+                            .clickable { details = true }.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            LiveDot(false, if (status.isBlank()) ice else muted)
+                            Text(transport, fontSize = 13.sp)
+                            Symbol(Glyph.Next, 13, muted)
+                        }
+                        SectionTitle(t("Conversations", "会话"))
+                    }
+                    items(inbox.bots, key = { "bot-" + it.id }) { entry -> BotRow(inbox, entry, ::open) }
+                    if (inbox.bots.isEmpty()) item {
+                        Text(t("No shared chats", "还没有共享会话"), color = muted, fontSize = 14.sp)
+                    }
+                    val jobs = inbox.bots.flatMap { owner -> inbox.active(owner).map { owner to it } }
+                    if (jobs.isNotEmpty()) {
+                        item { SectionTitle(t("Live background jobs", "后台任务")) }
+                        items(jobs, key = { (owner, job) -> "task-${owner.id}-${job.id}" }) { (owner, job) ->
+                            JobControls(owner, job)
+                        }
+                    }
+                    item {
+                        SectionTitle(t("Appearance", "外观"))
+                        ThemeSwitch()
+                        Spacer(Modifier.height(16.dp))
+                        HorizontalDivider()
+                        Item(Glyph.Cursor, controlTitle) { control() }
+                        Item(Glyph.Access, t("Accessibility", "无障碍")) {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                        Item(Glyph.Gear, settings) { navigate("settings") }
+                    }
+                }
+            }
+        }) {
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Tool(if (chat) t("Menu", "菜单") else t("Back", "返回"), {
+                        if (chat) scope.launch { drawer.open() } else back()
+                    }) { Symbol(if (chat) Glyph.Menu else Glyph.Back, 23) }
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(when (page) {
+                            "chat" -> bot?.title?.ifBlank { "Loki" } ?: "Loki"
+                            "settings" -> settings
+                            else -> controlTitle
+                        }, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        if (chat && bot != null) {
+                            val running = inbox.active(bot).any { it.status == "running" }
+                            val subtitle = when {
+                                status.isNotBlank() -> status
+                                running -> t("Running", "运行中")
+                                else -> bot.model.orEmpty()
+                            }
+                            if (subtitle.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (running && status.isEmpty()) LiveDot()
+                                Text(subtitle, fontSize = 12.sp, lineHeight = 16.sp, color = muted, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    when {
+                        Session.held && page == "control" -> Tool(t("Resume control", "恢复控制"), Session::resume) {
+                            Symbol(Glyph.Resume, color = stopRed)
+                        }
+                        Session.activeRemoteControl -> Tool(t("Emergency stop", "紧急停止"), {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            Session.stop()
+                        }) { Box(Modifier.size(16.dp).background(stopRed, RoundedCornerShape(4.dp))) }
+                        chat && bot != null -> Tool(t("Voice call", "语音通话"), onOpenVoiceCall) {
+                            Symbol(Glyph.Waveform, 23)
+                        }
+                        else -> Spacer(Modifier.size(44.dp))
+                    }
+                }
+                AnimatedContent(page to bot?.id, transitionSpec = {
+                    (fadeIn(tween(180)) + slideInHorizontally(tween(210)) { it / 22 }) togetherWith fadeOut(tween(95))
+                }, label = "Navigation") { (screen, id) ->
+                    when (screen) {
+                        "chat" -> {
+                            val owner = inbox.bots.firstOrNull { it.id == id }
+                            if (owner == null) EmptyInbox(inbox, status)
+                            else Chat(owner, inCall, onOpenVoiceCall) { control() }
+                        }
+                        "settings" -> Preferences(status, transport) { control() }
+                        else -> Control()
+                    }
+                }
             }
         }
     }
 
-    @Composable private fun Preferences(status: String, control: () -> Unit) {
+    @Composable private fun Preferences(status: String, route: String, control: () -> Unit) {
         var confirm by remember { mutableStateOf(false) }
         val on = t("On", "已开启")
         val off = t("Off", "未开启")
         Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            ThemeSwitch()
             Group {
-                val route = if (Session.transport == "LAN") t("LAN", "局域网") else Session.transport
                 Item(Glyph.Desktop, Session.mac, listOfNotNull(status.takeIf { it.isNotBlank() }, route).joinToString(" · "))
                 HorizontalDivider(Modifier.padding(start = 49.dp))
                 Item(Glyph.Cursor, t("Control Mac", "控制 Mac"), action = control)
@@ -323,7 +412,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun BotList(inbox: Inbox, status: String, open: (String) -> Unit) {
+@Composable private fun EmptyInbox(inbox: Inbox, status: String) {
     if (inbox.bots.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(horizontal = 32.dp), verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -338,36 +427,42 @@ class MainActivity : ComponentActivity() {
         }
         return
     }
-    LazyColumn(Modifier.fillMaxSize()) {
-        if (status.isNotEmpty()) item { Text(status, Modifier.padding(horizontal = 16.dp), color = muted, fontSize = 13.sp) }
-        items(inbox.bots, key = { it.id }) { bot ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable { open(bot.id) }.padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.size(44.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
-                    val title = bot.title.trim().ifBlank { "Loki" }
-                    Text(title.substring(0, title.offsetByCodePoints(0, 1)).uppercase(),
-                        fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(bot.title, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val last = inbox.timelines[bot.id]?.lines?.lastOrNull()
-                    val text = remember(bot.preview, last) {
-                        singleLinePreview(bot.preview.ifBlank { last?.text.orEmpty().take(120) })
-                    }
-                    val pending = inbox.pending.lastOrNull { it.thread == bot.id }
-                    val subtitle = when (previewState(text, last, pending)) {
-                        PreviewState.WAITING -> t("Waiting for Mac…", "等待 Mac…")
-                        PreviewState.FAILED -> t("Delivery failed", "发送失败")
-                        PreviewState.THINKING -> t("Thinking…", "思考中…")
-                        PreviewState.MESSAGE -> text
-                        PreviewState.EMPTY -> t("Start a conversation", "开始对话")
-                    }
-                    Text(subtitle, fontSize = 14.sp, color = muted,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (inbox.watermarks[bot.id]?.unread == true) Box(Modifier.size(8.dp).background(ink, CircleShape))
-            }
+}
+
+@Composable private fun SectionTitle(title: String) {
+    Text(title, Modifier.padding(start = 6.dp, top = 24.dp, bottom = 10.dp), color = muted,
+        fontWeight = FontWeight.Medium, fontSize = 13.sp)
+}
+
+@Composable private fun BotRow(inbox: Inbox, bot: Bot, open: (String) -> Unit) {
+    val active = inbox.selected == bot.id
+    Row(Modifier.fillMaxWidth().heightIn(min = 68.dp).clip(RoundedCornerShape(18.dp))
+        .background(if (active) ink.copy(.07f) else Color.Transparent).clickable { open(bot.id) }.padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.size(40.dp).background(ink.copy(.075f), CircleShape), contentAlignment = Alignment.Center) {
+            val title = bot.title.trim().ifBlank { "Loki" }
+            Text(title.substring(0, title.offsetByCodePoints(0, 1)).uppercase(),
+                fontSize = 18.sp, fontWeight = FontWeight.Medium)
         }
+        Column(Modifier.weight(1f)) {
+            Text(bot.title, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val last = inbox.timelines[bot.id]?.lines?.lastOrNull()
+            val text = remember(bot.preview, last) {
+                singleLinePreview(last?.text?.take(120) ?: bot.preview)
+            }
+            val pending = inbox.pending.lastOrNull { it.thread == bot.id }
+            val subtitle = when (previewState(text, last, pending)) {
+                PreviewState.WAITING -> t("Waiting for Mac…", "等待 Mac…")
+                PreviewState.FAILED -> t("Delivery failed", "发送失败")
+                PreviewState.THINKING -> t("Thinking…", "思考中…")
+                PreviewState.MESSAGE -> text
+                PreviewState.EMPTY -> t("Start a conversation", "开始对话")
+            }
+            Text(subtitle, fontSize = 14.sp, color = muted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (inbox.active(bot).any { it.status == "running" } || inbox.watermarks[bot.id]?.active?.isNotEmpty() == true) LiveDot()
+        if (inbox.watermarks[bot.id]?.unread == true) LiveDot(false, ink)
     }
 }
 

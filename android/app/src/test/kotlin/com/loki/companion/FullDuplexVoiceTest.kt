@@ -17,11 +17,64 @@ class FullDuplexVoiceTest {
         assertFalse(vad.process(.03f, false, 0f))
         assertTrue(vad.process(.03f, false, 0f))
         repeat(12) { assertFalse(vad.process(.144f, true, .1f)) }
-        repeat(3) { assertFalse(vad.process(.15f, true, .1f)) }
+        repeat(7) { assertFalse(vad.process(.18f, true, .1f)) }
         assertFalse(vad.process(0f, true, 0f))
-        repeat(3) { assertFalse(vad.process(.15f, true, .1f)) }
-        assertTrue(vad.process(.15f, true, .1f))
-        assertFalse(vad.process(.15f, true, .1f))
+        repeat(7) { assertFalse(vad.process(.18f, true, .1f)) }
+        assertTrue(vad.process(.18f, true, .1f))
+        assertFalse(vad.process(.18f, true, .1f))
+    }
+
+    @Test fun streetNoiseBleedAndShortPeaksDoNotCutSpeech() {
+        val vad = LocalAndroidVad()
+        repeat(250) { vad.process(.040f, false, 0f) }
+        repeat(80) { assertFalse(vad.process(.090f, true, .02f)) }
+        repeat(80) { assertFalse(vad.process(.154f, true, .10f)) }
+        repeat(7) { assertFalse(vad.process(.21f, true, .06f)) }
+        assertFalse(vad.process(.04f, true, .06f))
+        repeat(7) { assertFalse(vad.process(.21f, true, .06f)) }
+        assertTrue(vad.process(.21f, true, .06f))
+        repeat(50) { assertFalse(vad.process(.21f, true, .06f)) }
+    }
+
+    @Test fun silenceAndAmbientFloorAdaptAfterMovingInside() {
+        val vad = LocalAndroidVad()
+        repeat(200) { vad.process(.045f, false, 0f) }
+        repeat(200) { vad.process(.003f, false, 0f) }
+        repeat(20) { assertFalse(vad.process(.055f, true, 0f)) }
+        repeat(7) { assertFalse(vad.process(.060f, true, 0f)) }
+        assertTrue(vad.process(.060f, true, 0f))
+    }
+
+    @Test fun remoteHoldAndNewServerTurnsDropOlderAudio() {
+        val dsp = DuplexProcessor()
+        assertTrue(dsp.beginPlayback(0))
+        assertTrue(dsp.beginPlayback(2))
+        dsp.cursor.written("a", 240, .08f)
+        var cuts = 0
+        dsp.halt { cuts++ }
+        assertFalse(dsp.cursor.playing)
+        assertFalse(dsp.beginPlayback(2))
+        assertTrue(dsp.beginPlayback(3))
+        assertTrue(dsp.beginPlayback(4))
+        assertFalse(dsp.accepts(3))
+        assertEquals(1, cuts)
+    }
+
+    @Test fun remoteHoldRejectsAudioQueuedBeforePlaybackStarted() {
+        val dsp = DuplexProcessor()
+        dsp.queued(7)
+        dsp.halt {}
+        dsp.halt { fail("Duplicate hold should not advance generation again") }
+        assertFalse(dsp.beginPlayback(7))
+        assertTrue(dsp.beginPlayback(8))
+    }
+
+    @Test fun preferHeadsetsThenLoudspeaker() {
+        assertEquals(Output.Speaker, defaultOutput(setOf(Output.Earpiece, Output.Speaker)))
+        assertEquals(Output.Bluetooth, defaultOutput(setOf(Output.Speaker, Output.Bluetooth)))
+        assertEquals(Output.Wired, defaultOutput(setOf(Output.Speaker, Output.Wired)))
+        assertEquals(Output.Bluetooth, outputFor(android.media.AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertEquals(Output.Bluetooth, outputFor(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
     }
 
     @Test fun circularBufferRetainsLast250msInOrder() {
@@ -31,24 +84,24 @@ class FullDuplexVoiceTest {
         assertEquals(0, ring.take().size)
     }
 
-    @Test fun cutAtFourthFrameUsesRenderedItemAndRejectsOldGeneration() {
+    @Test fun cutAtEighthFrameUsesRenderedItemAndRejectsOldGeneration() {
         val dsp = DuplexProcessor()
         dsp.cursor.written("first", 2400, .03f)
         dsp.cursor.written("second", 2400, .03f)
         dsp.cursor.written("queued", 4800, .03f)
         var cutAt = 0
         var result: Interruption? = null
-        for (frame in 1..4) {
+        for (frame in 1..8) {
             dsp.cursor.advance(2400L + frame * 240)
             result = dsp.capture(ByteArray(320), .1f) {
                 cutAt = frame * 10
-                dsp.cursor.advance(3408)
+                dsp.cursor.advance(4368)
             }
         }
-        assertTrue(cutAt in 40 until 50)
+        assertTrue(cutAt in 80 until 90)
         assertEquals("second", result!!.itemId)
-        assertEquals(42, result.audioEndMs)
-        assertEquals(1280, result.preBufferPcm.size)
+        assertEquals(82, result.audioEndMs)
+        assertEquals(2560, result.preBufferPcm.size)
         assertFalse(dsp.accepts(0))
         assertTrue(dsp.accepts(1))
         assertFalse(dsp.cursor.playing)

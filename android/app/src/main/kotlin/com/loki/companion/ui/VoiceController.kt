@@ -1,10 +1,13 @@
 package com.loki.companion.ui
 
 import android.Manifest
-import android.content.Intent
+import android.media.*
+import com.loki.companion.protocol.str
+import com.loki.companion.protocol.uuid
+import com.loki.companion.transport.HubChannelClient
+import com.loki.companion.voice.rms
+import kotlinx.coroutines.*
 import android.content.pm.PackageManager
-import android.os.Bundle
-import android.speech.*
 import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,7 +23,12 @@ internal class VoiceController(private val stopSpeech: () -> Unit) {
     var transcript by mutableStateOf("")
     var level by mutableFloatStateOf(0f)
     var hint by mutableStateOf("")
-    private var recognizer: SpeechRecognizer? = null
+    var seconds by mutableIntStateOf(0)
+    var recognizing by mutableStateOf(false)
+        private set
+    private var recording: Job? = null
+    private var cancelRequest: (() -> Unit)? = null
+    private var done = CompletableDeferred<Unit>()
     var mic: () -> Unit = {}
 
     fun interrupt() {
@@ -29,11 +37,13 @@ internal class VoiceController(private val stopSpeech: () -> Unit) {
     }
 
     fun cancel() {
-        val old = recognizer
-        recognizer = null
-        old?.cancel()
-        old?.destroy()
+        recording?.cancel()
+        recording = null
+        cancelRequest?.invoke()
+        cancelRequest = null
         listening = false
+        recognizing = false
+        seconds = 0
         transcript = ""
         level = 0f
     }
@@ -42,66 +52,110 @@ internal class VoiceController(private val stopSpeech: () -> Unit) {
         interrupt()
         hint = ""
         listening = true
+        done = CompletableDeferred()
     }
 
-    fun listen(context: android.content.Context, error: String, draft: (String) -> Unit) {
+    fun commit() {
+        recognizing = true
+        done.complete(Unit)
+    }
+
+    fun listen(scope: CoroutineScope, error: String, offline: String, draft: (String) -> Unit) {
         begin()
-        runCatching {
-            val engine = SpeechRecognizer.createSpeechRecognizer(context)
-            recognizer = engine
-            engine.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onEndOfSpeech() {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (engine === recognizer) level = (rmsdB / 10).coerceIn(0f, 1f)
+        val hub = Session.hub
+        val id = uuid()
+        val result = if (Session.macOnline) hub?.beginTranscription(id) else null
+        if (hub == null || result == null) {
+            cancel()
+            hint = offline
+            return
+        }
+        val stop = done
+        cancelRequest = { hub.cancelTranscription(id) }
+        recording = scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    capture(hub, id, stop, result)
+                    ensureActive()
+                    if (!result.isCompleted) check(hub.commitTranscription(id))
                 }
-                override fun onError(code: Int) {
-                    if (engine !== recognizer) return
-                    cancel()
-                    hint = error
+                val reply = withTimeoutOrNull(60000) { result.await() }
+                transcript = reply?.str("text").orEmpty().trim()
+                if (transcript.isNotEmpty() && reply?.str("error").isNullOrBlank()) draft(transcript)
+                else hint = if (Session.macOnline) error else offline
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                hint = if (Session.macOnline) error else offline
+            } finally {
+                if (stop === done) {
+                    recording = null
+                    this@VoiceController.cancel()
                 }
-                override fun onPartialResults(results: Bundle?) {
-                    if (engine === recognizer) results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()?.let { transcript = it }
+            }
+        }
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private suspend fun capture(hub: HubChannelClient, id: String, stop: Deferred<Unit>, result: Deferred<*>) {
+        val mono = AudioFormat.CHANNEL_IN_MONO
+        val pcm = AudioFormat.ENCODING_PCM_16BIT
+        val size = maxOf(6400, AudioRecord.getMinBufferSize(16000, mono, pcm))
+        val record = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, mono, pcm, size)
+        try {
+            record.startRecording()
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            val chunk = ByteArray(32000)
+            var used = 0
+            var seq = 0
+            while (!stop.isCompleted && !result.isCompleted) {
+                currentCoroutineContext().ensureActive()
+                val count = record.read(chunk, used, minOf(640, chunk.size - used))
+                currentCoroutineContext().ensureActive()
+                check(count > 0 && count % 2 == 0)
+                val amplitude = (rms(chunk, used, count) * 9).coerceAtMost(1f)
+                used += count
+                if (used == chunk.size) {
+                    check(hub.transcribeChunk(id, seq++, chunk))
+                    used = 0
                 }
-                override fun onResults(results: Bundle?) {
-                    if (engine !== recognizer) return
-                    onPartialResults(results)
-                    if (transcript.isBlank()) hint = error else draft(transcript)
-                    cancel()
+                withContext(Dispatchers.Main) {
+                    level += (amplitude - level) * .35f
+                    seconds = seq
                 }
-            })
-            engine.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            })
-        }.onFailure { cancel(); hint = error }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!result.isCompleted) {
+                check(seq > 0 || used > 0)
+                if (used > 0) check(hub.transcribeChunk(id, seq, chunk.copyOf(used)))
+            }
+        } finally {
+            record.release()
+        }
     }
 }
 
-@Composable internal fun rememberVoice(thread: String, draft: (String) -> Unit): VoiceController {
+@Composable internal fun rememberVoice(thread: String, inCall: Boolean, draft: (String) -> Unit): VoiceController {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
-    val missing = t("Speech recognition is unavailable on this device.", "此设备没有可用的语音识别服务。")
+    val scope = rememberCoroutineScope()
+    val offline = t("Connect to your Mac to dictate.", "请连接 Mac 后再听写。")
     val denied = t("Allow microphone access in Settings.", "请在设置中允许麦克风访问。")
-    val error = t("Couldn’t recognize speech. Try again.", "未能识别语音，请重试。")
+    val error = t("Dictation failed. Check the microphone and Mac ASR.", "听写失败，请检查麦克风和 Mac 语音识别服务。")
     val unavailable = t("Read-aloud unavailable.", "语音朗读暂不可用。")
     var engine by remember { mutableStateOf<TextToSpeech?>(null) }
     val voice = remember { VoiceController { engine?.stop() } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        if (it) voice.listen(context, error, draft) else voice.hint = denied
+        if (it) voice.listen(scope, error, offline, draft) else voice.hint = denied
     }
     SideEffect {
         voice.mic = {
             voice.interrupt()
             when {
-                !SpeechRecognizer.isRecognitionAvailable(context) -> voice.hint = missing
+                !Session.macOnline -> voice.hint = offline
                 context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
                     permission.launch(Manifest.permission.RECORD_AUDIO)
-                else -> voice.listen(context, error, draft)
+                else -> voice.listen(scope, error, offline, draft)
             }
         }
     }
@@ -125,7 +179,8 @@ internal class VoiceController(private val stopSpeech: () -> Unit) {
             tts?.shutdown()
         }
     }
-    LaunchedEffect(thread) {
+    LaunchedEffect(thread, inCall) {
+        if (inCall) { voice.interrupt(); return@LaunchedEffect }
         Session.replies.collect { (id, text) ->
             if (thread == id && !voice.listening && Session.visible) {
                 engine?.let { tts ->

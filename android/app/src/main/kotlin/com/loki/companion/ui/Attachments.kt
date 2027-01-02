@@ -44,8 +44,8 @@ internal fun budgetImage(w: Int, h: Int, encode: (Int, Int, Int) -> ByteArray): 
     error("Image exceeds budget")
 }
 
-internal fun prepareImage(source: ImageDecoder.Source?, camera: Bitmap?): ChatImage {
-    val bitmap = camera ?: ImageDecoder.decodeBitmap(requireNotNull(source)) { decoder, info, _ ->
+internal fun prepareImage(source: ImageDecoder.Source): ChatImage {
+    val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
         val (w, h) = dimensions(info.size.width, info.size.height)
         decoder.setTargetSize(w, h)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -115,36 +115,43 @@ private fun photoKey(image: ChatImage) = synchronized(hashes) {
 
 @Composable internal fun Thumbnails(images: List<ChatImage>, files: List<File> = emptyList(), remove: ((Int) -> Unit)? = null) {
     if (images.isEmpty() && files.isEmpty()) return
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        repeat(if (images.isEmpty()) files.size else images.size) { index ->
-            val image = images.getOrNull(index)
-            val file = files.getOrNull(index)
-            val hash = remember(image, file) { image?.let(::photoKey) ?: requireNotNull(file).name.split('.')[3] }
-            key(index, hash) {
-                val bitmap by produceState(BitmapPool.get(hash)) {
-                    if (value == null) value = withContext(Dispatchers.IO) {
-                        runCatching {
-                            cachedDecode(hash, BitmapPool::get, { k, v -> BitmapPool.put(k, v) }) {
-                                val bytes = if (image != null) Base64.getDecoder().decode(image.data_base64)
-                                else requireNotNull(file).readBytes().also { file.setLastModified(System.currentTimeMillis()) }
-                                requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+    val count = if (images.isEmpty()) files.size else images.size
+    val preview = remove != null
+    val columns = if (preview) count else 2
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        (0 until count).chunked(columns).forEach { indices ->
+            Row(if (preview) Modifier.horizontalScroll(rememberScrollState()) else Modifier,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                indices.forEach { index ->
+                    val image = images.getOrNull(index)
+                    val file = files.getOrNull(index)
+                    val hash = remember(image, file) { image?.let(::photoKey) ?: requireNotNull(file).name.split('.')[3] }
+                    key(index, hash) {
+                        val bitmap by produceState(BitmapPool.get(hash)) {
+                            if (value == null) value = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    cachedDecode(hash, BitmapPool::get, { k, v -> BitmapPool.put(k, v) }) {
+                                        val bytes = if (image != null) Base64.getDecoder().decode(image.data_base64)
+                                        else requireNotNull(file).readBytes().also { file.setLastModified(System.currentTimeMillis()) }
+                                        requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                                    }
+                                }.getOrNull()
                             }
-                        }.getOrNull()
-                    }
-                }
-                var viewing by remember { mutableStateOf(false) }
-                val edge = if (remove == null) 88.dp else 66.dp
-                val ratio = bitmap?.let { it.width.toFloat() / it.height } ?: 1f
-                val width = edge * ratio.coerceIn(1f, if (remove == null) 2.5f else 1.5f)
-                Box(Modifier.size(width, edge).clip(RoundedCornerShape(14.dp)).background(fill)
-                    .clickable(enabled = bitmap != null) { viewing = true }) {
-                    bitmap?.let {
-                        Image(it.asImageBitmap(), t("Photo", "图片"), Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                        if (viewing) PhotoViewer(it) { viewing = false }
-                    }
-                    if (remove != null) Box(Modifier.align(Alignment.TopEnd)) {
-                        Tool(t("Remove photo", "移除图片"), { remove(index) }) {
-                            Box(Modifier.background(paper, CircleShape).padding(4.dp)) { Symbol(Glyph.Close, 14) }
+                        }
+                        var viewing by remember { mutableStateOf(false) }
+                        val edge = when { preview -> 66.dp; count == 1 -> 192.dp; else -> 108.dp }
+                        val corner = RoundedCornerShape(if (preview) 15.dp else 19.dp)
+                        Box(Modifier.size(edge).clip(corner).background(fill).border(1.dp, lineColor, corner)
+                            .clickable(enabled = bitmap != null) { viewing = true }) {
+                            bitmap?.let {
+                                Image(it.asImageBitmap(), t("Photo", "图片"), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                if (viewing) PhotoViewer(it) { viewing = false }
+                            }
+                            if (remove != null) Box(Modifier.align(Alignment.TopEnd)) {
+                                Tool(t("Remove photo", "移除图片"), { remove(index) }) {
+                                    Box(Modifier.background(paper, CircleShape).padding(4.dp)) { Symbol(Glyph.Close, 14) }
+                                }
+                            }
                         }
                     }
                 }
@@ -157,6 +164,7 @@ private fun photoKey(image: ChatImage) = synchronized(hashes) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        FullScreenWindow()
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             Image(bitmap.asImageBitmap(), t("Photo", "图片"), Modifier.fillMaxSize()
                 .pointerInput(Unit) {

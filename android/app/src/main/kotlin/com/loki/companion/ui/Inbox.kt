@@ -10,7 +10,7 @@ import kotlinx.serialization.json.*
                                       val attachments: List<ChatImage> = emptyList())
 @Serializable internal data class Watermark(val local: Boolean, val sequence: Long, val active: Set<String>,
                                             val finished: Set<String>, val unread: Boolean = false)
-@Serializable internal data class ChatLine(val id: String, val sequence: Long, val user: Boolean, val text: String, val status: String)
+@Serializable internal data class ChatLine(val id: String, val sequence: Long, val user: Boolean, val text: String, val status: String, val timestamp: Long? = null)
 private val previewSpace = Regex("""[\s\p{Z}\u0085]+""")
 private val separator = Regex(":?-{2,}:?")
 private val previewPrefix = Regex("""^(?:#{1,6}|>|[-*+])\s+""")
@@ -40,7 +40,7 @@ internal fun previewState(text: String, last: ChatLine?, pending: Outgoing?) = w
     else -> PreviewState.EMPTY
 }
 
-@Serializable internal data class Bot(val id: String, val title: String, val preview: String, val updatedAt: Long, val local: Boolean)
+@Serializable internal data class Bot(val id: String, val title: String, val preview: String, val updatedAt: Long, val local: Boolean, val model: String? = null)
 @Serializable internal data class Timeline(val lines: List<ChatLine>, val jobs: List<Session.HomeJob>)
 
 /** The Mac is authoritative. Only explicitly shared IDs may accept history or send a queued request. */
@@ -64,6 +64,8 @@ internal class Inbox {
         private set
     private val ready = mutableSetOf<String>()
     private val inFlight = mutableSetOf<String>()
+
+    fun active(bot: Bot) = activeTasks(timelines[bot.id]?.jobs.orEmpty())
 
     fun disconnected() {
         synced = false
@@ -134,7 +136,8 @@ internal class Inbox {
                 val row = entry as? JsonObject ?: return@mapNotNull null
                 val id = row.str("thread_id")?.lowercase() ?: return@mapNotNull null
                 Bot(id, row.str("title").orEmpty(), row.str("preview").orEmpty(),
-                    row.str("updated_at_ms")?.toLongOrNull() ?: 0L, row.str("local") == "true")
+                    row.str("updated_at_ms")?.toLongOrNull() ?: 0L, row.str("local") == "true",
+                    row.str("model") ?: row.str("model_name"))
             }.distinctBy { it.id }.sortedByDescending { it.updatedAt }
             val scopes = list.associate { it.id to it.local }
             val ids = scopes.keys - bots.filter { scopes[it.id] != it.local }.map { it.id }.toSet()
@@ -161,6 +164,30 @@ internal class Inbox {
             }
             return null
         }
+        // Some hosts emit progress between history updates. Never infer
+        // ownership from the open conversation for an unscoped job.
+        if (event == "jobs.event" || event == "jobs.snapshot") {
+            if (!synced) return null
+            val records = if (event == "jobs.event") listOf(data)
+                else (data["jobs"] as? JsonArray ?: return null).filterIsInstance<JsonObject>()
+            val scope = data.str("thread_id")?.lowercase()
+            if (event == "jobs.snapshot" && scope in ready) {
+                val thread = requireNotNull(scope)
+                val old = timelines[thread] ?: return null
+                timelines[thread] = old.copy(jobs = emptyList())
+            }
+            for (row in records) {
+                val thread = row.str("thread_id")?.lowercase() ?: scope ?: continue
+                if (thread !in ready || (scope != null && scope != thread)) continue
+                val timeline = timelines[thread] ?: continue
+                val jobId = row.str("job_id") ?: continue
+                val old = timeline.jobs.find { it.id == jobId }
+                val job = Session.HomeJob(jobId, row.str("title") ?: old?.title ?: continue,
+                    row.str("status") ?: old?.status ?: continue, row.str("message") ?: old?.message)
+                timelines[thread] = timeline.copy(jobs = timeline.jobs.filterNot { it.id == jobId } + job)
+            }
+            return null
+        }
         if (event != "history.snapshot" && event != "history.update") return null
         val id = data.str("thread_id")?.lowercase() ?: return null
         if (!synced || bots.none { it.id == id }) return null
@@ -172,7 +199,8 @@ internal class Inbox {
             if (role != "assistant" && role != "user") return@mapNotNull null
             ChatLine(row.str("id")?.lowercase() ?: return@mapNotNull null,
                 row.str("sequence")?.toLongOrNull() ?: return@mapNotNull null,
-                role == "user", row.str("text").orEmpty(), row.str("status") ?: "completed")
+                role == "user", row.str("text").orEmpty(), row.str("status") ?: "completed",
+                (row.str("created_at_ms") ?: row.str("timestamp_ms"))?.toLongOrNull())
         }
         val all = if (snapshot) {
             val page = data.str("page")?.toIntOrNull() ?: 0

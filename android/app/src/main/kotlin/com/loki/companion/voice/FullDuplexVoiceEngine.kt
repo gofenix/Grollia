@@ -48,12 +48,18 @@ internal fun rms(data: ByteArray, offset: Int = 0, length: Int = data.size): Flo
 internal class LocalAndroidVad {
     private var consecutive = 0
     private var wasPlaying = false
+    private var ambient = .005f
+    fun reset() { consecutive = 0 }
     fun process(level: Float, playing: Boolean, speaker: Float): Boolean {
         if (playing != wasPlaying) consecutive = 0
         wasPlaying = playing
-        val threshold = if (playing) max(.015f, speaker * 1.45f) else .015f
+        // Keep near-end speech and far-end echo out of the floor estimate.
+        if (level < .055f && (!playing || speaker < .01f)) {
+            ambient += .035f * (level - ambient)
+        }
+        val threshold = if (playing) maxOf(.055f, ambient * 2.4f, speaker * 1.55f) else .015f
         consecutive = if (level > threshold) consecutive + 1 else 0
-        return consecutive == if (playing) 4 else 2
+        return consecutive == if (playing) 8 else 2
     }
 }
 
@@ -96,10 +102,32 @@ internal class DuplexProcessor {
         private set
     var playbackGeneration = 0
         private set
+    private var queuedGeneration = 0
+    private var held = false
+    fun queued(generation: Int) {
+        if (generation >= playbackGeneration) held = false
+        queuedGeneration = max(queuedGeneration, generation)
+    }
+
     fun accepts(generation: Int) = generation == playbackGeneration
+    // A normal new turn may advance the server generation without a hold.
+    // A local cut already advances the minimum, so its held echo must not
+    // advance it again. Older queued frames are discarded by accepts().
+    fun beginPlayback(generation: Int): Boolean {
+        if (generation < playbackGeneration) return false
+        playbackGeneration = generation
+        held = false
+        return true
+    }
+
     fun halt(cut: () -> Unit) {
+        if (held) return
+        held = true
+        vad.reset()
         cut()
-        playbackGeneration++
+        // The reader may already have queued the next chunk before AudioTrack
+        // has started consuming it. Invalidate every pre-hold generation.
+        playbackGeneration = max(playbackGeneration, queuedGeneration) + 1
         cursor = AndroidPlaybackCursor()
         opening.clear()
     }
@@ -127,10 +155,18 @@ internal class DuplexProcessor {
 
 data class VoiceCallState(
     val phase: String = "connecting", val muted: Boolean = false,
-    val user: String = "", val agent: String = "", val level: Float = 0f
+    val user: String = "", val agent: String = "", val level: Float = 0f,
+    val route: Output? = null, val routes: List<Output> = emptyList(),
+    val interruptions: Int = 0
 )
 
-class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threadId: String) {
+internal fun bargePayload(cut: Interruption) = buildJsonObject {
+    cut.itemId?.let { put("item_id", it) }
+    put("audio_end_ms", cut.audioEndMs)
+    if (cut.preBufferPcm.isNotEmpty()) put("pre_buffer_base64", Base64.getEncoder().encodeToString(cut.preBufferPcm))
+}
+
+class FullDuplexVoiceEngine(context: android.content.Context, private val hub: HubChannelClient, private val threadId: String) {
     private val session = uuid()
     private val mutable = MutableStateFlow(VoiceCallState())
     val state = mutable.asStateFlow()
@@ -140,6 +176,12 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
     private val playback = Channel<Pair<Int, JsonObject>>(256)
     private val ready = CompletableDeferred<Unit>()
     private var awaitingHold = false
+    private var flushTrack: (() -> Unit)? = null
+    private val audioRoute = CallAudio(context.applicationContext, { current, routes ->
+        mutable.update { it.copy(route = current, routes = routes) }
+    }) { incoming.close() }
+
+    fun select(route: Output) = audioRoute.select(route)
 
     fun toggleMute() = synchronized(lock) {
         dsp.clearOpening()
@@ -156,7 +198,12 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
             coroutineScope {
                 launch {
                     check(withTimeoutOrNull(15000) { ready.await() } != null)
-                    audio()
+                    try {
+                        withContext(Dispatchers.Main) { audioRoute.start() }
+                        audio()
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.Main) { audioRoute.close() }
+                    }
                 }
                 var userFinal = false
                 var agentFinal = false
@@ -165,11 +212,14 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
                         "voice.state" -> {
                             val phase = data.str("phase") ?: continue
                             if (phase == "listening") ready.complete(Unit)
-                            if (phase == "held") synchronized(lock) {
-                                if (!awaitingHold) remoteHold = true
-                                awaitingHold = false
+                            synchronized(lock) {
+                                if (phase == "held") {
+                                    if (!awaitingHold) dsp.halt { flushTrack?.invoke() }
+                                    awaitingHold = false
+                                }
+                                if (phase == "speaking" || phase == "listening") awaitingHold = false
+                                mutable.update { it.copy(phase = if (phase == "held") "listening" else phase) }
                             }
-                            mutable.update { it.copy(phase = phase) }
                             if (phase == "error" || phase == "ended") break
                         }
                         "voice.caption" -> {
@@ -179,11 +229,16 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
                             mutable.update {
                                 val old = if (user) it.user else it.agent
                                 val next = if (final || (if (user) userFinal else agentFinal)) text else old + text
-                                if (user) it.copy(user = next.takeLast(160)) else it.copy(agent = next.takeLast(160))
+                                if (user) it.copy(user = next.takeLast(4096), agent = if (userFinal) "" else it.agent)
+                                else it.copy(agent = next.takeLast(8192))
                             }
                             if (user) userFinal = final else agentFinal = final
                         }
-                        "voice.agent_audio" -> check(playback.trySend(data.getValue("generation").jsonPrimitive.int to data).isSuccess)
+                        "voice.agent_audio" -> {
+                            val generation = data.getValue("generation").jsonPrimitive.int
+                            synchronized(lock) { dsp.queued(generation) }
+                            check(playback.trySend(generation to data).isSuccess)
+                        }
                     }
                 }
                 coroutineContext.cancelChildren()
@@ -200,7 +255,6 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
         }
     }
 
-    private var remoteHold = false
 
     @SuppressLint("MissingPermission")
     private suspend fun audio() {
@@ -232,6 +286,7 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
                     capture(record, track)
                 }
             } finally {
+                synchronized(lock) { flushTrack = null }
                 track.release()
             }
         } finally {
@@ -243,6 +298,7 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
 
     private suspend fun play(track: AudioTrack) {
         for ((generation, data) in playback) {
+            if (!synchronized(lock) { dsp.beginPlayback(generation) }) continue
             val encoded = data.getValue("pcm16_base64").jsonPrimitive.content
             require(encoded.length <= 65536 && data.getValue("sample_rate").jsonPrimitive.int == 24000)
             val pcm = Base64.getDecoder().decode(encoded)
@@ -270,6 +326,7 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
             track.flush()
             track.play()
         }
+        synchronized(lock) { flushTrack = ::cut }
         while (currentCoroutineContext().isActive) {
             var offset = 0
             while (offset < frame.size) {
@@ -278,21 +335,23 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
                 offset += count
             }
             val (normal, interruption) = synchronized(lock) {
-                if (remoteHold) {
-                    dsp.halt(::cut)
-                    remoteHold = false
-                }
                 if (mutable.value.muted) frame.fill(0)
                 val mic = rms(frame)
                 dsp.cursor.advance(track.playbackHeadPosition.toLong() and 0xffffffffL)
-                val volume = (max(mic, dsp.cursor.level) * 5).coerceIn(0f, 1f)
-                mutable.update { if (abs(it.level - volume) < .01f) it else it.copy(level = volume) }
+                val amplitude = if (dsp.cursor.playing) dsp.cursor.level else mic
+                val target = (amplitude * 6).coerceIn(0f, 1f)
+                val old = mutable.value.level
+                val volume = old + (target - old) * if (target > old) .45f else .14f
+                mutable.update { if (abs(it.level - volume) < .003f) it else it.copy(level = volume) }
                 dsp.outgoing(frame) to dsp.capture(frame, mic, ::cut)?.also {
                     awaitingHold = true
-                    mutable.update { it.copy(phase = "held") }
+                    mutable.update { it.copy(phase = "held", interruptions = it.interruptions + 1) }
                 }
             }
-            if (interruption != null) onBargeIn(interruption)
+            if (interruption != null) {
+                onBargeIn(interruption)
+                mutable.update { if (it.phase == "held") it.copy(phase = "listening") else it }
+            }
             else normal?.let { bytes ->
                 check(hub.sendVoice(session, "voice.audio", buildJsonObject {
                     put("sample_rate", 16000)
@@ -303,10 +362,6 @@ class FullDuplexVoiceEngine(private val hub: HubChannelClient, private val threa
     }
 
     private fun onBargeIn(cut: Interruption) {
-        check(hub.sendVoice(session, "voice.barge_in", buildJsonObject {
-            cut.itemId?.let { put("item_id", it) }
-            put("audio_end_ms", cut.audioEndMs)
-            put("pre_buffer_base64", Base64.getEncoder().encodeToString(cut.preBufferPcm))
-        }))
+        check(hub.sendVoice(session, "voice.barge_in", bargePayload(cut)))
     }
 }

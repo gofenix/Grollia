@@ -20,6 +20,11 @@ internal fun isTail(host: String): Boolean =
     host.endsWith(".ts.net") || host.startsWith("fd7a:115c:a1e0:") ||
         (host.startsWith("100.") && host.substringAfter('.').substringBefore('.').toIntOrNull() in 64..127)
 
+private fun isLocalEndpoint(host: String) = host == "localhost" || host.endsWith(".local") ||
+    host == "::1" || host.startsWith("fe80:") || (':' in host && (host.startsWith("fc") || host.startsWith("fd"))) ||
+    (host.all { it.isDigit() || it == '.' } && (host.startsWith("10.") || host.startsWith("127.") ||
+        host.startsWith("192.168.") || (host.startsWith("172.") && host.split('.').getOrNull(1)?.toIntOrNull() in 16..31)))
+
 class PairingClient(url: String, urls: List<String> = listOf(url), tailscale: Set<String> = emptySet()) {
     class Revoked : Exception()
     private val original = url.trim().toHttpUrl()
@@ -37,6 +42,12 @@ class PairingClient(url: String, urls: List<String> = listOf(url), tailscale: Se
         base = choices[(choices.indexOf(base) + 1) % choices.size]
     }
     fun onTail() = base.toString() in tails || isTail(base.host)
+
+    fun transportName(): String = when {
+        onTail() -> "Tailscale"
+        base.isHttps && !isLocalEndpoint(base.host) -> "HTTPS"
+        else -> "LAN"
+    }
 
     suspend fun discover() {
         val source = base
