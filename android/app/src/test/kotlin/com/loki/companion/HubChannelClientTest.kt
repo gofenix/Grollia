@@ -41,11 +41,12 @@ class HubChannelClientTest {
             val listener = object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val f = wire.parseToJsonElement(text).jsonArray
-                    frames.add(f)
                     if (f[3].jsonPrimitive.content == "phx_join") {
                         if (f[2].jsonPrimitive.content != "homelab:main") sockets.add(webSocket)
                         webSocket.send("""[${f[0]},${f[1]},${f[2]},"phx_reply",{"status":"ok","response":{}}]""")
                     }
+                    // Queue the join reply before the test can send its first channel event.
+                    frames.add(f)
                 }
             }
             repeat(2) { hub.enqueue(MockResponse().withWebSocketUpgrade(listener)) }

@@ -38,11 +38,17 @@ object Session {
     fun homeJob(action: String, id: String? = null, text: String? = null) =
         connection?.channel?.controlJob(action, id, text) == true
 
-    private fun homeEvent(event: String, data: JsonObject) {
+    internal fun homeEvent(event: String, data: JsonObject) {
         when (event) {
             "chat.delta", "chat.final" -> if (data.str("request_id") == requestId) {
                 reply = data.str("text").orEmpty().ifEmpty { "No reply from Mac." }
                 if (event == "chat.final") requestId = null
+            }
+            "jobs.event" -> {
+                val id = data.str("job_id")?.takeIf { it.isNotBlank() } ?: return
+                val update = HomeJob(id, data.str("title") ?: return, data.str("status") ?: return)
+                jobs = if (jobs.any { it.id == id }) jobs.map { if (it.id == id) update else it }
+                       else jobs + update
             }
             "jobs.snapshot" -> jobs = (data["jobs"] as? JsonArray).orEmpty().mapNotNull {
                 val row = it as? JsonObject ?: return@mapNotNull null
