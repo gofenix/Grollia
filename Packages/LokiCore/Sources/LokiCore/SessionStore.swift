@@ -153,10 +153,10 @@ import SwiftData
   public var colleagueSkillPaths: [String]?
   public var colleagueHintOverride: String?
   public var colleagueEnvironmentProvider: ((ChatThread, Run, UUID?, Bool) -> [String: String])?
-  var concurrentPiTurns: [UUID: StreamAdapter] = [:]
+  var concurrentTurns: [UUID: any RuntimeConnection] = [:]
   @ObservationIgnored var silentTurnIDs = Set<UUID>()
-  @ObservationIgnored var pendingPiCompletions: [UUID: Set<UUID>] = [:]
-  @ObservationIgnored var piWakeTimers: [UUID: Task<Void, Never>] = [:]
+  @ObservationIgnored var pendingColleagueCompletions: [UUID: Set<UUID>] = [:]
+  @ObservationIgnored var colleagueWakeTimers: [UUID: Task<Void, Never>] = [:]
   @ObservationIgnored var residentCodex: [UUID: CodexAdapter] = [:]
   @ObservationIgnored var residentAntigravity: [UUID: AntigravityAdapter] = [:]
   let workerLimit = 4
@@ -186,43 +186,30 @@ import SwiftData
   @ObservationIgnored var workerFences: [UUID: DelegationFence] = [:]
   @ObservationIgnored var isolatedResources: Set<String> = []
   @ObservationIgnored var effectLookup: ((String) -> String?)?
-  /// Cached CLI version/help/zero-tool evidence keyed by runtime and binary identity.
-  @ObservationIgnored var routerProbes: [String: CLICapabilityProbe] = [:]
-  @ObservationIgnored var routerEvidenceCache: [String: RouterEvidence] = [:]
-  /// Test override. Production probes the live binary instead of trusting runtime alone.
-  @ObservationIgnored var routerEvidenceOverride: RouterEvidence?
-  private enum RouterPhase { case prefix, prose, marker }
   private final class StreamTurn {
     let id: UUID
     let threadID: UUID
     let run: Run
     let isWorker: Bool
-    let isWrapUp: Bool
-    let isRouter: Bool
+    let isWatch: Bool
     let mayStaySilent: Bool
-    let proactiveSource: Message?
     var cursorEndSequence: Int?
     var resumingPi = false
-    var routerOutput: String?
-    var routerPhase = RouterPhase.prefix
     var hasSpoken = false
     var lastCheckpoint: Date?
-    init(reply: Message, threadID: UUID, run: Run, isWorker: Bool, isWrapUp: Bool, isRouter: Bool,
-      mayStaySilent: Bool, proactiveSource: Message?) {
+    init(reply: Message, threadID: UUID, run: Run, isWorker: Bool, isWatch: Bool,
+      mayStaySilent: Bool) {
       id = reply.id
       self.threadID = threadID
       self.run = run
       self.isWorker = isWorker
-      self.isWrapUp = isWrapUp
-      self.isRouter = isRouter
+      self.isWatch = isWatch
       self.mayStaySilent = mayStaySilent
-      self.proactiveSource = proactiveSource
     }
   }
   @ObservationIgnored private var streamTurns: [ObjectIdentifier: StreamTurn] = [:]
   @ObservationIgnored private var roomWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
   @ObservationIgnored var presentedResults: [UUID: [Run]] = [:]
-  @ObservationIgnored var pendingWorkerWrapUps: [UUID: UUID] = [:]
   private static let maxUnreportedWorkersOnReset = 8
   private static let maxUnreportedTotalChars = 32_000
   private static let maxSingleWorkerResultChars = 24_000
@@ -684,7 +671,7 @@ import SwiftData
     // Capture the published tail before alignment can dirty the thread.
     let prior = context.hasChanges && !hasPendingDeferredSave
       ? nil : WorkspaceRuntimeRegistry.existing(for: self)?.cleanConversation(thread.id)
-    let aligned = hostSend && !(runtime == .pi && started[thread.id] != nil)
+    let aligned = hostSend && !(RuntimeCapabilities.usesColleagueMotherboard(runtime) && started[thread.id] != nil)
       && alignSession(thread, to: agent)
     func rejectInput() -> Bool {
       // Retire stale sessions even if validation fails. Accepted inputs save this with the turn.
@@ -793,7 +780,7 @@ import SwiftData
       guard save() else { continue }
       startTurn(
         prompt, reply: reply, run: run, in: thread, agent: target, images: images,
-        binary: binary, runtime: target.runtime, asRouter: false, guestDirectory: directory)
+        binary: binary, runtime: target.runtime, guestDirectory: directory)
     }
     if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
     _ = save()
@@ -893,12 +880,12 @@ import SwiftData
   @discardableResult
   func drain(_ thread: ChatThread, unsavedInput: Message? = nil,
     prior: WorkspaceConversation? = nil, assistantMessageID: UUID? = nil) -> Bool {
-    // A busy host still queues its input in the same transaction.
+    // Inputs that cannot start yet stay queued in the same transaction.
     func saveQueuedInput() -> Bool { unsavedInput == nil || save() }
     let replySequence = unsavedInput.map { $0.sequence + 1 }
     guard !shuttingDown, thread.kind == .direct, !thread.archived, let agent = thread.agent,
-      agent.runtime == .pi || !isBusy(thread) else { return saveQueuedInput() }
-    let concurrent = agent.runtime == .pi && started[thread.id] != nil
+      RuntimeCapabilities.usesColleagueMotherboard(agent.runtime) || !isBusy(thread) else { return saveQueuedInput() }
+    let concurrent = RuntimeCapabilities.usesColleagueMotherboard(agent.runtime) && started[thread.id] != nil
     // Inputs stay pending until completion. Never give A's sources to B as new work.
     let incoming: [Message]
     if let unsavedInput, prior != nil, workspaceRuntime.pendingCountByThread[thread.id] == 0 {
@@ -919,19 +906,12 @@ import SwiftData
     }
     guard let binary = directBinary(agent.runtime, in: thread) else { return saveQueuedInput() }
     let runtime = agent.runtime
-    let personal = runtime != .pi && currentRouter(runtime, binary: binary).eligible
-    if !concurrent, let stream = resident[thread.id], stream.isRouter != personal {
-      discardResident(thread)
-      thread.removeRuntimeSession(runtime.rawValue)
-      thread.cliSessionID = nil
-      thread.contextCursor = -1
-    }
     if !concurrent { _ = alignSession(thread, to: agent) }
     if !concurrent, resident[thread.id]?.needsModelRefresh(binary: binary, selection: agent.modelSelection(for: runtime)) == true {
       discardResident(thread) // Keep the native session and its context cursor.
     }
     var history = HandoffHistory(messages: thread.messages, runtime: runtime, sessionID: thread.cliSessionID)
-    if history.uncertain && runtime != .pi {
+    if !concurrent && history.uncertain && runtime != .pi {
       // The previous process may have written to this session without acknowledging it.
       discardResident(thread)
       thread.removeRuntimeSession(runtime.rawValue)
@@ -953,11 +933,9 @@ import SwiftData
       let quoted = message.quotedMessage
       let body = SessionContext.composed(message.text, quoting: quoted,
         files: AttachmentStore.handoff(message.attachments, to: thread.workingDirectory, turn: message.id))
-      guard personal else { return body }
-      let task = quoted.flatMap { worker in
-        worker.dispatchedTask.map { "\n[Replying to task \(worker.id): \($0)]" }
-      } ?? ""
-      return body + "\n[Message ID: \(message.id)]" + task
+      guard let quoted, let task = quoted.dispatchedTask else { return body }
+      let jobID = delegationTask(forWorker: quoted.id)?.id ?? quoted.id
+      return body + "\n[Replying to task \(jobID): \(task)]"
     }
     let inFlight = Set(incoming.map(\.id))
     let repliedSourceIDs = Set(
@@ -971,11 +949,11 @@ import SwiftData
     let current = messages.joined(separator: "\n\n")
     let unseen = earlier.filter {
       $0.sequence > thread.contextCursor && $0.dispatchedTask == nil
-        && $0.scheduleRaw.isEmpty && (runtime != .pi || (concurrentPiTurns[$0.id] == nil
-          && !(thread.cliSessionID != nil && $0.run?.cliSessionID == thread.cliSessionID)))
+        && $0.scheduleRaw.isEmpty && concurrentTurns[$0.id] == nil
+        && !(thread.cliSessionID != nil && $0.run?.cliSessionID == thread.cliSessionID)
     }
     var parts = concurrent ? [] : [current]
-    if runtime == .pi {
+    if RuntimeCapabilities.usesColleagueMotherboard(runtime) {
       let jobs = colleagueListJobs(in: thread).filter {
         [.queued, .running, .waiting, .paused].contains($0.status)
       }.prefix(20).compactMap { colleagueShowJob(id: $0.id, in: thread) }
@@ -997,18 +975,10 @@ import SwiftData
         parts.append((reply.isProactive ? "New events for this conversation" : "Current user message")
           + " (coordinate with existing work):\n" + current)
       }
-    } else if let workers = workerContext(from: earlier, for: reply, in: thread) { parts.append(workers) }
-    if personal {
-      let recent = earlier.filter { $0.isWorkerTask && $0.run != nil }
-        .suffix(20).compactMap { worker -> String? in
-          let job = delegationTask(forWorker: worker.id)
-          if let job, job.workerMessageID != worker.id { return nil }
-          let status = job?.status.rawValue ?? workerStatus(worker)
-          return "\(worker.id) revision=\(job?.revision ?? 1) [\(status)] \(job?.prompt ?? worker.dispatchedTask ?? "")"
-        }
-      if !recent.isEmpty { parts.append("Recent task IDs:\n" + recent.joined(separator: "\n")) }
-      parts.append(RouterDecision.instructions + "\nCurrent route_revision: \(reply.sequence)")
     }
+    // Visible results from older transcripts predate BotEvent delivery, even after job backfill.
+    let legacy = earlier.filter { $0.isWorkerTask && !$0.hidden && !$0.isInFlightWorker }
+    if !legacy.isEmpty, let workers = workerContext(from: legacy, for: reply, in: thread) { parts.append(workers) }
     if let skills = invokedSkills(incoming.map(\.text).joined(separator: "\n"), agent: agent, thread: thread) {
       parts.append(skills)
     }
@@ -1020,12 +990,12 @@ import SwiftData
       defer { stagingKnowledgeInjection = false }
       request = knowledgeAttachTurn(parts.joined(separator: "\n\n"), agent: agent,
         thread: thread, run: run, query: current, resident: run.cliSessionID != nil,
-        skills: !personal, sessionID: run.cliSessionID ?? run.id.uuidString)
+        skills: true, sessionID: run.cliSessionID ?? run.id.uuidString)
     }
     if concurrent {
       guard save() else { clearStage(for: reply.id); return false }
       startTurn(request, reply: reply, run: run, in: thread, agent: agent,
-        images: AttachmentStore.images(of: attachments), binary: binary, concurrentPi: true)
+        images: AttachmentStore.images(of: attachments), binary: binary, concurrentTurn: true)
       return true
     }
     let instructions = knowledgeSystemInstructions(for: agent)
@@ -1076,12 +1046,14 @@ import SwiftData
           warm.matchesResidentConfig(binary: binary, directory: thread.workingDirectory,
             permissionMode: agent.permissionMode, readOnly: false, instructions: instructions, sessionID: thread.cliSessionID) {
           configure(warm)
+          warm.colleague?.update(bot: agent, thread: thread, run: run)
           try warm.beginTurn(prompt: input, images: images, model: agent.model, effort: agent.effort,
             handoff: plan, emit: eventHandler(for: reply, in: thread))
           active[thread.id] = warm
         } else if runtime == .agy, let warm = residentAntigravity[thread.id],
           warm.matchesResidentConfig(binary: binary, directory: thread.workingDirectory,
             permissionMode: agent.permissionMode, readOnly: false, instructions: instructions, sessionID: thread.cliSessionID) {
+          warm.colleague?.update(bot: agent, thread: thread, run: run)
           try warm.beginTurn(prompt: input, images: images, model: agent.model, effort: agent.effort,
             emit: eventHandler(for: reply, in: thread))
           active[thread.id] = warm
@@ -1090,7 +1062,7 @@ import SwiftData
         }
         if active[thread.id] != nil {
           started[thread.id] = .now
-          _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: false)
+          _ = prepareStreamTurn(for: reply, run: run, in: thread)
           return true
         }
       } catch {
@@ -1100,10 +1072,8 @@ import SwiftData
     if let codex { configure(codex) }
     if let stream = resident[thread.id], thread.cliSessionID != nil {
       do {
-        _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: personal)
-        if let token = stream.controlToken {
-          controlBridge?.updateContext(for: token, context: .init(botID: agent.id, threadID: thread.id, runID: run.id))
-        }
+        _ = prepareStreamTurn(for: reply, run: run, in: thread)
+        stream.colleague?.update(bot: agent, thread: thread, run: run)
         try stream.beginTurn(prompt: input, images: images, emit: eventHandler(for: reply, in: thread))
         started[thread.id] = .now
         return true
@@ -1112,7 +1082,7 @@ import SwiftData
       }
     }
     startTurn(input, reply: reply, run: run, in: thread, agent: agent,
-      images: images, binary: binary, runtime: runtime, asRouter: personal, prepared: adapter)
+      images: images, binary: binary, runtime: runtime, prepared: adapter)
     return true
   }
 
@@ -1306,11 +1276,23 @@ import SwiftData
   func formatWorkerSummary(_ task: Message, output: String = "", maxOutputChars: Int = 0) -> String {
     var summary = "\(task.id) [\(workerStatus(task))] \(task.dispatchedTask ?? "")"
     if task.isInFlightWorker, let job = delegationTask(forWorker: task.id) {
-      // Routers address the current attempt by the leading worker ID and bracketed status.
       summary = "\(task.id) [\(job.status.rawValue)] \(job.prompt)"
       summary += "\nJob \(job.id) revision=\(job.revision) status=\(job.status.rawValue)"
       if let checkpoint = job.resultSummary { summary += "\nLast checkpoint: " + checkpoint }
     }
+    summary += workerActivitySummary(task)
+    if let error = task.run?.errorMessage { summary += "\n" + error }
+    if !output.isEmpty {
+      let prefix = task.run?.status == .completed ? "\nResult: " : "\nPartial output: "
+      if maxOutputChars <= 0 { summary += prefix + "[truncated]" } else if output.count > maxOutputChars {
+        summary += prefix + String(output.prefix(maxOutputChars)) + "\n[truncated]"
+      } else { summary += prefix + output }
+    }
+    return summary
+  }
+
+  func workerActivitySummary(_ task: Message) -> String {
+    var summary = ""
     if let activity = activity(for: task) {
       var details = [activity.stage.label]
       let elapsed = Date.now.timeIntervalSince(activity.startedAt)
@@ -1346,21 +1328,14 @@ import SwiftData
         })
       { summary += " " + step.summary }
     }
-    if let error = task.run?.errorMessage { summary += "\n" + error }
-    if !output.isEmpty {
-      let prefix = task.run?.status == .completed ? "\nResult: " : "\nPartial output: "
-      if maxOutputChars <= 0 { summary += prefix + "[truncated]" } else if output.count > maxOutputChars {
-        summary += prefix + String(output.prefix(maxOutputChars)) + "\n[truncated]"
-      } else { summary += prefix + output }
-    }
     return summary
   }
 
   func startTurn(_ input: String, reply: Message, run: Run, in thread: ChatThread, agent: Agent,
     emit: ((RuntimeEvent) -> Void)? = nil, images: [AttachmentStore.Image] = [], binary: String? = nil,
-    runtime: RuntimeKind? = nil, asRouter: Bool = false, isolated: Bool = false, guestDirectory: String? = nil,
-    prepared: (any RuntimeConnection)? = nil, concurrentPi: Bool = false) {
-    _ = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: asRouter)
+    runtime: RuntimeKind? = nil, isolated: Bool = false, guestDirectory: String? = nil,
+    prepared: (any RuntimeConnection)? = nil, concurrentTurn: Bool = false) {
+    _ = prepareStreamTurn(for: reply, run: run, in: thread)
     let binding = reply.isWorkerTask ? delegationTask(forWorker: reply.id) : nil
     if let model = binding?.launchModel, !model.isEmpty { reply.senderModel = model }
     let runtime = binding?.launchRuntime.flatMap(RuntimeKind.init(rawValue:)) ?? runtime ?? agent.runtime
@@ -1373,7 +1348,7 @@ import SwiftData
     let isWorker = reply.dispatchedTask != nil
     let side = isolated || !reply.scheduleRaw.isEmpty
     let isGuest = guestDirectory != nil
-    let ephemeral = isWorker || side || isGuest || concurrentPi
+    let ephemeral = isWorker || side || isGuest || concurrentTurn
     let adapter = prepared ?? makeTurnAdapter(runtime, agent: agent,
       instructions: knowledgeSystemInstructions(for: agent), side: side)
     if let binding {
@@ -1391,32 +1366,22 @@ import SwiftData
         opencode.effort = binding.launchEffort ?? agent.effort
       }
     }
+    if thread.kind == .direct, !isGuest, !side {
+      configureColleague(adapter, runtime: runtime, thread: thread, run: run, bot: agent, jobID: binding?.id, isWorker: isWorker)
+    }
     if let stream = adapter as? StreamAdapter {
+      stream.ephemeralSession = concurrentTurn || side
       if RuntimeCapabilities.keepsProcessAlive(runtime) {
-        if runtime == .pi, reply.scheduleRaw == "watch" {
-          stream.toolsDisabled = true
-          stream.ephemeralSession = true
-        } else if runtime == .pi, thread.kind == .direct, !isGuest {
-          configureColleague(stream, thread: thread, run: run, bot: agent, jobID: binding?.id, isWorker: isWorker)
-          stream.ephemeralSession = concurrentPi
-          stream.toolsDisabled = false
-        }
-        stream.isRouter = runtime != .pi && asRouter && !side && !isGuest
-        stream.requireVerifiedRouter = stream.isRouter
-        if runtime != .pi && !isWorker && !isGuest {
-          observeRouterInventory(stream, runtime: runtime, binary: binary, directory: thread.workingDirectory)
-        }
-        if stream.isRouter { stream.routerQualification = currentRouter(runtime, binary: binary) }
         stream.keepsProcessAlive = !ephemeral
         if !ephemeral { resident[thread.id] = stream }
       }
-      if ephemeral && !concurrentPi {
+      if ephemeral && !concurrentTurn {
         let id = reply.id
         stream.onProcessExit = { [weak self] in self?.releaseWorker(id) }
       }
     }
-    if concurrentPi, let stream = adapter as? StreamAdapter {
-      concurrentPiTurns[reply.id] = stream
+    if concurrentTurn {
+      concurrentTurns[reply.id] = adapter
       workerStarted[reply.id] = .now
     } else if ephemeral {
       let id = reply.id
@@ -1529,7 +1494,7 @@ import SwiftData
     } catch {
       if residentCodex[thread.id] === adapter { residentCodex.removeValue(forKey: thread.id) }
       if residentAntigravity[thread.id] === adapter { residentAntigravity.removeValue(forKey: thread.id) }
-      (adapter as? StreamAdapter)?.cancel()
+      adapter.cancel()
       if resident[thread.id] === adapter { resident.removeValue(forKey: thread.id) }
       apply(.error(error.localizedDescription), reply: reply, thread: thread)
     }
@@ -1545,30 +1510,16 @@ import SwiftData
       self.apply(event, reply: reply, thread: thread)
     }
   }
-  private func prepareStreamTurn(for reply: Message, run: Run, in thread: ChatThread, asRouter: Bool = false) -> StreamTurn {
+  private func prepareStreamTurn(for reply: Message, run: Run, in thread: ChatThread) -> StreamTurn {
     let isWorker = reply.dispatchedTask != nil
-    let isWrapUp = reply.scheduleRaw == "wrap" || reply.scheduleRaw == "watch"
-    // Guests use plain replies even in personal-agent threads.
+    let isWatch = reply.scheduleRaw == "watch"
     let isGuestReply = reply.senderAgentID != nil && reply.senderAgentID != thread.agent?.id
-    let isRouter = thread.kind == .direct && !isWorker && !isWrapUp && !isGuestReply
-      && reply.sourceMessageIDs != nil
-      && asRouter && reply.senderRuntime != RuntimeKind.pi.rawValue
     let sourceIDs = Set(reply.sourceMessageIDs ?? [])
-    var proactiveSource: Message?
-    var mayStaySilent = thread.kind == .group
-    if !reply.isLocalChat && !isWrapUp && !reply.isGuestReply && thread.kind == .direct {
-      for message in thread.messages where message.isProactive {
-        if reply.senderRuntime == RuntimeKind.pi.rawValue && !sourceIDs.contains(message.id) { continue }
-        if !isRouter { mayStaySilent = true }
-        guard isRouter ? sourceIDs.contains(message.id) : message.role == .user else { continue }
-        if proactiveSource.map({ $0.sequence < message.sequence }) ?? true { proactiveSource = message }
-      }
-    }
-    let turn = StreamTurn(reply: reply, threadID: thread.id, run: run, isWorker: isWorker, isWrapUp: isWrapUp, isRouter: isRouter,
-      mayStaySilent: mayStaySilent, proactiveSource: proactiveSource)
-    if thread.kind == .direct, reply.senderRuntime == RuntimeKind.pi.rawValue, !isWorker, !isGuestReply {
+    let turn = StreamTurn(reply: reply, threadID: thread.id, run: run, isWorker: isWorker, isWatch: isWatch,
+      mayStaySilent: thread.kind == .group)
+    if thread.kind == .direct, !reply.isLocalChat, !isWorker, !isGuestReply, !isWatch {
       turn.cursorEndSequence = thread.messages.filter { sourceIDs.contains($0.id) }.map(\.sequence).max()
-      turn.resumingPi = run.cliSessionID != nil
+      turn.resumingPi = reply.senderRuntime == RuntimeKind.pi.rawValue && run.cliSessionID != nil
     }
     streamTurns[ObjectIdentifier(reply)] = turn
     indexLiveReply(reply, in: thread)
@@ -1578,42 +1529,9 @@ import SwiftData
   private func applyText(_ delta: String, reply: Message, turn: StreamTurn) -> Bool {
     guard !delta.isEmpty else { return false }
     let replyID = turn.id
-    if turn.isWrapUp {
+    if turn.isWatch {
       silencePrefixes[replyID, default: ""] += delta
       return false
-    }
-    if turn.isRouter {
-      if turn.routerOutput != nil { turn.routerOutput?.append(delta) }
-      else { turn.routerOutput = delta }
-      setStage(.writing, for: replyID)
-      switch turn.routerPhase {
-      case .marker:
-        return false
-      case .prose:
-        // The marker opener is one scalar. It cannot straddle JSON deltas.
-        if delta.utf8.contains(0xe2), let marker = delta.range(of: "⟦") {
-          enqueue(String(delta[..<marker.lowerBound]), thinking: false, reply: reply, turn: turn)
-          turn.routerPhase = .marker
-        } else { enqueue(delta, thinking: false, reply: reply, turn: turn) }
-      case .prefix:
-        guard delta.contains(where: { !$0.isWhitespace }) else { return false }
-        let buffer = turn.routerOutput ?? ""
-        let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed.hasPrefix("⟦") {
-          turn.routerPhase = .marker
-          return false
-        }
-        if turn.proactiveSource != nil && "grollia_silent".hasPrefix(trimmed.lowercased()) { return false }
-        if let marker = buffer.range(of: "⟦") {
-          enqueue(String(buffer[..<marker.lowerBound]), thinking: false, reply: reply, turn: turn)
-          turn.routerPhase = .marker
-        } else {
-          enqueue(buffer, thinking: false, reply: reply, turn: turn)
-          turn.routerPhase = .prose
-        }
-      }
-      return true
     }
     if turn.mayStaySilent && !turn.hasSpoken && reply.text.isEmpty {
       let pending = (silencePrefixes[replyID] ?? "") + delta
@@ -1653,10 +1571,7 @@ import SwiftData
     let turn: StreamTurn
     if let existing = streamTurns[ObjectIdentifier(reply)] { turn = existing } else {
       guard let run = reply.run, run.status == .running else { return }
-      let verified = reply.senderRuntime.flatMap(RuntimeKind.init(rawValue:)).map {
-        currentRouter($0, binary: thread.binaryPath).eligible
-      } ?? false
-      turn = prepareStreamTurn(for: reply, run: run, in: thread, asRouter: verified)
+      turn = prepareStreamTurn(for: reply, run: run, in: thread)
     }
     if case .text(let delta) = event {
       if applyText(delta, reply: reply, turn: turn) { checkpoint(turn, reply: reply, in: thread) }
@@ -1665,17 +1580,15 @@ import SwiftData
     let run = turn.run
     guard run.status == .running else { return }
     let replyID = turn.id
-    let (isWorker, isWrapUp, isRouter) = (turn.isWorker, turn.isWrapUp, turn.isRouter)
-    let concurrent = concurrentPiTurns[replyID] != nil
-    var stoppedWorkers: [UUID] = []
-    var steeredWorkers: [(worker: Message, note: String)] = []
+    let (isWorker, isWatch) = (turn.isWorker, turn.isWatch)
+    let concurrent = concurrentTurns[replyID] != nil
     var publishedArtifacts: [ConversationArtifact] = []
     var turnEnded = false
     // Persist durable events immediately and checkpoint streaming deltas in batches.
     var persists = false
     switch event {
     case .usage(let usage):
-      if concurrent || (isWorker && reply.senderRuntime == RuntimeKind.pi.rawValue) { return }
+      if concurrent || isWorker { return }
       contextUsageByThread[thread.id] = usage
       // Usage is independently observable and does not mutate the transcript.
       bumpWorkspaceLiveTick()
@@ -1688,38 +1601,19 @@ import SwiftData
     switch event {
     case .text, .usage: return // Handled without the terminal-event bookkeeping above.
     case .replaceTextTail(let partial, let final):
-      if isWrapUp {
+      if isWatch {
         let pending = silencePrefixes[replyID] ?? ""
         if pending.hasSuffix(partial) { silencePrefixes[replyID] = String(pending.dropLast(partial.count)) + final }
-        return
-      }
-      if isRouter {
-        if let output = turn.routerOutput, output.hasSuffix(partial) {
-          let updated = String(output.dropLast(partial.count)) + final
-          turn.routerOutput = updated
-          // Rescan once when the final snapshot changes a router marker boundary.
-          let marker = updated.range(of: "⟦")
-          let prose = marker.map { String(updated[..<$0.lowerBound]) } ?? updated
-          let trimmed = prose.trimmingCharacters(in: .whitespacesAndNewlines)
-          let withheld = trimmed.isEmpty || (turn.proactiveSource != nil
-            && "grollia_silent".hasPrefix(trimmed.lowercased()))
-          turn.routerPhase = marker != nil ? .marker : (withheld ? .prefix : .prose)
-          let visible = withheld ? "" : prose
-          if reply.text != visible {
-            reconcileText(reply.text, with: visible, reply: reply, run: run)
-            markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: replyID)
-          }
-        }
         return
       }
       reconcileText(partial, with: final, reply: reply, run: run)
       markWorkspaceDirty(catalog: false, threadID: thread.id, messageID: replyID)
     case .thinking(let delta):
-      if isWrapUp { return }
+      if isWatch { return }
       enqueue(delta, thinking: true, reply: reply, turn: turn)
       setStage(.thinking, for: replyID)
     case .thinkingStarted:
-      if isWrapUp { return }
+      if isWatch { return }
       startThinking(run)
       setStage(.thinking, for: replyID)
     case .toolUse(let id, let name, let summary):
@@ -1765,8 +1659,8 @@ import SwiftData
       setStage(.thinking, for: replyID)
       persists = true
     case .error(let message):
-      if isWrapUp {
-        finishWorkerWrapUp(reply, in: thread, failure: message)
+      if isWatch {
+        finishWatchTurn(reply, in: thread, failure: message)
         return
       }
       clearTurnState(reply)
@@ -1795,37 +1689,14 @@ import SwiftData
       turnEnded = true
       persists = true
     case .done:
-      if isWrapUp {
-        finishWorkerWrapUp(reply, in: thread, failure: nil)
+      if isWatch {
+        finishWatchTurn(reply, in: thread, failure: nil)
         return
-      }
-      if isRouter {
-        let output = turn.routerOutput ?? reply.text
-        do {
-          let isProactive = turn.proactiveSource != nil
-          let result = try applyGatedDecision(
-            isProactive && RoomPolicy.normalized(output) == "grollia_silent" ? "⟦route⟧{}⟦/route⟧" : output,
-            origin: .router, to: reply, in: thread, revisions: [:], routeRevision: reply.sequence,
-            requireRevision: true)
-          stoppedWorkers = result.stopped
-          steeredWorkers = result.steered
-          if reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            reply.hidden = true
-            if turn.proactiveSource?.id == reply.sourceMessageIDs?.last { turn.proactiveSource?.hidden = true }
-          }
-        } catch {
-          reconcileText(reply.text, with: "", reply: reply, run: run)
-          let detail = (error as? RuntimeFailure)?.message
-            ?? "助手返回了无效的任务指令。请重试这条回复。"
-          apply(.error(detail), reply: reply, thread: thread)
-          return
-        }
       }
       if let pending = silencePrefixes.removeValue(forKey: replyID) {
         // Hide the matching proactive prompt when the reply is silent.
         if RoomPolicy.normalized(pending) == "grollia_silent" {
           reply.hidden = true
-          if thread.kind == .direct { turn.proactiveSource?.hidden = true }
         } else { reply.text = pending }
       }
       if silentTurnIDs.contains(replyID) { reply.hidden = true }
@@ -1878,7 +1749,7 @@ import SwiftData
     }
     if turnEnded {
       if concurrent {
-        concurrentPiTurns.removeValue(forKey: replyID)?.cancel()
+        (concurrentTurns.removeValue(forKey: replyID) as? StreamAdapter)?.cancel()
         workerStarted.removeValue(forKey: replyID)
       }
       clearStreamTurn(reply)
@@ -1901,16 +1772,14 @@ import SwiftData
       else { cancelReply(in: thread) }
       return
     }
-    for id in stoppedWorkers { stopWorkerProcess(id) }
-    for item in steeredWorkers { steerWorker(item.worker, note: item.note) }
     if turnEnded, isWorker || reply.isGuestReply {
       finishWorkerProcess(replyID, failed: run.status == .failed)
-      if isWorker { flushWorkerWrapUp(in: thread) }
+      if isWorker { flushColleagueCompletions(in: thread) }
     }
     if turnEnded, !isWorker, thread.kind == .direct {
       drainWorkers()
       drain(thread)
-      flushWorkerWrapUp(in: thread)
+      flushColleagueCompletions(in: thread)
     }
   }
 
@@ -1968,7 +1837,7 @@ import SwiftData
       _ = alignSession(thread, to: agent)
     }
     guard save() else { return false }
-    if previous != harness, harness == .pi { restorePiEvents() }
+    if previous != harness, RuntimeCapabilities.usesColleagueMotherboard(harness) { restoreColleagueEvents() }
     contextUsageByThread.removeValue(forKey: thread.id)
     return true
   }
@@ -2013,7 +1882,7 @@ import SwiftData
     }
     bot.enabled = enabled
     guard save() else { return false }
-    if enabled { restorePiEvents() }
+    if enabled { restoreColleagueEvents() }
     return true
   }
 
@@ -2114,7 +1983,7 @@ import SwiftData
   public func resumePendingWork() {
     guard flushPendingSave() else { return }
     guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
-    restorePiEvents()
+    restoreColleagueEvents()
     for thread in threads {
       if thread.kind == .group { drainGroup(thread, recovering: true) }
       else { drain(thread) }
@@ -2130,8 +1999,8 @@ import SwiftData
     WorkspaceRuntimeRegistry.existing(for: self)?.flushPendingJournalIfNeeded(blocking: true)
     shuttingDown = true
     for task in groupTasks.values { task.cancel() }
-    for adapter in concurrentPiTurns.values { adapter.cancel() }
-    concurrentPiTurns.removeAll()
+    for adapter in concurrentTurns.values { adapter.cancel() }
+    concurrentTurns.removeAll()
     silentTurnIDs.removeAll()
     for adapter in active.values { adapter.cancel() }
     for (id, adapter) in workerAdapters {
@@ -2206,13 +2075,13 @@ import SwiftData
     stopConversation(in: thread, preserveHost: guestsOnly)
     if save() {
       drain(thread)
-      flushPiCompletions(in: thread)
+      flushColleagueCompletions(in: thread)
     }
   }
   private func stopConversation(in thread: ChatThread, preserveHost: Bool = false) {
     flushStreamUI()
     settleLiveText(in: thread.id)
-    let sideOnly = started[thread.id] == nil && thread.messages.contains { concurrentPiTurns[$0.id] != nil }
+    let sideOnly = started[thread.id] == nil && thread.messages.contains { concurrentTurns[$0.id] != nil }
     if !preserveHost && !sideOnly {
       groupTasks[thread.id]?.cancel()
       discardResident(thread)
@@ -2224,7 +2093,7 @@ import SwiftData
       guard let run = reply.run else { continue }
       finishRun(run, reply: reply, in: thread, status: .cancelled)
       indexLiveReply(reply, in: thread)
-      if let side = concurrentPiTurns.removeValue(forKey: reply.id) {
+      if let side = concurrentTurns.removeValue(forKey: reply.id) {
         side.cancel()
         workerStarted.removeValue(forKey: reply.id)
       } else { invalidate(thread, reply: reply) }
@@ -2261,7 +2130,7 @@ import SwiftData
   }
 
   func clock(for reply: Message, in thread: ChatThread) -> Date {
-    if concurrentPiTurns[reply.id] != nil || reply.dispatchedTask != nil || reply.isGuestReply || !reply.scheduleRaw.isEmpty {
+    if concurrentTurns[reply.id] != nil || reply.dispatchedTask != nil || reply.isGuestReply || !reply.scheduleRaw.isEmpty {
       return workerStarted[reply.id] ?? reply.createdAt
     }
     return started[thread.id] ?? .now
@@ -2431,7 +2300,7 @@ import SwiftData
   }
 
   public func announcePendingPermissions() {
-    guard !active.isEmpty || !workerAdapters.isEmpty else { return }
+    guard !active.isEmpty || !workerAdapters.isEmpty || !concurrentTurns.isEmpty else { return }
     let threads = (try? context.fetch(FetchDescriptor<ChatThread>())) ?? []
     for (id, adapter) in active {
       guard let request = adapter.permissions.first,
@@ -2439,7 +2308,7 @@ import SwiftData
       postNotice(.permission, agent: agent, key: request.id.uuidString,
         destination: BotNoticeDestination(threadID: thread.id), title: agent.name, body: "需要你批准一项操作")
     }
-    for (replyID, adapter) in workerAdapters {
+    for (replyID, adapter) in workerAdapters.merging(concurrentTurns, uniquingKeysWith: { _, turn in turn }) {
       guard let request = adapter.permissions.first,
         let thread = threads.first(where: { $0.messages.contains { $0.id == replyID } }),
         let agent = thread.agent else { continue }
@@ -2521,14 +2390,15 @@ import SwiftData
     let state = liveState(for: thread)
     guard let latest = state.latest,
       let base = state.activity.read({ state.latest.flatMap { baseActivity(for: $0.reply) } }) else { return nil }
-    let adapter = latest.isWorker || latest.reply.isGuestReply ? workerAdapters[latest.reply.id] : active[thread.id]
+    let adapter = concurrentTurns[latest.reply.id] ?? (latest.isWorker || latest.reply.isGuestReply
+      ? workerAdapters[latest.reply.id] : active[thread.id])
     return withPermissionStatus(base, adapter: adapter)
   }
   /// Observe activity per reply so unrelated streams do not repaint the selected conversation.
   public func activity(for reply: Message) -> LiveActivity? {
     guard let base = baseActivity(for: reply) else { return nil }
-    let adapter = reply.dispatchedTask != nil || reply.isGuestReply || !reply.scheduleRaw.isEmpty
-      ? workerAdapters[reply.id] : reply.thread.flatMap { active[$0.id] }
+    let adapter = concurrentTurns[reply.id] ?? (reply.dispatchedTask != nil || reply.isGuestReply || !reply.scheduleRaw.isEmpty
+      ? workerAdapters[reply.id] : reply.thread.flatMap { active[$0.id] })
     return withPermissionStatus(base, adapter: adapter)
   }
   func withPermissionStatus(_ activity: LiveActivity, adapter: (any RuntimeConnection)?)
@@ -3226,7 +3096,7 @@ import SwiftData
         where reply.run?.status == .running {
           if let id = reply.thread?.id, let turn = streamTurns[ObjectIdentifier(reply)] {
             streamTurns.removeValue(forKey: ObjectIdentifier(reply))
-            if let side = concurrentPiTurns.removeValue(forKey: turn.id) {
+            if let side = concurrentTurns.removeValue(forKey: turn.id) {
               side.cancel()
             } else if turn.isWorker || reply.isGuestReply {
               stopWorkerProcess(turn.id)

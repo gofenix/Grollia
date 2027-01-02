@@ -481,7 +481,8 @@ extension SessionStore {
 
   public func colleagueShowJob(id: UUID, in thread: ChatThread) -> String? {
     guard let task = delegationTask(id: id), task.threadID == thread.id else { return nil }
-    let run = task.workerMessageID.flatMap { workerMessage($0)?.run }
+    let worker = task.workerMessageID.flatMap(workerMessage)
+    let run = worker?.run
     let step = run?.steps.filter { $0.finishedAt == nil }.max { $0.sequence < $1.sequence }
     let elapsed = max(0, Int((task.status == .running ? delegationNow() : task.updatedAt)
       .timeIntervalSince(task.createdAt)))
@@ -490,7 +491,7 @@ extension SessionStore {
     return [
       "\(id) revision=\(task.revision) status=\(task.status.rawValue) elapsed=\(elapsed)s",
       step.map { "step=\($0.name) \($0.summary.prefix(180))" },
-      "goal=\(goal)", task.resultSummary, task.waitCorrelationID.map { "waiting for: \($0)" },
+      "goal=\(goal)" + (worker.map(workerActivitySummary) ?? ""), task.resultSummary, task.waitCorrelationID.map { "waiting for: \($0)" },
       run?.errorMessage, task.freezeReason,
     ].compactMap { $0 }.joined(separator: "\n")
   }
@@ -536,7 +537,7 @@ extension SessionStore {
     let message = newAssistantMessage(in: thread, agent: agent)
     message.text = question
     message.replyToID = task.workerMessageID
-    if agent.runtime == .pi {
+    if RuntimeCapabilities.usesColleagueMotherboard(agent.runtime) {
       // An escalation delivers directly to the user, so its receipt is the visible message.
       let event = BotEvent(botID: agent.id, threadID: thread.id, kind: .workerEscalated,
         dedupeKey: BotEvent.dedupeKey(kind: .workerEscalated, sourceID: message.id),
@@ -558,7 +559,7 @@ extension SessionStore {
       else { return false }
     silentTurnIDs.insert(id)
     reply.hidden = true
-    let adapter = concurrentPiTurns[id] ?? (workerAdapters[id] as? StreamAdapter) ?? resident[thread.id]
+    let adapter = (concurrentTurns[id] as? StreamAdapter) ?? (workerAdapters[id] as? StreamAdapter) ?? resident[thread.id]
     adapter?.allowsEmptyReply = true
     return save()
   }

@@ -100,7 +100,7 @@ import Testing
     #expect(store.isBusy(thread))
   }
 
-  @Test func stoppingAReplyLeavesItsWorkerAndLaterInputAlone() throws {
+  @Test func stoppingConversationCancelsBothTurnsButLeavesWorkerAlone() throws {
     let (container, store, thread) = try setup()
     defer { withExtendedLifetime(container) {} }
     #expect(store.send("Background work", in: thread))
@@ -109,13 +109,13 @@ import Testing
     let first = try #require(thread.orderedMessages.last)
     #expect(store.send("Next message", in: thread))
     let next = try #require(thread.orderedMessages.last)
-    #expect(store.queuedMessageIDs(in: thread).contains(next.id))
+    #expect(store.queuedMessageIDs(in: thread).isEmpty)
+    #expect(next.run?.status == .running)
 
     store.cancelReply(in: thread)
     #expect(first.run?.status == .cancelled)
     #expect(worker.run?.status == .running)
-    let reply = try #require(thread.orderedMessages.last)
-    #expect(reply.run?.status == .running && reply.sourceMessageIDs == [next.id])
+    #expect(next.run?.status == .cancelled)
   }
 
   @Test func aWorkerPermissionNoticeNamesTheSpecificTask() throws {
@@ -139,7 +139,7 @@ import Testing
     #expect(notices.first?.destination == BotNoticeDestination(threadID: thread.id, messageID: worker.id))
   }
 
-  @Test func aFinishedWorkerPostsOnceAfterNewerMessages() throws {
+  @Test func finishedWorkerQueuesOneEventWithoutReorderingMessages() throws {
     let (container, store, thread) = try setup()
     defer { withExtendedLifetime(container) {} }
     #expect(store.send("查一下日程", in: thread))
@@ -156,10 +156,12 @@ import Testing
     store.apply(.done, reply: worker, thread: thread)
     store.apply(.done, reply: worker, thread: thread)
 
-    let delivered = try #require(thread.orderedMessages.last)
-    #expect(delivered.id == worker.id)
-    #expect(delivered.sequence > newerReply.sequence)
-    #expect(delivered.quotedMessage?.id == originalUser.id)
+    let delivered = worker
+    #expect(delivered.hidden)
+    let events = try container.mainContext.fetch(FetchDescriptor<BotEvent>())
+    #expect(events.filter { $0.sourceMessageID == worker.id && $0.kind == .workerFinished }.count == 1)
+    #expect(delivered.sequence < newerReply.sequence)
+    #expect(delivered.sourceMessageIDs?.contains(originalUser.id) == true)
     #expect(delivered.workerCompletionText.trimmingCharacters(in: .newlines) == "日程已查好")
     #expect(delivered.displayReplyText == "日程已查好")
     #expect(thread.messages.count == messageCount)
@@ -182,7 +184,7 @@ import Testing
     #expect(thread.orderedMessages.last?.id == worker.id)
     #expect(worker.replyToID == nil)
     #expect(worker.text == "完整日程如下")
-    #expect(thread.hasUnreadTaskUpdate == true)
+    #expect(thread.hasUnreadTaskUpdate != true)
     #expect(thread.hasUnreadTaskFailure != true)
   }
 
@@ -202,14 +204,16 @@ import Testing
 
     store.apply(.done, reply: worker, thread: thread)
 
-    let delivered = try #require(thread.orderedMessages.last)
-    #expect(delivered.id == worker.id)
-    #expect(delivered.quotedMessage?.id == originalUser.id)
+    let delivered = worker
+    #expect(delivered.hidden)
+    let events = try container.mainContext.fetch(FetchDescriptor<BotEvent>())
+    #expect(events.filter { $0.sourceMessageID == worker.id && $0.kind == .workerFinished }.count == 1)
+    #expect(delivered.sourceMessageIDs?.contains(originalUser.id) == true)
     #expect(worker.workerCompletionText == "完整报告")
     #expect(worker.displayReplyText == "完整报告")
   }
 
-  @Test func aFailedWorkerPostsFailureNoticeAfterNewerMessages() throws {
+  @Test func failedWorkerQueuesRedactedFailureWithoutReorderingMessages() throws {
     let (container, store, thread) = try setup()
     defer { withExtendedLifetime(container) {} }
     #expect(store.send("查一下日程", in: thread))
@@ -220,15 +224,17 @@ import Testing
 
     store.apply(.error("Network failed with token sk-1234567890abcdef123456"), reply: worker, thread: thread)
 
-    let delivered = try #require(thread.orderedMessages.last)
-    #expect(delivered.id == worker.id)
-    #expect(delivered.sequence > newerReply.sequence)
-    #expect(delivered.quotedMessage?.id == originalUser.id)
+    let delivered = worker
+    #expect(delivered.hidden)
+    let events = try container.mainContext.fetch(FetchDescriptor<BotEvent>())
+    #expect(events.filter { $0.sourceMessageID == worker.id && $0.kind == .workerFinished }.count == 1)
+    #expect(delivered.sequence < newerReply.sequence)
+    #expect(delivered.sourceMessageIDs?.contains(originalUser.id) == true)
     #expect(delivered.run?.status == .failed)
     #expect(delivered.run?.errorMessage?.contains("[REDACTED]") == true)
     #expect(delivered.run?.errorMessage?.contains("sk-1234567890") != true)
-    #expect(thread.hasUnreadTaskUpdate == true)
-    #expect(thread.hasUnreadTaskFailure == true)
+    #expect(thread.hasUnreadTaskUpdate != true)
+    #expect(thread.hasUnreadTaskFailure != true)
     #expect(store.canRetryWorker(worker))
 
     store.retryWorker(worker)
@@ -249,8 +255,8 @@ import Testing
     #expect(thread.orderedMessages.last?.id == worker.id)
     #expect(worker.replyToID == nil)
     #expect(worker.run?.status == .failed)
-    #expect(thread.hasUnreadTaskUpdate == true)
-    #expect(thread.hasUnreadTaskFailure == true)
+    #expect(thread.hasUnreadTaskUpdate != true)
+    #expect(thread.hasUnreadTaskFailure != true)
   }
 
   @Test func markTaskUpdatesReadClearsUnreadFlags() throws {
@@ -259,9 +265,11 @@ import Testing
     #expect(store.send("查一下日程", in: thread))
     let worker = try #require(dispatch(store, in: thread, task: "查日程"))
     store.apply(.error("Timed out"), reply: worker, thread: thread)
-    #expect(thread.hasUnreadTaskUpdate == true)
-    #expect(thread.hasUnreadTaskFailure == true)
+    #expect(thread.hasUnreadTaskUpdate != true)
+    #expect(thread.hasUnreadTaskFailure != true)
 
+    thread.hasUnreadTaskUpdate = true
+    thread.hasUnreadTaskFailure = true
     store.markTaskUpdatesRead(in: thread)
     #expect(thread.hasUnreadTaskUpdate == false)
     #expect(thread.hasUnreadTaskFailure == false)
@@ -508,13 +516,19 @@ import Testing
     store.apply(.done, reply: worker, thread: thread)
     _ = run
 
-    // Turn 2 is a resume, and its prompt still carries the result.
-    #expect(store.send("刚才结果是什么", in: thread))
+    try await waitForWake(recorder)
     let prompt = try #require(recorder.prompts.last)
     #expect(prompt.contains("MAGIC_9876"))
   }
 
   /// It is sent once, not on every turn afterwards.
+  private func waitForWake(_ recorder: Recorder) async throws {
+    for _ in 0..<150 where recorder.prompts.last?.contains("Background job updates:") != true {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(recorder.prompts.last?.contains("Background job updates:") == true)
+  }
+
   @Test func aWorkerResultIsNotRepeatedEveryTurn() async throws {
     let container = try Persistence.makeContainer(inMemory: true)
     let recorder = Recorder()
@@ -537,8 +551,7 @@ import Testing
     #expect(worker.text == "结果是 MAGIC_9876")
     #expect(worker.run?.status == .completed)
 
-    // One turn that consumes the result.
-    #expect(store.send("刚才结果是什么", in: thread))
+    try await waitForWake(recorder)
     #expect(recorder.prompts.last?.contains("MAGIC_9876") == true)
     recorder.finish("不知道")
     // The finish is delivered synchronously, but the store's own bookkeeping
@@ -555,7 +568,7 @@ import Testing
 }
 
 @MainActor struct PersonalAgentRegressionTests {
-  @Test func taskResultsAndStopsAreScopedToTheirConversation() throws {
+  @Test func taskResultsAndStopsAreScopedToTheirConversation() async throws {
     let container = try Persistence.makeContainer(inMemory: true)
     var adapters: [Scripted] = []
     let store = SessionStore(context: container.mainContext, makeCodex: { _ in
@@ -581,17 +594,19 @@ import Testing
     workerA.push(.text("PARTIAL_A"))
     #expect(store.send("Check progress", in: a))
     let first = try #require(adapters.last)
-    #expect(first.prompts.last?.contains("[running] A") == true)
+    #expect(first.prompts.last?.contains("goal=A") == true)
     #expect(first.prompts.last?.contains("PARTIAL_A") == false)
     workerA.finish("_NOW_FINAL")
     workerB.finish("FINAL_B")
-    #expect(store.send("Send the result", in: a))
+    for _ in 0..<150 where store.concurrentTurns.isEmpty || !store.isBusy(b) {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let wakeA = try #require(a.messages.first { $0.isProactive && $0.role == .user })
+    let wakeB = try #require(b.messages.first { $0.isProactive && $0.role == .user })
+    #expect(wakeA.text.contains("PARTIAL_A_NOW_FINAL") && !wakeA.text.contains("FINAL_B"))
+    #expect(wakeB.text.contains("FINAL_B") && !wakeB.text.contains("PARTIAL_A"))
+    #expect(first.isHolding)
     first.finish("Still checking")
-    #expect(adapters.last?.prompts.last?.contains("PARTIAL_A_NOW_FINAL") == true)
-    adapters.last?.finish("Finished")
-    #expect(store.send("Send the result", in: b))
-    #expect(adapters.last?.prompts.last?.contains("FINAL_B") == true)
-    adapters.last?.finish("Finished")
 
     let (c, _, workerC) = try dispatch("C")
     let (_, taskD, workerD) = try dispatch("D")
@@ -615,10 +630,11 @@ import Testing
     let thread = try #require(store.homeThread(for: bot))
     thread.binaryPath = "/bin/echo"
     for number in 0..<20 { #expect(store.send("Input \(number)", in: thread)) }
-    #expect(adapters.count == 1)
-    adapters[0].finish("Ready")
-    let prompt = try #require(adapters[1].prompts.last)
-    #expect(prompt.components(separatedBy: "\n\n").count == 19)
+    try #require(adapters.count == 20)
+    for (index, adapter) in adapters.enumerated() {
+      #expect(adapter.prompts.last?.hasSuffix("Input \(index)") == true)
+      if index != 1 { adapter.finish("Ready") }
+    }
     let markers = (0..<12).map { "⟦dispatch⟧{\"task\":\"Task \($0)\"}⟦/dispatch⟧" }
     adapters[1].finish(markers.joined())
     #expect(!thread.messages.contains { $0.isWorkerTask })
@@ -628,7 +644,7 @@ import Testing
     #expect(workers.filter { $0.run?.status == .running }.count == 4)
     #expect(workers.filter { $0.run == nil }.count == 8)
     #expect(thread.messages.filter { $0.delivery == .handled }.count == 20)
-    adapters[2].finish("Done")
+    adapters[20].finish("Done")
     #expect(workers.filter { $0.run?.status == .running }.count == 4)
     #expect(workers.filter { $0.run == nil }.count == 7)
   }
@@ -750,8 +766,6 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -822,33 +836,26 @@ import Testing
     #expect(promptWithWrite.contains("last: Bash"))
   }
 
-  @Test func routerSteerInjectsGuidanceIntoRunningWorkerWithoutRestarting() async throws {
+  @Test func controlSteerInjectsGuidanceIntoRunningWorkerWithoutRestarting() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let binary = root.appending(path: "claude-steer-worker")
     let workerReceipt = root.appending(path: "worker-steers.json")
-    let turnFile = root.appending(path: "turn.txt")
     let script = """
       #!/usr/bin/python3 -u
       import sys,json,time,uuid
+      import subprocess
       first = json.loads(sys.stdin.readline())['message']['content']
       session = str(uuid.uuid4())
       print(json.dumps({'type':'system','subtype':'init','session_id':session,'tools':[]}),flush=True)
-      if '⟦route⟧' in first:
-          turn = open(\(String(reflecting: turnFile.path))).read().strip() if __import__('os').path.exists(\(String(reflecting: turnFile.path))) else '1'
-          if turn == '1':
-              open(\(String(reflecting: turnFile.path)),'w').write('2')
-              print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧{"protocol_version":2,"route_revision":1,"reply":"我去查","actions":[{"kind":"start","task":"查网络昵称土豆姐"}]}⟦/route⟧'}),flush=True)
-              line = sys.stdin.readline()
-              if not line:
-                  sys.exit(0)
-              first = json.loads(line)['message']['content']
-          import re
-          m = re.search(r'([0-9A-Fa-f-]{36}) \\[running\\]', first)
-          tid = m.group(1) if m else ''
-          out = json.dumps({'protocol_version':2,'route_revision':int(first.split('Current route_revision: ')[-1].split()[0]),'reply':'收到，已把这条线索加到正在查的任务里','actions':[{'kind':'steer','taskID':tid,'expected_revision':1,'note':'X 上很热门的一个人'}]})
-          print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'⟦route⟧'+out+'⟦/route⟧'}),flush=True)
+      if first.startswith('查一下土豆姐'):
+          job = subprocess.check_output(['loki-ctl','job','start','查网络昵称土豆姐'],text=True).split()[0]
+          print(json.dumps(dict(type='result',session_id=session,result='我去查')))
+          line = sys.stdin.readline()
+          assert job in json.loads(line)['message']['content']
+          subprocess.check_call(['loki-ctl','job','steer',job,'X 上很热门的一个人'],stdout=subprocess.DEVNULL)
+          print(json.dumps(dict(type='result',session_id=session,result='收到')))
           time.sleep(0.2)
       else:
           print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t1','name':'WebSearch','input':{'query':'土豆姐'}}]}}),flush=True)
@@ -865,8 +872,6 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -920,7 +925,7 @@ import Testing
     #expect(store.activeWorkers(in: thread).isEmpty)
   }
 
-  @Test func followUpWhileRouterIsStartingQueuesWithoutCancellingTheFirstReply() async throws {
+  @Test func followUpStartsConcurrentlyWithoutCancellingTheFirstReply() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -934,16 +939,16 @@ import Testing
       prompt = json.loads(sys.stdin.readline())['message']['content']
       session = str(uuid.uuid4())
       print(json.dumps({'type':'system','subtype':'init','session_id':session,'tools':[]}),flush=True)
+      if 'Current user message' in prompt:
+          open(\(String(reflecting: promptReceipt.path)),'w').write(prompt)
+          print(json.dumps(dict(type='result',session_id=session,result='再回第二句')))
+          sys.exit()
       open(\(String(reflecting: startedFile.path)),'w').write(prompt)
       for _ in range(1500):
           if os.path.exists(\(String(reflecting: releaseFile.path))):
               break
           time.sleep(0.02)
       print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'先回第一句'}),flush=True)
-      line = sys.stdin.readline()
-      if line:
-          open(\(String(reflecting: promptReceipt.path)),'w').write(json.loads(line)['message']['content'])
-          print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'再回第二句'}),flush=True)
       """
     try script.write(to: binary, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
@@ -954,8 +959,6 @@ import Testing
       store.cancelAll()
       withExtendedLifetime(container) {}
     }
-    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)
@@ -971,7 +974,7 @@ import Testing
     try #require(FileManager.default.fileExists(atPath: startedFile.path))
 
     #expect(store.send("第二句", in: thread))
-    #expect(store.queuedMessageIDs(in: thread).count == 1)
+    #expect(store.queuedMessageIDs(in: thread).isEmpty)
     #expect(firstReply.run?.status == .running)
     #expect(!firstReply.hidden)
     try "go".write(to: releaseFile, atomically: true, encoding: .utf8)
@@ -996,7 +999,7 @@ import Testing
     #expect(try String(contentsOf: startedFile, encoding: .utf8).contains("第一句"))
   }
 
-  @Test func followUpWhileRouterIsAlreadyThinkingDoesNotSupersede() async throws {
+  @Test func followUpWhileClaudeIsThinkingDoesNotSupersede() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1007,6 +1010,9 @@ import Testing
       import os,sys,json,time,uuid
       session = str(uuid.uuid4())
       line1 = sys.stdin.readline()
+      if "Current user message" in line1:
+          print(json.dumps(dict(type="result",session_id=session,result="再回第二句")))
+          sys.exit()
       if line1:
           print(json.dumps({'type':'system','subtype':'init','session_id':session,'tools':[]}),flush=True)
           print(json.dumps({'type':'stream_event','event':{'delta':{'thinking':'先想一下'}}}),flush=True)
@@ -1015,10 +1021,6 @@ import Testing
                   break
               time.sleep(0.02)
           print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'先回第一句'}),flush=True)
-      line2 = sys.stdin.readline()
-      if line2:
-          print(json.dumps({'type':'result','session_id':session,'is_error':False,'result':'再回第二句'}),flush=True)
-          time.sleep(0.1)
       """
     try script.write(to: binary, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
@@ -1029,8 +1031,6 @@ import Testing
       store.cancelAll()
       withExtendedLifetime(container) {}
     }
-    store.installRouterEvidence(.init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true), binary: binary.path)
     let bot = Agent(name: "Router", runtime: .claude)
     bot.defaultWorkdir = root.path
     container.mainContext.insert(bot)

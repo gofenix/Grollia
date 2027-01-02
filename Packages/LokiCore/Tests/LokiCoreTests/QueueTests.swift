@@ -60,9 +60,7 @@ import Testing
     // It is the reader's message in the transcript immediately, not later.
     let users = thread.orderedMessages.filter { $0.role == .user }.map(\.text)
     #expect(users == ["first", "second"])
-    // Only the first turn has started; the second waits for it. The prompt also
-    // carries the app's hand-off protocol after the reader's words.
-    #expect(holding.prompts.count == 1)
+    #expect(holding.prompts.count == 2)
     #expect(holding.prompts.first?.hasPrefix("first") == true)
   }
 
@@ -82,7 +80,10 @@ import Testing
       thread.workingDirectory = directory.path
       thread.binaryPath = "/bin/echo"
       #expect(store.send("ALREADY_STARTED", in: thread))
-      #expect(store.send("ONLY_QUEUED", in: thread))
+      let pending = Message(role: .user, text: "ONLY_QUEUED", sequence: 2)
+      pending.delivery = .pending
+      thread.messages.append(pending)
+      try container.mainContext.save()
       #expect(runtime.prompts.count == 1)
       if gracefulShutdown { store.cancelAll() }
     }
@@ -129,7 +130,7 @@ import Testing
     #expect(reply.text == "mobile response")
   }
 
-  @Test func queuedMessagesAreAnsweredTogetherAfterTheTurn() async throws {
+  @Test func eachSendStartsItsOwnTurn() async throws {
     let (container, store, holding, thread) = try setup()
     defer { withExtendedLifetime(container) {} }
     #expect(store.send("first", in: thread))
@@ -138,16 +139,16 @@ import Testing
 
     holding.finish("done one")
     for _ in 0..<200 where !holding.isHolding { try await Task.sleep(for: .milliseconds(10)) }
-    #expect(holding.prompts.count == 2)
-    // One turn for both queued messages, in the order they were typed.
+    #expect(holding.prompts.count == 3)
     #expect(holding.prompts.last?.contains("second") == true)
     #expect(holding.prompts.last?.contains("third") == true)
 
     holding.finish("done two")
+    holding.finish("done three")
     for _ in 0..<200 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
     #expect(!store.isBusy(thread))
     let replies = thread.orderedMessages.filter { $0.role == .assistant }
-    #expect(replies.count == 2)
+    #expect(replies.count == 3)
     // The reader's words come first, then the answer: never the other way round.
     #expect(thread.orderedMessages.last?.role == .assistant)
   }
@@ -163,7 +164,7 @@ import Testing
     let original = try #require(thread.orderedMessages.first)
     let file = AttachmentStore.Pending(filename: "notes.txt", mimeType: "text/plain", data: Data("notes".utf8))
     #expect(store.send("Use these notes", in: thread, attachments: [file], replyingTo: original.id))
-    let queued = try #require(thread.orderedMessages.last)
+    let queued = try #require(thread.orderedMessages.last { $0.role == .user })
     defer { queued.attachments.forEach(AttachmentStore.remove) }
     #expect(queued.replyToID == original.id && queued.attachments.count == 1)
     holding.finish("Ready")
@@ -180,8 +181,12 @@ import Testing
     let current = try #require(thread.orderedMessages.first)
     let file = AttachmentStore.Pending(filename: "recall.txt", mimeType: "text/plain",
       data: Data("retained".utf8))
-    #expect(store.send("Later", in: thread, attachments: [file], replyingTo: current.id))
-    let queued = try #require(thread.orderedMessages.last)
+    let queued = Message(role: .user, text: "Later", sequence: 2)
+    queued.delivery = .pending
+    queued.replyToID = current.id
+    queued.attachments = [try AttachmentStore.store(file)]
+    thread.messages.append(queued)
+    try container.mainContext.save()
     let id = queued.id
     let storedFile = try #require(queued.attachments.first?.url)
     #expect(store.queuedMessageIDs(in: thread) == Set([id]))
@@ -213,7 +218,7 @@ import Testing
     store.cancel(thread)
     try await Task.sleep(for: .milliseconds(80))
     #expect(!store.isBusy(thread))
-    #expect(holding.prompts.count == 1)
+    #expect(holding.prompts.count == 2)
   }
 
   /// A reply keeps the place it started in.
@@ -227,16 +232,13 @@ import Testing
     #expect(store.send("first", in: thread))
     #expect(store.send("second", in: thread))
     let ordered = thread.orderedMessages
-    #expect(ordered.map(\.role) == [.user, .assistant, .user])
+    #expect(ordered.map(\.role) == [.user, .assistant, .user, .assistant])
     #expect(ordered[1].run?.status == .running)
     // And the answer still comes after the question it answers.
     #expect(ordered[0].text == "first")
     #expect(ordered[2].text == "second")
   }
-
-  /// Every message keeps the order it was typed in, and the reply that answers
-  /// the whole burst sits after all of them.
-  @Test func aQueuedAnswerFollowsTheBurstItAnswers() async throws {
+  @Test func eachConcurrentAnswerKeepsItsOwnSource() async throws {
     let (container, store, holding, thread) = try setup()
     defer { withExtendedLifetime(container) {} }
     #expect(store.send("first", in: thread))
@@ -245,9 +247,10 @@ import Testing
     holding.finish("done one")
     for _ in 0..<200 where !holding.isHolding { try await Task.sleep(for: .milliseconds(10)) }
     holding.finish("done two")
+    holding.finish("done three")
     for _ in 0..<200 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
     let ordered = thread.orderedMessages
-    #expect(ordered.map(\.role) == [.user, .assistant, .user, .user, .assistant])
+    #expect(ordered.map(\.role) == [.user, .assistant, .user, .user, .assistant, .assistant])
     #expect(ordered[2].text == "second")
     #expect(ordered[3].text == "third")
   }

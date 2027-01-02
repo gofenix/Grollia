@@ -102,8 +102,6 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -151,8 +149,6 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -193,8 +189,6 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -213,12 +207,10 @@ import Testing
     #expect(reply.text == "这是直接回答")
   }
 
-  @Test func routerStreamsPlainRepliesAndBuffersRouteBlocks() throws {
+  @Test func streamsPlainRepliesAndLiteralRouteBlocks() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -247,23 +239,21 @@ import Testing
     thread.messages.append(routeReply)
 
     store.apply(.text("⟦route"), reply: routeReply, thread: thread)
-    #expect(routeReply.text.isEmpty)
+    #expect(routeReply.text.hasPrefix("⟦route"))
     store.apply(.text("⟧{\"protocol_version\":2,\"route_revision\":1,\"reply\":\"已安排\",\"actions\":[{\"kind\":\"start\",\"task\":\"查日志\"}]}"),
       reply: routeReply, thread: thread)
-    #expect(routeReply.text.isEmpty)
+    #expect(routeReply.text.hasPrefix("⟦route"))
     store.apply(.text("⟦/route⟧"), reply: routeReply, thread: thread)
-    #expect(routeReply.text.isEmpty)
+    #expect(routeReply.text.hasPrefix("⟦route"))
     store.apply(.done, reply: routeReply, thread: thread)
-    #expect(routeReply.text == "已安排")
-    #expect(thread.orderedMessages.contains { $0.isWorkerTask && $0.dispatchedTask == "查日志" })
+    #expect(routeReply.text.hasSuffix("⟦/route⟧"))
+    #expect(!thread.orderedMessages.contains { $0.isWorkerTask })
   }
 
-  @Test func routerStreamsProseBeforeTrailingActions() throws {
+  @Test func trailingMarkersAreInert() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
@@ -282,10 +272,10 @@ import Testing
     #expect(reply.text == "我去查一下日历。")
     store.apply(.text("⟦route⟧{\"protocol_version\":2,\"route_revision\":0,\"actions\":[{\"kind\":\"start\",\"task\":\"查下周三日历\"}]}⟦/route⟧"),
       reply: reply, thread: thread)
-    #expect(reply.text == "我去查一下日历。")
+    #expect(reply.text.hasSuffix("⟦/route⟧"))
     store.apply(.done, reply: reply, thread: thread)
-    #expect(reply.text == "我去查一下日历。")
-    #expect(thread.orderedMessages.contains {
+    #expect(reply.text.hasPrefix("我去查一下日历。⟦route⟧"))
+    #expect(!thread.orderedMessages.contains {
       $0.isWorkerTask && $0.dispatchedTask == "查下周三日历"
     })
   }
@@ -294,8 +284,6 @@ import Testing
     let container = try Persistence.makeContainer(inMemory: true)
     defer { withExtendedLifetime(container) {} }
     let store = SessionStore(context: container.mainContext)
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let agent = Agent(name: "Router", runtime: .claude)
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))

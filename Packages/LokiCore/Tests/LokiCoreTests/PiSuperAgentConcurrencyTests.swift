@@ -136,7 +136,7 @@ import Testing
     let primary = try #require(f.store.resident[f.thread.id])
     #expect(f.store.send("block-side", in: f.thread))
     try f.signal("primary")
-    try await f.until { !primary.isRunningTurn && !f.store.concurrentPiTurns.isEmpty }
+    try await f.until { !primary.isRunningTurn && !f.store.concurrentTurns.isEmpty }
     #expect(f.store.send("request-C", in: f.thread))
     try await f.until { !primary.isRunningTurn }
     #expect(f.store.resident[f.thread.id] === primary)
@@ -219,7 +219,7 @@ import Testing
     let items = try f.container.mainContext.fetch(FetchDescriptor<DelegationOutbox>())
     #expect(items.count == 2 && items.allSatisfy { $0.status == .delivered })
     f.store.resumePendingWork()
-    #expect(f.store.pendingPiCompletions.isEmpty)
+    #expect(f.store.pendingColleagueCompletions.isEmpty)
     #expect(f.lines("events").count == 3)
   }
 
@@ -309,7 +309,7 @@ import Testing
     callback(.done)
     #expect(f.store.delegationSnapshot(for: job.id)?.status == .cancelled)
     #expect(worker.run?.status == .cancelled)
-    #expect(f.store.pendingPiCompletions.isEmpty)
+    #expect(f.store.pendingColleagueCompletions.isEmpty)
   }
 
   @Test(arguments: [false, true])

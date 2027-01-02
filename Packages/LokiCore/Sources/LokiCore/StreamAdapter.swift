@@ -21,7 +21,10 @@ extension RuntimeConnection {
   public var providesSteerAcknowledgement: Bool { false }
   public var awaitingConfirmedExit: Bool { false }
 }
-extension CodexAdapter: RuntimeConnection {}
+extension CodexAdapter: ColleagueRuntime {}
+extension StreamAdapter: ColleagueRuntime {}
+extension OpenCodeAdapter: ColleagueRuntime {}
+extension AntigravityAdapter: ColleagueRuntime {}
 
 extension ContextWindowUsage {
   static func parse(_ counts: [String: Any], window: Any?, separateCache: Bool) -> Self? {
@@ -201,11 +204,12 @@ public enum StreamProtocol {
   public var extraSkills: [String] = []
   public var extraEnvironment: [String: String] = [:]
   // One credential per process, including all warm turns on the resident process.
-  @ObservationIgnored weak var controlBridge: LokiControlBridge?
-  @ObservationIgnored var controlToken: String?
+
+  @ObservationIgnored var colleague: ColleagueConnection?
+  var controlToken: String? { colleague?.token }
   private func revokeControlToken() {
-    if let controlToken { controlBridge?.revoke(controlToken) }
-    controlToken = nil
+    colleague?.revoke()
+    colleague = nil
   }
 
   public var ephemeralSession = false
@@ -388,9 +392,10 @@ public enum StreamProtocol {
     let requested = sessionID == nil ? model : selection.id
     // Workers keep the bot permission mode, including the default bypass. Only
     // Router and isolated turns force tool denial.
+    let hint = runtime == .claude ? colleague.map { "\n" + $0.hint } ?? "" : ""
     var arguments = StreamProtocol.arguments(
       runtime: runtime, sessionID: resume, prompt: prompt, model: requested, effort: effort,
-      instructions: instructions, permissionMode: restrictTools ? BotPermissionMode.dontAsk.rawValue : permissionMode)
+      instructions: instructions + hint, permissionMode: restrictTools ? BotPermissionMode.dontAsk.rawValue : permissionMode)
     if restrictTools {
       switch runtime {
       case .claude, .pi:
@@ -707,7 +712,7 @@ public enum StreamProtocol {
       completed = true
       if runtime == .claude || runtime == .agy {
         completeTurn(keepAlive: runtime == .claude && keepsProcessAlive,
-          missingOutput: sessionID == nil || !receivedText ? "CLI returned no text or resumable session id" : nil)
+          missingOutput: sessionID == nil || !(receivedText || allowsEmptyReply) ? "CLI returned no text or resumable session id" : nil)
       }
     }
     // Pi can retry or compact after agent_end; agent_settled closes the turn.

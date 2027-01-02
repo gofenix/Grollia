@@ -569,12 +569,24 @@ struct T3ComposerAndTelemetryTests {
     }
   }
 
+  // Restored drafts may still be pending even though new chat sends start immediately.
+  @discardableResult private func pendingInput(_ text: String, quote: UUID? = nil,
+    attachments: [LokiCore.Attachment] = []) throws -> Message {
+    let input = Message(role: .user, text: text, sequence: store.nextSequence(in: thread))
+    input.delivery = .pending
+    input.replyToID = quote
+    input.attachments = attachments
+    thread.messages.append(input)
+    try store.context.save()
+    return input
+  }
+
   @Test func queuedEditsAndFailedThenSuccessfulSteeringPreserveDraft() throws {
     let id = thread.id
     #expect(store.send("active", in: thread))
     let active = try #require(thread.orderedMessages.first)
     #expect(try !run(.deleteQueued(threadID: id, messageID: active.id)))
-    for text in ["a", "b", "c"] { #expect(store.send(text, in: thread)) }
+    for text in ["a", "b", "c"] { try pendingInput(text) }
     let queued = thread.orderedMessages.suffix(3).map(\.id)
     #expect(store.workspaceQueuedPromoteHint(queued[0], in: id) == "当前运行时尚未就绪，将置顶待本轮完成后发送")
     func texts() -> [String] {
@@ -612,12 +624,10 @@ struct T3ComposerAndTelemetryTests {
   @Test func quotedAndAttachedMessagesStayInQueueAndDeleteCleansStorage() throws {
     #expect(store.send("active", in: thread))
     let active = try #require(thread.orderedMessages.first)
-    #expect(store.send("first", in: thread))
-    #expect(store.send("quote", in: thread, replyingTo: active.id))
-    let quote = try #require(thread.orderedMessages.last)
+    try pendingInput("first")
+    let quote = try pendingInput("quote", quote: active.id)
     let file = AttachmentStore.Pending(filename: "notes.txt", mimeType: "text/plain", data: Data("test".utf8))
-    #expect(store.send("attached", in: thread, attachments: [file]))
-    let attached = try #require(thread.orderedMessages.last)
+    let attached = try pendingInput("attached", attachments: [AttachmentStore.store(file)])
     let url = try #require(attached.attachments.first?.url)
     defer { try? FileManager.default.removeItem(at: url) }
     runtime.acceptsSteering = true

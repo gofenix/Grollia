@@ -169,10 +169,10 @@ import Testing
     try #require(f.store.send("hold-open", in: f.thread))
     let resident = try #require(f.store.resident[f.thread.id])
     try #require(f.store.send("side", in: f.thread))
-    let side = try #require(f.store.concurrentPiTurns.values.first)
+    let side = try #require(f.store.concurrentTurns.values.first as? StreamAdapter)
     let env = side.extraEnvironment
     let bridge = try #require(f.store.controlBridge)
-    try await f.wait { f.store.concurrentPiTurns.isEmpty }
+    try await f.wait { f.store.concurrentTurns.isEmpty }
     #expect(f.thread.orderedMessages.last?.text == "No jobs")
     #expect(try await probe(bridge.executableURL, environment: env) == 1)
     #expect(try await probe(bridge.executableURL, environment: resident.extraEnvironment) == 0)

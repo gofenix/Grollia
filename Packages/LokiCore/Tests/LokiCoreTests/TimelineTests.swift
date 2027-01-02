@@ -148,9 +148,10 @@ import Testing
     let store = SessionStore(context: container.mainContext)
     let prompt = Message(role: .user, text: "check in", sequence: -1)
     prompt.isProactive = true
+    prompt.hidden = true
+    reply.sourceMessageIDs = [prompt.id]
     thread.messages.append(prompt)
-    store.apply(.text("GROLLIA_"), reply: reply, thread: thread)
-    store.apply(.text("SILENT"), reply: reply, thread: thread)
+    #expect(store.colleagueMarkSilent(replyID: reply.id, in: thread))
     store.apply(.done, reply: reply, thread: thread)
     // A check-in with nothing to say must not appear at all.
     #expect(reply.hidden)

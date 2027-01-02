@@ -393,7 +393,9 @@ import Testing
     #expect(store.delegationSnapshot(for: worker.id)?.status == .succeeded)
     let outbox = try container.mainContext.fetch(FetchDescriptor<DelegationOutbox>())
     #expect(outbox.count == 1)
-    #expect(outbox.first?.status == .delivered)
+    #expect(outbox.first?.status == .pending)
+    let events = try container.mainContext.fetch(FetchDescriptor<BotEvent>())
+    #expect(events.contains { $0.sourceMessageID == worker.id && $0.kind == .workerFinished })
     #expect(bot.permissionMode == BotPermissionMode.bypassPermissions.rawValue)
     #expect(store.selectHarness(.claude, model: .init(model: "x"), in: thread))
   }
@@ -421,21 +423,4 @@ extension DelegationStage1Tests {
     #expect(latest() === runtime)
   }
 
-  @Test func attachedRouterEvidenceIsInvalidatedWhenExecutableChanges() async throws {
-    let (container, store, _, _, _) = try setup()
-    defer { withExtendedLifetime(container) {} }
-    let binary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: binary) }
-    try "#!/bin/sh\ncase $1 in --version) echo 2.3.4;; --help) echo --tools;; esac\n"
-      .write(to: binary, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
-    let stream = StreamAdapter(runtime: .claude)
-    store.observeRouterInventory(stream, runtime: .claude, binary: binary.path, directory: "/tmp")
-    #expect(!store.currentRouter(.claude, binary: binary.path).eligible)
-    stream.onToolInventory?(true)
-    for _ in 0..<200 where !store.routerProbes.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
-    #expect(store.currentRouter(.claude, binary: binary.path).eligible)
-    try "changed".write(to: binary, atomically: true, encoding: .utf8)
-    #expect(!store.currentRouter(.claude, binary: binary.path).eligible)
-  }
 }

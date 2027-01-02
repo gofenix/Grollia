@@ -310,8 +310,7 @@ import Testing
     container.mainContext.insert(agent)
     let thread = try #require(store.createThread(agent: agent))
     thread.binaryPath = "/bin/echo"
-    #expect(!store.allowsNaturalLanguageRouting(runtime: .codex, evidence: nil))
-    #expect(store.routingFallbackNotice(runtime: .codex, evidence: nil)?.contains("显式") == true)
+    #expect(RuntimeCapabilities.usesColleagueMotherboard(.codex))
     let notice = try store.applyExplicitCommand("/loki start 查日历", in: thread)
     #expect(notice == "已接收后台任务。")
     #expect(thread.orderedMessages.contains { $0.dispatchedTask == "查日历" })

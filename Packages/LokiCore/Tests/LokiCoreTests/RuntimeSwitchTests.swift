@@ -312,7 +312,7 @@ extension RuntimeSwitchTests {
       #expect(run.handoffDelivery?.status == .pending)
       recorder.finish("finished")
       cursor = chat.contextCursor
-      #expect(cursor == 2)
+      #expect(cursor == 1) // The primary cursor stops at its input boundary.
     }
 
     let database = try Persistence.makeContainer(at: url)

@@ -198,6 +198,7 @@ public enum CodexProtocol {
   /// Codex cannot be a Router: a read-only sandbox can still run commands.
   public var isRouter = false
   var preservesRawOutput = true
+  @ObservationIgnored var colleague: ColleagueConnection?
   private let instructions: String
   public init(instructions: String = "") { self.instructions = instructions }
   public func start(binary: String, directory: String, sessionID: String?, prompt: String,
@@ -225,12 +226,14 @@ public enum CodexProtocol {
   private func launch() throws {
     try process.start(
       binary: launchedBinary, arguments: ["app-server", "--listen", "stdio://"], directory: launchedDirectory,
+      environment: ProcessInfo.processInfo.environment.merging(colleague?.environment ?? [:]) { _, new in new },
       receive: { [weak self] in self?.receive($0) }, exited: { [weak self] status in
         guard let self else { return }
         if status == -1 {
           if self.isRunningTurn { self.fail("Codex 写入失败。") } else { self.cancel() }
           return
         }
+        self.colleague?.revoke()
         self.process.didExit()
         self.awaitingConfirmedExit = false
         defer { self.onProcessExit?() }
@@ -304,7 +307,8 @@ public enum CodexProtocol {
       sessionID: sessionID, directory: launchedDirectory, sandbox: readOnly ? "read-only" : "danger-full-access",
       approvalPolicy: policy)
     var params = baseParams
-    if !instructions.isEmpty { params["developerInstructions"] = instructions }
+    let combined = instructions + (colleague.map { "\n" + $0.hint } ?? "")
+    if !combined.isEmpty { params["developerInstructions"] = combined }
     if registeringTool {
       params["dynamicTools"] = [[
         "type": "function", "name": "loki_thread_read",
@@ -617,6 +621,7 @@ public enum CodexProtocol {
     } catch { fail("无法发送权限响应") }
   }
   public func cancel() {
+    colleague?.revoke()
     terminal = true
     isRunningTurn = false
     idleTimer?.cancel()
@@ -642,6 +647,7 @@ public enum CodexProtocol {
       resolvingDefaults = nil
       awaitNextTurn()
     } else {
+      colleague?.revoke()
       emit(.done)
       process.stop()
     }

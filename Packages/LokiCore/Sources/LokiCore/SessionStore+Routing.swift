@@ -2,50 +2,6 @@ import Foundation
 import SwiftData
 
 extension SessionStore {
-  /// Evidence must refer to this executable, including the same installation revision.
-  private func routerIdentity(_ runtime: RuntimeKind, binary: String) -> String? {
-    let url = URL(fileURLWithPath: binary).resolvingSymlinksInPath()
-    guard let info = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-      let date = info.contentModificationDate, let size = info.fileSize else { return nil }
-    return "\(runtime.rawValue)|\(url.path)|\(date.timeIntervalSince1970)|\(size)"
-  }
-
-  func observeRouterInventory(_ stream: StreamAdapter, runtime: RuntimeKind, binary: String, directory: String) {
-    guard let key = routerIdentity(runtime, binary: binary) else { return }
-    stream.onToolInventory = { [weak self] empty in
-      guard let self, self.routerIdentity(runtime, binary: binary) == key else { return }
-      guard empty else {
-        self.routerEvidenceCache[key] = nil
-        self.routerProbes.removeValue(forKey: key)?.cancel()
-        return
-      }
-      guard self.routerProbes[key] == nil, self.routerEvidenceCache[key] == nil else { return }
-      let probe = CLICapabilityProbe()
-      self.routerProbes[key] = probe
-      do {
-        try probe.start(runtime: runtime, binary: binary, directory: directory, protocolZeroTools: true) {
-          [weak self, weak probe] result in
-          guard let self, let probe, self.routerProbes[key] === probe else { return }
-          self.routerProbes[key] = nil
-          guard case .success(let qualification) = result, qualification.eligible,
-            self.routerIdentity(runtime, binary: binary) == key else { return }
-          self.routerEvidenceCache[key] = probe.evidence
-        }
-      } catch { self.routerProbes[key] = nil }
-    }
-  }
-
-  func installRouterEvidence(_ evidence: RouterEvidence, binary: String) {
-    guard let key = routerIdentity(evidence.runtime, binary: binary) else { return }
-    routerEvidenceCache[key] = evidence
-  }
-
-  func currentRouter(_ runtime: RuntimeKind, binary: String) -> RouterQualification {
-    let evidence = routerEvidenceOverride ?? routerIdentity(runtime, binary: binary)
-      .flatMap { routerEvidenceCache[$0] }
-    return qualifyCurrentRouter(runtime: runtime, evidence: evidence)
-  }
-
   func routeViews(in thread: ChatThread, revisions: [UUID: Int] = [:]) -> [RouteTaskView] {
     thread.messages.compactMap { message in
       guard message.dispatchedTask != nil, !message.hidden else { return nil }
@@ -59,26 +15,6 @@ extension SessionStore {
     }
   }
 
-  func qualifyCurrentRouter(runtime: RuntimeKind, evidence: RouterEvidence?) -> RouterQualification {
-    guard let evidence, evidence.runtime == runtime else {
-      return RouterQualification(
-        eligible: false, runtime: runtime, version: nil,
-        reason: RuntimeCapabilities.noQualifiedRouterNotice)
-    }
-    return RuntimeCapabilities.selectRouter(preferred: runtime, evidence: [runtime: evidence])
-  }
-
-  /// Natural-language routing is allowed only for a verified zero-tool CLI.
-  /// There is no silent provider switch when the current runtime is ineligible.
-  func allowsNaturalLanguageRouting(runtime: RuntimeKind, evidence: RouterEvidence?) -> Bool {
-    qualifyCurrentRouter(runtime: runtime, evidence: evidence).eligible
-  }
-
-  func routingFallbackNotice(runtime: RuntimeKind, evidence: RouterEvidence?) -> String? {
-    runtime == .pi || allowsNaturalLanguageRouting(runtime: runtime, evidence: evidence)
-      ? nil : RuntimeCapabilities.noQualifiedRouterNotice
-  }
-
   /// Explicit `/loki` commands work on every runtime, including when routing is off.
   @discardableResult
   func applyExplicitCommand(_ text: String, in thread: ChatThread, revisions: [UUID: Int] = [:],
@@ -90,8 +26,8 @@ extension SessionStore {
     if case .status(let id) = command {
       return statusText(for: id, in: thread, revisions: revisions)
     }
-    if let id = command.routeDecision()?.actions?.first?.taskID {
-      guard let worker = thread.messages.first(where: { $0.id == id && !$0.hidden }),
+    if let id = command.routeDecision()?.actions?.first?.taskID, delegationTask(id: id)?.threadID != thread.id {
+      guard let worker = thread.messages.first(where: { $0.id == id }),
         worker.isWorkerTask, ensureDelegation(for: worker)?.workerMessageID == id else {
         throw RuntimeFailure("无法在此对话中识别所请求的任务。")
       }
@@ -162,7 +98,7 @@ extension SessionStore {
   }
 
   private func statusText(for id: UUID?, in thread: ChatThread, revisions: [UUID: Int]) -> String {
-    if thread.agent?.runtime == .pi {
+    if let runtime = thread.agent?.runtime, RuntimeCapabilities.usesColleagueMotherboard(runtime) {
       let jobs = colleagueListJobs(in: thread).filter { id == nil || $0.id == id }
       let summaries = jobs.compactMap { colleagueShowJob(id: $0.id, in: thread) }
       return summaries.isEmpty ? "当前没有可报告的后台任务。" : summaries.joined(separator: "\n\n")

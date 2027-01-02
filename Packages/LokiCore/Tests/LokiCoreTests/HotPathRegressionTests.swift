@@ -72,13 +72,11 @@ import Testing
     #expect(invalidations.withLock { $0 } == 0)
   }
 
-  @Test func routerNeverDisplaysProtocolDuringCoalescingOrTailReplacement() throws {
+  @Test func preserveLiteralMarkersDuringCoalescingOrTailReplacement() throws {
     let container = try Persistence.makeContainer(inMemory: true)
     let context = container.mainContext
     let store = SessionStore(context: context)
     store.coalescesStreamUI = true
-    store.routerEvidenceOverride = .init(runtime: .claude, versionText: "2.1.0",
-      helpText: "--tools", protocolZeroTools: true)
     let thread = thread("Router", in: context)
     let source = Message(role: .user, text: "Please reply", sequence: 0)
     let reply = Message(role: .assistant, text: "", sequence: 1)
@@ -92,11 +90,11 @@ import Testing
     store.apply(.text("route⟧{}"), reply: reply, thread: thread)
     #expect(reply.text.isEmpty)
     store.flushStreamUI()
-    #expect(reply.text == "Hello ")
+    #expect(reply.text == "Hello ⟦route⟧{}")
     store.apply(.replaceTextTail(partial: "lo ⟦route⟧{}", final: "lo! ⟦route⟧{}⟦/route⟧"), reply: reply, thread: thread)
-    #expect(reply.text == "Hello! ")
+    #expect(reply.text == "Hello! ⟦route⟧{}⟦/route⟧")
     store.apply(.done, reply: reply, thread: thread)
-    #expect(reply.text == "Hello!")
+    #expect(reply.text == "Hello! ⟦route⟧{}⟦/route⟧")
     #expect(reply.run?.status == .completed)
   }
 

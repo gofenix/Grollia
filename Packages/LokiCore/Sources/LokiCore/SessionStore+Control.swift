@@ -1,12 +1,45 @@
 import Foundation
 import SwiftData
 
-extension SessionStore {
+extension ChatThread {
+  var usesColleagueMotherboard: Bool {
+    guard let agent else { return false }
+    return RuntimeCapabilities.usesColleagueMotherboard(agent.runtime)
+  }
+}
 
-  func configureColleague(_ stream: StreamAdapter, thread: ChatThread, run: Run, bot: Agent,
-    jobID: UUID?, isWorker: Bool) {
-    stream.piDirectory = controlBridgeBaseDirectory.appending(path: "PiSessions")
+@MainActor final class ColleagueConnection {
+  weak var bridge: LokiControlBridge?
+  let token: String
+  let environment: [String: String]
+  let hint: String
+
+  init(bridge: LokiControlBridge, token: String, environment: [String: String], hint: String) {
+    self.bridge = bridge
+    self.token = token
+    self.environment = environment
+    self.hint = hint
+  }
+
+  func update(bot: Agent, thread: ChatThread, run: Run) {
+    bridge?.updateContext(for: token, context: .init(botID: bot.id, threadID: thread.id, runID: run.id))
+  }
+
+  func revoke() { bridge?.revoke(token) }
+}
+
+@MainActor protocol ColleagueRuntime: RuntimeConnection {
+  var colleague: ColleagueConnection? { get set }
+}
+
+extension SessionStore {
+  func configureColleague(_ adapter: any RuntimeConnection, runtime: RuntimeKind,
+    thread: ChatThread, run: Run, bot: Agent, jobID: UUID?, isWorker: Bool) {
+    guard RuntimeCapabilities.usesColleagueMotherboard(runtime),
+      let connection = adapter as? any ColleagueRuntime else { return }
+    let stream = adapter as? StreamAdapter
     var environment = colleagueEnvironmentProvider?(thread, run, jobID, isWorker) ?? [:]
+
     do {
       if controlBridge == nil {
         controlBridge = try LokiControlBridge(baseDirectory: controlBridgeBaseDirectory) { [weak self] owner, action in
@@ -17,18 +50,24 @@ extension SessionStore {
       if let bridge = controlBridge {
         let token = bridge.register(.init(botID: bot.id, threadID: thread.id, runID: run.id,
           jobID: jobID, isWorker: isWorker))
-        stream.controlBridge = bridge
-        stream.controlToken = token
         environment.merge(bridge.environment(for: token)) { _, credential in credential }
-        let path = environment["PATH"] ?? stream.environment["PATH"] ?? "/usr/bin:/bin"
+        let base = stream?.environment ?? (adapter as? AntigravityAdapter)?.environment ?? ProcessInfo.processInfo.environment
+        let path = environment["PATH"] ?? base["PATH"] ?? "/usr/bin:/bin"
         environment["PATH"] = bridge.executableURL.deletingLastPathComponent().path + ":" + path
-        stream.extraSkills = colleagueSkillPaths ?? [bridge.skillURL.path]
-        stream.instructions += "\n" + (colleagueHintOverride ?? (isWorker ? LokiColleaguePrompt.workerHint : LokiColleaguePrompt.minimalHint))
+        var hint = colleagueHintOverride ?? (isWorker ? LokiColleaguePrompt.workerHint : LokiColleaguePrompt.minimalHint)
+        if runtime == .pi {
+          stream?.piDirectory = controlBridgeBaseDirectory.appending(path: "PiSessions")
+          stream?.extraSkills = colleagueSkillPaths ?? [bridge.skillURL.path]
+        } else {
+          hint += "\nSee \(bridge.skillURL.path) for loki-ctl usage."
+        }
+        connection.colleague = ColleagueConnection(bridge: bridge, token: token, environment: environment, hint: hint)
+        if runtime == .pi { stream?.instructions += "\n" + hint }
+        stream?.extraEnvironment = environment
       }
     } catch {
       errorMessage = "loki-ctl: " + error.localizedDescription
     }
-    stream.extraEnvironment = environment
   }
 
   @MainActor func handleControl(_ action: BotControlAction, owner: BotControlContext) async -> BotControlResponse {
@@ -91,7 +130,7 @@ extension SessionStore {
       if task.resultSummary != update {
         task.resultSummary = update
         task.updatedAt = delegationNow()
-        queuePiProgress(task, in: thread)
+        queueColleagueProgress(task, in: thread)
         guard save() else { return fail("Cannot save progress") }
       }
       return result(accept(task))
@@ -99,7 +138,7 @@ extension SessionStore {
       guard let id = target ?? owner.jobID else { return fail("Missing job ID") }
       let transition = colleagueWaitJob(id: id, waitFor: condition, summary: summary, nextStep: next, in: thread)
       if transition.accepted, owner.jobID == id, let task = delegationTask(id: id) {
-        queuePiProgress(task, in: thread)
+        queueColleagueProgress(task, in: thread)
         guard save() else { return fail("Cannot save waiting event") }
       }
       return result(transition)
@@ -121,7 +160,7 @@ extension SessionStore {
       default: .synthetic
       }
       guard let id = createSubscription(bot: bot, thread: thread, sourceKind: kind,
-        locator: locator, origin: jobID == nil && bot.runtime == .pi ? .piWatch : .explicit,
+        locator: locator, origin: jobID == nil && RuntimeCapabilities.usesColleagueMotherboard(bot.runtime) ? .piWatch : .explicit,
         impactCriteria: criteria ?? "", intervalSeconds: 0, dailyMinute: nil, now: .now, targetJobID: jobID) else {
         return fail("Cannot subscribe to \(locator)")
       }
@@ -166,21 +205,21 @@ extension SessionStore {
         self.save()
         return
       }
-      guard thread.agent?.runtime == .pi, thread.agent?.enabled == true else { return }
+      guard thread.usesColleagueMotherboard, thread.agent?.enabled == true else { return }
       self.enqueueWake("Reminder: " + note, events: [event], in: thread)
     }
   }
 
-  func restorePiEvents() {
+  func restoreColleagueEvents() {
     guard !shuttingDown, context.container.schema.entities.contains(where: { $0.name == "BotEvent" }) else { return }
     let query = FetchDescriptor<BotEvent>(predicate: #Predicate { $0.statusRaw == "pending" })
     for event in (try? context.fetch(query)) ?? [] {
       guard let thread = fetchThread(event.threadID), !thread.archived, thread.agent?.id == event.botID,
-        thread.agent?.runtime == .pi, thread.agent?.enabled == true else { continue }
+        thread.usesColleagueMotherboard, thread.agent?.enabled == true else { continue }
       switch event.kind {
       case .timerFired: armReminder(event)
       case .workerProgress, .workerFinished:
-        if let worker = event.sourceMessageID { schedulePiWake(worker, in: thread) }
+        if let worker = event.sourceMessageID { scheduleColleagueWake(worker, in: thread) }
       default: break
       }
     }
@@ -222,8 +261,8 @@ extension SessionStore {
       event.markDiscarded()
     }
     if let threadID, jobID == nil {
-      piWakeTimers.removeValue(forKey: threadID)?.cancel()
-      pendingPiCompletions[threadID] = nil
+      colleagueWakeTimers.removeValue(forKey: threadID)?.cancel()
+      pendingColleagueCompletions[threadID] = nil
     }
   }
 
@@ -233,9 +272,9 @@ extension SessionStore {
     controlBridge = nil
     for task in reminderTimers.values { task.cancel() }
     reminderTimers.removeAll()
-    for task in piWakeTimers.values { task.cancel() }
-    piWakeTimers.removeAll()
-    pendingPiCompletions.removeAll()
+    for task in colleagueWakeTimers.values { task.cancel() }
+    colleagueWakeTimers.removeAll()
+    pendingColleagueCompletions.removeAll()
     if context.hasChanges { save() }
   }
 }

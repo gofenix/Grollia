@@ -268,7 +268,7 @@ extension SessionStore {
     defer {
       if wasRunning, task.status == .isolated || task.status == .frozen,
         let thread = fetchThread(task.threadID), !thread.archived {
-        queuePiProgress(task, in: thread)
+        queueColleagueProgress(task, in: thread)
       }
     }
     invalidateLease(task, reason: "interrupt")

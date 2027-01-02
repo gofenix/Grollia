@@ -60,14 +60,16 @@ import Testing
     for row in rows.prefix(2) {
       let argv = try #require(row["args"] as? [String])
       let position = try #require(argv.firstIndex(of: "--append-system-prompt"))
-      #expect(argv[position + 1] == persona)
+      #expect(argv[position + 1].hasPrefix(persona + "\n" + LokiColleaguePrompt.minimalHint))
       #expect(!(row["prompt"] as? String ?? "").contains("touch never"))
     }
     #expect((rows[1]["prompt"] as? String)?.hasPrefix("second only") == true)
     #expect((rows[1]["args"] as? [String])?.contains(first) == true)
     #expect((rows[2]["args"] as? [String])?.contains("--resume") == false)
     #expect((rows[2]["prompt"] as? String)?.contains("first user") == true)
-    #expect((rows[3]["args"] as? [String])?.contains("--append-system-prompt") == false)
+    let empty = try #require(rows[3]["args"] as? [String])
+    let index = try #require(empty.firstIndex(of: "--append-system-prompt"))
+    #expect(empty[index + 1].trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(LokiColleaguePrompt.minimalHint))
     #expect((rows[3]["args"] as? [String])?.contains("--resume") == false)
 
     // A CLI that no longer advertises append support must not launch the turn.

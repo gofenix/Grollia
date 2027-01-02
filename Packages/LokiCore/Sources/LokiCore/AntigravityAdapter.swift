@@ -447,6 +447,7 @@ private func serverError(_ error: JSONObject) -> String {
   @ObservationIgnored private var inFlightPromptIDs: Set<Int> = []
   @ObservationIgnored private var latestPromptID: Int?
   @ObservationIgnored private var latestOutcome: RuntimeEvent?
+  @ObservationIgnored var colleague: ColleagueConnection?
   private let instructions: String
   private var terminal = false
   private var activePrompt = false
@@ -533,7 +534,8 @@ private func serverError(_ error: JSONObject) -> String {
   private func startProcess() throws {
     let current = generation
     try process.start(binary: launchedBinary, arguments: ACP.arguments(permissionMode: permissionMode, readOnly: readOnly),
-      directory: launchedDirectory, environment: ACP.cleanEnvironment(environment),
+      directory: launchedDirectory,
+      environment: ACP.cleanEnvironment(environment.merging(colleague?.environment ?? [:]) { _, new in new }),
       receive: { [weak self] data in
         guard let self, generation == current else { return }
         receive(data)
@@ -542,6 +544,7 @@ private func serverError(_ error: JSONObject) -> String {
         guard let self, generation == current else { return }
         // A failed write reports -1 before waitpid confirms the real exit.
         if status != -1 {
+          colleague?.revoke()
           process.didExit()
           awaitingConfirmedExit = false
         }
@@ -648,7 +651,9 @@ private func serverError(_ error: JSONObject) -> String {
     let agy = meta?["antigravity"] as? JSONObject
     let system = agy?["systemPrompt"] as? JSONObject
     sessionParams = ["cwd": launchedDirectory, "mcpServers": []]
-    sessionParams["_meta"] = ACP.sessionMeta(instructions: instructions,
+    let hint = colleague.map { "\n" + $0.hint } ?? ""
+    if !enabled(system?["append"]), !hint.isEmpty { prompt = hint + "\n" + prompt }
+    sessionParams["_meta"] = ACP.sessionMeta(instructions: instructions + hint,
       supportsSystemPromptAppend: enabled(system?["append"]))
     sessionParams["sessionId"] = activeSessionID
     try request(activeSessionID == nil ? .new : .resume, sessionParams)
@@ -810,6 +815,7 @@ private func serverError(_ error: JSONObject) -> String {
       return
     }
     terminal = true
+    colleague?.revoke()
     if cancelling, let id = activeSessionID {
       try? process.sendACP(["method": "session/cancel", "params": ["sessionId": id]])
     }

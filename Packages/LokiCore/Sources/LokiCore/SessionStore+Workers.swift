@@ -110,18 +110,19 @@ extension SessionStore {
   }
   func announceWorkerResult(_ reply: Message, in thread: ChatThread, failed: Bool) {
     commitWorkerResult(reply, failed: failed)
-    if thread.kind == .direct, thread.agent?.runtime == .pi {
-      guard let task = delegationTask(forWorker: reply.id), task.workerMessageID == reply.id,
+    // Pre-delegation transcripts can still have a worker without a durable job.
+    if thread.kind == .direct, let agent = thread.agent, RuntimeCapabilities.usesColleagueMotherboard(agent.runtime),
+      let task = delegationTask(forWorker: reply.id) {
+      guard task.workerMessageID == reply.id,
         [.failed, .succeeded].contains(task.status) else { return }
       reply.hidden = true
-      queuePiCompletion(reply, in: thread)
+      queueColleagueCompletion(reply, in: thread)
       return
     }
     guard beginOutboxDelivery(reply) else { return }
     thread.hasUnreadTaskUpdate = true
     if failed { thread.hasUnreadTaskFailure = true }
     deliverWorkerToTail(reply, in: thread)
-    queueWorkerWrapUp(reply, in: thread)
     if let agent = thread.agent {
       postNotice(failed ? .taskFailed : .taskDone, agent: agent, key: reply.id.uuidString,
         destination: BotNoticeDestination(threadID: thread.id, messageID: reply.id),
@@ -141,10 +142,10 @@ extension SessionStore {
     drainWorkers()
   }
   public func workerPermission(for task: Message) -> PermissionRequest? {
-    workerAdapters[task.id]?.permissions.first
+    (concurrentTurns[task.id] ?? workerAdapters[task.id])?.permissions.first
   }
   public func answerWorkerPermission(_ request: PermissionRequest, for task: Message, approve: Bool) {
-    workerAdapters[task.id]?.answer(request, approve: approve)
+    (concurrentTurns[task.id] ?? workerAdapters[task.id])?.answer(request, approve: approve)
   }
   public func canStopWorker(_ task: Message) -> Bool {
     task.dispatchedTask != nil && (task.run == nil || task.run?.status == .running)

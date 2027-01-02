@@ -199,7 +199,9 @@ public enum OpenCodeProtocol {
   public private(set) var awaitingConfirmedExit = false
   public var acceptsSteering: Bool { !terminal && running && activeSessionID != nil }
 
+  @ObservationIgnored var colleague: ColleagueConnection?
   private let instructions: String
+  @ObservationIgnored private var ownedServer: OpenCodeServerManager?
   private let serverManager: OpenCodeServerManager
   private let urlSession: URLSession
   private var terminal = false
@@ -231,7 +233,13 @@ public enum OpenCodeProtocol {
     self.emit = emit
     lifecycle = Task {
       do {
-        let endpoint = try await serverManager.resolveEndpoint(binary: binary, directory: directory)
+        // Server processes inherit credentials. Never share one across jobs or attach to an external service.
+        if let colleague {
+          ownedServer = OpenCodeServerManager(urlSession: urlSession,
+            environment: ProcessInfo.processInfo.environment.merging(colleague.environment) { _, new in new })
+        }
+        let endpoint = try await (ownedServer ?? serverManager).resolveEndpoint(binary: binary,
+          directory: directory, isCustomBinaryOverride: ownedServer != nil)
         try Task.checkCancellation()
         self.endpoint = endpoint
         try await subscribe(endpoint)
@@ -240,6 +248,7 @@ public enum OpenCodeProtocol {
         activeSessionID = id
         session(id)
         try Task.checkCancellation()
+        let instructions = self.instructions + (colleague.map { "\n" + $0.hint } ?? "")
         if !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
           let request = try endpoint.request("PUT", "experimental/session/\(id)/instructions/entries/loki",
             body: ["value": instructions])
@@ -436,6 +445,9 @@ public enum OpenCodeProtocol {
     permissions = []
     activeSessionID = nil
     endpoint = nil
+    colleague?.revoke()
+    ownedServer?.shutdown()
+    ownedServer = nil
     if let event { emit(event) }
     emit = { _ in }
     onProcessExit?()

@@ -93,6 +93,13 @@ public struct RouterQualification: Equatable, Sendable {
 public enum RuntimeCapabilities {
   public static let localModel = RuntimeModel(id: "qwen3-4b-4bit", name: "Qwen3 4B",
     efforts: [], isDefault: true)
+  public static func usesColleagueMotherboard(_ runtime: RuntimeKind) -> Bool {
+    switch runtime {
+    case .pi, .opencode, .agy, .codex, .claude: true
+    case .local: false
+    }
+  }
+
   /// Compatibility with legacy session keys, never sufficient to authorize actions.
   public static func supportsPersonalAgent(_ runtime: RuntimeKind) -> Bool { runtime == .claude || runtime == .pi }
   public static func isVerified(_ runtime: RuntimeKind) -> Bool { true }
