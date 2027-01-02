@@ -41,6 +41,7 @@ public struct HomeLabURLTransport: HomeLabTransport {
 public actor HomeLabClient {
   private let baseURL: URL
   private let transport: any HomeLabTransport
+  private let voiceRelay: HomeLabVoiceRelay?
   private let onSync: @Sendable () async -> Void
   private let onMobileChat: @Sendable (HomeLabChatRequest) async -> Void
   private let onMobileJobControl: @Sendable (HomeLabJobControl) async -> Void
@@ -60,6 +61,7 @@ public actor HomeLabClient {
   public init(
     baseURL: URL = URL(string: "http://127.0.0.1:4780")!,
     transport: any HomeLabTransport = HomeLabURLTransport(),
+    voiceRelay: HomeLabVoiceRelay? = nil,
     onSync: @escaping @Sendable () async -> Void = {},
     onMobileChat: @escaping @Sendable (HomeLabChatRequest) async -> Void = { _ in },
     onMobileJobControl: @escaping @Sendable (HomeLabJobControl) async -> Void = { _ in },
@@ -69,6 +71,7 @@ public actor HomeLabClient {
   ) {
     self.baseURL = baseURL
     self.transport = transport
+    self.voiceRelay = voiceRelay
     self.onSync = onSync
     self.onMobileChat = onMobileChat
     self.onMobileJobControl = onMobileJobControl
@@ -142,11 +145,11 @@ public actor HomeLabClient {
   }
 
   public func connect(_ credential: HomeLabCredential) async throws {
-    disconnect()
+    await disconnect()
     deviceTopic = "device:session:" + credential.sessionID
     let id = generation
     do { try await join(credential, id: id) } catch {
-      if generation == id { disconnect() }
+      if generation == id { await disconnect() }
       throw error
     }
   }
@@ -218,11 +221,13 @@ public actor HomeLabClient {
     try await send("heartbeat", topic: "phoenix", ref: ref)
   }
 
-  private func scheduleReconnect(_ credential: HomeLabCredential, id: UUID, delay: Int) {
+  private func scheduleReconnect(_ credential: HomeLabCredential, id: UUID, delay: Int) async {
     guard generation == id else { return }
     isConnected = false
     heartbeat?.cancel()
     socket?.close()
+    await voiceRelay?.stop()
+    guard generation == id else { return }
     reader = Task { [weak self] in
       do {
         try await Task.sleep(for: .seconds(delay))
@@ -235,7 +240,7 @@ public actor HomeLabClient {
     }
   }
 
-  public func disconnect() {
+  public func disconnect() async {
     generation = UUID()
     reader?.cancel()
     heartbeat?.cancel()
@@ -243,9 +248,11 @@ public actor HomeLabClient {
     socket = nil
     snapshot = nil
     isConnected = false
+    await voiceRelay?.stop()
   }
 
   deinit {
+    if let voiceRelay { Task { await voiceRelay.stop() } }
     reader?.cancel()
     heartbeat?.cancel()
     socket?.close()
@@ -285,6 +292,15 @@ public actor HomeLabClient {
     if ["phx_error", "phx_close"].contains(frame.event) { throw HomeLabError.disconnected }
     if frame.topic == deviceTopic {
       await onDeviceEvent(frame.event, frame.payload)
+    } else if frame.event.hasPrefix("voice.") {
+      if let voiceRelay {
+        await voiceRelay.receive(frame.event, data: frame.payload) { [weak self] event, data in
+          try await self?.sendVoice(event, data: data, id: id)
+        }
+      } else if frame.event == "voice.start",
+        let body = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] {
+        try? await publishSync("voice.state", payload: ["voice_session_id": body["voice_session_id"] as? String ?? "", "phase": "error"])
+      }
     } else if frame.event == "sync.request" {
       await onSync()
     } else if frame.event == "chat.send" {
@@ -297,6 +313,11 @@ public actor HomeLabClient {
       let control = try JSONDecoder().decode(HomeLabJobControl.self, from: frame.payload)
       Task { await onMobileJobControl(control) }
     }
+  }
+
+  private func sendVoice(_ event: String, data: Data, id: UUID) async throws {
+    guard generation == id, isConnected else { throw HomeLabError.disconnected }
+    try await send(event, topic: "homelab:main", data: data)
   }
 
   private func send(

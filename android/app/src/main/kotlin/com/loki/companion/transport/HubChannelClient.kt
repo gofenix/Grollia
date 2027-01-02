@@ -49,6 +49,45 @@ class HubChannelClient(
         return frame("sync.request", JsonObject(emptyMap()), ref, channel = home)
     }
 
+    private var voiceSession: String? = null
+    private var voiceFeed: ((String, JsonObject) -> Unit)? = null
+    private var voiceStart: String? = null
+
+    // Receiver only enqueues frames. Never wait for audio hardware on OkHttp's reader.
+    @Synchronized fun startVoice(session: String, thread: String, feed: (String, JsonObject) -> Unit): Boolean {
+        if (!homeReady || voiceSession != null) return false
+        val ref = refs.incrementAndGet().toString()
+        if (!frame("voice.start", buildJsonObject {
+            put("voice_session_id", session)
+            put("thread_id", thread)
+            put("sample_rate", 16000)
+        }, ref, channel = home)) return false
+        voiceSession = session
+        voiceFeed = feed
+        voiceStart = ref
+        return true
+    }
+
+    @Synchronized fun sendVoice(session: String, event: String, data: JsonObject): Boolean {
+        if (!homeReady || session != voiceSession || event !in listOf("voice.audio", "voice.barge_in")) return false
+        val payload = JsonObject(data + ("voice_session_id" to JsonPrimitive(session)))
+        return frame(event, payload, refs.incrementAndGet().toString(), channel = home)
+    }
+
+    @Synchronized fun stopVoice(session: String) {
+        if (session != voiceSession) return
+        if (homeReady) frame("voice.stop", buildJsonObject { put("voice_session_id", session) },
+            refs.incrementAndGet().toString(), channel = home)
+        clearVoice()
+    }
+
+    private fun clearVoice(failed: Boolean = false) {
+        if (failed) voiceFeed?.invoke("voice.state", buildJsonObject { put("phase", "error") })
+        voiceSession = null
+        voiceFeed = null
+        voiceStart = null
+    }
+
     private val chatRefs = mutableMapOf<String, String>()
 
     @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null, local: Boolean? = null,
@@ -144,6 +183,11 @@ class HubChannelClient(
             if (homeJoin == null || f[0].jsonPrimitive.contentOrNull != homeJoin) return
             when (event) {
                 "phx_reply" -> {
+                    if (ref != null && ref == voiceStart) {
+                        voiceStart = null
+                        if (payload.str("status") != "ok") clearVoice(failed = true)
+                        return
+                    }
                     if (ref == homeJoin) {
                         homeReady = payload.str("status") == "ok"
                         if (!homeReady) homeJoin = null else if (syncEnabled) sync()
@@ -164,6 +208,12 @@ class HubChannelClient(
                     homeReady = false
                     homeJoin = null
                     lost(ws)
+                }
+                "voice.state", "voice.caption", "voice.agent_audio" -> {
+                    if (homeReady && voiceSession != null && payload.str("voice_session_id") == voiceSession) {
+                        voiceFeed?.invoke(event, payload)
+                        if (event == "voice.state" && payload.str("phase") in listOf("ended", "error")) clearVoice()
+                    }
                 }
                 "chat.delta", "chat.final", "chat.failed", "jobs.snapshot", "jobs.event",
                 "bots.snapshot", "history.snapshot", "history.update" ->
@@ -204,6 +254,7 @@ class HubChannelClient(
         if (!networkChanged) {
             if (joined) api.selectFirst() else api.advance()
         }
+        clearVoice(failed = true)
         chatRefs.clear()
         homeJoin = null
         homeReady = false
@@ -220,6 +271,7 @@ class HubChannelClient(
     }
     @Synchronized fun close() {
         scope.cancel()
+        clearVoice(failed = true)
         chatRefs.clear()
         homeJoin = null
         homeReady = false
