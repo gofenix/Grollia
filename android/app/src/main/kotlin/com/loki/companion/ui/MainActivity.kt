@@ -1,20 +1,38 @@
 package com.loki.companion.ui
 
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.*
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import com.loki.companion.R
+
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.compose.foundation.*
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.unit.dp
+import androidx.activity.compose.*
+import androidx.activity.enableEdgeToEdge
 import com.loki.companion.protocol.Action
 
 class MainActivity : ComponentActivity() {
@@ -22,118 +40,197 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         overlay = Settings.canDrawOverlays(this)
+        Session.visible = true
         Session.foreground?.showOverlay()
+    }
+
+    override fun onPause() {
+        Session.visible = false
+        Session.foreground?.showOverlay()
+        super.onPause()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
-                Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.safeDrawingPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        var tab by remember { mutableIntStateOf(0) }
-                        Text("Loki Companion", style = MaterialTheme.typography.headlineSmall)
-                        Text(Session.status, style = MaterialTheme.typography.bodyMedium)
-                        TabRow(tab) {
-                            listOf("Pair & Status", "Home Lab", "Control Mac").forEachIndexed { i, label ->
-                                Tab(tab == i, { tab = i }, text = { Text(label) })
-                            }
-                        }
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            when (tab) { 0 -> pairing(); 1 -> homeLab(); else -> control() }
-                        }
-                        if (Session.paired) {
-                            if (Session.held) OutlinedButton(Session::resume, Modifier.fillMaxWidth()) { Text("Resume phone control") }
-                            Button(Session::stop, Modifier.fillMaxWidth().height(56.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
-                                Text("Emergency Stop")
-                            }
-                        }
+            LokiTheme {
+                Column(Modifier.safeDrawingPadding().imePadding()) {
+                    if (!Session.paired) Pairing() else Connected()
+                }
+            }
+        }
+    }
+
+    @Composable private fun Pairing() {
+        var url by rememberSaveable { mutableStateOf("") }
+        var code by remember { mutableStateOf("") }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Fox()
+            Spacer(Modifier.height(18.dp))
+            Text(t("Connect to your Mac", "连接到你的 Mac"), fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            Text(t("Find the address and code in Loki → Home Lab.", "在 Mac 的 Loki 设置中打开 Home Lab，获取地址和配对码。"),
+                fontSize = 14.sp, color = muted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            Spacer(Modifier.height(32.dp))
+            Field(url, t("Home Lab URL", "Home Lab 地址"), { url = it }, KeyboardType.Uri)
+            Spacer(Modifier.height(12.dp))
+            Field(code, t("6-digit pairing code", "六位配对码"), { code = it.filter { c -> c in '0'..'9' }.take(6) }, KeyboardType.Number)
+            Spacer(Modifier.height(20.dp))
+            ActionButton(if (Session.pairing) t("Connecting…", "连接中…") else t("Connect", "连接"),
+                !Session.pairing && url.isNotBlank() && code.length == 6) {
+                Session.pair(this@MainActivity, url, code)
+            }
+            if (Session.status.contains("failed")) Text(
+                if (Session.status.startsWith("Disconnected")) t("Disconnected locally. Revoke access on your Mac.", "已在本机断开，请在 Mac 上撤销配对。")
+                else t("Check the address and pairing code.", "请检查地址和配对码。"), Modifier.padding(top = 16.dp), color = muted)
+        }
+    }
+
+    @Composable private fun Connected() {
+        var page by rememberSaveable { mutableStateOf("chat") }
+        var from by rememberSaveable { mutableStateOf("chat") }
+        fun control() { from = page; page = "control" }
+        fun back() { page = if (page == "control") from else "chat" }
+        BackHandler(page != "chat") { back() }
+        val chat = page == "chat"
+        val settings = t("Settings", "设置")
+        val controlTitle = t("Control Mac", "控制 Mac")
+        val status = when {
+            Session.status == "Reconnecting" -> t("Reconnecting…", "重新连接中…")
+            Session.status == "Pairing…" -> t("Connecting…", "连接中…")
+            Session.status == "Home Lab request failed" -> t("Request failed", "请求失败")
+            Session.status == "Invalid Hub message" -> t("Invalid response", "响应异常")
+            !Session.macOnline -> t("Mac offline", "Mac 离线")
+            else -> t("Mac connected", "Mac 已连接")
+        }
+        Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Tool(if (chat) settings else t("Back", "返回"), { if (chat) page = "settings" else back() }) {
+                Symbol(if (chat) Glyph.Menu else Glyph.Back, 22)
+            }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(when (page) { "chat" -> "Loki"; "settings" -> settings; else -> controlTitle },
+                    fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                if (chat) Text(status, fontSize = 12.sp, color = muted)
+            }
+            if (Session.held) Tool(t("Resume control", "恢复控制"), Session::resume) { Symbol(Glyph.Resume) }
+            else Tool(t("Emergency stop", "紧急停止"), Session::stop) {
+                Box(Modifier.size(16.dp).background(stopRed, RoundedCornerShape(4.dp)))
+            }
+        }
+        when (page) {
+            "chat" -> Chat { control() }
+            "settings" -> Preferences(status) { control() }
+            else -> Control()
+        }
+    }
+
+    @Composable private fun Preferences(status: String, control: () -> Unit) {
+        var confirm by remember { mutableStateOf(false) }
+        val on = t("On", "已开启")
+        val off = t("Off", "未开启")
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Group {
+                Item(Glyph.Desktop, Session.mac, status)
+                HorizontalDivider(Modifier.padding(start = 49.dp))
+                Item(Glyph.Cursor, t("Control Mac", "控制 Mac"), action = control)
+            }
+            Text(t("Phone access", "手机权限"), Modifier.padding(start = 12.dp), fontSize = 14.sp, color = muted)
+            Group {
+                Item(Glyph.Access, t("Accessibility", "无障碍"), if (Session.accessible) on else off) {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+                HorizontalDivider(Modifier.padding(start = 49.dp))
+                Item(Glyph.Layers, t("Display over apps", "悬浮窗"), if (overlay) on else off) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    HorizontalDivider(Modifier.padding(start = 49.dp))
+                    Item(Glyph.Task, t("Notifications", "通知")) {
+                        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                        else startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
                     }
                 }
             }
+            Text(t("Accessibility lets your Mac control this phone. Display over apps keeps Stop and approval prompts available.",
+                "无障碍允许 Mac 控制手机。悬浮窗用于紧急停止和操作确认。"), Modifier.padding(horizontal = 12.dp), fontSize = 14.sp, color = muted)
+            Group { Item(Glyph.Exit, t("Unpair Mac", "取消配对")) { confirm = true } }
         }
+        if (confirm) AlertDialog({ confirm = false }, containerColor = paper,
+            title = { Text(t("Unpair Mac?", "取消与 Mac 配对？")) },
+            text = { Text(t("This ends remote control and clears this phone’s chat.", "这会结束远程控制，并清空手机上的对话。")) },
+            confirmButton = { TextButton({ Session.disconnect() }) { Text(t("Unpair", "取消配对")) } },
+            dismissButton = { TextButton({ confirm = false }) { Text(t("Cancel", "返回")) } })
     }
+}
 
-    @Composable private fun pairing() {
-        var url by remember { mutableStateOf("") }
-        var code by remember { mutableStateOf("") }
-        if (!Session.paired) {
-            OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("Hub URL") },
-                placeholder = { Text("https://hub.example.com") }, singleLine = true)
-            OutlinedTextField(code, { code = it.filter { ch -> ch in '0'..'9' }.take(6) },
-                Modifier.fillMaxWidth(), label = { Text("6-digit code") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-            Button({ Session.pair(this, url, code) }, enabled = !Session.pairing && url.isNotBlank() && code.length == 6) {
-                Text("Pair with Mac")
-            }
-            Text("QR scanning coming soon", style = MaterialTheme.typography.bodySmall)
-        } else {
-            Text(Session.mac, style = MaterialTheme.typography.titleMedium)
-            OutlinedButton(Session::disconnect) { Text("Revoke pairing") }
-        }
-        HorizontalDivider()
-        Text("Phone access", style = MaterialTheme.typography.titleMedium)
-        Text("Accessibility lets your Mac read and control apps. Overlay access shows Stop and local approvals.")
-        OutlinedButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) {
-            Text(if (Session.accessible) "✓ Accessibility enabled" else "Enable Accessibility")
-        }
-        OutlinedButton({ startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }) {
-            Text(if (overlay) "✓ Overlay enabled" else "Enable overlay")
-        }
+@Composable private fun Control() {
+    if (Session.held) {
+        Text(t("Tap ▶ to resume control.", "轻点 ▶ 恢复控制。"),
+            Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = muted)
+        return
     }
-
-    @Composable private fun homeLab() {
-        if (!Session.paired) { Text("Pair a Mac to start."); return }
-        var text by remember { mutableStateOf("") }
-        var error by remember { mutableStateOf(false) }
-        fun submit(sent: Boolean) {
-            error = !sent
-            if (sent) text = ""
+    val snapshot = Session.remote
+    var selected by remember(snapshot) { mutableStateOf<String?>(null) }
+    var text by remember(snapshot) { mutableStateOf("") }
+    val node = snapshot?.nodes?.find { it.id == selected }
+    val state = Session.controlStatus
+    val hint = when {
+        state == "observing" -> t("Allow access on your Mac.", "请在 Mac 上允许访问。")
+        state == "sending" -> t("Sending…", "正在发送…")
+        state == "executed" -> t("Action sent. Refresh to continue.", "操作已发送，刷新后继续。")
+        state == "lease_expired" -> t("Access expired. Refresh to reconnect.", "访问已过期，请刷新。")
+        state == "accessibility_unavailable" -> t("Allow Loki in System Settings → Privacy & Security → Device Control and Data Access (Accessibility on older macOS versions).", "请在 Mac 的系统设置 → 隐私与安全性 → 设备控制和数据访问（旧版为辅助功能）中允许 Loki。")
+        state == "permission_denied" -> t("Access declined on your Mac. Refresh to request again.", "Mac 已拒绝访问，刷新后可重新申请。")
+        state == "app_closed" -> t("The app closed. Open it on your Mac and refresh.", "应用已关闭，请在 Mac 上重新打开并刷新。")
+        state == "stale_observation" || state == "stale_generation" -> t("Window changed. Refresh to continue.", "窗口已变化，请刷新后继续。")
+        state == "confirmation_required" -> t("Confirm on your Mac.", "请在 Mac 上确认。")
+        state in listOf("explicit_stop", "held", "human_takeover") -> t("Control paused.", "控制已暂停。")
+        state == "connection_lost" || state == "offline" -> t("Mac disconnected.", "Mac 已断开。")
+        state.isNotEmpty() -> t("Unable to control this window. Refresh and try again.", "无法操作当前窗口，请刷新后重试。")
+        snapshot == null -> t("Approve access on your Mac to control one app.", "在 Mac 上批准后，即可控制所选应用。")
+        snapshot.nodes.isEmpty() -> t("No accessible controls in this window.", "此窗口没有可用控件。")
+        else -> snapshot.app.ifBlank { Session.mac }
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(hint, Modifier.padding(top = 12.dp), color = muted)
+        val actionTitle = when {
+            snapshot != null || state == "executed" -> t("Refresh", "刷新")
+            state.isEmpty() || state == "observing" -> t("Choose an app on Mac", "在 Mac 上选择应用")
+            else -> t("Retry", "重试")
         }
-        Text("Active Mac conversation", style = MaterialTheme.typography.titleMedium)
-        if (Session.reply.isNotEmpty()) Text(Session.reply)
-        OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text("Message or task") })
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button({ submit(Session.homeChat(text)) }, enabled = text.isNotBlank()) { Text("Send") }
-            OutlinedButton({ submit(Session.homeJob("start", text = text)) }, enabled = text.isNotBlank()) {
-                Text("Start task")
-            }
-        }
-        if (error) Text("Home Lab is offline. Try again when connected.", color = MaterialTheme.colorScheme.error)
-        Session.jobs.forEach { job ->
-            HorizontalDivider()
-            Text("${job.title} · ${job.status}")
-            if (job.status in listOf("queued", "running", "waiting", "paused")) {
-                val action = if (job.status in listOf("waiting", "paused")) "resume" else "pause"
-                Row {
-                    TextButton({ error = !Session.homeJob(action, job.id) }) { Text(action.replaceFirstChar { it.uppercase() }) }
-                    TextButton({ submit(Session.homeJob("steer", job.id, text)) }, enabled = text.isNotBlank()) { Text("Steer") }
-                    TextButton({ error = !Session.homeJob("cancel", job.id) }) { Text("Cancel") }
+        ActionButton(actionTitle, enabled = state != "sending", action = Session::observeMac)
+        if (node != null) {
+            if (node.editable) Field(text, t("Text to enter", "输入文字"), { text = it })
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (node.editable) Button({ Session.send(Action("ax.set_text", selected, text)) }, enabled = state != "sending") {
+                    Text(t("Set text", "写入文字"))
+                }
+                if (node.clickable) Button({ Session.send(Action("ax.click", selected)) }, enabled = state != "sending") {
+                    Text(t("Click", "点击"))
                 }
             }
         }
-    }
-
-    @Composable private fun control() {
-        var selected by remember(Session.remote) { mutableStateOf<String?>(null) }
-        var text by remember { mutableStateOf("") }
-        if (!Session.paired) { Text("Pair a Mac to start."); return }
-        Button(Session::observeMac) { Text("Observe Mac") }
-        val snapshot = Session.remote ?: return
-        Text(snapshot.app.ifBlank { Session.mac }, style = MaterialTheme.typography.titleMedium)
-        Text(selected?.let { "Target · $it" } ?: "Choose a node below")
-        OutlinedTextField(text, { text = it }, label = { Text("Text to set") })
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button({ Session.send(Action("ax.set_text", selected, text)) }, enabled = selected != null) { Text("Set text") }
-            OutlinedButton({ Session.send(Action("ax.click", selected)) }, enabled = selected != null) { Text("Click") }
-        }
-        snapshot.nodes.forEach { node ->
-            HorizontalDivider()
-            Text("${node.id} · ${node.role}  ${node.label}", Modifier.fillMaxWidth()
-                .clickable(enabled = node.enabled) { selected = node.id }.padding(vertical = 12.dp))
+        LazyColumn {
+            items(snapshot?.nodes.orEmpty(), key = { it.id }) { row ->
+                val role = when (row.role.removePrefix("AX")) {
+                    "Button" -> t("Button", "按钮")
+                    "TextField", "TextArea" -> t("Text field", "文本框")
+                    "StaticText" -> t("Text", "文字")
+                    else -> row.role.removePrefix("AX")
+                }
+                Row(Modifier.fillMaxWidth().clickable(enabled = row.enabled && (row.editable || row.clickable)) { selected = row.id }
+                    .heightIn(min = 52.dp).padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(row.label.ifBlank { role }, fontSize = 16.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        if (row.label.isNotBlank()) Text(role, fontSize = 13.sp, color = muted)
+                    }
+                    if (selected == row.id) Symbol(Glyph.Check)
+                }
+                HorizontalDivider()
+            }
         }
     }
 }

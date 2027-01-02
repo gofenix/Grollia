@@ -37,6 +37,12 @@ class SessionService : Service() {
         showOverlay()
     }
     fun showOverlay() {
+        if (Session.visible) {
+            overlay?.let { windows.removeView(it) }
+            overlay = null
+            resumeButton = null
+            return
+        }
         if (!Settings.canDrawOverlays(this) || overlay != null) return
         val button = Button(this).apply {
             text = "Stop Loki"

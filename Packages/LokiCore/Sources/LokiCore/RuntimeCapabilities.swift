@@ -240,7 +240,8 @@ public enum RuntimeCapabilities {
     completion: @escaping (Result<RouterQualification, Error>) -> Void) throws {
     cancelled = false
     try versionProbe.start(binary: binary, arguments: ["--version"], directory: directory,
-      timeout: .seconds(10), limit: 64 * 1024, unavailable: "无法读取 CLI 版本。",
+      timeout: .seconds(10), limit: 64 * 1024, environment: RuntimeDiscovery.launchEnvironment(runtime, binary: binary),
+      unavailable: "无法读取 CLI 版本。",
       timedOut: "CLI version probe timed out.", oversized: "CLI version output exceeded its size limit.",
       parse: { $0 }) { [weak self] versionResult in
       guard let self, !self.cancelled else { return }
@@ -249,7 +250,8 @@ public enum RuntimeCapabilities {
       case .success(let versionText):
         do {
           try self.helpProbe.start(binary: binary, arguments: ["--help"], directory: directory,
-            timeout: .seconds(10), limit: 1024 * 1024, unavailable: "无法读取 CLI 帮助。",
+            timeout: .seconds(10), limit: 1024 * 1024, environment: RuntimeDiscovery.launchEnvironment(runtime, binary: binary),
+            unavailable: "无法读取 CLI 帮助。",
             timedOut: "CLI help probe timed out.", oversized: "CLI help exceeded its size limit.",
             parse: { $0 }) { [weak self] helpResult in
             guard let self, !self.cancelled else { return }
@@ -386,7 +388,8 @@ public enum RuntimeCapabilities {
   public func start(binary: String, directory: String,
     completion: @escaping (Result<[RuntimeModel], Error>) -> Void) throws {
     try probe.start(binary: binary, arguments: ["--list-models"], directory: directory, timeout: .seconds(20),
-      limit: 4 * 1024 * 1024, unavailable: "无法读取 Pi 模型目录。", timedOut: "Pi model catalog timed out.",
+      limit: 4 * 1024 * 1024, environment: RuntimeDiscovery.launchEnvironment(.pi, binary: binary),
+      unavailable: "无法读取 Pi 模型目录。", timedOut: "Pi model catalog timed out.",
       oversized: "Pi model catalog exceeded its size limit.", parse: Self.parse, completion: completion)
   }
   public func cancel() { probe.cancel("Pi model catalog cancelled.") }

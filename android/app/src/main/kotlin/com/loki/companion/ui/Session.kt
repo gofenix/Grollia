@@ -19,53 +19,56 @@ object Session {
     val accessible get() = service != null
     var status by mutableStateOf("Not paired")
     var mac by mutableStateOf("")
-    var remote by mutableStateOf<RemoteSnapshot?>(null)
-    data class HomeJob(val id: String, val title: String, val status: String)
+    private val control = MacControl()
+    val remote get() = control.snapshot
+    data class HomeJob(val id: String, val title: String, val status: String, val message: String? = null)
     var jobs by mutableStateOf(emptyList<HomeJob>())
         private set
-    var reply by mutableStateOf("")
+    val conversation = Conversation()
+    val controlStatus get() = control.status
+    var macOnline by mutableStateOf(false)
         private set
-    private var requestId: String? = null
+    var visible = false
 
     fun homeChat(text: String): Boolean {
         val id = uuid()
-        if (connection?.channel?.sendChat(id, text) != true) return false
-        requestId = id
-        reply = "Waiting for Mac…"
+        if (!macOnline || connection?.channel?.sendChat(id, text) != true) return false
+        conversation.sent(id, text)
+        scope.launch(Dispatchers.Main) {
+            delay(120_000)
+            conversation.timeout(id)
+        }
         return true
     }
 
     fun homeJob(action: String, id: String? = null, text: String? = null) =
-        connection?.channel?.controlJob(action, id, text) == true
+        macOnline && connection?.channel?.controlJob(action, id, text) == true
 
     internal fun homeEvent(event: String, data: JsonObject) {
         when (event) {
-            "chat.delta", "chat.final" -> if (data.str("request_id") == requestId) {
-                reply = data.str("text").orEmpty().ifEmpty { "No reply from Mac." }
-                if (event == "chat.final") requestId = null
-            }
+            "chat.delta", "chat.final", "chat.failed" -> conversation.receive(
+                data.str("request_id") ?: return, event, data.str("text").orEmpty()
+            )
             "jobs.event" -> {
                 val id = data.str("job_id")?.takeIf { it.isNotBlank() } ?: return
-                val update = HomeJob(id, data.str("title") ?: return, data.str("status") ?: return)
+                val update = HomeJob(id, data.str("title") ?: return, data.str("status") ?: return, data.str("message"))
                 jobs = if (jobs.any { it.id == id }) jobs.map { if (it.id == id) update else it }
                        else jobs + update
             }
             "jobs.snapshot" -> jobs = (data["jobs"] as? JsonArray).orEmpty().mapNotNull {
                 val row = it as? JsonObject ?: return@mapNotNull null
                 HomeJob(row.str("job_id") ?: return@mapNotNull null,
-                    row.str("title").orEmpty(), row.str("status").orEmpty())
+                    row.str("title").orEmpty(), row.str("status").orEmpty(), row.str("message"))
             }
         }
     }
 
     var paired by mutableStateOf(false)
     var pairing by mutableStateOf(false)
-    var held by mutableStateOf(false)
+    val held get() = control.held
     @Volatile var foreground: SessionService? = null
     @Volatile private var connection: Connection? = null
     @Volatile private var observation: Pair<String, String>? = null
-    @Volatile private var remoteLease: Lease? = null
-    @Volatile private var macGeneration = 0L
 
     private class Connection(val api: PairingClient, val pair: Pairing, val id: String, val context: Context) {
         val peer = pair.paired_with.device_id
@@ -90,11 +93,15 @@ object Session {
                     DeviceHello(Build.MODEL, Capabilities(accessible), arbiter.generation, link.display(), connection_epoch = epoch)
                 }, { state ->
                     if (connection === link) {
-                        status = state
+                        if (state.startsWith("Hub rejected request")) control.reset(state)
+                        else status = state
                         if (state == "Reconnecting") {
+                            scope.launch(Dispatchers.Main) {
+                                if (connection === link) conversation.interrupt()
+                            }
                             preempt(Reason.connection_lost, false)
-                            remoteLease = null
-                            remote = null
+                            control.reset("connection_lost")
+                            macOnline = false
                         }
                     }
                 }, { event, data -> if (connection === link) receive(link, event, data) })
@@ -102,6 +109,7 @@ object Session {
                     context.startForegroundService(Intent(context, SessionService::class.java))
                     connection = link
                     paired = true
+                    pairing = false
                     mac = pair.paired_with.device_name
                     resume()
                 }
@@ -113,12 +121,11 @@ object Session {
                 link.channel.connect()
                 while (connection === link) {
                     runCatching { api.devices(pair.device_token).firstOrNull { it.device_id == link.peer } }
-                        .onSuccess { if (connection === link) mac = pair.paired_with.device_name +
-                            if (it?.online == true) " · online" else " · offline" }
+                        .onSuccess { if (connection === link) macOnline = it?.online == true }
                     delay(10_000)
                 }
             } catch (_: Exception) { status = "Pairing failed. Check the Hub URL and code." }
-            finally { pairing = false }
+            finally { if (!paired) pairing = false }
         }
     }
 
@@ -128,11 +135,11 @@ object Session {
         connection = null
         link.channel.close()
         paired = false
-        requestId = null
+        conversation.clear()
         jobs = emptyList()
-        reply = ""
-        remoteLease = null
-        remote = null
+        macOnline = false
+        control.generation = 0
+        control.reset("")
         mac = ""
         status = "Disconnected"
         link.context.stopService(Intent(link.context, SessionService::class.java))
@@ -152,17 +159,19 @@ object Session {
     fun interrupt() = preempt(Reason.permission_revoked)
     fun touch() {
         if (!paired || foreground?.modal == true || held) return
+        // The companion itself cannot be a remote target. Its own controls must
+        // remain tappable without constantly re-triggering a takeover.
+        if (visible && arbiter.state != com.loki.companion.execution.State.RUNNING) return
         preempt(if (executor.gestures.ambiguous(arbiter.generation)) Reason.voice_soft_hold else Reason.human_takeover)
     }
     fun stop() {
         preempt(Reason.explicit_stop)
-        connection?.send("device.preempt", preemptFields(Reason.explicit_stop, macGeneration))
-        remoteLease = null
-        remote = null
+        connection?.send("device.preempt", preemptFields(Reason.explicit_stop, control.generation))
+        control.reset("explicit_stop")
     }
     fun resume() {
         arbiter.resume()
-        held = false
+        control.resume()
         foreground?.updateHold()
         connection?.let { it.send("device.capabilities_changed", buildJsonObject {
             put("generation", arbiter.generation)
@@ -175,8 +184,10 @@ object Session {
     private fun preempt(reason: Reason, notify: Boolean = true) {
         val generation = arbiter.preempt(reason)
         observation = null
-        held = arbiter.state in listOf(com.loki.companion.execution.State.STOPPED,
-            com.loki.companion.execution.State.HUMAN_HELD, com.loki.companion.execution.State.SOFT_HELD)
+        if (arbiter.state in listOf(com.loki.companion.execution.State.STOPPED,
+            com.loki.companion.execution.State.HUMAN_HELD, com.loki.companion.execution.State.SOFT_HELD)) {
+            control.pause()
+        }
         foreground?.updateHold()
         if (notify) connection?.let { it.send("device.preempt", preemptFields(reason, generation), it.id) }
     }
@@ -186,21 +197,26 @@ object Session {
         val peer = p.str("source_device_id") == link.peer
         when (event) {
             "device.hello", "device.capabilities_changed" -> if (peer) {
-                macGeneration = p.str("generation")?.toLongOrNull() ?: macGeneration
-                mac = link.pair.paired_with.device_name + " · online"
+                control.generation = p.str("generation")?.toLongOrNull() ?: control.generation
+                macOnline = true
             }
             "device.preempt" -> {
                 val reason = Reason.valueOf(requireNotNull(p.str("reason")))
                 if (local || reason == Reason.connection_lost) preempt(reason, false)
                 if (!local) {
-                    remote = null
-                    remoteLease = null
-                    macGeneration = p.str("generation")?.toLongOrNull() ?: macGeneration
+                    control.reset(reason.name)
+                    if (reason == Reason.connection_lost) {
+                        macOnline = false
+                        scope.launch(Dispatchers.Main) {
+                            if (connection === link) conversation.interrupt()
+                        }
+                    }
+                    control.generation = p.str("generation")?.toLongOrNull() ?: control.generation
                 }
             }
             "lease.granted" -> {
                 val lease = wire.decodeFromJsonElement<Lease>(p)
-                if (!local && lease.holder_device_id == link.id) { remoteLease = lease; requestTree(link, lease) }
+                if (!local && lease.holder_device_id == link.id && control.granted(lease)) requestTree(link, lease)
                 if (local && lease.holder_device_id == link.peer) register(lease)
             }
             "lease.acquire" -> if (local && peer) scope.launch {
@@ -209,23 +225,25 @@ object Session {
             "lease.release" -> if (local && peer) preempt(Reason.lease_expired, false)
             "observation.request" -> if (local && peer) observeLocal(link, p)
             "device.command" -> if (local && peer) command(link, wire.decodeFromJsonElement(p))
-            "observation.snapshot" -> if (peer && local) {
-                remote = wire.decodeFromJsonElement<RemoteSnapshot>(p).also { macGeneration = it.generation }
+            "observation.snapshot" -> if (peer && local && !held) {
+                val error = p.str("error")
+                if (!error.isNullOrBlank()) control.reset(error)
+                else control.observed(wire.decodeFromJsonElement<RemoteSnapshot>(p))
             }
-            "observation.delta" -> if (peer && local) {
+            "observation.delta" -> if (peer && local && !held) {
                 val delta = wire.decodeFromJsonElement<Delta>(p)
                 val prev = remote
-                if (prev == null || prev.observation_id != delta.base_observation_id) observeMac()
+                if (prev == null) return
+                if (prev.observation_id != delta.base_observation_id) observeMac()
                 else {
                     val nodes = prev.nodes.associateBy { it.id }.toMutableMap()
                     delta.removed.forEach(nodes::remove)
                     delta.changed.forEach { nodes[it.id] = it }
-                    remote = prev.copy(nodes = nodes.values.toList(), generation = delta.generation,
-                        observation_id = delta.observation_id)
-                    macGeneration = delta.generation
+                    control.observed(prev.copy(nodes = nodes.values.toList(), generation = delta.generation,
+                        observation_id = delta.observation_id))
                 }
             }
-            "action.receipt" -> if (peer && local) status = "Mac · ${p.str("status")} · ${p.str("effect")}"
+            "action.receipt" -> if (peer && local) control.receipt(p)
         }
     }
 
@@ -279,26 +297,23 @@ object Session {
     }
 
     fun observeMac() {
+        if (!control.observe()) return
         val link = connection ?: return
-        val lease = remoteLease
-        if (lease == null || lease.expires_at_ms <= System.currentTimeMillis())
-            link.send("lease.acquire", JsonObject(emptyMap()))
-        else requestTree(link, lease)
+        val lease = control.lease
+        if (lease == null || lease.expires_at_ms <= System.currentTimeMillis()) {
+            if (!link.send("lease.acquire", JsonObject(emptyMap()))) control.reset("offline")
+        } else requestTree(link, lease)
     }
     private fun requestTree(link: Connection, lease: Lease) {
-        link.send("observation.request", buildJsonObject {
-            put("lease_id", lease.lease_id); put("generation", macGeneration)
+        if (held || control.lease != lease) return
+        if (!link.send("observation.request", buildJsonObject {
+            put("lease_id", lease.lease_id); put("generation", control.generation)
             put("max_nodes", 120); put("include_frame", false)
-        })
+        })) control.reset("offline")
     }
     fun send(action: Action) {
-        val snapshot = remote ?: return
-        val lease = remoteLease
-        if (lease == null || lease.expires_at_ms <= System.currentTimeMillis()) {
-            status = "Lease expired · Observe Mac again"
-            return
-        }
-        connection?.send("device.command", Command(uuid(), snapshot.generation, lease.lease_id,
-            snapshot.observation_id, action).fields())
+        val command = control.begin(action) ?: return
+        if (held) return
+        if (connection?.send("device.command", command.fields()) != true) control.reset("offline")
     }
 }

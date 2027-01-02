@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import LokiCore
 
 @MainActor final class HomeLabAppBridge {
@@ -7,6 +7,7 @@ import LokiCore
   private var threadID: UUID?
   private var process: HomeLabProcessController?
   private var runtime: URL?
+  private var desktop: HomeLabDesktop?
   private var client: HomeLabClient?
   private var credential: HomeLabCredential?
   private var lifecycle: Task<Void, Never>?
@@ -71,6 +72,8 @@ import LokiCore
   private func stop() async {
     monitor?.cancel()
     monitor = nil
+    desktop?.stop()
+    desktop = nil
     await client?.disconnect()
     client = nil
     credential = nil
@@ -126,6 +129,17 @@ import LokiCore
     }
     try Task.checkCancellation()
     credential = host
+    let desktop = HomeLabDesktop(
+      host: Self.hostID, session: host.sessionID,
+      authorize: { [weak self] peer in
+        guard let self, self.generation == id else { return nil }
+        return await self.approveDesktop(peer)
+      },
+      send: { [weak self] event, data in
+        guard let self, self.generation == id else { return }
+        try? await self.client?.sendDeviceEvent(event, envelope: data)
+      })
+    self.desktop = desktop
     let socket = HomeLabClient(
       onMobileChat: { [weak self] request in
         await self?.chat(request, id: id)
@@ -135,6 +149,16 @@ import LokiCore
       },
       deviceHello: {
         try? Self.envelope(host, target: Self.hostID, hello: true)
+      },
+      onConnectionLost: { await desktop.stop() },
+      onDeviceEvent: { event, data in
+        // A user's touch on Android stops control of the phone, not its control of the Mac.
+        if event == "device.preempt",
+          let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          message["device_id"] as? String != Self.hostID,
+          let reason = message["reason"] as? String,
+          !["connection_lost", "permission_revoked", "explicit_stop"].contains(reason) { return }
+        await desktop.receive(event, data: data)
       })
     client = socket
     try await socket.connect(host)
@@ -161,6 +185,35 @@ import LokiCore
         if id == generation { model.errorMessage = error.localizedDescription }
       }
     }
+  }
+
+  private func approveDesktop(_ peer: String) async -> NSRunningApplication? {
+    guard let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }),
+      window.attachedSheet == nil, !Task.isCancelled else { return nil }
+    let apps = NSWorkspace.shared.runningApplications.filter {
+      $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+    }.sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+    guard !apps.isEmpty else { return nil }
+    let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 28), pullsDown: false)
+    for app in apps {
+      menu.addItem(withTitle: "\(app.localizedName ?? "App") · \(app.processIdentifier)")
+    }
+    let alert = NSAlert()
+    let name = model.peers.first { $0.id == peer }?.name ?? "Android"
+    alert.messageText = "允许“\(name)”控制一个应用？"
+    alert.informativeText = "设备 \(peer.prefix(8)) 可读取所选应用的控件、点击和输入文字。授权最长 30 秒，移动鼠标或按键即可停止。"
+    alert.accessoryView = menu
+    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "允许")
+    let sheet = alert.window
+    let response = await withTaskCancellationHandler {
+      await alert.beginSheetModal(for: window)
+    } onCancel: {
+      Task { @MainActor in sheet.sheetParent?.endSheet(sheet, returnCode: .cancel) }
+    }
+    guard !Task.isCancelled, response == .alertSecondButtonReturn,
+      apps.indices.contains(menu.indexOfSelectedItem) else { return nil }
+    return apps[menu.indexOfSelectedItem]
   }
 
   private func refresh() async throws {
@@ -197,6 +250,7 @@ import LokiCore
 
   private func revoke(_ peer: String) async throws {
     guard let client, let credential else { return }
+    desktop?.stop(peer: peer)
     try await client.revoke(deviceID: peer, token: credential.deviceToken)
     try await refresh()
   }
@@ -213,8 +267,13 @@ import LokiCore
       message["device_kind"] = "mac_desktop"
       message["connection_epoch"] = Int(Date().timeIntervalSince1970 * 1000)
       message["capabilities"] =
-        ["actions": [String](), "frames": false, "accessibility": false] as [String: Any]
-      message["display"] = ["display_epoch": 0]
+        ["actions": ["ax.click", "ax.set_text"], "frames": false, "accessibility": AXIsProcessTrusted()] as [String: Any]
+      message["name"] = Host.current().localizedName ?? "Mac"
+      let display = CGMainDisplayID()
+      message["display"] = [
+        "display_epoch": 0, "width": max(1, CGDisplayPixelsWide(display)),
+        "height": max(1, CGDisplayPixelsHigh(display)), "scale": 1,
+      ]
     } else {
       message["reason"] = "explicit_stop"
       message["released_inputs"] = [String]()
@@ -224,6 +283,7 @@ import LokiCore
 
   private func preempt(_ peer: String) async throws {
     guard let client, let credential else { return }
+    desktop?.stop(peer: peer)
     try await client.sendDeviceEvent(
       "device.preempt", envelope: Self.envelope(credential, target: peer, hello: false))
   }
@@ -235,7 +295,7 @@ import LokiCore
 
   private func chat(_ request: HomeLabChatRequest, id: UUID) async {
     guard generation == id, let client else { return }
-    guard let thread = currentThread, let reply = store?.homeLabSend(request.text, in: thread)
+    guard let thread = currentThread, let reply = await store?.homeLabSend(request.text, in: thread, whileConnected: { self.generation == id })
     else {
       try? await client.publishChatFinal(
         .init(requestID: request.requestID, text: "请在 Mac 上打开可用的单聊后重试。"))
@@ -243,7 +303,7 @@ import LokiCore
     }
     var previous = ""
     while generation == id {
-      let text = reply.text
+      let text = reply.text.isEmpty ? (reply.run?.errorMessage ?? "") : reply.text
       let frame = HomeLabChatRequest(
         requestID: request.requestID, text: text, threadID: thread.id.uuidString)
       if reply.run?.status != .running {

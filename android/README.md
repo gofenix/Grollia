@@ -10,7 +10,7 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The JVM
 
 ## Home Lab feed
 
-Call `HubChannelClient.enableHomeLab` with an event callback to join the Mac feed on the existing socket. The callback receives chat.delta, chat.final, jobs.snapshot and jobs.event. Use `sendChat` or `controlJob` once joined. A true return value means the socket queued the frame. The Home Lab tab shows the latest reply to this phone and the current task list. It sends messages and task controls to the active direct conversation on the Mac. Run `python3 protocol/live.py` from the repository root to exercise both channels together.
+Call `HubChannelClient.enableHomeLab` with an event callback to join the Mac feed on the existing socket. The callback receives chat.delta, chat.final, jobs.snapshot and jobs.event. Use `sendChat` or `controlJob` once joined. A true return value means the socket queued the frame. After pairing, chat shows the current phone session’s messages, streamed replies, and task list. Use + for background work or Mac control, and the menu for access settings. It sends messages and task controls to the active direct conversation on the Mac. Run `python3 protocol/live.py` from the repository root to exercise both channels together.
 
 ## Session behavior
 

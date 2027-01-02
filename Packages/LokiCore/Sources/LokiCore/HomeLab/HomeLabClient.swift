@@ -44,6 +44,7 @@ public actor HomeLabClient {
   private let onMobileChat: @Sendable (HomeLabChatRequest) async -> Void
   private let onMobileJobControl: @Sendable (HomeLabJobControl) async -> Void
   private let deviceHello: @Sendable () -> Data?
+  private let onConnectionLost: @Sendable () async -> Void
   private let onDeviceEvent: @Sendable (String, Data) async -> Void
   private var socket: (any HomeLabSocket)?
   private var reader: Task<Void, Never>?
@@ -61,6 +62,7 @@ public actor HomeLabClient {
     onMobileChat: @escaping @Sendable (HomeLabChatRequest) async -> Void = { _ in },
     onMobileJobControl: @escaping @Sendable (HomeLabJobControl) async -> Void = { _ in },
     deviceHello: @escaping @Sendable () -> Data? = { nil },
+    onConnectionLost: @escaping @Sendable () async -> Void = {},
     onDeviceEvent: @escaping @Sendable (String, Data) async -> Void = { _, _ in }
   ) {
     self.baseURL = baseURL
@@ -68,6 +70,7 @@ public actor HomeLabClient {
     self.onMobileChat = onMobileChat
     self.onMobileJobControl = onMobileJobControl
     self.deviceHello = deviceHello
+    self.onConnectionLost = onConnectionLost
     self.onDeviceEvent = onDeviceEvent
   }
 
@@ -195,7 +198,10 @@ public actor HomeLabClient {
           try await self?.handle(frame, id: id)
         }
       } catch {
-        if !Task.isCancelled { await self?.scheduleReconnect(credential, id: id, delay: 1) }
+        if !Task.isCancelled {
+          await self?.onConnectionLost()
+          await self?.scheduleReconnect(credential, id: id, delay: 1)
+        }
       }
     }
     if let snapshot { try await publishJobsSnapshot(snapshot) }

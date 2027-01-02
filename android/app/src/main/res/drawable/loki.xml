@@ -1,0 +1,4 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="56dp" android:height="56dp" android:viewportWidth="100" android:viewportHeight="100">
+    <!-- Geometry shared with LokiMarkSilhouette in AvatarView.swift -->
+    <path android:fillColor="#171717" android:fillType="evenOdd" android:pathData="M16,36 C19,29 13,26 15,16 C16,9 19,6 24,9 C29,11 34,17 38,24 C40,27 43,25 47,24 C53,22 57,26 61,24 C65,19 70,12 75,11 C79,10 81,13 81,17 C83,25 76,32 77,37 C82,45 82,52 81,59 C80,63 76,66 78,69 C81,73 87,69 93,65 C96,63 98,65 96,68 C92,78 83,84 72,87 C58,93 45,93 31,89 C18,87 8,80 5,72 C0,60 6,49 16,36 Z M29,45 C31,40 41,41 39,48 L37,57 C35,63 25,60 27,54 Z M47,50 C52,42 61,42 66,48 C69,51 65,55 62,52 C59,49 55,49 52,53 C49,56 45,54 47,50 Z"/>
+</vector>

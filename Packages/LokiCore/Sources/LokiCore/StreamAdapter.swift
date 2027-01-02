@@ -411,7 +411,9 @@ public enum StreamProtocol {
     awaitingProcessExit = true
     do {
       try process.start(
-      binary: binary, arguments: arguments, directory: directory, environment: environment.merging(extraEnvironment) { _, new in new },
+      binary: binary, arguments: arguments, directory: directory,
+      environment: RuntimeDiscovery.launchEnvironment(runtime, binary: binary,
+        base: environment.merging(extraEnvironment) { _, new in new }),
       receive: { [weak self] in self?.receive($0) },
       exited: { [weak self] status in
         guard let self else { return }

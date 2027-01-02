@@ -27,12 +27,18 @@ class HubChannelClient(
         frame("phx_join", JsonObject(emptyMap()), ref, channel = home)
     }
 
-    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null) =
-        homeReady && frame("chat.send", buildJsonObject {
+    private val chatRefs = mutableMapOf<String, String>()
+
+    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null): Boolean {
+        val ref = refs.incrementAndGet().toString()
+        val sent = homeReady && frame("chat.send", buildJsonObject {
             put("request_id", requestId)
             put("text", text)
             threadId?.let { put("thread_id", it) }
-        }, refs.incrementAndGet().toString(), channel = home)
+        }, ref, channel = home)
+        if (sent) chatRefs[ref] = requestId
+        return sent
+    }
 
     @Synchronized fun controlJob(action: String, jobId: String? = null, text: String? = null) =
         homeReady && frame("jobs.control", buildJsonObject {
@@ -117,11 +123,16 @@ class HubChannelClient(
                         homeReady = payload.str("status") == "ok"
                         if (!homeReady) homeJoin = null
                     }
-                    if (payload.str("status") != "ok") status("Home Lab request failed")
+                    val chat = chatRefs.remove(ref)
+                    if (payload.str("status") != "ok") {
+                        if (chat != null) homeFeed?.invoke("chat.failed", buildJsonObject { put("request_id", chat) })
+                        else status("Home Lab request failed")
+                    }
                 }
                 "phx_close", "phx_error" -> {
                     homeReady = false
                     homeJoin = null
+                    lost(ws)
                 }
                 "chat.delta", "chat.final", "jobs.snapshot", "jobs.event" ->
                     if (homeReady) homeFeed?.invoke(event, payload)
@@ -152,6 +163,7 @@ class HubChannelClient(
     }
     @Synchronized private fun lost(ws: WebSocket) {
         if (ws !== socket) return
+        chatRefs.clear()
         homeJoin = null
         homeReady = false
         joined = false
@@ -166,6 +178,7 @@ class HubChannelClient(
     }
     @Synchronized fun close() {
         scope.cancel()
+        chatRefs.clear()
         homeJoin = null
         homeReady = false
         joined = false

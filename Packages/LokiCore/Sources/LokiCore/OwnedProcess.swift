@@ -205,11 +205,12 @@ extension OwnedProcess {
   private let capture = OwnedProcess.Capture()
   private var terminal = false
   func start(binary: String, arguments: [String], directory: String, timeout: Duration, limit: Int,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
     unavailable: String, timedOut: String, oversized: String, parse: @escaping (String) -> Value,
     completion: @escaping (Result<Value, Error>) -> Void) throws {
     guard !terminal else { return }
     try capture.start(binary: binary, arguments: arguments, workdir: directory, timeout: timeout,
-      limit: limit) { [weak self] result in
+      limit: limit, environment: environment) { [weak self] result in
       self?.terminal = true
       completion(result.flatMap { output in
         guard output.status == 0, let text = String(data: output.output, encoding: .utf8)
@@ -261,6 +262,22 @@ struct ExecutableIdentity: Equatable {
 }
 
 public enum RuntimeDiscovery {
+  /// Finder does not import shell startup files. Preserve the caller's PATH
+  /// (especially the per-session loki-ctl directory) before interpreter fallbacks.
+  static func launchEnvironment(_ runtime: RuntimeKind, binary: String,
+    base: [String: String] = ProcessInfo.processInfo.environment
+  ) -> [String: String] {
+    guard runtime == .pi else { return base }
+    var result = base
+    var paths = (base["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+    let folder = URL(filePath: binary).deletingLastPathComponent().path
+    for path in [folder, "/opt/homebrew/bin", "/usr/local/bin"] where !paths.contains(path) && !path.contains(":") {
+      paths.append(path)
+    }
+    result["PATH"] = paths.joined(separator: ":")
+    return result
+  }
+
   private struct DiscoveryKey: Hashable, Sendable {
     let runtime: RuntimeKind
     let path: String

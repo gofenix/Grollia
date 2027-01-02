@@ -24,6 +24,17 @@ data class Capabilities(
 @Serializable
 data class DeviceHello(val name: String, val capabilities: Capabilities, val generation: Long,
                        val display: Display, val device_kind: String = "android_phone", val connection_epoch: Long = 1)
+// The v1 peer hello permits a partial display and no friendly name. Keep
+// those fields optional only on receive; Android still publishes all metrics.
+@Serializable
+private data class PeerHello(
+    val device_kind: String, val connection_epoch: Long, val capabilities: JsonObject,
+    val display: PeerDisplay, val generation: Long? = null, val name: String? = null
+)
+@Serializable
+private data class PeerDisplay(
+    val width: Int? = null, val height: Int? = null, val scale: Float? = null, val display_epoch: Long? = null
+)
 @Serializable
 data class Action(
     val kind: String, val node_id: String? = null, val text: String? = null,
@@ -50,7 +61,8 @@ data class Display(val width: Int, val height: Int, val scale: Float, val displa
 data class Lease(val lease_id: String, val expires_at_ms: Long, val holder_device_id: String)
 @Serializable
 data class RemoteNode(val id: String, val role: String, val label: String = "",
-                      val bounds: List<Int> = emptyList(), val enabled: Boolean = true)
+                      val bounds: List<Int> = emptyList(), val enabled: Boolean = true,
+                      val clickable: Boolean = true, val editable: Boolean = true)
 @Serializable
 data class RemoteSnapshot(val observation_id: String, val generation: Long,
                           val nodes: List<RemoteNode>, val app: String = "")
@@ -69,7 +81,13 @@ fun JsonObject.validatedEnvelope(): Envelope {
     require(envelope.session_id.isNotEmpty() && envelope.source_device_id.isNotEmpty() && envelope.device_id.isNotEmpty())
     when (envelope.type) {
         "device.hello" -> {
-            val hello = wire.decodeFromJsonElement<DeviceHello>(this)
+            val hello = wire.decodeFromJsonElement<PeerHello>(this)
+            require((hello.display.width ?: 1) > 0 && (hello.display.height ?: 1) > 0)
+            require((hello.display.display_epoch ?: 0) >= 0 && (hello.generation ?: 0) >= 0)
+            hello.capabilities["actions"]?.let { wire.decodeFromJsonElement<List<String>>(it) }
+            for (key in listOf("accessibility", "frames")) {
+                hello.capabilities[key]?.let { wire.decodeFromJsonElement<Boolean>(it) }
+            }
             require("connection_epoch" in this && hello.connection_epoch >= 0 && hello.device_kind in listOf("mac_desktop", "android_phone"))
         }
         "device.command" -> {

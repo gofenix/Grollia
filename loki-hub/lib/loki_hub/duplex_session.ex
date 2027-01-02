@@ -154,7 +154,8 @@ defmodule LokiHub.DuplexSession do
   defp dispatch(st, event, src, target, p)
        when event in ["action.receipt", "observation.snapshot", "observation.delta"] do
     if target == src or st.peers[target] do
-      broadcast(st, src, p)
+      # Addressed observations and receipts are private to their requester.
+      if target == src, do: broadcast(st, src, p), else: send(st.peers[target], {:event, p})
 
       st = remember_generation(st, src, p)
 

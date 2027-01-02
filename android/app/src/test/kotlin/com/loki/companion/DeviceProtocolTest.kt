@@ -29,6 +29,19 @@ class DeviceProtocolTest {
         assertEquals(Capabilities(true), hello.capabilities)
         assertEquals("best_effort", hello.fields().getValue("capabilities").jsonObject.str("human_takeover"))
     }
+    @Test fun macHelloWithOnlyDisplayEpochIsValidAndStillRequiresEnvelope() {
+        val mac = JsonObject((fixture("device_hello_android") - "name") + mapOf(
+            "device_kind" to JsonPrimitive("mac_desktop"),
+            "display" to buildJsonObject { put("display_epoch", 0) }
+        ))
+        assertEquals("device.hello", mac.validatedEnvelope().type)
+        for (key in listOf("display", "capabilities", "device_kind", "session_id", "connection_epoch")) {
+            assertThrows(IllegalArgumentException::class.java) { JsonObject(mac - key).validatedEnvelope() }
+        }
+        val invalid = JsonObject(mac + ("display" to buildJsonObject { put("width", 0) }))
+        assertThrows(IllegalArgumentException::class.java) { invalid.validatedEnvelope() }
+    }
+
     @Test fun commandsAndReceiptsRoundTrip() {
         for (name in listOf("device_command_click", "device_command_set_text", "action_receipt_executed")) {
             val p = fixture(name)

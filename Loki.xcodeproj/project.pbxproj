@@ -1,6 +1,6 @@
 // !$*UTF8*$!
 { archiveVersion = 1; classes = {}; objectVersion = 56; objects = {
-000000000000000000003000 = { isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); name = "Bundle Home Lab"; runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/sh; shellScript = "sh \"$SRCROOT/loki-hub/bundle.sh\""; };
+000000000000000000003000 = { isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); name = "Bundle Home Lab"; outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/loki-hub.tar.gz"); runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/sh; shellScript = "sh \"$SRCROOT/loki-hub/bundle.sh\""; };
 000000000000000000000064 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LokiApp.swift; sourceTree = "<group>"; };
 0000000000000000000000C8 = { isa = PBXBuildFile; fileRef = 000000000000000000000064; };
 000000000000000000000065 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };

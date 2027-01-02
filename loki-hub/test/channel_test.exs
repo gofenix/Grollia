@@ -87,6 +87,35 @@ defmodule LokiHub.ChannelTest do
     end
   end
 
+  test "addressed observations and receipts only reach the requester", ctx do
+    {:ok, invitation} = Pairing.invite(ctx.h.device_token)
+    {:ok, other} = Pairing.claim(Map.put(peer(invitation.pair_code), "device_id", "other"))
+    {:ok, s} = connect(UserSocket, %{"token" => other.device_token})
+    {:ok, _, third} = subscribe_and_join(s, "device:session:" <> other.session_id, %{})
+
+    hello =
+      Map.merge(fixture("device_hello_android"), %{
+        "source_device_id" => "other",
+        "device_id" => "other"
+      })
+
+    event(third, hello)
+
+    for fixture_name <- [
+          "observation_snapshot",
+          "observation_delta",
+          "action_receipt_stale_generation"
+        ] do
+      payload =
+        Map.merge(fixture(fixture_name), %{"source_device_id" => "mac", "device_id" => "android"})
+
+      type = payload["type"]
+      event(ctx.mac, payload)
+      assert_push(^type, %{"device_id" => "android"})
+      refute_push(^type, _, 50)
+    end
+  end
+
   test "lease conflict, capabilities, soft hold and takeover", ctx do
     grant = acquire(ctx.mac, "android")
     assert %{reason: "lease_conflict"} = acquire(ctx.android, "android", :error)

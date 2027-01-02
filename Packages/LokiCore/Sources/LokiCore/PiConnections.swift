@@ -78,9 +78,7 @@ public struct PiConnector: Identifiable, Equatable, Sendable {
     var environment = environment
     environment["PI_CODING_AGENT_DIR"] = agentDirectory.path
     if let binary {
-      let path = environment["PATH"] ?? "/usr/bin:/bin"
-      environment["PATH"] = URL(filePath: binary).deletingLastPathComponent().path
-        + ":/opt/homebrew/bin:/usr/local/bin:" + path
+      environment = RuntimeDiscovery.launchEnvironment(.pi, binary: binary, base: environment)
     }
     self.environment = environment
   }

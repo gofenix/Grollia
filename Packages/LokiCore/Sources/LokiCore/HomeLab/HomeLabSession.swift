@@ -8,10 +8,22 @@ extension SessionStore {
     return thread
   }
 
-  public func homeLabSend(_ text: String, in thread: ChatThread) -> Message? {
-    let before = thread.orderedMessages.last?.sequence ?? -1
-    guard send(text, in: thread, preservingDraft: true) else { return nil }
-    return thread.orderedMessages.last { $0.role == .assistant && $0.sequence > before }
+  /// A busy CLI may persist an input before it starts its reply. Correlate by
+  /// message identity so another turn or a background worker cannot answer it.
+  public func homeLabSend(_ text: String, in thread: ChatThread,
+    whileConnected: @MainActor () -> Bool
+  ) async -> Message? {
+    let input = UUID(), reply = UUID()
+    guard send(text, in: thread, preservingDraft: true, userMessageID: input, assistantMessageID: reply)
+    else { return nil }
+    while whileConnected() && !Task.isCancelled && !thread.archived {
+      if let response = thread.messages.first(where: {
+        $0.id == reply || ($0.role == .assistant && !$0.isWorkerTask && $0.sourceMessageIDs?.contains(input) == true)
+      }) { return response }
+      guard thread.messages.first(where: { $0.id == input })?.delivery == .pending else { return nil }
+      try? await Task.sleep(for: .milliseconds(200))
+    }
+    return nil
   }
 
   public func homeLabControl(_ command: HomeLabJobControl, in thread: ChatThread) {

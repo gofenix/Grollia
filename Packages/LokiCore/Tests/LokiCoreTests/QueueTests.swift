@@ -108,6 +108,27 @@ import Testing
   }
 
   /// A colleague reads everything you said before answering.
+  @Test func homeLabWaitsForItsOwnQueuedReply() async throws {
+    let (container, store, holding, thread) = try setup()
+    defer { withExtendedLifetime(container) {} }
+    #expect(store.send("desktop", in: thread))
+    thread.draft = "unsent"
+    let result = Task { @MainActor in
+      await store.homeLabSend("mobile", in: thread, whileConnected: { true })?.id
+    }
+    for _ in 0..<100 where !thread.messages.contains(where: { $0.text == "mobile" }) {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    holding.finish("desktop response")
+    let id = try #require(await result.value)
+    let reply = try #require(thread.messages.first { $0.id == id })
+    #expect(reply.id != thread.orderedMessages.first { $0.role == .assistant }?.id)
+    #expect(thread.draft == "unsent")
+    holding.finish("mobile response")
+    for _ in 0..<200 where store.isBusy(thread) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(reply.text == "mobile response")
+  }
+
   @Test func queuedMessagesAreAnsweredTogetherAfterTheTurn() async throws {
     let (container, store, holding, thread) = try setup()
     defer { withExtendedLifetime(container) {} }
