@@ -5,14 +5,49 @@ import Synchronization
 /// Only the stdin reader submits requests. Each operation drains its predecessor
 /// before accessing MLX. Cancellation itself never waits behind a GPU operation.
 public final class WorkerServer {
+  private let asr = LocalMLXASREngine()
   private let engine = LocalMLXEngine()
   private let output: WorkerOutput
   private var current: (id: String, task: Task<Void, Never>)?
 
   public init(output: FileHandle) { self.output = WorkerOutput(output) }
 
+  private func submitAudio(_ request: ASRRequest) {
+    let previous = current?.task
+    if request.op == .unload { previous?.cancel() }
+    let task = Task.detached { [asr, output] in
+      await previous?.value
+      do {
+        try Task.checkCancellation()
+        switch request.op {
+        case .load:
+          guard let path = request.directory, path.hasPrefix("/") else { throw LocalMLXError.invalid("directory") }
+          try await asr.load(.init(directory: URL(filePath: path)))
+          output.write(.init(id: request.id, event: .ready, memoryBytes: await asr.memoryBytes))
+        case .transcribe:
+          guard let pcm = request.pcm16 else { throw LocalMLXError.invalid("pcm16") }
+          let text = try await asr.transcribe(pcm, rate: request.sampleRate ?? 16000)
+          try Task.checkCancellation()
+          output.write(.init(id: request.id, event: .done, memoryBytes: await asr.memoryBytes, text: text))
+        case .unload:
+          await asr.unload()
+          output.write(.init(id: request.id, event: .done, memoryBytes: 0))
+        }
+      } catch {
+        output.write(.init(id: request.id, event: .error, memoryBytes: await asr.memoryBytes,
+          message: error.localizedDescription))
+      }
+    }
+    current = (request.id, task)
+  }
+
   public func submit(_ line: String) {
-    guard let request = try? JSONDecoder().decode(MLXRequest.self, from: Data(line.utf8)) else {
+    let data = Data(line.utf8)
+    guard let request = try? JSONDecoder().decode(MLXRequest.self, from: data) else {
+      if let audio = try? JSONDecoder().decode(ASRRequest.self, from: data) {
+        submitAudio(audio)
+        return
+      }
       output.write(.init(id: "", event: .error, message: "Invalid request"))
       return
     }
@@ -24,7 +59,7 @@ public final class WorkerServer {
     let previous = current
     let cancel = request.op == .cancel && request.requestID == previous?.id
     if cancel || request.op == .unload || request.op == .shutdown { previous?.task.cancel() }
-    let task = Task.detached { [engine, output] in
+    let task = Task.detached { [engine, asr, output] in
       await previous?.task.value
       @Sendable func emit(_ event: MLXResponse.Event, memoryBytes: Int? = nil, text: String? = nil,
         metrics: MLXResponse.Metrics? = nil, message: String? = nil) {
@@ -62,6 +97,7 @@ public final class WorkerServer {
           break // Handled synchronously above.
         case .unload, .shutdown:
           await engine.unload()
+          await asr.unload()
           emit(.done, memoryBytes: 0)
           if request.op == .shutdown { exit(EXIT_SUCCESS) }
         }
