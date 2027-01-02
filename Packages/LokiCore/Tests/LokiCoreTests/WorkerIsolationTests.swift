@@ -60,7 +60,7 @@ import Testing
         $0.role == .assistant && $0.dispatchedTask == nil
       })
     else { return nil }
-    reply.text = "On it.\(DispatchMarker.open){\"task\": \"\(task)\"}\(DispatchMarker.close)"
+    reply.text = "On it.⟦dispatch⟧{\"task\": \"\(task)\"}⟦/dispatch⟧"
     store.apply(.done, reply: reply, thread: thread)
     #expect(!thread.messages.contains { $0.dispatchedTask == task })
     _ = try? store.applyExplicitCommand("/loki start " + task, in: thread, sourceIDs: reply.sourceMessageIDs ?? [])
@@ -339,7 +339,7 @@ import Testing
         $0.role == .assistant && $0.dispatchedTask == nil
       })
     else { return nil }
-    reply.text = "On it.\(DispatchMarker.open){\"task\": \"\(task)\"}\(DispatchMarker.close)"
+    reply.text = "On it.⟦dispatch⟧{\"task\": \"\(task)\"}⟦/dispatch⟧"
     store.apply(.done, reply: reply, thread: thread)
     #expect(!thread.messages.contains { $0.dispatchedTask == task })
     _ = try? store.applyExplicitCommand("/loki start " + task, in: thread, sourceIDs: reply.sourceMessageIDs ?? [])
@@ -373,13 +373,13 @@ import Testing
     let worker = try #require(dispatch(store, in: thread, task: "查日程"))
     let workersBefore = thread.orderedMessages.filter { $0.dispatchedTask != nil }.count
 
-    worker.text = "Done.\(DispatchMarker.open){\"task\": \"再查一次\"}\(DispatchMarker.close)"
+    worker.text = "Done.⟦dispatch⟧{\"task\": \"再查一次\"}⟦/dispatch⟧"
     store.apply(.done, reply: worker, thread: thread)
 
     let workersAfter = thread.orderedMessages.filter { $0.dispatchedTask != nil }.count
     #expect(workersAfter == workersBefore)
     // Raw agent output is preserved as inert text.
-    #expect(worker.text.contains(DispatchMarker.open))
+    #expect(worker.text.contains("⟦dispatch⟧"))
   }
 
   /// The reader's stop reaches background work too.
@@ -506,7 +506,7 @@ import Testing
     // Turn 1 hands work off.
     #expect(store.send("查一下", in: thread))
     let first = try #require(thread.orderedMessages.last { $0.role == .assistant })
-    first.text = "On it.\(DispatchMarker.open){\"task\": \"查东西\"}\(DispatchMarker.close)"
+    first.text = "On it.⟦dispatch⟧{\"task\": \"查东西\"}⟦/dispatch⟧"
     recorder.finish("")
     _ = try store.applyExplicitCommand("/loki start 查东西", in: thread)
 
@@ -523,10 +523,10 @@ import Testing
 
   /// It is sent once, not on every turn afterwards.
   private func waitForWake(_ recorder: Recorder) async throws {
-    for _ in 0..<150 where recorder.prompts.last?.contains("Background job updates:") != true {
+    for _ in 0..<150 where recorder.prompts.last?.contains("Event update:") != true {
       try await Task.sleep(for: .milliseconds(10))
     }
-    try #require(recorder.prompts.last?.contains("Background job updates:") == true)
+    try #require(recorder.prompts.last?.contains("Event update:") == true)
   }
 
   @Test func aWorkerResultIsNotRepeatedEveryTurn() async throws {
@@ -541,7 +541,7 @@ import Testing
 
     #expect(store.send("查一下", in: thread))
     let first = try #require(thread.orderedMessages.last { $0.role == .assistant })
-    first.text = "On it.\(DispatchMarker.open){\"task\": \"查东西\"}\(DispatchMarker.close)"
+    first.text = "On it.⟦dispatch⟧{\"task\": \"查东西\"}⟦/dispatch⟧"
     recorder.finish("")
     _ = try store.applyExplicitCommand("/loki start 查东西", in: thread)
     let worker = try #require(thread.orderedMessages.last { $0.dispatchedTask != nil })
@@ -720,7 +720,8 @@ import Testing
     #expect(occurrences == 1)
     #expect(prompt.contains("Background tasks in this conversation:") == !alreadyReported)
     if !alreadyReported {
-      adapters.last?.finish("GROLLIA_SILENT")
+      #expect(store.colleagueMarkSilent(replyID: nil, in: thread))
+      adapters.last?.finish("")
       let sessionID = try #require(thread.cliSessionID)
       #expect(worker.run?.reportedToSessionID == sessionID)
     }

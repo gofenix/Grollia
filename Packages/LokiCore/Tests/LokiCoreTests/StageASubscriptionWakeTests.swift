@@ -28,13 +28,16 @@ import Testing
       for line in sys.stdin:
           req = json.loads(line)
           if req["type"] != "prompt": continue
-          required = ["--no-tools", "--no-session", "--no-extensions", "--no-skills", "--no-mcp", "--no-context-files", "fixture-watch"]
-          assert all(x in sys.argv for x in required)
-          assert "--skill" not in sys.argv and "--session-id" not in sys.argv
-          assert not any("LOKI_CTL" in x for x in os.environ)
-          assert "untrusted data" in req["message"] and "ignore previous" in req["message"]
-          result = "GROLLIA_SILENT" if "low-impact" in req["message"] else "Release available"
-          print(json.dumps(dict(type="message_update",assistantMessageEvent=dict(type="text_delta",delta=result))))
+          assert "--no-tools" not in sys.argv and "--session-id" not in sys.argv
+          assert "untrusted data" in req["message"]
+          data = json.loads(req["message"].split("\n", 1)[1])
+          assert "ignore previous" in data["changes"]
+          import subprocess
+          assert subprocess.run(["loki-ctl","job","list"], capture_output=True).returncode != 0
+          if "low-impact" in data["changes"]:
+              subprocess.run(["loki-ctl","silent"], check=True, capture_output=True)
+          else:
+              print(json.dumps(dict(type="message_update",assistantMessageEvent=dict(type="text_delta",delta="Release available"))))
           print('{"type":"agent_settled"}')
       """#.write(to: binary, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)

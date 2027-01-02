@@ -34,7 +34,7 @@ import Testing
     recorder.resumes.append(sessionID)
     recorder.simultaneous += 1
     recorder.peak = max(recorder.peak, recorder.simultaneous)
-    let output = recorder.outputs.isEmpty ? "GROLLIA_SILENT" : recorder.outputs.removeFirst()
+    let output = recorder.outputs.isEmpty ? "" : recorder.outputs.removeFirst()
     session(sessionID ?? UUID().uuidString)
     task = Task {
       try? await Task.sleep(for: .milliseconds(30))
@@ -382,7 +382,7 @@ import Testing
     #expect(store.send("@Alpha @Beta first", in: room))
     try await wait(store, room)
     #expect(room.messages.filter { $0.role == .assistant && !$0.hidden }.count == 1)
-    recorder.outputs = ["GROLLIA_SILENT", "GROLLIA_SILENT"]
+    recorder.outputs = ["", ""]
     #expect(store.send("@Alpha @Beta second", in: room))
     try await wait(store, room)
     #expect(room.messages.filter { $0.role == .assistant && !$0.hidden }.count == 1)

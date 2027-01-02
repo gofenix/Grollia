@@ -91,7 +91,7 @@ import Testing
     thread.updatedAt = now.addingTimeInterval(-10 * 60)
     #expect(store.speakUp(thread, now: now))
     #expect(probe.prompts.count == 1)
-    #expect(probe.prompts[0].contains("主动开口") || probe.prompts[0].contains("GROLLIA_SILENT"))
+    #expect(probe.prompts[0].contains("loki-ctl silent"))
     // The trigger prompt stays hidden; the visible reply carries the proactive mark.
     let hiddenPrompt = try #require(thread.messages.first { $0.isProactive && $0.role == .user })
     #expect(hiddenPrompt.hidden)

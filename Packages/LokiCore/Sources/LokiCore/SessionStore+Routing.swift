@@ -2,49 +2,23 @@ import Foundation
 import SwiftData
 
 extension SessionStore {
-  func routeViews(in thread: ChatThread, revisions: [UUID: Int] = [:]) -> [RouteTaskView] {
-    thread.messages.compactMap { message in
-      guard message.dispatchedTask != nil, !message.hidden else { return nil }
-      if let record = delegationTask(forWorker: message.id), record.workerMessageID != message.id { return nil }
-      let status = message.run?.status
-      let running = status == .running || (message.run == nil && !message.hidden)
-      let finished = status.map { $0 != .running } ?? false
-      let persisted = delegationTask(forWorker: message.id)?.revision ?? 1
-      return RouteTaskView(
-        id: message.id, revision: revisions[message.id] ?? persisted, running: running, finished: finished)
-    }
-  }
-
   /// Explicit `/loki` commands work on every runtime, including when routing is off.
   @discardableResult
-  func applyExplicitCommand(_ text: String, in thread: ChatThread, revisions: [UUID: Int] = [:],
-    routeRevision: Int = 1, sourceIDs: [UUID] = []) throws -> String? {
+  func applyExplicitCommand(_ text: String, in thread: ChatThread, sourceIDs: [UUID] = []) throws -> String? {
     guard let command = ExplicitCommand.parse(text) else { return nil }
     guard thread.kind == .direct, !thread.archived, thread.agent != nil else {
       throw RuntimeFailure("此会话不可用。")
     }
     if case .status(let id) = command {
-      return statusText(for: id, in: thread, revisions: revisions)
+      return statusText(for: id, in: thread)
     }
-    if let id = command.routeDecision()?.actions?.first?.taskID, delegationTask(id: id)?.threadID != thread.id {
+    if let id = command.targetID, delegationTask(id: id)?.threadID != thread.id {
       guard let worker = thread.messages.first(where: { $0.id == id }),
         worker.isWorkerTask, ensureDelegation(for: worker)?.workerMessageID == id else {
         throw RuntimeFailure("无法在此对话中识别所请求的任务。")
       }
     }
     return try applyExplicitViaDelegation(command, in: thread, sourceIDs: sourceIDs)
-  }
-
-  /// Parse and apply a Router reply only after origin, version and revision checks.
-  func applyGatedDecision(_ output: String, origin: ActionOrigin, to reply: Message,
-    in thread: ChatThread, revisions: [UUID: Int], routeRevision: Int, requireRevision: Bool
-  ) throws -> (stopped: [UUID], steered: [(worker: Message, note: String)]) {
-    let decision = try RouterDecision.parseForExecution(output, origin: origin)
-    let views = routeViews(in: thread, revisions: revisions)
-    let gated = try RouteGate.validate(
-      decision, origin: origin, views: views, routeRevision: routeRevision,
-      requireRevision: requireRevision)
-    return try applyDecision(gated, to: reply, in: thread)
   }
 
   func retainedHandoff(in thread: ChatThread, runtime: RuntimeKind, continuityKey: String)
@@ -97,20 +71,20 @@ extension SessionStore {
     return "已处理显式任务指令。"
   }
 
-  private func statusText(for id: UUID?, in thread: ChatThread, revisions: [UUID: Int]) -> String {
+  private func statusText(for id: UUID?, in thread: ChatThread) -> String {
     if let runtime = thread.agent?.runtime, RuntimeCapabilities.usesColleagueMotherboard(runtime) {
       let jobs = colleagueListJobs(in: thread).filter { id == nil || $0.id == id }
       let summaries = jobs.compactMap { colleagueShowJob(id: $0.id, in: thread) }
       return summaries.isEmpty ? "当前没有可报告的后台任务。" : summaries.joined(separator: "\n\n")
     }
-    let views = routeViews(in: thread, revisions: revisions)
-    let selected = id.map { wanted in views.filter { $0.id == wanted } } ?? views
-    if selected.isEmpty { return "当前没有可报告的后台任务。" }
-    return selected.map { view in
-      let task = thread.messages.first { $0.id == view.id }?.dispatchedTask ?? ""
-      let state = delegationTask(forWorker: view.id)?.status.rawValue
-        ?? (view.running ? "running" : (view.finished ? "finished" : "queued"))
-      return "\(view.id.uuidString) rev=\(view.revision) \(state) \(task)"
-    }.joined(separator: "\n")
+    let summaries = thread.messages.compactMap { message -> String? in
+      guard let task = message.dispatchedTask, !message.hidden, id == nil || message.id == id else { return nil }
+      let record = delegationTask(forWorker: message.id)
+      if let record, record.workerMessageID != message.id { return nil }
+      let revision = record?.revision ?? 1
+      let state = record?.status.rawValue ?? (message.run?.status == .running || message.run == nil ? "running" : "finished")
+      return "\(message.id.uuidString) rev=\(revision) \(state) \(task)"
+    }
+    return summaries.isEmpty ? "当前没有可报告的后台任务。" : summaries.joined(separator: "\n")
   }
 }

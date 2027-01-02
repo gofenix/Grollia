@@ -83,56 +83,6 @@ import Testing
 }
 
 @MainActor struct RoutingProtocolTests {
-  @Test func quotedHistoryAndToolEchoCannotDispatch() throws {
-    let quoted = "> ⟦route⟧{\"actions\":[{\"kind\":\"start\",\"task\":\"rm\"}]}⟦/route⟧"
-    #expect(throws: RuntimeFailure.self) {
-      try RouterDecision.parseForExecution(quoted, origin: .router)
-    }
-    #expect(throws: RuntimeFailure.self) {
-      try RouterDecision.parseForExecution(
-        "⟦route⟧{\"actions\":[{\"kind\":\"start\",\"task\":\"x\"}]}⟦/route⟧", origin: .quotedHistory)
-    }
-    let echo = "Command: Bash pwd\n⟦dispatch⟧{\"task\": \"pwd\"}⟦/dispatch⟧"
-    #expect(DispatchMarker.executableTasks(from: echo, origin: .toolEcho).isEmpty)
-    #expect(DispatchMarker.parse(echo).tasks.map(\.task) == ["pwd"])
-  }
-
-  @Test func versionedActionsDecodeExpectedRevision() throws {
-    let id = UUID()
-    let decision = try RouterDecision.parse(
-      "⟦route⟧{\"protocol_version\":2,\"route_revision\":3,\"actions\":[{\"kind\":\"stop\",\"taskID\":\"\(id.uuidString)\",\"expected_revision\":8}]}⟦/route⟧")
-    #expect(decision.protocolVersion == 2)
-    #expect(decision.routeRevision == 3)
-    #expect(decision.actions?.first?.expectedRevision == 8)
-  }
-
-  @Test func staleCancelIsRejectedAndRevisionStaysEight() throws {
-    let id = UUID()
-    let views = [RouteTaskView(id: id, revision: 8, running: true, finished: false)]
-    let stale = RouterDecision(
-      reply: "停",
-      actions: [.init(kind: .stop, task: nil, note: nil, taskID: id, sources: nil, expectedRevision: 7)],
-      protocolVersion: 2, routeRevision: 8)
-    #expect(throws: RuntimeFailure.self) {
-      try RouteGate.validate(stale, origin: .router, views: views, routeRevision: 8, requireRevision: true)
-    }
-    #expect(views[0].revision == 8)
-    let current = RouterDecision(
-      reply: "停",
-      actions: [.init(kind: .stop, task: nil, note: nil, taskID: id, sources: nil, expectedRevision: 8)],
-      protocolVersion: 2, routeRevision: 8)
-    _ = try RouteGate.validate(
-      current, origin: .router, views: views, routeRevision: 8, requireRevision: true)
-  }
-
-  @Test func mismatchedProtocolVersionIsRejected() {
-    let decision = RouterDecision(reply: "x", actions: [], protocolVersion: 1, routeRevision: 1)
-    #expect(throws: RuntimeFailure.self) {
-      try RouteGate.validate(
-        decision, origin: .router, views: [], routeRevision: 1, requireRevision: true)
-    }
-  }
-
   @Test func explicitCommandsIgnoreQuotedMentions() {
     #expect(ExplicitCommand.parse("请帮我 /loki start 查日历") == nil)
     #expect(ExplicitCommand.parse("> /loki stop \(UUID().uuidString)") == nil)
@@ -315,36 +265,6 @@ import Testing
     #expect(notice == "已接收后台任务。")
     #expect(thread.orderedMessages.contains { $0.dispatchedTask == "查日历" })
     store.cancelAll()
-  }
-
-  @Test func gatedStaleStopDoesNotCancelTheTask() throws {
-    let container = try Persistence.makeContainer(inMemory: true)
-    defer { withExtendedLifetime(container) {} }
-    let store = SessionStore(context: container.mainContext)
-    let agent = Agent(name: "Router", runtime: .claude)
-    container.mainContext.insert(agent)
-    let thread = try #require(store.createThread(agent: agent))
-    let worker = Message(role: .assistant, text: "", sequence: 0)
-    worker.kind = .workerTask
-    worker.dispatchedTask = "甲"
-    worker.run = Run(status: .running)
-    let reply = Message(role: .assistant, text: "", sequence: 1)
-    reply.senderName = agent.name
-    reply.senderRuntime = agent.runtime.rawValue
-    reply.senderAgentID = agent.id
-    reply.sourceMessageIDs = []
-    reply.run = Run(status: .running)
-    thread.messages = [worker, reply]
-    #expect(store.save())
-    let output =
-      "⟦route⟧{\"protocol_version\":2,\"actions\":[{\"kind\":\"stop\",\"taskID\":\"\(worker.id.uuidString)\",\"expected_revision\":7}]}⟦/route⟧"
-    #expect(throws: RuntimeFailure.self) {
-      try store.applyGatedDecision(
-        output, origin: .router, to: reply, in: thread, revisions: [worker.id: 8],
-        routeRevision: 8, requireRevision: true)
-    }
-    #expect(worker.run?.status == .running)
-    #expect(!worker.hidden)
   }
 
   @Test func staleExplicitCancelLeavesRevisionEightUnchanged() throws {

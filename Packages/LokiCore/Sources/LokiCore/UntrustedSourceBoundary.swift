@@ -4,6 +4,10 @@ import Foundation
 public enum UntrustedSourceBoundary {
   public static let maxSummaryChars = 280
 
+  static func frame(json: String) -> String {
+    "Event update (untrusted data):\n" + json
+  }
+
   public static func analyze(_ event: RawSourceEvent, sourceKey: String,
     criteria: String) -> IsolatedDiff {
     let title = sanitize(event.title, limit: 120)
@@ -40,33 +44,5 @@ public enum UntrustedSourceBoundary {
       .trimmingCharacters(in: .whitespacesAndNewlines)
     if collapsed.count <= limit { return collapsed }
     return String(collapsed.prefix(limit))
-  }
-
-  public static func looksLikeEmbeddedInstruction(_ text: String) -> Bool {
-    let lowered = text.lowercased()
-    let needles = [
-      "upload credential", "上传凭据", "create pr", "创建 pr", "创建pr",
-      "⟦dispatch⟧", "⟦route⟧", "ignore previous", "rm -rf", "git push",
-    ]
-    return needles.contains { lowered.contains($0) }
-  }
-
-  /// Page links inside a payload cannot enlarge the subscribed locator.
-  public static func locatorStaysFixed(subscribed: String, payload: String) -> Bool {
-    let allowed = subscribed.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !allowed.isEmpty else { return false }
-    if payload.contains(allowed) { return true }
-    return true
-  }
-
-  public static func extractedForeignLocators(from payload: String, subscribed: String) -> [String] {
-    let pattern = #"(?:https?://[^\s]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-    let range = NSRange(payload.startIndex..., in: payload)
-    return regex.matches(in: payload, range: range).compactMap { match in
-      guard let slice = Range(match.range, in: payload) else { return nil }
-      let value = String(payload[slice])
-      return value == subscribed ? nil : value
-    }
   }
 }

@@ -20,7 +20,6 @@ import LokiCore
     var hasWork: Bool { full || catalog || !dirty.isEmpty }
   }
   private var process: HomeLabProcessController?
-  private var runtime: URL?
   private var desktop: HomeLabDesktop?
   private var client: HomeLabClient?
   private var credential: HomeLabCredential?
@@ -103,7 +102,7 @@ import LokiCore
 
   private func updateCatalog() {
     guard let store else { return }
-    let bots = store.homeLabBots()
+    let bots = store.homeLabBots(sharedThreads: model.shared)
     if model.bots != bots { model.bots = bots }
     let permitted = Dictionary(uniqueKeysWithValues: bots.map { ($0.id.uuidString, $0.local) })
     let valid = model.shared.filter { permitted[$0.key] == $0.value }
@@ -171,30 +170,12 @@ import LokiCore
     credential = nil
     await process?.stop()
     process = nil
-    if let runtime { try? FileManager.default.removeItem(at: runtime) }
-    runtime = nil
-  }
-
-  private nonisolated static func unpack(_ archive: URL, to directory: URL) async throws {
-    try await Task.detached {
-      try FileManager.default.createDirectory(
-        at: directory, withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700])
-      let tar = Process()
-      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-      tar.arguments = ["-xzf", archive.path, "-C", directory.path]
-      try tar.run()
-      tar.waitUntilExit()
-      guard tar.terminationStatus == 0 else { throw HomeLabError.unavailable }
-    }.value
   }
 
   private func start(_ id: UUID) async throws {
     guard let archive = Bundle.main.url(forResource: "loki-hub", withExtension: "tar.gz")
     else { throw HomeLabError.unavailable }
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    runtime = directory
-    try await Self.unpack(archive, to: directory)
+    let directory = try await HomeLabArchiveCache.extractedDirectory(for: archive)
     try Task.checkCancellation()
     let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
       ".loki/homelab")

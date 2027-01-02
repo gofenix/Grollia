@@ -81,25 +81,9 @@ import Foundation
     return FileManager.default.isReadableFile(atPath: url.path) ? url : nil
   }
 
-  private nonisolated static func unpack(_ archive: URL, to directory: URL) async throws {
-    try await Task.detached {
-      try FileManager.default.createDirectory(
-        at: directory, withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700])
-      let tar = Process()
-      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-      tar.arguments = ["-xzf", archive.path, "-C", directory.path]
-      try tar.run()
-      tar.waitUntilExit()
-      guard tar.terminationStatus == 0 else { throw HomeLabError.unavailable }
-    }.value
-  }
-
   private func run(_ id: UUID) async throws {
     guard let archive = archiveURL else { throw HomeLabError.unavailable }
-    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    try await Self.unpack(archive, to: directory)
+    let directory = try await HomeLabArchiveCache.extractedDirectory(for: archive, root: root)
     try Task.checkCancellation()
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let controller = HomeLabProcessController(
@@ -143,7 +127,7 @@ import Foundation
 
   private func updateCatalog() {
     guard let store else { return }
-    bots = store.homeLabBots()
+    bots = store.homeLabBots(sharedThreads: config.sharedThreads)
     let permitted = Dictionary(uniqueKeysWithValues: bots.map { ($0.id.uuidString, $0.local) })
     let valid = config.sharedThreads.filter { permitted[$0.key] == $0.value }
     if valid != config.sharedThreads {

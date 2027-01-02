@@ -48,7 +48,7 @@ import Testing
             elif '--no-session' in sys.argv:
                 if 'block-side' in msg: gate('side')
                 text('independent ⟦route⟧')
-            elif 'Background job updates:' in msg:
+            elif 'Event update:' in msg:
                 gate('wake')
             elif pathlib.Path('failure').exists():
                 failure=pathlib.Path('failure')
@@ -207,7 +207,7 @@ import Testing
     let b = try f.start("second")
     try await f.until { f.lines("events").count == 2 }
     try f.signal("workers")
-    try await f.until { f.lines("events").contains { $0.contains("Background job updates:") } }
+    try await f.until { f.lines("events").contains { $0.contains("Event update:") } }
     let wake = try #require(f.thread.messages.first { $0.isProactive && $0.role == .assistant })
     #expect(f.lines("events").last?.contains(a.id.uuidString) == true)
     #expect(f.lines("events").last?.contains(b.id.uuidString) == true)
@@ -235,11 +235,11 @@ import Testing
     }
     #expect(host.isRunningTurn)
     #expect(f.lines("events").contains {
-      $0.contains("Background job updates:") && $0.contains(job.id.uuidString) && $0.contains("request-A")
+      $0.contains("Event update:") && $0.contains(job.id.uuidString) && $0.contains("request-A")
     })
     try f.signal("primary")
     try await f.until { !f.store.isBusy(f.thread) }
-    #expect(f.lines("events").filter { $0.contains("Background job updates:") }.count == 1)
+    #expect(f.lines("events").filter { $0.contains("Event update:") }.count == 1)
   }
 
   @Test func progressWakesOnceWithLatestValueAndNoCompletedReceipt() async throws {
@@ -253,8 +253,8 @@ import Testing
       let ack = await f.store.handleControl(.jobProgress(value), owner: owner)
       #expect(ack.ok)
     }
-    try await f.until { f.lines("events").contains { $0.contains("Background job updates:") } }
-    let wakes = f.lines("events").filter { $0.contains("Background job updates:") }
+    try await f.until { f.lines("events").contains { $0.contains("Event update:") } }
+    let wakes = f.lines("events").filter { $0.contains("Event update:") }
     #expect(wakes.count == 1 && wakes[0].contains("last milestone") && !wakes[0].contains("first milestone"))
     #expect(try f.store.context.fetchCount(FetchDescriptor<DelegationOutbox>()) == 0)
     try f.signal("wake")
@@ -270,7 +270,7 @@ import Testing
     f.store.recoverInterruptedTask(task, processGone: false)
     f.store.recoverInterruptedTask(task, processGone: false)
     try #require(f.store.save())
-    try await f.until { f.lines("events").contains { $0.contains("Background job updates:") } }
+    try await f.until { f.lines("events").contains { $0.contains("Event update:") } }
     let events = try f.store.context.fetch(FetchDescriptor<BotEvent>())
     #expect(events.filter { $0.kind == .workerProgress }.count == 1)
     let reason = try #require(task.freezeReason)

@@ -46,7 +46,7 @@ import Testing
             elif '--no-session' in sys.argv:
                 assert msg.index('hold-open') < msg.index('Current user message') < msg.rindex('side')
                 answer(ctl('job','list'))
-            elif 'Background job updates:' in msg or 'Reminder: wake-check' in msg:
+            elif 'Event update:' in msg or 'Reminder: wake-check' in msg:
                 ctl('silent')
             elif 'run-controls' in msg:
                 job = ctl('job','start','hold-task').split()[0]

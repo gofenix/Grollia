@@ -1,6 +1,16 @@
 import Foundation
+import SwiftData
 
 extension SessionStore {
+  public func homeLabBots(sharedThreads: [String: Bool]) -> [HomeLabBot] {
+    guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return [] }
+    let hidden = Set(threads.compactMap { thread -> UUID? in
+      guard let runtime = thread.agent?.runtime, runtime == .claude || runtime == .codex else { return nil }
+      return thread.id
+    })
+    return homeLabBots().filter { !hidden.contains($0.id) || sharedThreads[$0.id.uuidString] == $0.local }
+  }
+
   public func homeLabThread(_ id: UUID) -> ChatThread? {
     guard let thread = fetchThread(id), thread.kind == .direct, !thread.archived,
       thread.agent?.enabled == true
