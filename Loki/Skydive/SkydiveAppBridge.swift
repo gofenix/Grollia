@@ -130,6 +130,7 @@ import LokiCore
     guard stopping == nil else { return }
     model.isSessionActive = true
     model.isMuted = false
+    model.voiceOnlyNotice = nil
     model.phase = .connecting
     model.userCaption = ""
     model.agentCaption = ""
@@ -137,11 +138,15 @@ import LokiCore
     overlay.show(model: model)
     startup = Task { [self] in
       do {
-        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw VoiceError.audioFormat }
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw VoiceError.microphoneDenied }
         try Task.checkCancellation()
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess(),
-          AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        else { throw VoiceError.disconnected }
+        let access = SkydivePermissionProbe.current()
+        var missing: [String] = []
+        if access.screenRecording != .granted { missing.append("屏幕录制") }
+        if access.accessibility != .granted { missing.append("辅助功能") }
+        if !missing.isEmpty {
+          model.voiceOnlyNotice = "仅语音 · 未授权" + missing.joined(separator: "和") + "，不查看或操作屏幕"
+        }
         let coordinator = try SkydiveCoordinator(store: store, threadID: threadID, config: config)
         session = coordinator
         coordinator.changed = { [weak self] in self?.sync() }
@@ -159,7 +164,7 @@ import LokiCore
           self?.overlay.flashActionPulse(.init(screenRect: rect, label: label))
         }
         try await coordinator.start(excluding: overlay.excludedWindowIDs,
-          mouse: model.mouseTakeoverEnabled, escape: model.doubleEscStopEnabled)
+          mouse: model.mouseTakeoverEnabled, escape: model.doubleEscStopEnabled, desktopEnabled: missing.isEmpty)
         try Task.checkCancellation()
         jobs = Task { [weak self] in
           while !Task.isCancelled {
@@ -174,7 +179,14 @@ import LokiCore
         case VoiceError.missingKey: model.errorMessage = "请在实时语音设置中保存密钥"
         case VoiceError.speechUnavailable: model.errorMessage = "本机语音识别不可用，请检查权限与语言包"
         case VoiceError.invalidPayload: model.errorMessage = "请在未归档的单聊中启动实时语音"
-        default: model.errorMessage = "无法连接，请检查语音设置与系统权限"
+        case VoiceError.microphoneDenied: model.errorMessage = "请在系统设置的「隐私与安全性 → 麦克风」中允许 Loki"
+        case VoiceError.audioFormat: model.errorMessage = "麦克风格式不可用，请检查 Mac 的声音输入设备"
+        case VoiceError.audioStart(let code): model.errorMessage = "音频设备启动失败（\(code)），请检查 Mac 声音输入与输出"
+        case VoiceError.monitorUnavailable: model.errorMessage = "桌面接管监听启动失败，请检查辅助功能与输入监控权限"
+        case VoiceError.setupRejected(let reason): model.errorMessage = "Gemini Live 连接失败 · " + reason
+        case VoiceError.keychain(let status): model.errorMessage = "无法读取语音密钥（\(status)）"
+        case let error as URLError: model.errorMessage = "语音网络连接失败 · " + error.localizedDescription
+        default: model.errorMessage = "语音服务启动失败（\((error as NSError).code)）"
         }
       }
     }
@@ -218,6 +230,7 @@ import LokiCore
     model.backgroundJobs = []
     startup?.cancel()
     model.isSessionActive = false
+    model.voiceOnlyNotice = nil
     model.pendingConfirmation = nil
     model.phase = .idle
     stopping = Task { [session, startup] in

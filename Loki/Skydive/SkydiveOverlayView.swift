@@ -52,7 +52,12 @@ struct SkydiveOverlayView: View {
         controls
       }
 
-      if !model.previewCanvasActive { modeBar }
+      if !model.previewCanvasActive, model.phase != .error {
+        if let notice = model.voiceOnlyNotice {
+          Text(notice).font(Theme.Typography.meta).foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        } else if model.phase != .connecting { modeBar }
+      }
 
       if !model.backgroundJobs.isEmpty {
         jobsStrip

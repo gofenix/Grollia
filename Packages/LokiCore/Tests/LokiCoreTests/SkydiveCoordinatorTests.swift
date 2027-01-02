@@ -21,7 +21,7 @@ private actor TestAudio: DuplexAudioIO {
 }
 
 private actor TestVoice: DuplexVoiceBackend {
-  nonisolated let events = AsyncStream<DuplexVoiceEvent> { $0.finish() }
+  nonisolated let events = AsyncStream<DuplexVoiceEvent> { $0.yield(.connected); $0.finish() }
   var names: [String] = []
   var trace: [String] = []
   var outputs: [String: String] = [:]
@@ -66,7 +66,7 @@ private actor TestDesktop: DesktopActionExecuting {
 
 @MainActor struct SkydiveCoordinatorTests {
   private func fixture(runtime: RuntimeKind = .pi, provider: SkydiveVoiceProvider = .openAIRealtime,
-    _ body: @MainActor (SkydiveCoordinator, TestAudio, TestVoice, TestFrames, TestDesktop, ChatThread) async throws -> Void) async throws {
+    desktopEnabled: Bool = true, _ body: @MainActor (SkydiveCoordinator, TestAudio, TestVoice, TestFrames, TestDesktop, ChatThread) async throws -> Void) async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -84,12 +84,49 @@ private actor TestDesktop: DesktopActionExecuting {
     #expect(await frames.starts == 0)
     #expect(await voice.names.isEmpty)
     #expect(store.desktopObserveHandler == nil)
-    try await c.start(excluding: [42, 43])
+    try await c.start(excluding: [42, 43], desktopEnabled: desktopEnabled)
     do { try await body(c, audio, voice, frames, desktop, thread) }
     catch { await c.shutdown(); throw error }
     await c.shutdown()
     #expect(store.desktopObserveHandler == nil)
     #expect(await voice.trace.last == "disconnect")
+  }
+
+  @Test func voiceOnlySessionNeverStartsDesktop() async throws {
+    for provider in [SkydiveVoiceProvider.geminiLive, .localSpeech, .openAIRealtime] {
+      try await fixture(provider: provider, desktopEnabled: false) { c, audio, voice, frames, desktop, _ in
+        #expect(await audio.starts == 1)
+        #expect(await frames.starts == 0)
+        #expect(c.store.desktopObserveHandler == nil)
+        #expect(Set(await voice.names) == ["job_start", "job_list", "job_pause", "job_steer", "job_cancel"])
+        await c.receive(.toolCall(callID: "no", name: "desktop_observe", argumentsJSON: "{}"))
+        #expect(await voice.outputs["no"] != nil)
+        await c.handle(.bargeIn(audioEndMs: 91, itemID: "a", preBufferedPCM: Data([1,2])))
+        #expect(c.phase == .listening)
+        await c.takeover(.explicitStop)
+        #expect(c.phase == .humanHeld)
+        await c.resume()
+        #expect(c.phase == .listening)
+        #expect(await desktop.calls == 0)
+        #expect(await frames.starts == 0)
+      }
+    }
+  }
+
+  @Test func geminiSetupRejectsClosedSessionAndKeepsFollowingAudio() async throws {
+    let rejected = AsyncStream<DuplexVoiceEvent> { $0.yield(.error("denied")); $0.finish() }
+    do {
+      try await SkydiveCoordinator.waitForGeminiSetup(rejected)
+      Issue.record("Rejected setup succeeded")
+    } catch VoiceError.setupRejected(let reason) { #expect(reason == "denied") }
+    let accepted = AsyncStream<DuplexVoiceEvent> {
+      $0.yield(.connected)
+      $0.yield(.agentTranscriptDelta("hello"))
+      $0.finish()
+    }
+    try await SkydiveCoordinator.waitForGeminiSetup(accepted)
+    var iterator = accepted.makeAsyncIterator()
+    #expect(await iterator.next() == .agentTranscriptDelta("hello"))
   }
 
   @Test func completedCloudTurnsReachSharedHistory() async throws {

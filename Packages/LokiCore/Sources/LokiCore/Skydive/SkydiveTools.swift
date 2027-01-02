@@ -40,7 +40,7 @@ extension SkydiveCoordinator {
 
   func dispatch(_ name: String, _ input: String) async -> String {
     do {
-      guard store.skydiveThreadID == owner.threadID, phase != .humanHeld, phase != .softHeld,
+      guard desktopEnabled || name.hasPrefix("job_"), store.skydiveThreadID == owner.threadID, phase != .humanHeld, phase != .softHeld,
         let thread = store.fetchThread(owner.threadID), !thread.archived, thread.kind == .direct,
         thread.agent?.id == owner.botID, name.hasPrefix("desktop_") || thread.agent?.runtime == .pi else { throw VoiceError.disconnected }
       var args = try parseMap(input)

@@ -256,6 +256,7 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
       _ = model.userCaption
       _ = model.agentCaption
       _ = model.currentActionSummary
+      _ = model.voiceOnlyNotice
       _ = model.errorMessage
       _ = model.isMuted
       _ = model.controlMode

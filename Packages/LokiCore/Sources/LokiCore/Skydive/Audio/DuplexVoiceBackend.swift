@@ -1,6 +1,7 @@
 import Foundation
 
 public enum VoiceError: Error, Sendable {
+    case microphoneDenied, audioStart(Int), setupRejected(String), monitorUnavailable
     case keychain(OSStatus), missingKey, audioFormat, disconnected, invalidPayload, speechUnavailable
 }
 

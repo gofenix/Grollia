@@ -78,7 +78,7 @@ public actor MacExecutionArbiter {
     state = .running
     listening.withLock { $0 = true }
     if executor is MacDesktopExecutor {
-      guard await startMonitor() else { throw VoiceError.disconnected }
+      guard await startMonitor() else { throw VoiceError.monitorUnavailable }
     }
   }
 

@@ -233,6 +233,7 @@ final class SkydiveViewModel {
   var agentCaption = ""
   var currentActionSummary: String?
   var activeBackend: SkydiveBackendChoice = .localSpeech
+  var voiceOnlyNotice: String?
   var errorMessage: String?
   var activePulse: SkydiveActionPulse?
   var pendingConfirmation: SkydiveConfirmRequest?

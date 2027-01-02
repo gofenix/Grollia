@@ -78,11 +78,11 @@ struct SkydiveScreenCanvasView: View {
   }
 
   private var showsBorder: Bool {
-    model.previewCanvasActive || model.showScreenBorder && model.canvasVisible && model.phase != .humanHeld
+    model.previewCanvasActive || model.voiceOnlyNotice == nil && model.phase != .connecting && model.phase != .error && model.showScreenBorder && model.canvasVisible && model.phase != .humanHeld
   }
 
   private var showsCursor: Bool {
-    model.previewCanvasActive || model.showAnimatedCursor && model.controlMode == .fullControl && model.phase != .humanHeld
+    model.previewCanvasActive || model.voiceOnlyNotice == nil && model.showAnimatedCursor && model.controlMode == .fullControl && model.phase != .humanHeld
       && model.canvasVisible
   }
 
