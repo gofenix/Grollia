@@ -58,7 +58,9 @@ struct AppSettingsView: View {
         .tabItem { Label("通用", systemImage: "gearshape") }
       localTab
         .tabItem { Label("本地模型", systemImage: "cpu") }
-      SkydiveSettingsView(model: SkydiveAppBridge.shared.model, homeLabModel: SkydiveAppBridge.shared.homeLab.model)
+      homeLabTab
+        .tabItem { Label("Home Lab", systemImage: "house") }
+      SkydiveSettingsView(model: SkydiveAppBridge.shared.model)
         .tabItem { Label("实时语音", systemImage: "waveform.circle") }
       notificationsTab
         .tabItem { Label("通知", systemImage: "bell.badge") }
@@ -140,6 +142,24 @@ struct AppSettingsView: View {
     .padding(.top, 20)
     .padding(.horizontal, 24)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  private var homeLabTab: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("Home Lab")
+          .font(.system(size: 17, weight: .semibold))
+          .foregroundStyle(Theme.Palette.textPrimary)
+        Text("在已配对的手机上与这台 Mac 的 Bot 对话。")
+          .font(.system(size: 12))
+          .foregroundStyle(Theme.Palette.textSecondary)
+        HomeLabSettingsCard(model: SkydiveAppBridge.shared.homeLab.model)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 20)
+      .padding(.vertical, 16)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
   private var notificationsTab: some View {

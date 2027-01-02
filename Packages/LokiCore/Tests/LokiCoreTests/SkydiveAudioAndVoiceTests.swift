@@ -309,7 +309,7 @@ struct SkydiveAudioAndVoiceTests {
         #expect(config == SkydiveVoiceConfig(provider: .geminiLive, openAIModel: "old", geminiModel: "live",
                                              voiceName: "v", vadThreshold: 0.03, preBufferMs: 180, localeIdentifier: "zh_CN"))
         #expect(config.controlModeRaw == "fullControl" && config.scopedBundleID == nil)
-        #expect(config.globalHotkeyEnabled && config.showScreenBorder && config.showAnimatedCursor)
+        #expect(config.showScreenBorder && config.showAnimatedCursor)
         config.controlModeRaw = "guideOnly"
         config.scopedBundleID = "com.example.app"
         let encoded = try JSONEncoder().encode(config)

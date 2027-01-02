@@ -928,13 +928,6 @@ private struct ConversationChatHeader: View {
             showVoiceHint = true
           }
         }
-        .onChange(of: threadID, initial: true) { _, id in
-          voice.bind(store: store, threadID: id, available: supportsVoice)
-        }
-        .onChange(of: supportsVoice) { _, available in
-          voice.bind(store: store, threadID: threadID, available: available)
-        }
-        .onDisappear { voice.unbind(threadID: threadID) }
         .popover(isPresented: $showVoiceHint, arrowEdge: .bottom) {
           Text("请在未归档的单聊中启动实时语音。")
             .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)

@@ -250,7 +250,6 @@ final class SkydiveViewModel {
   var controlMode: SkydiveControlModeChoice = .fullControl
   var showScreenBorder = true
   var showAnimatedCursor = true
-  var globalHotkeyEnabled = true
   var scopedBundleID: String?
   var availableApps: [SkydiveAppScopeOption] = []
   var annotations: [SkydiveAnnotationOverlay] = []

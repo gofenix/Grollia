@@ -52,17 +52,28 @@ defmodule LokiHubWeb.HomeLabChannel do
     {:noreply, socket}
   end
 
+  defp allowed?("android_phone", "sync.request", p), do: is_map(p)
+
   defp allowed?("android_phone", "chat.send", %{"request_id" => id, "text" => text} = p),
-    do: valid?(id) and valid?(text) and (is_nil(p["thread_id"]) or valid?(p["thread_id"]))
+    do: valid?(id) and valid?(text) and valid_scope?(p)
 
   defp allowed?("android_phone", "jobs.control", %{"action" => a} = p),
     do:
-      a in ~w(start steer pause resume cancel) and
+      a in ~w(start steer pause resume cancel) and valid_scope?(p) and
+        (is_nil(p["request_id"]) or valid?(p["request_id"])) and
         Enum.all?([p["job_id"], p["text"]], &(is_nil(&1) or valid?(&1)))
 
   defp allowed?("mac_desktop", event, p),
-    do: is_map(p) and event in ~w(chat.delta chat.final jobs.snapshot jobs.event)
+    do:
+      is_map(p) and
+        event in ~w(chat.delta chat.final chat.failed jobs.snapshot jobs.event bots.snapshot history.snapshot history.update)
 
   defp allowed?(_, _, _), do: false
+
+  defp valid_scope?(p) do
+    (is_nil(p["thread_id"]) or valid?(p["thread_id"])) and
+      (is_nil(p["local"]) or is_boolean(p["local"]))
+  end
+
   defp valid?(s), do: is_binary(s) and byte_size(s) in 1..65536 and String.trim(s) != ""
 end

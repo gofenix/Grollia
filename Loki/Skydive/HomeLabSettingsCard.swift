@@ -2,6 +2,7 @@ import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Observation
+import LokiCore
 import SwiftUI
 
 enum HomeLabState: Equatable, Sendable {
@@ -28,6 +29,9 @@ final class HomeLabViewModel {
   var pairQRPayload: String?
   var pairExpiresAt: Date?
   var peers: [HomeLabPeerItem] = []
+  var bots: [HomeLabBot] = []
+  var shared = [String: Bool]()
+  var onShare: (HomeLabBot, Bool) -> Void = { _, _ in }
   var errorMessage: String?
 
   var onToggleEnabled: (Bool) -> Void = { _ in }
@@ -88,11 +92,37 @@ struct HomeLabSettingsCard: View {
 
       if isRunning {
         Section {
+          VStack(alignment: .leading, spacing: 8) {
+            if model.bots.isEmpty {
+              Text("先创建一个 Bot 以共享对话").foregroundStyle(Theme.Palette.textSecondary)
+            }
+            ForEach(model.bots) { bot in
+              Toggle(isOn: Binding(get: { model.shared[bot.id.uuidString] == bot.local },
+                set: { model.onShare(bot, $0) })) {
+                HStack(spacing: 8) {
+                  Text(bot.title).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                  if bot.local { Text("本地模型").font(.system(size: 11)).foregroundStyle(Theme.Palette.textSecondary) }
+                }
+              }
+              .toggleStyle(.switch)
+              .accessibilityLabel("共享 " + bot.title)
+            }
+          }
+          .font(.system(size: 13))
+          .padding(.horizontal, 12)
+          .padding(.vertical, 4)
+        } header: {
+          Text("共享给已配对设备").font(.headline)
+        } footer: {
+          Text("仅同步勾选的对话。本地模型与云端记录分别授权、互不混用。")
+            .font(.system(size: 11)).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        Section {
           pairingBlock
         } header: {
           Text("手机配对").font(.headline)
         } footer: {
-          Text("配对码只在有效期内可用。扫码或输入 6 位数字后，手机会记在本机。")
+          Text("在手机上输入这台 Mac 的地址和 6 位配对码。配对码仅在有效期内可用。")
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
         }
@@ -125,10 +155,10 @@ struct HomeLabSettingsCard: View {
   private var headerToggle: some View {
     Toggle(isOn: enabledBinding) {
       VStack(alignment: .leading, spacing: 4) {
-        Text("本机 Home Lab 常驻（Elixir 中枢）")
+        Text("允许手机连接")
           .font(.system(size: 13))
           .foregroundStyle(Theme.Palette.textPrimary)
-        Text("手机可通过局域网或 Tailscale 连接这台 Mac，继续对话和管理任务。关闭后中枢退出。")
+        Text("请保持 Mac 唤醒、Loki 运行，并让手机和 Mac 连接到同一网络。关闭聊天窗口不会中断连接。")
           .font(.system(size: 11))
           .foregroundStyle(Theme.Palette.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -351,7 +381,7 @@ struct HomeLabSettingsCard: View {
     case .running: "本机在线"
     case .starting: "正在启动"
     case .error: "无法启动"
-    case .stopped: "未启动 · 零功耗"
+    case .stopped: "未启动"
     }
   }
 
@@ -366,7 +396,7 @@ struct HomeLabSettingsCard: View {
     case .error(let message):
       return message
     case .stopped:
-      return "未启动 · 零功耗"
+      return "未启动"
     }
   }
 

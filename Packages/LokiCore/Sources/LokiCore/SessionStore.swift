@@ -108,6 +108,7 @@ import SwiftData
     }
     workspaceMutationToken &+= 1
   }
+  @ObservationIgnored public var onHomeLabCommit: ((HomeLabChanges) -> Void)?
   public var onNotice: ((BotNotice) -> Void)?
   public var noticePreferences: BotNoticePreferences
   public var notificationsDenied = false
@@ -980,11 +981,21 @@ import SwiftData
       }.prefix(20).compactMap { colleagueShowJob(id: $0.id, in: thread) }
       if !jobs.isEmpty { parts.append("Active jobs:\n" + jobs.joined(separator: "\n")) }
       if concurrent {
-        let recent = earlier.filter { !$0.hidden && !$0.isWorkerTask && !$0.text.isEmpty }
-          .suffix(12).map { "\($0.role.rawValue): \($0.text.prefix(600))" }
-        parts.append("Conversation history for reference only. Other turns are handled separately. Do not repeat their requests.\n"
-          + recent.joined(separator: "\n"))
-        parts.append("Current user message (answer only this request):\n" + current)
+        // The resident process may be in a tool call. Give the concurrent turn
+        // the same budgeted, privacy-filtered context as a fresh runtime.
+        let context = ContextHandoff.plan(history: earlier, request: current, resumed: false,
+          images: attachments.count(where: \.isImage), files: attachments.count { !$0.isImage },
+          excluding: [], canRead: false)
+        if let context { parts.append(context.inline) }
+        let active = earlier.filter { !$0.hidden && !$0.isWorkerTask && $0.run?.status == .running }
+          .map { message in
+            let sources = message.sourceMessageIDs?.map(\.uuidString).joined(separator: ", ") ?? ""
+            let step = message.run?.steps.last(where: { $0.finishedAt == nil })?.name ?? "thinking"
+            return "inputs=\(sources) activity=\(step)"
+          }
+        if !active.isEmpty { parts.append("Other turns in progress (do not repeat):\n" + active.joined(separator: "\n")) }
+        parts.append((reply.isProactive ? "New events for this conversation" : "Current user message")
+          + " (coordinate with existing work):\n" + current)
       }
     } else if let workers = workerContext(from: earlier, for: reply, in: thread) { parts.append(workers) }
     if personal {
@@ -1382,7 +1393,10 @@ import SwiftData
     }
     if let stream = adapter as? StreamAdapter {
       if RuntimeCapabilities.keepsProcessAlive(runtime) {
-        if runtime == .pi, thread.kind == .direct, !isGuest {
+        if runtime == .pi, reply.scheduleRaw == "watch" {
+          stream.toolsDisabled = true
+          stream.ephemeralSession = true
+        } else if runtime == .pi, thread.kind == .direct, !isGuest {
           configureColleague(stream, thread: thread, run: run, bot: agent, jobID: binding?.id, isWorker: isWorker)
           stream.ephemeralSession = concurrentPi
           stream.toolsDisabled = false
@@ -1533,7 +1547,7 @@ import SwiftData
   }
   private func prepareStreamTurn(for reply: Message, run: Run, in thread: ChatThread, asRouter: Bool = false) -> StreamTurn {
     let isWorker = reply.dispatchedTask != nil
-    let isWrapUp = reply.scheduleRaw == "wrap"
+    let isWrapUp = reply.scheduleRaw == "wrap" || reply.scheduleRaw == "watch"
     // Guests use plain replies even in personal-agent threads.
     let isGuestReply = reply.senderAgentID != nil && reply.senderAgentID != thread.agent?.id
     let isRouter = thread.kind == .direct && !isWorker && !isWrapUp && !isGuestReply
@@ -1544,6 +1558,7 @@ import SwiftData
     var mayStaySilent = thread.kind == .group
     if !reply.isLocalChat && !isWrapUp && !reply.isGuestReply && thread.kind == .direct {
       for message in thread.messages where message.isProactive {
+        if reply.senderRuntime == RuntimeKind.pi.rawValue && !sourceIDs.contains(message.id) { continue }
         if !isRouter { mayStaySilent = true }
         guard isRouter ? sourceIDs.contains(message.id) : message.role == .user else { continue }
         if proactiveSource.map({ $0.sequence < message.sequence }) ?? true { proactiveSource = message }
@@ -1953,6 +1968,7 @@ import SwiftData
       _ = alignSession(thread, to: agent)
     }
     guard save() else { return false }
+    if previous != harness, harness == .pi { restorePiEvents() }
     contextUsageByThread.removeValue(forKey: thread.id)
     return true
   }
@@ -1996,7 +2012,9 @@ import SwiftData
       }
     }
     bot.enabled = enabled
-    return save()
+    guard save() else { return false }
+    if enabled { restorePiEvents() }
+    return true
   }
 
   public func pauseTask(_ id: UUID, paused: Bool, in thread: ChatThread) {
@@ -2096,6 +2114,7 @@ import SwiftData
   public func resumePendingWork() {
     guard flushPendingSave() else { return }
     guard let threads = try? context.fetch(FetchDescriptor<ChatThread>()) else { return }
+    restorePiEvents()
     for thread in threads {
       if thread.kind == .group { drainGroup(thread, recovering: true) }
       else { drain(thread) }
@@ -2145,6 +2164,9 @@ import SwiftData
     clearStreamTurn(reply)
     indexLiveReply(reply, in: thread)
     if !reply.scheduleRaw.isEmpty {
+      if reply.scheduleRaw == "watch" {
+        _ = SubscriptionRuntime.engine(for: self).finishWatch(reply, in: thread, store: self, succeeded: false)
+      }
       reply.hidden = true
       reply.text = ""
       hideSchedulePrompt(of: reply, in: thread)
@@ -2224,6 +2246,9 @@ import SwiftData
       !$0.scheduleRaw.isEmpty && $0.role == .assistant && $0.run?.status == .running
     }
     for reply in side {
+      if reply.scheduleRaw == "watch" {
+        _ = SubscriptionRuntime.engine(for: self).finishWatch(reply, in: thread, store: self, succeeded: false)
+      }
       clearTurnState(reply)
       reply.hidden = true
       reply.text = ""
@@ -3171,7 +3196,9 @@ import SwiftData
         let changesRoster = context.insertedModelsArray.contains { $0 is Agent || $0 is ChatThread }
           || context.deletedModelsArray.contains { $0 is Agent || $0 is ChatThread }
         let changes = alreadyPublished ? nil : runtime.map { workspaceChanges($0) }
+        let sync = onHomeLabCommit.map { _ in HomeLabChanges(context: context) }
         try context.save()
+        if let sync { onHomeLabCommit?(sync) }
         if changesRoster { mentionRoster.invalidate() }
         #if DEBUG
         runtime?.contextSaveCount += 1

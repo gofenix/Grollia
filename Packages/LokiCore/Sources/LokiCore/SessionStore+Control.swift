@@ -23,7 +23,7 @@ extension SessionStore {
         let path = environment["PATH"] ?? stream.environment["PATH"] ?? "/usr/bin:/bin"
         environment["PATH"] = bridge.executableURL.deletingLastPathComponent().path + ":" + path
         stream.extraSkills = colleagueSkillPaths ?? [bridge.skillURL.path]
-        stream.instructions += "\n" + (colleagueHintOverride ?? LokiColleaguePrompt.minimalHint)
+        stream.instructions += "\n" + (colleagueHintOverride ?? (isWorker ? LokiColleaguePrompt.workerHint : LokiColleaguePrompt.minimalHint))
       }
     } catch {
       errorMessage = "loki-ctl: " + error.localizedDescription
@@ -64,7 +64,10 @@ extension SessionStore {
       case "routine", "low": level = .routine
       default: return fail("Expected priority routine, commitment or named")
       }
-      return result(colleagueStartJob(goal: goal, priority: level, in: thread))
+      let sources = owner.runID.flatMap { id in
+        thread.messages.first { $0.run?.id == id && !$0.isWorkerTask && !$0.isProactive }?.sourceMessageIDs
+      } ?? []
+      return result(colleagueStartJob(goal: goal, priority: level, in: thread, sourceMessageIDs: sources))
     case .jobList:
       let jobs = colleagueListJobs(in: thread)
       return .init(output: jobs.isEmpty ? "No jobs" : jobs.map(describe).joined(separator: "\n"))
@@ -79,9 +82,27 @@ extension SessionStore {
       return result(colleagueResumeJob(id: id, note: note, expectedRevision: revision, in: thread))
     case .jobCancel(let id, let revision):
       return result(colleagueCancelJob(id: id, expectedRevision: revision, in: thread))
+    case .jobProgress(let summary):
+      guard owner.isWorker, let id = owner.jobID, let task = delegationTask(id: id),
+        task.threadID == thread.id, let worker = task.workerMessageID.flatMap(workerMessage),
+        worker.run?.id == owner.runID, delegationAllowsEvent(worker),
+        !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fail("No active job") }
+      let update = String(summary.prefix(1600))
+      if task.resultSummary != update {
+        task.resultSummary = update
+        task.updatedAt = delegationNow()
+        queuePiProgress(task, in: thread)
+        guard save() else { return fail("Cannot save progress") }
+      }
+      return result(accept(task))
     case .jobWait(let target, let condition, let summary, let next):
       guard let id = target ?? owner.jobID else { return fail("Missing job ID") }
-      return result(colleagueWaitJob(id: id, waitFor: condition, summary: summary, nextStep: next, in: thread))
+      let transition = colleagueWaitJob(id: id, waitFor: condition, summary: summary, nextStep: next, in: thread)
+      if transition.accepted, owner.jobID == id, let task = delegationTask(id: id) {
+        queuePiProgress(task, in: thread)
+        guard save() else { return fail("Cannot save waiting event") }
+      }
+      return result(transition)
     case .jobEscalate(let target, let question):
       guard let id = target ?? owner.jobID else { return fail("Missing job ID") }
       guard colleagueEscalateJob(id: id, question: question, in: thread) else { return fail("Cannot escalate job \(id)") }
@@ -99,8 +120,9 @@ extension SessionStore {
       case "github", "githubreleases": .githubReleases
       default: .synthetic
       }
-      guard let id = createExplicitSubscription(bot: bot, thread: thread, sourceKind: kind,
-        locator: locator, impactCriteria: criteria ?? "", targetJobID: jobID) else {
+      guard let id = createSubscription(bot: bot, thread: thread, sourceKind: kind,
+        locator: locator, origin: jobID == nil && bot.runtime == .pi ? .piWatch : .explicit,
+        impactCriteria: criteria ?? "", intervalSeconds: 0, dailyMinute: nil, now: .now, targetJobID: jobID) else {
         return fail("Cannot subscribe to \(locator)")
       }
       return .init(output: "Watching \(kind.rawValue) subscription=\(id)")
@@ -120,19 +142,48 @@ extension SessionStore {
       dedupeKey: BotEvent.dedupeKey(kind: .timerFired, sourceID: id),
       payloadJSON: String(decoding: payload, as: UTF8.self), jobID: jobID)
     guard try event.insertIfNew(in: context), save() else { return .init(exitCode: 1, error: "Cannot save reminder") }
+    armReminder(event)
+    return .init(output: "Reminder scheduled \(id)")
+  }
+
+  // Persist deadlines in BotEvent, never a process-local countdown. A relaunch
+  // can restore an overdue reminder without rescheduling the full delay.
+  private func armReminder(_ event: BotEvent) {
+    let id = event.id
+    guard reminderTimers[id] == nil, event.status == .pending,
+      let payload = try? JSONDecoder().decode([String: String].self, from: Data(event.payloadJSON.utf8)),
+      let seconds = payload["afterSeconds"].flatMap(Int.init), seconds >= 0,
+      let note = payload["note"] else { return }
+    let remaining = max(0, event.createdAt.addingTimeInterval(Double(seconds)).timeIntervalSinceNow)
     reminderTimers[id] = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+      do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
       guard let self else { return }
       self.reminderTimers[id] = nil
-      guard !self.shuttingDown, let thread = self.fetchThread(owner.threadID), !thread.archived,
-        thread.agent?.id == owner.botID, thread.agent?.runtime == .pi else {
+      guard !self.shuttingDown, event.status == .pending else { return }
+      guard let thread = self.fetchThread(event.threadID), !thread.archived,
+        thread.agent?.id == event.botID else {
         event.markDiscarded()
         self.save()
         return
       }
+      guard thread.agent?.runtime == .pi, thread.agent?.enabled == true else { return }
       self.enqueueWake("Reminder: " + note, events: [event], in: thread)
     }
-    return .init(output: "Reminder scheduled \(id)")
+  }
+
+  func restorePiEvents() {
+    guard !shuttingDown, context.container.schema.entities.contains(where: { $0.name == "BotEvent" }) else { return }
+    let query = FetchDescriptor<BotEvent>(predicate: #Predicate { $0.statusRaw == "pending" })
+    for event in (try? context.fetch(query)) ?? [] {
+      guard let thread = fetchThread(event.threadID), !thread.archived, thread.agent?.id == event.botID,
+        thread.agent?.runtime == .pi, thread.agent?.enabled == true else { continue }
+      switch event.kind {
+      case .timerFired: armReminder(event)
+      case .workerProgress, .workerFinished:
+        if let worker = event.sourceMessageID { schedulePiWake(worker, in: thread) }
+      default: break
+      }
+    }
   }
 
   func enqueueWake(_ text: String, events: [BotEvent], in thread: ChatThread) {
@@ -144,7 +195,7 @@ extension SessionStore {
     for event in events {
       event.wakeInputID = input.id
       event.markInFlight()
-      if let workerID = event.sourceMessageID, let worker = workerMessage(workerID) {
+      if event.kind == .workerFinished, let workerID = event.sourceMessageID, let worker = workerMessage(workerID) {
         finishOutboxDelivery(worker, receipt: input.id.uuidString)
       }
     }
@@ -165,7 +216,7 @@ extension SessionStore {
       $0.statusRaw == "pending" || $0.statusRaw == "inFlight"
     })
     for event in (try? context.fetch(query)) ?? [] {
-      guard event.kind == .timerFired || event.kind == .workerFinished,
+      guard event.kind == .timerFired || event.kind == .workerFinished || event.kind == .workerProgress,
         threadID == nil || event.threadID == threadID, jobID == nil || event.jobID == jobID else { continue }
       reminderTimers.removeValue(forKey: event.id)?.cancel()
       event.markDiscarded()
@@ -177,7 +228,7 @@ extension SessionStore {
   }
 
   func shutdownControlBridge() {
-    discardControlEvents()
+    // Shutdown stops drivers only. Archive and cancellation explicitly discard events.
     controlBridge?.shutdown()
     controlBridge = nil
     for task in reminderTimers.values { task.cancel() }

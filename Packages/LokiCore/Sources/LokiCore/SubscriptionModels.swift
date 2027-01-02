@@ -7,7 +7,7 @@ public enum InitiativeMode: String, Codable, Sendable {
 }
 
 public enum SubscriptionOrigin: String, Codable, Sendable {
-  case explicit, auto
+  case explicit, auto, piWatch
 }
 
 public enum SubscriptionSourceKind: String, Codable, Sendable {

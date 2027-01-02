@@ -7,34 +7,6 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConversationControlTest {
-    @Test fun overlappingChatsAreUpdatedByRequestWithoutReplacingHistory() {
-        val chat = Conversation()
-        chat.sent("a", "first")
-        chat.sent("b", "second")
-        chat.receive("unknown", "chat.delta", "wrong")
-        chat.receive("b", "chat.final", "B")
-        chat.receive("a", "chat.delta", "A")
-        chat.receive("a", "chat.delta", "AX")
-        chat.receive("a", "chat.final", "AX🚀")
-        chat.receive("a", "chat.delta", "late")
-        assertEquals(listOf("AX🚀", "B"), chat.turns.map { it.reply })
-        assertTrue(chat.turns.none { it.pending })
-        chat.clear()
-        chat.receive("b", "chat.final", "late")
-        assertTrue(chat.turns.isEmpty())
-    }
-
-    @Test fun interruptionKeepsPartialAnswers() {
-        val chat = Conversation()
-        chat.sent("a", "first")
-        chat.receive("a", "chat.delta", "partial")
-        chat.sent("b", "second")
-        chat.timeout("b")
-        chat.interrupt()
-        assertTrue(chat.turns.all { it.interrupted && !it.pending })
-        assertEquals("partial", chat.turns.first().reply)
-    }
-
     private val lease = Lease("first", Long.MAX_VALUE, "phone")
     private val snapshot = RemoteSnapshot("obs", 1, listOf(RemoteNode("n", "AXButton")))
     private val click = Action("ax.click", "n")

@@ -41,6 +41,7 @@ public struct HomeLabURLTransport: HomeLabTransport {
 public actor HomeLabClient {
   private let baseURL: URL
   private let transport: any HomeLabTransport
+  private let onSync: @Sendable () async -> Void
   private let onMobileChat: @Sendable (HomeLabChatRequest) async -> Void
   private let onMobileJobControl: @Sendable (HomeLabJobControl) async -> Void
   private let deviceHello: @Sendable () -> Data?
@@ -59,6 +60,7 @@ public actor HomeLabClient {
   public init(
     baseURL: URL = URL(string: "http://127.0.0.1:4780")!,
     transport: any HomeLabTransport = HomeLabURLTransport(),
+    onSync: @escaping @Sendable () async -> Void = {},
     onMobileChat: @escaping @Sendable (HomeLabChatRequest) async -> Void = { _ in },
     onMobileJobControl: @escaping @Sendable (HomeLabJobControl) async -> Void = { _ in },
     deviceHello: @escaping @Sendable () -> Data? = { nil },
@@ -67,6 +69,7 @@ public actor HomeLabClient {
   ) {
     self.baseURL = baseURL
     self.transport = transport
+    self.onSync = onSync
     self.onMobileChat = onMobileChat
     self.onMobileJobControl = onMobileJobControl
     self.deviceHello = deviceHello
@@ -205,6 +208,7 @@ public actor HomeLabClient {
       }
     }
     if let snapshot { try await publishJobsSnapshot(snapshot) }
+    await onSync()
   }
 
   private func beat(_ id: UUID) async throws {
@@ -281,6 +285,8 @@ public actor HomeLabClient {
     if ["phx_error", "phx_close"].contains(frame.event) { throw HomeLabError.disconnected }
     if frame.topic == deviceTopic {
       await onDeviceEvent(frame.event, frame.payload)
+    } else if frame.event == "sync.request" {
+      await onSync()
     } else if frame.event == "chat.send" {
       let chat = try JSONDecoder().decode(HomeLabChatRequest.self, from: frame.payload)
       Task { await onMobileChat(chat) }
@@ -317,6 +323,11 @@ public actor HomeLabClient {
       if generation == id, last[event] == data { last[event] = nil }
       throw error
     }
+  }
+
+  public func publishSync(_ event: String, payload: some Encodable & Sendable) async throws {
+    guard isConnected else { throw HomeLabError.disconnected }
+    try await send(event, topic: "homelab:main", data: JSONEncoder().encode(payload))
   }
 
   public func publishJobsSnapshot(_ jobs: [HomeLabJobSummary]) async throws {

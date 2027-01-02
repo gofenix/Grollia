@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 
 public enum BotEventKind: String, Codable, Sendable {
-  case userMessage, workerFinished, workerEscalated, subscriptionChanged, externalCallback, timerFired, peerBotMessage
+  case userMessage, workerProgress, workerFinished, workerEscalated, subscriptionChanged, externalCallback, timerFired, peerBotMessage
 }
 
 public enum BotEventStatus: String, Codable, Sendable {
@@ -119,6 +119,7 @@ public enum BotControlAction: Codable, Sendable, Equatable {
   case jobPause(id: UUID, reason: String?, expectedRevision: Int?)
   case jobResume(id: UUID, note: String?, expectedRevision: Int?)
   case jobCancel(id: UUID, expectedRevision: Int?)
+  case jobProgress(String)
   case jobWait(id: UUID?, waitFor: String, summary: String, nextStep: String?)
   case jobEscalate(id: UUID?, question: String)
   case remind(afterSeconds: Int, note: String, jobID: UUID?)

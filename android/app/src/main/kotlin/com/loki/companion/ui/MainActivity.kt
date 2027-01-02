@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         overlay = Settings.canDrawOverlays(this)
         Session.visible = true
+        Session.inbox.selected?.let(Session::markRead)
         Session.foreground?.showOverlay()
     }
 
@@ -50,13 +51,25 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    private var destination by mutableStateOf<String?>(null)
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        destination = intent.getStringExtra("openThread")
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        Session.restore(this)
+        destination = intent.getStringExtra("openThread")
         setContent {
             LokiTheme {
                 Column(Modifier.safeDrawingPadding().imePadding()) {
-                    if (!Session.paired) Pairing() else Connected()
+                    when {
+                        Session.restoring -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Fox() }
+                        !Session.paired -> Pairing()
+                        else -> Connected()
+                    }
                 }
             }
         }
@@ -82,19 +95,38 @@ class MainActivity : ComponentActivity() {
                 !Session.pairing && url.isNotBlank() && code.length == 6) {
                 Session.pair(this@MainActivity, url, code)
             }
-            if (Session.status.contains("failed")) Text(
+            if (Session.status == "Revoked") Text(t("Access was revoked on your Mac.", "Mac 已撤销访问权限。"), color = muted)
+            else if (Session.status.contains("failed")) Text(
                 if (Session.status.startsWith("Disconnected")) t("Disconnected locally. Revoke access on your Mac.", "已在本机断开，请在 Mac 上撤销配对。")
                 else t("Check the address and pairing code.", "请检查地址和配对码。"), Modifier.padding(top = 16.dp), color = muted)
         }
     }
 
     @Composable private fun Connected() {
-        var page by rememberSaveable { mutableStateOf("chat") }
+        val inbox = Session.inbox
+        val bot = inbox.bots.firstOrNull { it.id == inbox.selected }
+        var page by remember { mutableStateOf("bots") }
+        fun open(id: String) {
+            inbox.selected = id
+            Session.markRead(id)
+            page = "chat"
+        }
+        LaunchedEffect(destination, inbox.synced, bot) {
+            if (inbox.synced) {
+                destination?.let { id -> if (inbox.bots.any { it.id == id }) open(id) }
+                destination = null
+            }
+            if (page == "chat" && inbox.selected == null) page = "bots"
+        }
         var from by rememberSaveable { mutableStateOf("chat") }
         fun control() { from = page; page = "control" }
-        fun back() { page = if (page == "control") from else "chat" }
-        BackHandler(page != "chat") { back() }
+        fun back() {
+            page = if (page == "control" && (from != "chat" || bot != null)) from else "bots"
+            if (page == "bots") inbox.selected = null
+        }
+        BackHandler(page != "bots") { back() }
         val chat = page == "chat"
+        val home = page == "bots"
         val settings = t("Settings", "设置")
         val controlTitle = t("Control Mac", "控制 Mac")
         val status = when {
@@ -106,11 +138,12 @@ class MainActivity : ComponentActivity() {
             else -> t("Mac connected", "Mac 已连接")
         }
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Tool(if (chat) settings else t("Back", "返回"), { if (chat) page = "settings" else back() }) {
-                Symbol(if (chat) Glyph.Menu else Glyph.Back, 22)
+            Tool(if (home) settings else t("Back", "返回"), { if (home) page = "settings" else back() }) {
+                Symbol(if (home) Glyph.Gear else Glyph.Back, 22)
             }
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(when (page) { "chat" -> "Loki"; "settings" -> settings; else -> controlTitle },
+                Text(when (page) { "bots" -> "Loki"; "chat" -> bot?.title.orEmpty(); "settings" -> settings; else -> controlTitle },
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                     fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 if (chat) Text(status, fontSize = 12.sp, color = muted)
             }
@@ -120,7 +153,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         when (page) {
-            "chat" -> Chat { control() }
+            "bots" -> BotList(inbox, status, ::open)
+            "chat" -> if (bot != null) key(bot.id) { Chat(bot) { control() } }
             "settings" -> Preferences(status) { control() }
             else -> Control()
         }
@@ -230,6 +264,54 @@ class MainActivity : ComponentActivity() {
                     if (selected == row.id) Symbol(Glyph.Check)
                 }
                 HorizontalDivider()
+            }
+        }
+    }
+}
+
+@Composable private fun BotList(inbox: Inbox, status: String, open: (String) -> Unit) {
+    if (inbox.bots.isEmpty()) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 32.dp), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Fox()
+            Spacer(Modifier.height(20.dp))
+            Text(when {
+                Session.unsupported -> t("Update Loki on your Mac to sync chats.", "请更新 Mac 上的 Loki 以同步对话。")
+                !inbox.synced -> if (Session.macOnline) t("Syncing conversations…", "正在同步对话…") else status
+                else -> t("Share a conversation in Home Lab on your Mac.", "在 Mac 的 Home Lab 中共享一个对话。")
+            }, color = muted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            TextButton({ Session.refresh() }) { Text(t("Refresh", "刷新")) }
+        }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        if (!Session.macOnline) item { Text(status, Modifier.padding(horizontal = 16.dp), color = muted, fontSize = 13.sp) }
+        items(inbox.bots, key = { it.id }) { bot ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable { open(bot.id) }.padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.size(44.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
+                    val title = bot.title.trim().ifBlank { "Loki" }
+                    Text(title.substring(0, title.offsetByCodePoints(0, 1)).uppercase(),
+                        fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(bot.title, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val last = inbox.timelines[bot.id]?.lines?.lastOrNull()
+                    val text = remember(bot.preview, last) {
+                        singleLinePreview(bot.preview.ifBlank { last?.text.orEmpty().take(120) })
+                    }
+                    val pending = inbox.pending.lastOrNull { it.thread == bot.id }
+                    val subtitle = when (previewState(text, last, pending)) {
+                        PreviewState.WAITING -> t("Waiting for Mac…", "等待 Mac…")
+                        PreviewState.FAILED -> t("Delivery failed", "发送失败")
+                        PreviewState.THINKING -> t("Thinking…", "思考中…")
+                        PreviewState.MESSAGE -> text
+                        PreviewState.EMPTY -> t("Start a conversation", "开始对话")
+                    }
+                    Text(subtitle, fontSize = 14.sp, color = muted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (inbox.watermarks[bot.id]?.unread == true) Box(Modifier.size(8.dp).background(ink, CircleShape))
             }
         }
     }

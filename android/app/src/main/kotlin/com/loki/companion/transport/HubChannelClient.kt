@@ -14,10 +14,13 @@ class HubChannelClient(
     private val home = "homelab:main"
     private var homeJoin: String? = null
     private var homeReady = false
+    private var syncEnabled = false
+    private var syncRef: String? = null
     private var homeFeed: ((String, JsonObject) -> Unit)? = null
 
-    @Synchronized fun enableHomeLab(feed: (String, JsonObject) -> Unit) {
+    @Synchronized fun enableHomeLab(sync: Boolean = false, feed: (String, JsonObject) -> Unit) {
         homeFeed = feed
+        syncEnabled = sync
         if (joined && homeJoin == null) joinHome()
     }
 
@@ -27,22 +30,36 @@ class HubChannelClient(
         frame("phx_join", JsonObject(emptyMap()), ref, channel = home)
     }
 
+    @Synchronized fun sync(): Boolean {
+        if (!homeReady) return false
+        val ref = refs.incrementAndGet().toString()
+        syncRef = ref
+        return frame("sync.request", JsonObject(emptyMap()), ref, channel = home)
+    }
+
     private val chatRefs = mutableMapOf<String, String>()
 
-    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null): Boolean {
+    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null, local: Boolean? = null): Boolean {
         val ref = refs.incrementAndGet().toString()
         val sent = homeReady && frame("chat.send", buildJsonObject {
             put("request_id", requestId)
             put("text", text)
             threadId?.let { put("thread_id", it) }
+            local?.let { put("local", it) }
         }, ref, channel = home)
         if (sent) chatRefs[ref] = requestId
         return sent
     }
 
-    @Synchronized fun controlJob(action: String, jobId: String? = null, text: String? = null) =
+    @Synchronized fun controlJob(action: String, jobId: String? = null, text: String? = null,
+                                 threadId: String? = null, local: Boolean? = null) =
         homeReady && frame("jobs.control", buildJsonObject {
             put("action", action)
+            threadId?.let {
+                put("thread_id", it)
+                put("request_id", uuid())
+            }
+            local?.let { put("local", it) }
             jobId?.let { put("job_id", it) }
             text?.let { put("text", it) }
         }, refs.incrementAndGet().toString(), channel = home)
@@ -121,7 +138,13 @@ class HubChannelClient(
                 "phx_reply" -> {
                     if (ref == homeJoin) {
                         homeReady = payload.str("status") == "ok"
-                        if (!homeReady) homeJoin = null
+                        if (!homeReady) homeJoin = null else if (syncEnabled) sync()
+                    }
+                    if (syncRef != null && ref == syncRef) {
+                        syncRef = null
+                        if (payload.str("status") != "ok" && payload["response"]?.jsonObject?.str("reason") != "offline")
+                            homeFeed?.invoke("sync.unsupported", JsonObject(emptyMap()))
+                        return
                     }
                     val chat = chatRefs.remove(ref)
                     if (payload.str("status") != "ok") {
@@ -134,7 +157,8 @@ class HubChannelClient(
                     homeJoin = null
                     lost(ws)
                 }
-                "chat.delta", "chat.final", "jobs.snapshot", "jobs.event" ->
+                "chat.delta", "chat.final", "chat.failed", "jobs.snapshot", "jobs.event",
+                "bots.snapshot", "history.snapshot", "history.update" ->
                     if (homeReady) homeFeed?.invoke(event, payload)
             }
             return

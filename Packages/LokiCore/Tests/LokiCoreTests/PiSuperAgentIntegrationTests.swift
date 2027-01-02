@@ -191,14 +191,32 @@ import Testing
   }
 
   @Test(arguments: [false, true])
-  func shutdownOrArchiveDiscardsPendingTimer(archive: Bool) async throws {
+  func shutdownPreservesTimersAndArchiveDiscardsThem(archive: Bool) async throws {
     let f = try Fixture()
     defer { f.close() }
     _ = try await f.send("long-reminder")
     let timer = try #require(f.events.first)
     #expect(timer.status == .pending)
     if archive { f.store.archive(f.thread, archived: true) } else { f.store.cancelAll() }
-    #expect(timer.status == .discarded && f.store.reminderTimers.isEmpty)
+    #expect(f.store.reminderTimers.isEmpty)
+    if archive {
+      #expect(timer.status == .discarded)
+    } else {
+      #expect(timer.status == .pending)
+      timer.createdAt = Date.now.addingTimeInterval(-601)
+      try f.store.context.save()
+      let next = SessionStore(context: ModelContext(f.container), controlBridgeBaseDirectory: f.root)
+      defer { next.cancelAll() }
+      next.colleagueEnvironmentProvider = f.store.colleagueEnvironmentProvider
+      next.resumePendingWork()
+      next.resumePendingWork()
+      let restored = try #require(next.fetchThread(f.thread.id))
+      try await f.wait { restored.messages.contains { $0.text == "Reminder: later" && $0.delivery == .handled } }
+      #expect(restored.messages.filter { $0.text == "Reminder: later" }.count == 1)
+      let saved = try next.context.fetch(FetchDescriptor<BotEvent>())
+      #expect(saved.first?.status == .consumed)
+      #expect(next.reminderTimers.isEmpty)
+    }
   }
 
   @Test func controlPausePublishesWorkerWithoutAnotherChatTurn() async throws {

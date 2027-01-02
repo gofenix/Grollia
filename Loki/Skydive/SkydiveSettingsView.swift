@@ -3,8 +3,6 @@ import SwiftUI
 
 struct SkydiveSettingsView: View {
   @Bindable var model: SkydiveViewModel
-  let homeLabModel: HomeLabViewModel
-
 
   var body: some View {
     ScrollView {
@@ -74,18 +72,6 @@ struct SkydiveSettingsView: View {
           .pickerStyle(.menu)
           .onChange(of: model.scopedBundleID) { _, _ in model.saveSettings() }
 
-          Toggle(isOn: $model.globalHotkeyEnabled) {
-            VStack(alignment: .leading, spacing: 4) {
-              Text("⌥Space 全局快捷键")
-                .font(.system(size: 13)).foregroundStyle(Theme.Palette.textPrimary)
-              Text("随时唤起或隐藏 Skydive 浮层。")
-                .font(.system(size: 11)).foregroundStyle(Theme.Palette.textSecondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .toggleStyle(.switch)
-          .onChange(of: model.globalHotkeyEnabled) { _, _ in model.saveSettings() }
-
           Toggle(isOn: overlayChromeEnabled) {
             VStack(alignment: .leading, spacing: 4) {
               Text("屏幕边缘光晕与 AI 光标")
@@ -154,8 +140,6 @@ struct SkydiveSettingsView: View {
           Text("缺少任一权限时，Skydive 无法完整听取、观察或操作这台 Mac。")
             .font(.system(size: 11)).foregroundStyle(.secondary)
         }
-        Divider()
-        HomeLabSettingsCard(model: homeLabModel)
       }
       .padding(.horizontal, 20)
       .padding(.vertical, 12)

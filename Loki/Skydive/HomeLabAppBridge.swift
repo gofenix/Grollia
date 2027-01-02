@@ -4,7 +4,19 @@ import LokiCore
 @MainActor final class HomeLabAppBridge {
   let model = HomeLabViewModel()
   private weak var store: SessionStore?
-  private var threadID: UUID?
+  private let sharingKey = "homeLab.sharedThreads.v1"
+  private var histories = [UUID: HomeLabHistory]()
+  private var lastBots: [HomeLabBot]?
+  private var syncTask: Task<Void, Never>?
+  private var changes = Pending()
+  private struct Pending {
+    var full = false
+    var catalog = false
+    var messages: [UUID: Set<UUID>] = [:]
+    var jobs = Set<UUID>()
+    var dirty = Set<UUID>()
+    var hasWork: Bool { full || catalog || !dirty.isEmpty }
+  }
   private var process: HomeLabProcessController?
   private var runtime: URL?
   private var desktop: HomeLabDesktop?
@@ -24,12 +36,35 @@ import LokiCore
     model.onRefresh = { [weak self] in self?.perform { try await $0.refresh() } }
     model.onRevokePeer = { [weak self] id in self?.perform { try await $0.revoke(id) } }
     model.onEmergencyStopPeer = { [weak self] id in self?.perform { try await $0.preempt(id) } }
+    model.onShare = { [weak self] bot, enabled in
+      guard let self, self.model.enabled else { return }
+      self.model.shared[bot.id.uuidString] = enabled ? bot.local : nil
+      self.persistScope()
+      self.resync(self.generation)
+    }
+  }
+
+  // The app lifecycle owns the store even after the last window closes.
+  func attach(_ store: SessionStore) {
+    self.store = store
+    model.shared = UserDefaults.standard.dictionary(forKey: sharingKey) as? [String: Bool] ?? [:]
     if UserDefaults.standard.bool(forKey: preference) { setEnabled(true) }
   }
 
-  func bind(_ store: SessionStore?, threadID: UUID?) {
-    self.store = store
-    self.threadID = threadID
+  private func persistScope() {
+    UserDefaults.standard.set(model.shared, forKey: sharingKey)
+  }
+
+  private func updateCatalog() {
+    guard let store else { return }
+    let bots = store.homeLabBots()
+    if model.bots != bots { model.bots = bots }
+    let permitted = Dictionary(uniqueKeysWithValues: bots.map { ($0.id.uuidString, $0.local) })
+    let valid = model.shared.filter { permitted[$0.key] == $0.value }
+    if valid != model.shared {
+      model.shared = valid
+      persistScope()
+    }
   }
 
   private func setEnabled(_ enabled: Bool) {
@@ -72,6 +107,12 @@ import LokiCore
   private func stop() async {
     monitor?.cancel()
     monitor = nil
+    store?.onHomeLabCommit = nil
+    syncTask?.cancel()
+    syncTask = nil
+    changes = Pending()
+    lastBots = nil
+    histories.removeAll()
     desktop?.stop()
     desktop = nil
     await client?.disconnect()
@@ -140,7 +181,12 @@ import LokiCore
         try? await self.client?.sendDeviceEvent(event, envelope: data)
       })
     self.desktop = desktop
+    updateCatalog()
+    store?.onHomeLabCommit = { [weak self] change in
+      self?.changed(change)
+    }
     let socket = HomeLabClient(
+      onSync: { [weak self] in await self?.resync(id) },
       onMobileChat: { [weak self] request in
         await self?.chat(request, id: id)
       },
@@ -165,12 +211,12 @@ import LokiCore
     try await refresh()
     try Task.checkCancellation()
     monitor = Task { [weak self] in
-      var ticks = 0
+      // Peer presence and expiry only. Conversations and jobs are commit driven.
       while !Task.isCancelled {
-        await self?.publishJobs()
-        ticks += 1
-        if ticks.isMultiple(of: 5) { try? await self?.refresh() }
-        try? await Task.sleep(for: .seconds(1))
+        do { try await Task.sleep(for: .seconds(5)) } catch { break }
+        guard self?.generation == id else { break }
+        if !(await controller.isRunning) { try? await controller.start() }
+        try? await self?.refresh()
       }
     }
   }
@@ -288,50 +334,140 @@ import LokiCore
       "device.preempt", envelope: Self.envelope(credential, target: peer, hello: false))
   }
 
-  private var currentThread: ChatThread? {
-    guard let threadID else { return nil }
-    return store?.homeLabThread(threadID)
+  private func changed(_ change: HomeLabChanges) {
+    guard model.enabled else { return }
+    if change.catalog { changes.catalog = true }
+    if change.reset { changes.full = true }
+    for id in change.dirty where model.shared[id.uuidString] != nil {
+      changes.dirty.insert(id)
+      changes.messages[id, default: []].formUnion(change.messages[id] ?? [])
+      if change.jobs.contains(id) { changes.jobs.insert(id) }
+    }
+    scheduleSync()
+  }
+
+  private func resync(_ id: UUID) {
+    guard generation == id, model.enabled else { return }
+    changes.full = true
+    scheduleSync()
+  }
+
+  private func scheduleSync() {
+    guard changes.hasWork, syncTask == nil, let client else { return }
+    let id = generation
+    syncTask = Task { [weak self] in
+      while let self, self.generation == id, self.changes.hasWork {
+        do {
+          try await Task.sleep(for: .milliseconds(self.changes.full ? 20 : 160))
+          guard self.generation == id else { break }
+          let batch = self.changes
+          self.changes = Pending()
+          try await self.publish(batch, client: client, generation: id)
+        } catch {
+          guard !Task.isCancelled, self.generation == id else { break }
+          self.changes.full = true
+          if await !client.isConnected { break } // join callback retries from the store.
+          try? await Task.sleep(for: .seconds(1))
+        }
+      }
+      if self?.generation == id { self?.syncTask = nil }
+    }
+  }
+
+  // One writer preserves snapshot page order even while the socket reconnects.
+  private func publish(_ batch: Pending, client: HomeLabClient, generation id: UUID) async throws {
+    guard let store else { return }
+    if batch.catalog || batch.full { updateCatalog() }
+    let shared = model.bots.filter { model.shared[$0.id.uuidString] == $0.local }
+    var next = histories.filter { key, _ in shared.contains { $0.id == key } }
+    var frames = [(HomeLabBot, HomeLabHistory, HomeLabHistory?)]()
+    for bot in shared where batch.full || batch.dirty.contains(bot.id) || histories[bot.id] == nil {
+      let old = batch.full ? nil : histories[bot.id]
+      guard let history = store.homeLabHistory(bot, previous: old, changed: batch.messages[bot.id] ?? [],
+        jobsChanged: batch.jobs.contains(bot.id)) else {
+        next.removeValue(forKey: bot.id)
+        continue
+      }
+      next[bot.id] = history
+      frames.append((bot, history, old))
+    }
+    let list = shared.compactMap { bot -> HomeLabBot? in
+      guard let history = next[bot.id] else { return nil }
+      var item = bot
+      item.preview = history.preview
+      return item
+    }
+    if batch.full || list != lastBots {
+      try await client.publishSync("bots.snapshot", payload: ["bots": list])
+    }
+    for (bot, history, previous) in frames {
+      let pages = await Task.detached { history.pages(since: previous) }.value
+      for page in pages {
+        guard generation == id, !Task.isCancelled, !changes.full,
+          authorized(bot.id.uuidString, local: bot.local) != nil else { return }
+        try await client.publishSync(previous == nil ? "history.snapshot" : "history.update", payload: page)
+      }
+    }
+    guard generation == id else { return }
+    histories = next
+    lastBots = list
+  }
+
+  private func authorized(_ raw: String?, local: Bool?) -> ChatThread? {
+    guard model.enabled, let store else { return nil }
+    let target = raw ?? (model.shared.count == 1 ? model.shared.keys.first : nil)
+    guard let target, let id = UUID(uuidString: target), let t = store.homeLabThread(id),
+      let isLocal = model.shared[id.uuidString], (t.agent?.runtime == .local) == isLocal,
+      local == nil || local == isLocal else { return nil }
+    return t
   }
 
   private func chat(_ request: HomeLabChatRequest, id: UUID) async {
-    guard generation == id, let client else { return }
-    guard let thread = currentThread, let reply = await store?.homeLabSend(request.text, in: thread, whileConnected: { self.generation == id })
-    else {
-      try? await client.publishChatFinal(
-        .init(requestID: request.requestID, text: "请在 Mac 上打开可用的单聊后重试。"))
+    guard generation == id, let client, let store else { return }
+    guard let thread = authorized(request.threadID, local: request.local) else {
+      await reject(request.requestID, thread: request.threadID, client: client)
       return
     }
-    var previous = ""
-    while generation == id {
-      let text = reply.text.isEmpty ? (reply.run?.errorMessage ?? "") : reply.text
-      let frame = HomeLabChatRequest(
-        requestID: request.requestID, text: text, threadID: thread.id.uuidString)
-      if reply.run?.status != .running {
-        try? await client.publishChatFinal(frame)
-        return
-      }
-      if text != previous {
+    if request.threadID == nil {
+      // Legacy phones may talk only to the sole shared conversation.
+      guard let reply = await store.homeLabSend(request.text, in: thread, whileConnected: {
+        self.generation == id && self.authorized(thread.id.uuidString, local: request.local) != nil
+      }) else { return }
+      while generation == id && authorized(thread.id.uuidString, local: request.local) != nil {
+        let frame = HomeLabChatRequest(requestID: request.requestID,
+          text: reply.text.isEmpty ? (reply.run?.errorMessage ?? "") : reply.text,
+          threadID: thread.id.uuidString)
+        if reply.run?.status != .running { try? await client.publishChatFinal(frame); return }
         try? await client.publishChatDelta(frame)
-        previous = text
+        try? await Task.sleep(for: .milliseconds(200))
       }
-      try? await Task.sleep(for: .milliseconds(100))
+      return
+    }
+    if !store.homeLabAccept(request, in: thread) {
+      await reject(request.requestID, thread: request.threadID, client: client)
+    } else if histories[thread.id]?.lines[request.requestID.lowercased()] != nil {
+      // An acknowledged request was replayed after loss of its response.
+      resync(id)
     }
   }
 
-  private func control(_ command: HomeLabJobControl, id: UUID) async {
-    guard generation == id, let thread = currentThread else { return }
-    store?.homeLabControl(command, in: thread)
-    await publishJobs()
+  private func control(_ request: HomeLabJobControl, id: UUID) async {
+    guard generation == id, let client, let store else { return }
+    guard let thread = authorized(request.threadID, local: request.local) else {
+      await reject(request.requestID, thread: request.threadID, client: client)
+      return
+    }
+    let command = HomeLabJobControl(action: request.action, jobID: request.jobID,
+      text: request.text, threadID: thread.id.uuidString, requestID: request.requestID ?? UUID().uuidString,
+      local: request.local)
+    if !store.homeLabControl(command, in: thread) {
+      await reject(request.requestID, thread: request.threadID, client: client)
+    }
   }
 
-  private func publishJobs() async {
-    guard let client else { return }
-    let jobs = currentThread.flatMap { store?.colleagueListJobs(in: $0) } ?? []
-    try? await client.publishJobsSnapshot(
-      jobs.map {
-        .init(
-          jobID: $0.id.uuidString, title: String($0.prompt.prefix(80)), status: $0.status.rawValue,
-          message: $0.resultSummary)
-      })
+  private func reject(_ request: String?, thread: String?, client: HomeLabClient) async {
+    guard let request else { return }
+    try? await client.publishSync("chat.failed", payload: HomeLabChatRequest(requestID: request,
+      text: "会话不可用，请检查 Mac 上的共享设置和所选运行环境。", threadID: thread))
   }
 }

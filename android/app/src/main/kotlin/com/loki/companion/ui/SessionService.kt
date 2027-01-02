@@ -33,9 +33,36 @@ class SessionService : Service() {
             .setContentTitle("Loki · paired session").setContentText("Open companion to manage access")
             .setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build())
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("messages", if (chinese) "消息" else "Messages", NotificationManager.IMPORTANCE_DEFAULT))
         Session.foreground = this
         showOverlay()
     }
+    private val chinese get() = resources.configuration.locales[0].language == "zh"
+
+    fun notifyMessage(thread: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (!manager.areNotificationsEnabled()) return
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("openThread", thread)
+        }
+        val open = PendingIntent.getActivity(this, thread.hashCode(), intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notification = Notification.Builder(this, "messages")
+            .setSmallIcon(com.loki.companion.R.drawable.loki)
+            .setContentTitle("Loki")
+            .setContentText(if (chinese) "你收到了一条新消息" else "New message from your Mac")
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(open).setAutoCancel(true).build()
+        runCatching { manager.notify(thread, 2, notification) }
+    }
+
+    fun clearNotifications() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.activeNotifications.filter { it.id == 2 }.forEach { manager.cancel(it.tag, it.id) }
+    }
+
     fun showOverlay() {
         if (Session.visible) {
             overlay?.let { windows.removeView(it) }
@@ -69,7 +96,8 @@ class SessionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") Session.stop()
-        return START_NOT_STICKY
+        Session.restore(this)
+        return START_STICKY
     }
 
     suspend fun confirm(request: Confirmation): Boolean = withContext(Dispatchers.Main) {
@@ -104,7 +132,7 @@ class SessionService : Service() {
         dialog?.dismiss()
         overlay?.let { runCatching { windows.removeView(it) } }
         Session.foreground = null
-        if (Session.paired) Session.disconnect()
+        if (Session.paired) Session.stop()
         super.onDestroy()
     }
 }

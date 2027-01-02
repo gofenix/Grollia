@@ -17,6 +17,7 @@ data class Peer(val device_id: String, val device_name: String, val device_kind:
 data class Pairing(val device_token: String, val session_id: String, val paired_with: Peer)
 
 class PairingClient(url: String) {
+    class Revoked : Exception()
     val base = url.trim().toHttpUrl()
     val http = OkHttpClient.Builder().followRedirects(false).callTimeout(8, TimeUnit.SECONDS).build()
     private suspend fun request(path: String, body: JsonObject? = null, token: String? = null) =
@@ -25,6 +26,7 @@ class PairingClient(url: String) {
             if (token != null) request.header("Authorization", "Bearer $token")
             if (body != null) request.post(body.toString().toRequestBody("application/json".toMediaType()))
             http.newCall(request.build()).execute().use {
+                if (token != null && it.code == 401) throw Revoked()
                 check(it.isSuccessful) { "Hub HTTP ${it.code}" }
                 wire.parseToJsonElement(requireNotNull(it.body).string()).jsonObject
             }

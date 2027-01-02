@@ -22,45 +22,83 @@ object Session {
     private val control = MacControl()
     val remote get() = control.snapshot
     data class HomeJob(val id: String, val title: String, val status: String, val message: String? = null)
-    var jobs by mutableStateOf(emptyList<HomeJob>())
+    internal val inbox = Inbox()
+    private val persistence = Dispatchers.IO.limitedParallelism(1)
+    private var attemptedRestore = false
+    var restoring by mutableStateOf(true)
         private set
-    val conversation = Conversation()
+    var unsupported by mutableStateOf(false)
+        private set
+    var storageError by mutableStateOf(false)
+        private set
     val controlStatus get() = control.status
     var macOnline by mutableStateOf(false)
         private set
     var visible = false
 
-    fun homeChat(text: String): Boolean {
-        val id = uuid()
-        if (!macOnline || connection?.channel?.sendChat(id, text) != true) return false
-        conversation.sent(id, text)
-        scope.launch(Dispatchers.Main) {
-            delay(120_000)
-            conversation.timeout(id)
+    private fun flush(link: Connection) {
+        if (connection !== link || !macOnline) return
+        inbox.flush { link.channel.sendChat(it.id, it.text, it.thread, it.local) }
+    }
+
+    private fun persist(link: Connection) {
+        val state = SavedLink(link.api.base.toString(), link.pair, link.id, inbox.pending, inbox.watermarks)
+        scope.launch(persistence) {
+            if (connection !== link) return@launch
+            val saved = runCatching { PairingVault(link.context).save(state) }.isSuccess
+            withContext(Dispatchers.Main) {
+                if (connection === link) {
+                    storageError = !saved
+                    if (saved && inbox.pending == state.outbox) flush(link)
+                }
+            }
         }
+    }
+
+    internal fun homeChat(bot: Bot, text: String): Boolean {
+        val link = connection ?: return false
+        if (!inbox.queue(Outgoing(bot.id, uuid(), text, bot.local))) return false
+        persist(link)
         return true
     }
 
-    fun homeJob(action: String, id: String? = null, text: String? = null) =
-        macOnline && connection?.channel?.controlJob(action, id, text) == true
+    internal fun retry(id: String) {
+        inbox.retry(id)
+        connection?.let(::persist)
+    }
 
-    internal fun homeEvent(event: String, data: JsonObject) {
-        when (event) {
-            "chat.delta", "chat.final", "chat.failed" -> conversation.receive(
-                data.str("request_id") ?: return, event, data.str("text").orEmpty()
-            )
-            "jobs.event" -> {
-                val id = data.str("job_id")?.takeIf { it.isNotBlank() } ?: return
-                val update = HomeJob(id, data.str("title") ?: return, data.str("status") ?: return, data.str("message"))
-                jobs = if (jobs.any { it.id == id }) jobs.map { if (it.id == id) update else it }
-                       else jobs + update
-            }
-            "jobs.snapshot" -> jobs = (data["jobs"] as? JsonArray).orEmpty().mapNotNull {
-                val row = it as? JsonObject ?: return@mapNotNull null
-                HomeJob(row.str("job_id") ?: return@mapNotNull null,
-                    row.str("title").orEmpty(), row.str("status").orEmpty(), row.str("message"))
-            }
+    internal fun discard(id: String) {
+        inbox.discard(id)
+        connection?.let(::persist)
+    }
+
+    internal fun homeJob(bot: Bot, action: String, id: String, text: String? = null) =
+        macOnline && inbox.synced && connection?.channel?.controlJob(action, id, text, bot.id, bot.local) == true
+
+    fun refresh() = connection?.channel?.sync() == true
+
+    fun markRead(thread: String) {
+        if (inbox.watermarks[thread]?.unread != true) return
+        inbox.read(thread)
+        connection?.let(::persist)
+    }
+
+    private fun applyFeed(link: Connection, event: String, data: JsonObject) {
+        if (connection !== link) return
+        if (event == "sync.unsupported") unsupported = true
+        if (event == "bots.snapshot") {
+            unsupported = false
+            macOnline = true
         }
+        val previous = inbox.pending
+        val before = inbox.watermarks
+        val incoming = inbox.apply(event, data)
+        if (incoming != null) {
+            if (visible && inbox.selected == incoming) inbox.read(incoming)
+            else if (!visible) foreground?.notifyMessage(incoming)
+        }
+        if (previous != inbox.pending || before !== inbox.watermarks) persist(link)
+        else if (event == "history.snapshot") flush(link)
     }
 
     var paired by mutableStateOf(false)
@@ -79,70 +117,112 @@ object Session {
             ?.active_lease?.takeIf { it.holder_device_id == peer && it.expires_at_ms > System.currentTimeMillis() }
     }
 
+    fun restore(context: Context) {
+        if (attemptedRestore || paired || pairing) return
+        attemptedRestore = true
+        val app = context.applicationContext
+        scope.launch(Dispatchers.Main) {
+            try {
+                val saved = withContext(persistence) { PairingVault(app).load() } ?: return@launch
+                if (!paired && !pairing) connect(app, saved, restoringLink = true)
+            } catch (_: Exception) {
+                status = "Restore failed"
+            } finally { restoring = false }
+        }
+    }
+
     fun pair(context: Context, url: String, code: String) {
-        if (pairing || paired) return
+        if (pairing || paired || restoring) return
         pairing = true
         status = "Pairing…"
-        scope.launch {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.Main) {
             try {
                 val api = PairingClient(url)
                 val id = uuid()
                 val pair = api.claim(code, id, Build.MODEL)
-                val link = Connection(api, pair, id, context.applicationContext)
-                link.channel = HubChannelClient(api, pair, id, { epoch ->
-                    DeviceHello(Build.MODEL, Capabilities(accessible), arbiter.generation, link.display(), connection_epoch = epoch)
-                }, { state ->
-                    if (connection === link) {
-                        if (state.startsWith("Hub rejected request")) control.reset(state)
-                        else status = state
-                        if (state == "Reconnecting") {
-                            scope.launch(Dispatchers.Main) {
-                                if (connection === link) conversation.interrupt()
-                            }
-                            preempt(Reason.connection_lost, false)
-                            control.reset("connection_lost")
-                            macOnline = false
-                        }
-                    }
-                }, { event, data -> if (connection === link) receive(link, event, data) })
-                withContext(Dispatchers.Main) {
-                    context.startForegroundService(Intent(context, SessionService::class.java))
-                    connection = link
-                    paired = true
-                    pairing = false
-                    mac = pair.paired_with.device_name
-                    resume()
-                }
-                link.channel.enableHomeLab { event, data ->
-                    scope.launch(Dispatchers.Main) {
-                        if (connection === link) homeEvent(event, data)
-                    }
-                }
-                link.channel.connect()
-                while (connection === link) {
-                    runCatching { api.devices(pair.device_token).firstOrNull { it.device_id == link.peer } }
-                        .onSuccess { if (connection === link) macOnline = it?.online == true }
-                    delay(10_000)
+                val saved = SavedLink(api.base.toString(), pair, id)
+                try {
+                    withContext(persistence) { PairingVault(app).save(saved) }
+                    connect(app, saved, restoringLink = false)
+                } catch (e: Exception) {
+                    runCatching { withContext(persistence) { PairingVault(app).clear() } }
+                    runCatching { api.revoke(pair.device_token, id) }
+                    throw e
                 }
             } catch (_: Exception) { status = "Pairing failed. Check the Hub URL and code." }
-            finally { if (!paired) pairing = false }
+            finally { pairing = false }
         }
     }
 
-    fun disconnect() {
+    private fun connect(app: Context, saved: SavedLink, restoringLink: Boolean) {
+        val api = PairingClient(saved.url)
+        val pair = saved.pair
+        val link = Connection(api, pair, saved.id, app)
+        link.channel = HubChannelClient(api, pair, saved.id, { epoch ->
+            DeviceHello(Build.MODEL, Capabilities(accessible), arbiter.generation, link.display(), connection_epoch = epoch)
+        }, { state ->
+            if (connection === link) {
+                if (state.startsWith("Hub rejected request")) control.reset(state)
+                else status = state
+                if (state == "Reconnecting") {
+                    scope.launch(Dispatchers.Main) { if (connection === link) inbox.disconnected() }
+                    preempt(Reason.connection_lost, false)
+                    control.reset("connection_lost")
+                    macOnline = false
+                }
+            }
+        }, { event, data -> if (connection === link) receive(link, event, data) })
+        if (foreground == null) app.startForegroundService(Intent(app, SessionService::class.java))
+        inbox.restore(saved.outbox, saved.marks)
+        connection = link
+        paired = true
+        mac = pair.paired_with.device_name
+        status = "Reconnecting"
+        if (restoringLink) preempt(Reason.explicit_stop, false) else resume()
+        link.channel.enableHomeLab(sync = true) { event, data ->
+            scope.launch(Dispatchers.Main) {
+                runCatching { applyFeed(link, event, data) }.onFailure { status = "Invalid Hub message" }
+            }
+        }
+        link.channel.connect()
+        scope.launch {
+            while (connection === link) {
+                runCatching { api.devices(pair.device_token).firstOrNull { it.device_id == link.peer } }
+                    .onSuccess { peer ->
+                        if (connection === link) {
+                            val online = peer?.online == true
+                            if (online && !macOnline) link.channel.sync()
+                            macOnline = online
+                        }
+                    }.onFailure { error ->
+                        if (error is PairingClient.Revoked) withContext(Dispatchers.Main) {
+                            if (connection === link) disconnect(false)
+                        }
+                    }
+                delay(10_000)
+            }
+        }
+    }
+
+    fun disconnect(revoke: Boolean = true) {
         val link = connection ?: return
         stop()
         connection = null
         link.channel.close()
         paired = false
-        conversation.clear()
-        jobs = emptyList()
+        inbox.clear()
+        unsupported = false
+        storageError = false
+        foreground?.clearNotifications()
+        scope.launch(persistence) { runCatching { PairingVault(link.context).clear() } }
         macOnline = false
         control.generation = 0
         control.reset("")
         mac = ""
-        status = "Disconnected"
+        status = if (revoke) "Disconnected" else "Revoked"
         link.context.stopService(Intent(link.context, SessionService::class.java))
+        if (!revoke) return
         scope.launch {
             runCatching { link.api.revoke(link.pair.device_token, link.id) }
                 .onFailure { if (!paired) status = "Disconnected locally · Hub revocation failed" }
@@ -199,6 +279,7 @@ object Session {
             "device.hello", "device.capabilities_changed" -> if (peer) {
                 control.generation = p.str("generation")?.toLongOrNull() ?: control.generation
                 macOnline = true
+                if (event == "device.hello") link.channel.sync()
             }
             "device.preempt" -> {
                 val reason = Reason.valueOf(requireNotNull(p.str("reason")))
@@ -208,7 +289,7 @@ object Session {
                     if (reason == Reason.connection_lost) {
                         macOnline = false
                         scope.launch(Dispatchers.Main) {
-                            if (connection === link) conversation.interrupt()
+                            if (connection === link) inbox.disconnected()
                         }
                     }
                     control.generation = p.str("generation")?.toLongOrNull() ?: control.generation

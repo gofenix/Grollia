@@ -490,7 +490,8 @@ extension SessionStore {
     return [
       "\(id) revision=\(task.revision) status=\(task.status.rawValue) elapsed=\(elapsed)s",
       step.map { "step=\($0.name) \($0.summary.prefix(180))" },
-      "goal=\(goal)", task.resultSummary, run?.errorMessage, task.freezeReason,
+      "goal=\(goal)", task.resultSummary, task.waitCorrelationID.map { "waiting for: \($0)" },
+      run?.errorMessage, task.freezeReason,
     ].compactMap { $0 }.joined(separator: "\n")
   }
 

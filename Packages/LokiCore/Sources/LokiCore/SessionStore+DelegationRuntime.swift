@@ -264,6 +264,13 @@ extension SessionStore {
   func recoverInterruptedTask(_ task: DelegationTask, processGone: Bool) {
     if task.status == .frozen { return }
     if task.status == .cancelled || task.status == .succeeded { return }
+    let wasRunning = task.status == .running
+    defer {
+      if wasRunning, task.status == .isolated || task.status == .frozen,
+        let thread = fetchThread(task.threadID), !thread.archived {
+        queuePiProgress(task, in: thread)
+      }
+    }
     invalidateLease(task, reason: "interrupt")
     pendingSteerAcks.removeValue(forKey: task.id)
     if !processGone {

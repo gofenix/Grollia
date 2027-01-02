@@ -96,6 +96,11 @@ defmodule LokiHub.HomeLabTest do
 
     for {src, event, p} <- [
           {phone, "chat.send", chat},
+          {phone, "sync.request", %{}},
+          {mac, "bots.snapshot", %{"bots" => [%{"thread_id" => "t"}]}},
+          {mac, "history.snapshot", %{"thread_id" => "t", "messages" => [], "last" => true}},
+          {mac, "history.update", %{"thread_id" => "t", "removed" => ["gone"]}},
+          {mac, "chat.failed", %{"request_id" => "r", "thread_id" => "t"}},
           {mac, "chat.delta", chat},
           {mac, "chat.final", chat},
           {mac, "jobs.snapshot", %{"jobs" => []}},
@@ -114,6 +119,12 @@ defmodule LokiHub.HomeLabTest do
 
     for {src, event, p} <- [
           {phone, "jobs.event", %{}},
+          {mac, "sync.request", %{}},
+          {phone, "history.snapshot", %{}},
+          {phone, "history.update", %{}},
+          {phone, "bots.snapshot", %{}},
+          {phone, "chat.send", Map.put(chat, "local", 1)},
+          {phone, "jobs.control", %{"action" => "cancel", "thread_id" => 123}},
           {mac, "chat.send", chat},
           {phone, "jobs.control", %{"action" => "bad"}}
         ] do

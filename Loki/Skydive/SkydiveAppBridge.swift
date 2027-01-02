@@ -1,5 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
 import AVFoundation
 import LokiCore
 
@@ -15,55 +14,8 @@ import LokiCore
   private var saved = Set<SkydiveVoiceProvider>()
   private let defaults = UserDefaults.standard
 
-  private weak var targetStore: SessionStore?
-  private var targetThread: UUID?
-  private var hotKey: EventHotKeyRef?
-  private var handler: EventHandlerRef?
   private var preview: Task<Void, Never>?
   private var jobs: Task<Void, Never>?
-
-  func bind(store: SessionStore, threadID: UUID, available: Bool) {
-    homeLab.bind(store, threadID: available ? threadID : nil)
-    targetStore = store
-    targetThread = available ? threadID : nil
-    updateHotKey()
-  }
-
-  func unbind(threadID: UUID) {
-    if targetThread == threadID { targetThread = nil; homeLab.bind(nil, threadID: nil); updateHotKey() }
-  }
-
-  private func unregister() {
-    if let hotKey { UnregisterEventHotKey(hotKey); self.hotKey = nil }
-    if let handler { RemoveEventHandler(handler); self.handler = nil }
-  }
-
-  private func updateHotKey() {
-    guard model.globalHotkeyEnabled, targetThread != nil || model.isSessionActive else { unregister(); return }
-    guard hotKey == nil else { return }
-    var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-    let target = GetApplicationEventTarget()
-    let installed = InstallEventHandler(target, { _, event, _ in
-      var id = EventHotKeyID()
-      guard let event, GetEventParameter(event, EventParamName(kEventParamDirectObject),
-        EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
-        id.signature == 0x534B5944, id.id == 1 else { return OSStatus(eventNotHandledErr) }
-      Task { @MainActor in SkydiveAppBridge.shared.triggerHotKey() }
-      return noErr
-    }, 1, &type, nil, &handler)
-    guard installed == noErr, RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey),
-      EventHotKeyID(signature: 0x534B5944, id: 1), target, 0, &hotKey) == noErr else {
-      unregister()
-      model.errorMessage = "无法注册 ⌥Space，请检查快捷键冲突"
-      return
-    }
-  }
-
-  private func triggerHotKey() {
-    guard hotKey != nil else { return }
-    if model.canvasVisible { stop() }
-    else if let targetStore, let targetThread { toggle(store: targetStore, threadID: targetThread) }
-  }
 
   private func showPreview() {
     guard !model.isSessionActive, let screen = NSScreen.main else { return }
@@ -99,7 +51,6 @@ import LokiCore
       model.openAIModel = config.openAIModel
       model.geminiModel = config.geminiModel
       model.controlMode = .init(rawValue: config.controlModeRaw) ?? .fullControl
-      model.globalHotkeyEnabled = config.globalHotkeyEnabled
       model.showScreenBorder = config.showScreenBorder
       model.showAnimatedCursor = config.showAnimatedCursor
       model.scopedBundleID = config.scopedBundleID
@@ -134,7 +85,7 @@ import LokiCore
     .init(provider: .init(rawValue: model.activeBackend.rawValue) ?? .localSpeech,
       openAIModel: model.openAIModel, geminiModel: model.geminiModel,
       controlModeRaw: model.controlMode.rawValue,
-      globalHotkeyEnabled: model.globalHotkeyEnabled, showScreenBorder: model.showScreenBorder,
+      showScreenBorder: model.showScreenBorder,
       showAnimatedCursor: model.showAnimatedCursor, scopedBundleID: model.scopedBundleID)
   }
 
@@ -153,7 +104,6 @@ import LokiCore
 
   private func save() {
     do {
-      updateHotKey()
       if let session { Task { await session.setScope(model.scopedBundleID) } }
       defaults.set(try JSONEncoder().encode(config), forKey: "skydive.voice")
       defaults.set(model.mouseTakeoverEnabled, forKey: "skydive.mouse")
@@ -247,7 +197,7 @@ import LokiCore
     if pending != model.pendingConfirmation { model.pendingConfirmation = pending }
   }
 
-  var needsShutdown: Bool { homeLab.needsShutdown || model.canvasVisible || hotKey != nil || stopping != nil }
+  var needsShutdown: Bool { homeLab.needsShutdown || model.canvasVisible || stopping != nil }
 
   private func stop() {
     guard model.canvasVisible else { return }
@@ -267,7 +217,6 @@ import LokiCore
     model.isSessionActive = false
     model.pendingConfirmation = nil
     model.phase = .idle
-    updateHotKey()
     stopping = Task { [session, startup] in
       await session?.shutdown()
       await startup?.value
@@ -279,7 +228,6 @@ import LokiCore
 
   func shutdown() async {
     stop()
-    unregister()
     await homeLab.shutdown()
     await stopping?.value
   }

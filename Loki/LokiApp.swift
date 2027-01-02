@@ -140,6 +140,7 @@ private struct LokiRootView<Content: View>: View {
   private func startAutomation() {
     guard case .success(let workspace) = workspace else { return }
     let store = workspace.store
+    SkydiveAppBridge.shared.homeLab.attach(store)
     let defaultDirectory = store.workspaceClient.catalog.threads.first {
       !$0.archived && !$0.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }?.workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path

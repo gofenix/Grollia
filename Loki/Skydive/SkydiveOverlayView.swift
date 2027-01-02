@@ -65,11 +65,6 @@ struct SkydiveOverlayView: View {
           .lineLimit(2)
           .fixedSize(horizontal: false, vertical: true)
       }
-      if !model.previewCanvasActive, model.globalHotkeyEnabled {
-        Text("⌥Space 结束会话")
-          .font(Theme.Typography.micro)
-          .foregroundStyle(Theme.Palette.textTertiary)
-      }
     }
     .padding(.horizontal, 12).padding(.vertical, 10)
     .frame(maxWidth: 420, alignment: .leading)

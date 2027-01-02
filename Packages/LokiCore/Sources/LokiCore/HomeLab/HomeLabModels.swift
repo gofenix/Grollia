@@ -71,7 +71,9 @@ public struct HomeLabChatRequest: Codable, Sendable, Equatable {
   public let requestID: String
   public let text: String
   public let threadID: String?
-  public init(requestID: String, text: String, threadID: String? = nil) {
+  public let local: Bool?
+  public init(requestID: String, text: String, threadID: String? = nil, local: Bool? = nil) {
+    self.local = local
     self.requestID = requestID
     self.text = text
     self.threadID = threadID
@@ -79,6 +81,7 @@ public struct HomeLabChatRequest: Codable, Sendable, Equatable {
   enum CodingKeys: String, CodingKey {
     case requestID = "request_id"
     case text
+    case local
     case threadID = "thread_id"
   }
 }
@@ -105,13 +108,22 @@ public struct HomeLabJobControl: Codable, Sendable, Equatable {
   public let action: Action
   public let jobID: String?
   public let text: String?
-  public init(action: Action, jobID: String? = nil, text: String? = nil) {
+  public let threadID: String?
+  public let requestID: String?
+  public let local: Bool?
+  public init(action: Action, jobID: String? = nil, text: String? = nil,
+              threadID: String? = nil, requestID: String? = nil, local: Bool? = nil) {
+    self.threadID = threadID
+    self.requestID = requestID
+    self.local = local
     self.action = action
     self.jobID = jobID
     self.text = text
   }
   enum CodingKeys: String, CodingKey {
-    case action
+    case action, local
+    case threadID = "thread_id"
+    case requestID = "request_id"
     case jobID = "job_id"
     case text
   }
