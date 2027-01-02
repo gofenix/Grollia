@@ -1,14 +1,39 @@
 import Foundation
 
+public struct HomeLabEndpoint: Codable, Sendable, Equatable {
+  public let url: URL
+  public let kind: String
+  public init(url: URL, kind: String) {
+    self.url = url
+    self.kind = kind
+  }
+}
+
+public struct HomeLabAttachment: Codable, Sendable, Equatable {
+  public let name: String
+  public let mime: String
+  public let dataBase64: String
+  public init(name: String, mime: String, dataBase64: String) {
+    self.name = name
+    self.mime = mime
+    self.dataBase64 = dataBase64
+  }
+  enum CodingKeys: String, CodingKey {
+    case name, mime
+    case dataBase64 = "data_base64"
+  }
+}
+
 public struct HomeLabStatus: Codable, Sendable, Equatable {
   public let ok: Bool
   public let hostName: String
   public let port: Int
   public let reachableURLs: [URL]
+  public var endpoints: [HomeLabEndpoint]? = nil
   public let pairedDeviceCount: Int
   public let onlineDevices: [HomeLabPeerDevice]
   enum CodingKeys: String, CodingKey {
-    case ok
+    case ok, endpoints
     case hostName = "host_name"
     case port
     case reachableURLs = "reachable_urls"
@@ -72,7 +97,14 @@ public struct HomeLabChatRequest: Codable, Sendable, Equatable {
   public let text: String
   public let threadID: String?
   public let local: Bool?
-  public init(requestID: String, text: String, threadID: String? = nil, local: Bool? = nil) {
+  public let attachments: [HomeLabAttachment]?
+  public let botName: String?
+  public let preview: String?
+  public init(requestID: String, text: String, threadID: String? = nil, local: Bool? = nil,
+    attachments: [HomeLabAttachment]? = nil, botName: String? = nil, preview: String? = nil) {
+    self.attachments = attachments
+    self.botName = botName
+    self.preview = preview
     self.local = local
     self.requestID = requestID
     self.text = text
@@ -80,7 +112,8 @@ public struct HomeLabChatRequest: Codable, Sendable, Equatable {
   }
   enum CodingKeys: String, CodingKey {
     case requestID = "request_id"
-    case text
+    case text, attachments, preview
+    case botName = "bot_name"
     case local
     case threadID = "thread_id"
   }

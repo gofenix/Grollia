@@ -49,6 +49,11 @@ defmodule LokiHub.HomeLabTest do
       {~c"lo0", [flags: [:up], addr: {127, 0, 0, 1}]}
     ]
 
+    assert LokiHub.Discovery.endpoints({:ok, Enum.reverse(ips) ++ ips}, 4780) == [
+             %{kind: "lan", url: "http://192.168.1.5:4780"},
+             %{kind: "tailscale", url: "http://100.90.1.2:4780"}
+           ]
+
     assert LokiHub.Discovery.urls({:ok, ips}, 4780) == [
              "http://192.168.1.5:4780",
              "http://100.90.1.2:4780"
@@ -58,9 +63,34 @@ defmodule LokiHub.HomeLabTest do
     {:ok, d} = Pairing.claim(peer(h.pair_code))
     join_lab(d)
     info = json_response(get(build_conn(), "/api/homelab/info"), 200)
+    assert info["reachable_urls"] == Enum.map(info["endpoints"], & &1["url"])
     assert info["ok"] and info["paired_device_count"] > 0
     assert Enum.any?(info["online_devices"], &(&1["device_id"] == "android"))
     refute inspect(info) =~ h.session_id
+  end
+
+  test "private ranges and CGNAT boundaries are classified and public addresses omitted" do
+    ips =
+      for ip <- [
+            {100, 128, 0, 0},
+            {100, 127, 255, 254},
+            {100, 64, 0, 1},
+            {100, 63, 255, 254},
+            {172, 32, 0, 1},
+            {172, 31, 0, 1},
+            {172, 16, 0, 1},
+            {172, 15, 0, 1},
+            {10, 0, 0, 1}
+          ],
+          do: {~c"en0", [flags: [:up], addr: ip]}
+
+    assert LokiHub.Discovery.endpoints({:ok, ips}, 4780) == [
+             %{kind: "lan", url: "http://10.0.0.1:4780"},
+             %{kind: "lan", url: "http://172.16.0.1:4780"},
+             %{kind: "lan", url: "http://172.31.0.1:4780"},
+             %{kind: "tailscale", url: "http://100.64.0.1:4780"},
+             %{kind: "tailscale", url: "http://100.127.255.254:4780"}
+           ]
   end
 
   test "remote clients can only claim, with bounded attempts" do
@@ -93,9 +123,28 @@ defmodule LokiHub.HomeLabTest do
     ref = push(phone, "chat.send", chat)
     assert_reply(ref, :error, %{reason: "offline"})
     mac = join_lab(h)
+    metadata = %{"bot_name" => "Loki", "preview" => "Hi"}
+    image = %{"name" => "shot.png", "mime" => "image/png", "data_base64" => "YWJj"}
+    media = Map.merge(chat, %{"text" => "", "attachments" => [image]})
+
+    for items <- [
+          [],
+          nil,
+          List.duplicate(image, 5),
+          [%{image | "mime" => "application/pdf"}],
+          [%{image | "name" => "../shot.png"}],
+          [%{image | "data_base64" => "!"}],
+          List.duplicate(%{image | "data_base64" => String.duplicate("A", 1_250_004)}, 2)
+        ] do
+      ref = push(phone, "chat.send", %{media | "attachments" => items})
+      assert_reply(ref, :error)
+    end
 
     for {src, event, p} <- [
           {phone, "chat.send", chat},
+          {phone, "chat.send", media},
+          {mac, "history.update", metadata},
+          {mac, "chat.final", Map.merge(chat, metadata)},
           {phone, "sync.request", %{}},
           {mac, "bots.snapshot", %{"bots" => [%{"thread_id" => "t"}]}},
           {mac, "history.snapshot", %{"thread_id" => "t", "messages" => [], "last" => true}},

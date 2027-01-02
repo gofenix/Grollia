@@ -55,7 +55,7 @@ defmodule LokiHubWeb.HomeLabChannel do
   defp allowed?("android_phone", "sync.request", p), do: is_map(p)
 
   defp allowed?("android_phone", "chat.send", %{"request_id" => id, "text" => text} = p),
-    do: valid?(id) and valid?(text) and valid_scope?(p)
+    do: valid?(id) and valid_scope?(p) and valid_chat?(text, Map.get(p, "attachments", []))
 
   defp allowed?("android_phone", "jobs.control", %{"action" => a} = p),
     do:
@@ -69,6 +69,27 @@ defmodule LokiHubWeb.HomeLabChannel do
         event in ~w(chat.delta chat.final chat.failed jobs.snapshot jobs.event bots.snapshot history.snapshot history.update)
 
   defp allowed?(_, _, _), do: false
+
+  defp valid_chat?(text, []), do: valid?(text)
+
+  defp valid_chat?(text, items)
+       when is_binary(text) and byte_size(text) <= 65536 and is_list(items) and
+              length(items) in 1..4 do
+    Enum.all?(items, fn
+      %{"name" => name, "mime" => mime, "data_base64" => data} ->
+        valid?(name) and byte_size(name) <= 255 and name not in [".", ".."] and
+          not String.contains?(name, ["/", "\\", <<0>>]) and
+          is_binary(mime) and byte_size(mime) <= 255 and
+          Regex.match?(~r{^(image|audio|text)/[^\s/]+$}, mime) and
+          is_binary(data) and data != ""
+
+      _ ->
+        false
+    end) and Enum.sum(Enum.map(items, &byte_size(&1["data_base64"]))) <= 2_500_000 and
+      Enum.all?(items, &match?({:ok, _}, Base.decode64(&1["data_base64"])))
+  end
+
+  defp valid_chat?(_, _), do: false
 
   defp valid_scope?(p) do
     (is_nil(p["thread_id"]) or valid?(p["thread_id"])) and

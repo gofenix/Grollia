@@ -288,7 +288,10 @@ public actor HomeLabClient {
     } else if frame.event == "sync.request" {
       await onSync()
     } else if frame.event == "chat.send" {
-      let chat = try JSONDecoder().decode(HomeLabChatRequest.self, from: frame.payload)
+      // A malformed optional field on one mobile request must not tear down
+      // the host connection for every other paired device.
+      guard let chat = try? JSONDecoder().decode(HomeLabChatRequest.self, from: frame.payload)
+      else { return }
       Task { await onMobileChat(chat) }
     } else if frame.event == "jobs.control" {
       let control = try JSONDecoder().decode(HomeLabJobControl.self, from: frame.payload)
@@ -342,6 +345,9 @@ public actor HomeLabClient {
     try await publish("chat.delta", chat)
   }
   public func publishChatFinal(_ chat: HomeLabChatRequest) async throws {
-    try await publish("chat.final", chat)
+    let final = HomeLabChatRequest(requestID: chat.requestID, text: chat.text,
+      threadID: chat.threadID, local: chat.local, botName: chat.botName,
+      preview: chat.preview ?? String(chat.text.prefix(100)))
+    try await publish("chat.final", final)
   }
 }

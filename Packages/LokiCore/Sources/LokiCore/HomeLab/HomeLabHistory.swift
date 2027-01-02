@@ -85,10 +85,17 @@ public struct HomeLabPage: Encodable, Sendable {
   public let jobs: [HomeLabJobSummary]
   public let page: Int
   public let last: Bool
+  public let botName: String?
+  public let preview: String?
+  enum CodingKeys: String, CodingKey {
+    case thread_id, messages, removed, jobs, page, last, preview
+    case botName = "bot_name"
+  }
 }
 
 public struct HomeLabHistory: Sendable {
   public let id: UUID
+  public var botName: String?
   public var lines: [String: HomeLabLine] = [:]
   public var jobs: [HomeLabJobSummary] = []
   public var preview: String {
@@ -108,9 +115,11 @@ public struct HomeLabHistory: Sendable {
       batches[batches.count - 1].append(line)
       size += bytes
     }
+    let summary = preview
     return batches.enumerated().map { i, lines in
       HomeLabPage(thread_id: id.uuidString.lowercased(), messages: lines,
-        removed: i == 0 ? removed : [], jobs: jobs, page: i, last: i == batches.count - 1)
+        removed: i == 0 ? removed : [], jobs: jobs, page: i, last: i == batches.count - 1,
+        botName: botName, preview: summary)
     }
   }
 }
@@ -133,6 +142,7 @@ extension SessionStore {
     guard let redactions = try? context.fetch(filter) else { return nil }
     let omitted = Set(redactions.map(\.messageID))
     var result = previous ?? HomeLabHistory(id: id)
+    result.botName = bot.title
     let messages: [Message]
     if previous == nil { messages = t.messages }
     else {

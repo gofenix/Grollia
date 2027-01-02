@@ -11,10 +11,11 @@ extension SessionStore {
   /// A busy CLI may persist an input before it starts its reply. Correlate by
   /// message identity so another turn or a background worker cannot answer it.
   public func homeLabSend(_ text: String, in thread: ChatThread,
-    whileConnected: @MainActor () -> Bool
+    attachments: [HomeLabAttachment]? = nil, whileConnected: @MainActor () -> Bool
   ) async -> Message? {
     let input = UUID(), reply = UUID()
-    guard send(text, in: thread, preservingDraft: true, userMessageID: input, assistantMessageID: reply)
+    guard let files = try? HomeLabAttachment.stage(attachments),
+      send(text, in: thread, attachments: files, preservingDraft: true, userMessageID: input, assistantMessageID: reply)
     else { return nil }
     while whileConnected() && !Task.isCancelled && !thread.archived {
       if let response = thread.messages.first(where: {
@@ -36,7 +37,8 @@ extension SessionStore {
       return previous.thread?.id == thread.id && previous.role == .user &&
         previous.isLocalChat == (thread.agent?.runtime == .local)
     }
-    return send(request.text, in: thread, preservingDraft: true, userMessageID: input, assistantMessageID: UUID())
+    guard let files = try? HomeLabAttachment.stage(request.attachments) else { return false }
+    return send(request.text, in: thread, attachments: files, preservingDraft: true, userMessageID: input, assistantMessageID: UUID())
   }
 
   @discardableResult public func homeLabControl(_ command: HomeLabJobControl, in thread: ChatThread) -> Bool {
@@ -61,5 +63,33 @@ extension SessionStore {
       prompt: command.action == .start ? text : nil, note: command.text))
     if !result.accepted, receipt.modelContext != nil { context.delete(receipt) }
     return result.accepted
+  }
+}
+
+extension HomeLabAttachment {
+  static func stage(_ items: [Self]?, root: URL = HomeLabConfig.root) throws -> [AttachmentStore.Pending] {
+    guard let items, !items.isEmpty else { return [] }
+    guard items.count <= 4, items.reduce(0, { $0 + $1.dataBase64.utf8.count }) <= 2_500_000
+    else { throw HomeLabError.invalidResponse }
+    let incoming = root.appending(path: "incoming")
+    let fm = FileManager.default
+    try fm.createDirectory(at: incoming, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    guard try incoming.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
+    else { throw HomeLabError.invalidResponse }
+    let directory = incoming.appending(path: UUID().uuidString)
+    try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: directory) }
+    return try items.enumerated().map { index, item in
+      let name = item.name
+      guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        name.utf8.count <= 255, name != ".", name != "..",
+        name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\").union(.controlCharacters)) == nil,
+        item.mime.utf8.count <= 255, item.mime.wholeMatch(of: #/(image|audio|text)/[^\s/]+/#) != nil,
+        let bytes = Data(base64Encoded: item.dataBase64), !bytes.isEmpty
+      else { throw HomeLabError.invalidResponse }
+      let file = directory.appending(path: "\(index)-payload")
+      try bytes.write(to: file, options: .withoutOverwriting)
+      return AttachmentStore.Pending(filename: name, mimeType: item.mime, data: try Data(contentsOf: file))
+    }
   }
 }

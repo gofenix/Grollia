@@ -28,6 +28,13 @@ import Observation
   private var tasks: [Task<Void, Never>] = []
   private var replyTask: Task<Void, Never>?
   private var expiry: Task<Void, Never>?
+  private struct CloudTurn {
+    var user: String?
+    var response: String?
+    var action: String?
+    var replyID: UUID?
+  }
+  private var turn = CloudTurn()
   private var active = false
   private var scope: String?
   private var rate: Int { config.provider == .openAIRealtime ? 24000 : 16000 }
@@ -174,6 +181,7 @@ import Observation
   public func shutdown() async {
     guard active else { return }
     active = false
+    turn = CloudTurn()
     encodedObservation = nil
     store.desktopObserveHandler = nil
     tasks.forEach { $0.cancel() }
@@ -230,6 +238,7 @@ import Observation
 
   private func silenceForHold() async {
     guard active, phase != .humanHeld else { return }
+    turn = CloudTurn()
     phase = .humanHeld
     pending = nil
     expiry?.cancel()
@@ -265,6 +274,7 @@ import Observation
       speaker = Double(output)
       if phase == .speaking && output == 0 && config.provider != .localSpeech { phase = .listening }
     case .speechStarted:
+      turn = CloudTurn()
       userCaption = ""
     case .speechEnded: break
     }
@@ -281,6 +291,7 @@ import Observation
     pending = nil
     expiry?.cancel()
     userCaption = ""
+    turn = CloudTurn()
     phase = .softHeld
     changed()
   }
@@ -301,7 +312,13 @@ import Observation
         userCaption += text
       case .userTranscriptFinal(let text): await transcript(text)
       case .agentTranscriptDelta(let text): agentCaption += text
-      case .agentTranscriptFinal(let text): agentCaption = text
+      case .agentTranscriptFinal(let text):
+        agentCaption = text
+        let response = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if config.provider != .localSpeech, !response.isEmpty, phase != .softHeld {
+          turn.response = response
+          persistCloudTurn()
+        }
       case .agentAudioDelta(let data, _, let item):
         guard phase != .softHeld else { return }
         let generation = await audio.playbackGeneration
@@ -311,6 +328,10 @@ import Observation
       case .toolCall(let call, let name, let args):
         let output = await dispatch(name, args)
         guard active, phase != .humanHeld else { return }
+        if name == "desktop_act",
+          let receipt = try? JSONDecoder().decode(DesktopActionReceipt.self, from: Data(output.utf8)) {
+          recordAction(receipt, summary: (try? parseMap(args))?["summary"] as? String)
+        }
         try? await backend.sendToolResult(callID: call, outputJSON: output)
       default: break
       }
@@ -327,8 +348,16 @@ import Observation
       guard active, phase != .humanHeld else { return }
       phase = .listening
     }
+    if config.provider != .localSpeech {
+      guard active, phase != .humanHeld, !empty else { return }
+      let user = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if turn.user != nil { turn = CloudTurn() }
+      turn.user = user
+      persistCloudTurn()
+      return
+    }
     // Realtime models already received the audio. Only local ASR needs a text turn.
-    guard !empty, config.provider == .localSpeech,
+    guard !empty,
       let thread = store.fetchThread(owner.threadID), thread.agent?.id == owner.botID,
       thread.kind == .direct, !thread.archived else { return }
     let frame = await arbiter.state == .replanning
@@ -373,6 +402,46 @@ import Observation
     }
   }
 
+  // Realtime ASR can finish after the response. A successful action supplies a
+  // fallback reply until the spoken final arrives, without creating a second turn.
+  private func persistCloudTurn() {
+    guard let user = turn.user, let response = turn.response ?? turn.action,
+      let thread = store.homeLabThread(owner.threadID), let agent = thread.agent,
+      agent.id == owner.botID else { return }
+    if let id = turn.replyID {
+      guard let reply = store.fetchMessage(id), reply.thread?.id == thread.id,
+        reply.text != response else { return }
+      reply.text = response
+      store.markWorkspaceDirty(threadID: thread.id, messageID: id)
+    } else {
+      let sequence = store.nextSequence(in: thread)
+      let input = Message(role: .user, text: user, sequence: sequence)
+      input.delivery = .handled
+      if agent.runtime == .local { input.senderRuntime = agent.runtime.rawValue }
+      let reply = store.newAssistantMessage(in: thread, agent: agent, sequence: sequence + 1)
+      reply.senderModel = config.provider == .openAIRealtime ? config.openAIModel : config.geminiModel
+      reply.text = response
+      reply.sourceMessageIDs = [input.id]
+      store.context.insert(input)
+      input.thread = thread
+      store.context.insert(reply)
+      reply.thread = thread
+      turn.replyID = reply.id
+      store.markWorkspaceDirty(catalog: true, threadID: thread.id)
+    }
+    thread.updatedAt = .now
+    // save() captures HomeLabChanges and publishes them only after commit.
+    if !store.save() { turn = CloudTurn() }
+  }
+
+  private func recordAction(_ result: DesktopActionReceipt, summary: String?) {
+    guard active, phase != .humanHeld, phase != .softHeld, config.provider != .localSpeech,
+      result.status == .executed, turn.response == nil else { return }
+    let text = (summary ?? result.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    turn.action = text.isEmpty ? "已执行桌面操作。" : text
+    persistCloudTurn()
+  }
+
   private func present(_ result: DesktopActionReceipt, _ request: PendingDesktopConfirmation?) {
     guard active, phase != .humanHeld, phase != .softHeld else { return }
     if let b = result.highlightRect, b.count == 4 {
@@ -397,6 +466,7 @@ import Observation
     phase = .listening
     changed()
     let receipt = await arbiter.resolveConfirmation(actionID: pending.actionID, approved: approved, liveContext: nil)
+    recordAction(receipt, summary: pending.summary)
     if active, phase != .humanHeld, config.provider != .localSpeech,
       let data = try? JSONEncoder().encode(receipt) {
       try? await backend.sendTextContext("Desktop confirmation result: " + String(decoding: data, as: UTF8.self),

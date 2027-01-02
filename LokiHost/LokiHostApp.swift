@@ -26,6 +26,7 @@ final class LokiHostDelegate: NSObject, NSApplicationDelegate {
       let started = try HostProcess.runIndependentHost()
       runtime = started.runtime
       service = started.service
+      started.runtime.startIndependentHomeLab()
       if let store = started.runtime.store {
         started.runtime.installSubscriptionNotifications(
           center: SystemSubscriptionNotificationCenter())

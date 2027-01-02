@@ -92,6 +92,55 @@ private actor TestDesktop: DesktopActionExecuting {
     #expect(await voice.trace.last == "disconnect")
   }
 
+  @Test func completedCloudTurnsReachSharedHistory() async throws {
+    for provider in [SkydiveVoiceProvider.openAIRealtime, .geminiLive] {
+      try await fixture(provider: provider) { c, _, _, _, _, thread in
+        let bot = try #require(c.store.homeLabBots().first { $0.id == thread.id })
+        let before = try #require(c.store.homeLabHistory(bot))
+        var commits: [HomeLabChanges] = []
+        c.store.onHomeLabCommit = { commits.append($0) }
+        await c.receive(.userTranscriptDelta("partial"))
+        if provider == .openAIRealtime {
+          await c.receive(.agentTranscriptFinal(" done "))
+          #expect(commits.isEmpty)
+          await c.receive(.userTranscriptFinal(" hello "))
+        } else {
+          await c.receive(.userTranscriptFinal(" hello "))
+          #expect(commits.isEmpty)
+          await c.receive(.agentTranscriptFinal(" done "))
+        }
+        await c.receive(.agentTranscriptFinal("done"))
+        #expect(commits.count == 1)
+        let ids = try #require(commits.first?.messages[thread.id])
+        #expect(ids.count == 2)
+        let after = try #require(c.store.homeLabHistory(bot, previous: before, changed: ids))
+        let page = try #require(after.pages(since: before).first)
+        #expect(page.messages.map(\.text) == ["hello", "done"])
+        #expect(page.messages.map(\.role) == ["user", "assistant"])
+        #expect(page.messages.first?.id == page.messages.last?.request_id)
+        #expect(page.botName == "Voice")
+        #expect(page.preview == "done")
+      }
+    }
+  }
+
+  @Test func desktopSummaryIsReplacedBySpokenFinal() async throws {
+    try await fixture { c, _, _, _, desktop, thread in
+      await desktop.mutate()
+      await c.receive(.userTranscriptFinal("Click Other"))
+      let observed = await c.dispatch("desktop_observe", "{}")
+      let frame = try JSONDecoder().decode(MacObservation.self, from: Data(observed.utf8))
+      let args = try jsonString(["kind": "pointerClick", "generation": await c.arbiter.generation,
+        "observationID": frame.observationID, "summary": "Clicked Other"])
+      await c.receive(.toolCall(callID: "click", name: "desktop_act", argumentsJSON: args))
+      #expect(thread.orderedMessages.last?.text == "Clicked Other")
+      let previous = thread.orderedMessages.map(\.id)
+      await c.receive(.agentTranscriptFinal("Done"))
+      #expect(thread.orderedMessages.map(\.id) == previous)
+      #expect(thread.orderedMessages.last?.text == "Done")
+    }
+  }
+
   @Test func idleAndObservation() async throws {
     try await fixture { c, audio, voice, frames, _, _ in
       #expect(await audio.starts == 1)
@@ -177,6 +226,9 @@ private actor TestDesktop: DesktopActionExecuting {
     try await fixture(provider: .localSpeech) { c, _, _, _, desktop, thread in
       await c.handle(.bargeIn(audioEndMs: 0, itemID: nil, preBufferedPCM: Data()))
       await c.receive(.userTranscriptFinal("嗯"))
+      let count = thread.messages.count
+      await c.receive(.agentTranscriptFinal("Already stored"))
+      #expect(thread.messages.count == count)
       #expect(thread.orderedMessages.last(where: { $0.role == .user })?.text.hasPrefix("嗯\n") == true)
       #expect(await desktop.calls == 0)
     }

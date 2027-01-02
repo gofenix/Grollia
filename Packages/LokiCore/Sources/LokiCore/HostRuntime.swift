@@ -28,6 +28,22 @@ public final class HostRuntime: HostWorkspaceServing {
   private var background: Task<Void, Never>?
   private var openedBeforeContainer = false
   public private(set) var subscriptionNotifications: SubscriptionNotificationBridge?
+  private var homeLab: HomeLabHostController?
+
+  public func startIndependentHomeLab() {
+    guard configuration.role == .independent, accepting, lock?.isHeld == true,
+      homeLab == nil, let store else { return }
+    do {
+      let config = try HomeLabConfig.load()
+      guard config.enabled else { return }
+      let controller = HomeLabHostController(store: store, config: config)
+      homeLab = controller
+      controller.start()
+    } catch {
+      NSLog("LokiHost Home Lab configuration failed: %@", error.localizedDescription)
+    }
+  }
+
   private var handlingWake = false
 
   public init(configuration: HostConfiguration) {
@@ -162,7 +178,11 @@ public final class HostRuntime: HostWorkspaceServing {
 
   /// Stop claiming, drain in-flight work, flush, then release the exclusive lock.
   public func stop() async {
+    stopAccepting()
+    async let shutdown: Void = homeLab?.stop() ?? ()
     await drain()
+    await shutdown
+    homeLab = nil
     await subscriptionNotifications?.flush()
     subscriptionNotifications?.detach()
     subscriptionNotifications = nil
