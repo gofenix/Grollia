@@ -236,7 +236,11 @@ private struct LokiRootView<Content: View>: View {
     }
   }
 
+  private var terminating = false
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard !terminating else { return .terminateLater }
+    terminating = true
     guard SkydiveAppBridge.shared.needsShutdown else { return .terminateNow }
     Task {
       await SkydiveAppBridge.shared.shutdown()

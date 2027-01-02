@@ -66,6 +66,9 @@ struct AppSettingsView: View {
         .tabItem { Label("通知", systemImage: "bell.badge") }
     }
     .frame(width: 620, height: min(860, (NSScreen.main?.visibleFrame.height ?? 850) - 110))
+    .onChange(of: backgroundHost, initial: true) { _, _ in
+      SkydiveAppBridge.shared.homeLab.updateBackgroundStatus()
+    }
     .onAppear { refreshLoginStatus() }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refreshLoginStatus()

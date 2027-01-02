@@ -344,7 +344,6 @@ struct HomeLabSettingsCard: View {
               Text(formattedPairCode)
                 .font(.system(size: 20, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Theme.Palette.textPrimary)
-                .textSelection(.enabled)
                 .accessibilityLabel("配对码 \(formattedPairCode)")
               if let code = model.pairCode, !code.isEmpty {
                 Button(copiedToken == code ? "已复制" : "复制") {

@@ -45,9 +45,10 @@ enum HostAppBootstrap {
        let owner = NSRunningApplication(processIdentifier: pid),
        owner.bundleIdentifier == HostConfiguration.defaultHostBundleIdentifier,
        owner.bundleURL?.resolvingSymlinksInPath() == helperURL.resolvingSymlinksInPath(),
-       owner.terminate() {
+       !owner.isTerminated {
+      guard kill(pid, SIGTERM) == 0 || errno == ESRCH else { throw POSIXError(.EPERM) }
       let deadline = ContinuousClock.now + .seconds(12)
-      while HostLock.inspectHolder(storeURL: url) == pid && ContinuousClock.now < deadline {
+      while (!owner.isTerminated || HostLock.inspectHolder(storeURL: url) == pid) && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(100))
       }
     }
@@ -70,7 +71,8 @@ enum HostAppBootstrap {
     let saved = store.save()
     acquired.release()
     lock = nil
-    guard saved, UserDefaults.standard.bool(forKey: preference) else { return }
+    guard saved, UserDefaults.standard.bool(forKey: preference)
+      || (try? HomeLabConfig.load().enabled) == true else { return }
     let helper = Process()
     helper.executableURL = helperURL.appending(path: "Contents/MacOS/LokiHost")
     var environment = ProcessInfo.processInfo.environment

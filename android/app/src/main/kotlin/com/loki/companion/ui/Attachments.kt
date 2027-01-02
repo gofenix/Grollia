@@ -58,8 +58,11 @@ internal fun prepareImage(source: ImageDecoder.Source?, camera: Bitmap?): ChatIm
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = 4 })
                 }
             }
-            Box(Modifier.size(if (remove == null) 88.dp else 66.dp).clip(RoundedCornerShape(14.dp)).background(fill)) {
-                bitmap?.let { Image(it.asImageBitmap(), t("Photo", "图片"), Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+            val edge = if (remove == null) 88.dp else 66.dp
+            val ratio = bitmap?.let { it.width.toFloat() / it.height } ?: 1f
+            val width = edge * ratio.coerceIn(1f, if (remove == null) 2.5f else 1.5f)
+            Box(Modifier.size(width, edge).clip(RoundedCornerShape(14.dp)).background(fill)) {
+                bitmap?.let { Image(it.asImageBitmap(), t("Photo", "图片"), Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
                 if (remove != null) Box(Modifier.align(Alignment.TopEnd)) {
                     Tool(t("Remove photo", "移除图片"), { remove(index) }) {
                         Box(Modifier.background(paper, CircleShape).padding(4.dp)) { Symbol(Glyph.Close, 14) }

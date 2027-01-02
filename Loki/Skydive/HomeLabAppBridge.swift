@@ -4,7 +4,9 @@ import LokiCore
 @MainActor final class HomeLabAppBridge {
   let model = HomeLabViewModel()
   private weak var store: SessionStore?
-  private let sharingKey = "homeLab.sharedThreads.v1"
+  private let power = HomeLabPowerAssertion()
+  private var invitation: HomeLabPairInfo?
+  private var config = HomeLabConfig()
   private var histories = [UUID: HomeLabHistory]()
   private var lastBots: [HomeLabBot]?
   private var syncTask: Task<Void, Never>?
@@ -25,13 +27,19 @@ import LokiCore
   private var lifecycle: Task<Void, Never>?
   private var monitor: Task<Void, Never>?
   private var generation = UUID()
-  private let preference = "homeLab.enabled"
   private nonisolated static let hostID = "loki-mac"
 
   var needsShutdown: Bool { lifecycle != nil || process != nil }
 
   init() {
     model.onToggleEnabled = { [weak self] in self?.setEnabled($0) }
+    model.onTogglePreventSleep = { [weak self] enabled in
+      guard let self else { return }
+      self.model.preventSleep = enabled
+      self.persistScope()
+      self.updatePower()
+    }
+    model.onSelectEndpoint = { [weak self] in self?.selectEndpoint($0) }
     model.onStartPairing = { [weak self] in self?.perform { try await $0.pair() } }
     model.onRefresh = { [weak self] in self?.perform { try await $0.refresh() } }
     model.onRevokePeer = { [weak self] id in self?.perform { try await $0.revoke(id) } }
@@ -47,12 +55,50 @@ import LokiCore
   // The app lifecycle owns the store even after the last window closes.
   func attach(_ store: SessionStore) {
     self.store = store
-    model.shared = UserDefaults.standard.dictionary(forKey: sharingKey) as? [String: Bool] ?? [:]
-    if UserDefaults.standard.bool(forKey: preference) { setEnabled(true) }
+    do {
+      config = try HomeLabConfig.load()
+      model.shared = config.sharedThreads
+      model.preventSleep = config.preventSleep
+      updateBackgroundStatus()
+      if config.enabled { setEnabled(true) }
+    } catch {
+      model.state = .error(error.localizedDescription)
+    }
   }
 
-  private func persistScope() {
-    UserDefaults.standard.set(model.shared, forKey: sharingKey)
+  func updateBackgroundStatus() {
+    model.backgroundHostActive = config.enabled || UserDefaults.standard.bool(forKey: HostAppBootstrap.preference)
+  }
+
+  @discardableResult private func persistScope() -> Bool {
+    let next = HomeLabConfig(enabled: model.enabled, preventSleep: model.preventSleep, sharedThreads: model.shared)
+    do {
+      if next != config { try next.save() }
+      config = next
+      updateBackgroundStatus()
+      return true
+    } catch {
+      model.enabled = config.enabled
+      model.shared = config.sharedThreads
+      model.preventSleep = config.preventSleep
+      model.errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  private func updatePower() {
+    guard model.enabled, model.preventSleep, case .running = model.state else {
+      power.disable()
+      return
+    }
+    if !power.enable() { model.errorMessage = "无法阻止 Mac 自动睡眠" }
+  }
+
+  private func selectEndpoint(_ value: String?) {
+    model.selectedEndpointURL = value
+    model.pairQRPayload = value.flatMap { URL(string: $0) }.flatMap {
+      invitation?.qrPayload(for: $0)?.absoluteString
+    }
   }
 
   private func updateCatalog() {
@@ -69,7 +115,8 @@ import LokiCore
 
   private func setEnabled(_ enabled: Bool) {
     model.enabled = enabled
-    UserDefaults.standard.set(enabled, forKey: preference)
+    guard persistScope() else { return }
+    power.disable()
     generation = UUID()
     let id = generation
     let prior = lifecycle
@@ -91,7 +138,7 @@ import LokiCore
         await stop()
         guard generation == id else { return }
         model.enabled = false
-        UserDefaults.standard.set(false, forKey: preference)
+        persistScope()
         model.state = .error("无法启动本机中枢，请检查端口 4780。\(error.localizedDescription)")
       }
     }
@@ -105,7 +152,11 @@ import LokiCore
   }
 
   private func stop() async {
+    power.disable()
+    model.endpoints = []
+    selectEndpoint(nil)
     monitor?.cancel()
+    await monitor?.value
     monitor = nil
     store?.onHomeLabCommit = nil
     syncTask?.cancel()
@@ -269,6 +320,16 @@ import LokiCore
     guard client === self.client, model.enabled, !Task.isCancelled else { return }
     let state = HomeLabState.running(urls: info.reachableURLs.map(\.absoluteString))
     if state != model.state { model.state = state }
+    updatePower()
+    let endpoints = info.endpoints?.map { HomeLabEndpointItem(url: $0.url.absoluteString, kind: $0.kind) } ?? []
+    let items = endpoints.isEmpty ? info.reachableURLs.map { HomeLabEndpointItem.legacy($0.absoluteString) } : endpoints
+    if items != model.endpoints {
+      model.endpoints = items
+      if !items.contains(where: { $0.url == model.selectedEndpointURL }) {
+        selectEndpoint(items.first?.url)
+      }
+      if invitation != nil && model.pairQRPayload == nil { clearPair() }
+    }
     let peers = devices.filter { $0.deviceKind == "android_phone" }.map {
       HomeLabPeerItem(
         id: $0.deviceID, name: $0.deviceName, kind: $0.deviceKind,
@@ -279,6 +340,7 @@ import LokiCore
   }
 
   private func clearPair() {
+    invitation = nil
     model.pairCode = nil
     model.pairQRPayload = nil
     model.pairExpiresAt = nil
@@ -290,7 +352,8 @@ import LokiCore
       hostID: Self.hostID, name: "Loki", token: credential.deviceToken)
     guard client === self.client, model.enabled else { return }
     model.pairCode = invite.pairCode
-    model.pairQRPayload = invite.qrPayload?.absoluteString
+    invitation = invite
+    selectEndpoint(model.selectedEndpointURL ?? invite.reachableURLs.first?.absoluteString)
     model.pairExpiresAt = invite.expiresAt
   }
 
@@ -430,7 +493,7 @@ import LokiCore
     }
     if request.threadID == nil {
       // Legacy phones may talk only to the sole shared conversation.
-      guard let reply = await store.homeLabSend(request.text, in: thread, whileConnected: {
+      guard let reply = await store.homeLabSend(request.text, in: thread, attachments: request.attachments, whileConnected: {
         self.generation == id && self.authorized(thread.id.uuidString, local: request.local) != nil
       }) else { return }
       while generation == id && authorized(thread.id.uuidString, local: request.local) != nil {

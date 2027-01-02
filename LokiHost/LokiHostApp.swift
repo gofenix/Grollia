@@ -16,12 +16,22 @@ enum LokiHostApp {
 
 @MainActor
 final class LokiHostDelegate: NSObject, NSApplicationDelegate {
+  private var terminationSignal: DispatchSourceSignal?
   private var runtime: HostRuntime?
   private var service: HostXPCService?
   private var wakeObserver: NSObjectProtocol?
   private var startup: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    signal(SIGTERM, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    // Calling terminate from a main-queue signal handler nests AppKit's
+    // termination loop and prevents the MainActor drain task from running.
+    source.setEventHandler { [weak self] in
+      self?.beginShutdown { NSApp.terminate(nil) }
+    }
+    terminationSignal = source
+    source.resume()
     do {
       let started = try HostProcess.runIndependentHost()
       runtime = started.runtime
@@ -56,8 +66,13 @@ final class LokiHostDelegate: NSObject, NSApplicationDelegate {
   private var stopping = false
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard !stopping else { return .terminateLater }
-    guard let runtime else { return .terminateNow }
+    guard runtime != nil else { return .terminateNow }
+    beginShutdown { sender.reply(toApplicationShouldTerminate: true) }
+    return .terminateLater
+  }
+
+  private func beginShutdown(completion: @escaping @MainActor () -> Void) {
+    guard !stopping, let runtime else { return }
     stopping = true
     startup?.cancel()
     if let wakeObserver {
@@ -69,9 +84,8 @@ final class LokiHostDelegate: NSObject, NSApplicationDelegate {
     Task { @MainActor in
       await runtime.stop()
       self.runtime = nil
-      sender.reply(toApplicationShouldTerminate: true)
+      completion()
     }
-    return .terminateLater
   }
 }
 

@@ -46,7 +46,10 @@ defmodule LokiHub.DuplexSession do
 
         Map.merge(d, Map.drop(info, [:pid]))
         |> Map.merge(%{
-          online: Map.has_key?(st.peers, d.device_id),
+          # LokiHost joins only the chat channel. Desktop control still requires a duplex peer.
+          online:
+            Map.has_key?(st.peers, d.device_id) or
+              Registry.lookup(LokiHub.Registry, {:home, st.id, d.device_id}) != [],
           active_lease: st.leases[d.device_id]
         })
       end

@@ -17,6 +17,20 @@ defmodule LokiHub.HomeLabTest do
     {:ok, _} = Supervisor.restart_child(LokiHub.Supervisor, Pairing)
   end
 
+  test "chat-only LokiHost is online for the phone without a desktop lease" do
+    {:ok, h} = Pairing.start(host())
+    {:ok, _} = Pairing.claim(peer(h.pair_code))
+    join_lab(h)
+    devices = LokiHub.DuplexSession.devices(h.session_id)
+
+    assert Enum.any?(
+             devices,
+             &(&1.device_kind == "mac_desktop" and &1.online and is_nil(&1.active_lease))
+           )
+
+    refute Enum.any?(devices, &(&1.device_kind == "android_phone" and &1.online))
+  end
+
   test "desktop startup creates a durable host without a mobile invite" do
     {:ok, host} = Pairing.start(Map.put(host(), "host_only", "true"))
     refute Map.has_key?(host, :pair_code)
