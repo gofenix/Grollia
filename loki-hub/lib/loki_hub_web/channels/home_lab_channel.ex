@@ -10,7 +10,7 @@ defmodule LokiHubWeb.HomeLabChannel do
         for pid <- peers(d), do: send(pid, {:snapshot, self()})
       end
 
-      {:ok, assign(socket, snapshot: nil, voice: nil, device: d)}
+      {:ok, assign(socket, snapshot: nil, voice: nil, dictations: %{}, device: d)}
     else
       _ -> {:error, %{reason: "unauthorized_or_connected"}}
     end
@@ -47,6 +47,32 @@ defmodule LokiHubWeb.HomeLabChannel do
         do: pid
   end
 
+  # Dictation is independent of a call. Route each result only to the
+  # originating phone, including when multiple phones share the same Mac.
+  defp voice(d, "voice.transcribe_" <> _ = event, p, socket) do
+    with [mac | _] <- peers(d) do
+      {:reply, GenServer.call(mac, {:dictation, event, p}), socket}
+    else
+      [] -> {:reply, {:error, %{reason: "offline"}}, socket}
+    end
+  catch
+    :exit, _ -> {:reply, {:error, %{reason: "offline"}}, socket}
+  end
+
+  defp voice(_, "voice.transcript" = event, %{"request_id" => id} = p, socket) do
+    case socket.assigns.dictations[id] do
+      {phone, timer} ->
+        Process.cancel_timer(timer)
+        send(phone, {:relay, event, p})
+
+        {:reply, {:ok, %{}},
+         assign(socket, :dictations, Map.delete(socket.assigns.dictations, id))}
+
+      nil ->
+        {:reply, {:ok, %{ignored: true}}, socket}
+    end
+  end
+
   # Bind a call to one pair of channel processes. A second paired phone must
   # never receive the caller's audio or take over its session.
   defp voice(%{device_kind: "android_phone"} = d, "voice.start", p, socket) do
@@ -71,6 +97,10 @@ defmodule LokiHubWeb.HomeLabChannel do
     {:reply, {:ok, %{}}, maybe_end(socket, event, p)}
   end
 
+  defp voice(_, event, _, %{assigns: %{voice: nil}} = socket)
+       when event in ~w(voice.audio voice.stop voice.barge_in),
+       do: {:reply, {:ok, %{ignored: true}}, socket}
+
   defp voice(_, _, _, socket), do: {:reply, {:error, %{reason: "invalid_session"}}, socket}
 
   defp bind(socket, peer, p),
@@ -88,6 +118,45 @@ defmodule LokiHubWeb.HomeLabChannel do
     Process.demonitor(ref, [:flush])
     Registry.unregister(LokiHub.Registry, {:voice, socket.assigns.device.session_id})
     assign(socket, :voice, nil)
+  end
+
+  def handle_call({:dictation, event, %{"request_id" => id} = p}, {phone, _}, socket) do
+    active = socket.assigns.dictations
+    owner = active[id]
+
+    cond do
+      not match?({:ok, _}, Pairing.authenticate(socket.assigns.token)) ->
+        {:reply, {:error, %{reason: "offline"}}, socket}
+
+      (owner != nil and not match?({^phone, _}, owner)) or
+          (owner == nil and map_size(active) >= 2) ->
+        {:reply, {:error, %{reason: "busy"}}, socket}
+
+      true ->
+        if owner, do: Process.cancel_timer(elem(owner, 1))
+        push(socket, event, p)
+
+        updated =
+          if event == "voice.transcribe_cancel" do
+            Map.delete(active, id)
+          else
+            timer = :erlang.start_timer(60_000, self(), {:dictation, id})
+            Map.put(active, id, {phone, timer})
+          end
+
+        {:reply, {:ok, %{}}, assign(socket, :dictations, updated)}
+    end
+  end
+
+  def handle_info({:timeout, timer, {:dictation, id}}, socket) do
+    case socket.assigns.dictations[id] do
+      {_, ^timer} ->
+        push(socket, "voice.transcribe_cancel", %{"request_id" => id})
+        {:noreply, assign(socket, :dictations, Map.delete(socket.assigns.dictations, id))}
+
+      _ ->
+        {:noreply, socket}
+    end
   end
 
   def handle_info({:call, peer, p}, socket) do
@@ -134,6 +203,30 @@ defmodule LokiHubWeb.HomeLabChannel do
     {:noreply, socket}
   end
 
+  defp allowed?(
+         "android_phone",
+         "voice.transcribe_chunk",
+         %{"request_id" => id, "sample_rate" => 16000, "pcm16_base64" => b, "seq" => seq} = p
+       ),
+       do: map_size(p) == 4 and voice_id?(id) and is_integer(seq) and seq in 0..120 and pcm?(b)
+
+  defp allowed?(
+         "android_phone",
+         "voice.transcribe_commit",
+         %{"request_id" => id, "sample_rate" => 16000} = p
+       ),
+       do: map_size(p) == 2 and voice_id?(id)
+
+  defp allowed?("android_phone", "voice.transcribe_cancel", %{"request_id" => id} = p),
+    do: map_size(p) == 1 and voice_id?(id)
+
+  defp allowed?("mac_desktop", "voice.transcript", %{"request_id" => id, "text" => text} = p),
+    do:
+      voice_id?(id) and is_binary(text) and byte_size(text) <= 65536 and
+        (map_size(p) == 2 or
+           (map_size(p) == 3 and text == "" and valid?(p["error"]) and
+              byte_size(p["error"]) <= 256))
+
   defp allowed?(kind, "voice." <> event, %{"voice_session_id" => id} = payload) do
     voice_id?(id) and voice_payload?(kind, event, Map.delete(payload, "voice_session_id"))
   end
@@ -176,7 +269,8 @@ defmodule LokiHubWeb.HomeLabChannel do
          "android_phone",
          "audio",
          %{"pcm16_base64" => b, "sample_rate" => 16000} = p
-       ), do: map_size(p) == 2 and pcm?(b)
+       ),
+       do: map_size(p) == 2 and pcm?(b)
 
   defp voice_payload?("android_phone", "stop", p), do: map_size(p) == 0
 
@@ -184,11 +278,12 @@ defmodule LokiHubWeb.HomeLabChannel do
     do:
       is_integer(ms) and ms in 0..2_147_483_647 and
         Map.keys(p) -- ~w(audio_end_ms item_id pre_buffer_base64) == [] and
-        optional(p, "item_id", &voice_id?/1) and optional(p, "pre_buffer_base64", &pcm?/1)
+        optional(p, "item_id", &voice_id?/1) and
+        (p["pre_buffer_base64"] in [nil, ""] or pcm?(p["pre_buffer_base64"]))
 
   defp voice_payload?("mac_desktop", "state", %{"phase" => phase} = p),
     do:
-      phase in ~w(connecting listening speaking held ended error) and
+      phase in ~w(connecting listening thinking speaking held ended error) and
         Map.keys(p) -- ~w(phase error) == [] and optional(p, "error", &valid?/1)
 
   defp voice_payload?("mac_desktop", "caption", %{"role" => r, "text" => t, "final" => f} = p),

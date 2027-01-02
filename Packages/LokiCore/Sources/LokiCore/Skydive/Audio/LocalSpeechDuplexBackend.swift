@@ -43,8 +43,7 @@ private final class SystemSpeechOutput: LocalSpeechOutput {
 
     func speak(_ text: String, config: SkydiveVoiceConfig) {
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(identifier: config.voiceName)
-            ?? AVSpeechSynthesisVoice(language: config.localeIdentifier.replacingOccurrences(of: "_", with: "-"))
+        utterance.voice = SpeechVoiceSelector.voice(for: text, config: config)
         synth.speak(utterance)
     }
 

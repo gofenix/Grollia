@@ -226,7 +226,7 @@ public actor HomeLabClient {
     isConnected = false
     heartbeat?.cancel()
     socket?.close()
-    await voiceRelay?.stop()
+    await voiceRelay?.disconnect()
     guard generation == id else { return }
     reader = Task { [weak self] in
       do {
@@ -248,11 +248,11 @@ public actor HomeLabClient {
     socket = nil
     snapshot = nil
     isConnected = false
-    await voiceRelay?.stop()
+    await voiceRelay?.disconnect()
   }
 
   deinit {
-    if let voiceRelay { Task { await voiceRelay.stop() } }
+    if let voiceRelay { Task { await voiceRelay.disconnect() } }
     reader?.cancel()
     heartbeat?.cancel()
     socket?.close()
@@ -297,9 +297,14 @@ public actor HomeLabClient {
         await voiceRelay.receive(frame.event, data: frame.payload) { [weak self] event, data in
           try await self?.sendVoice(event, data: data, id: id)
         }
-      } else if frame.event == "voice.start",
-        let body = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] {
-        try? await publishSync("voice.state", payload: ["voice_session_id": body["voice_session_id"] as? String ?? "", "phase": "error"])
+      } else if let body = try? JSONSerialization.jsonObject(with: frame.payload) as? JSONMap {
+        if frame.event == "voice.start", let session = body["voice_session_id"] as? String {
+          try? await publishSync("voice.state", payload: ["voice_session_id": session, "phase": "error"])
+        } else if frame.event == "voice.transcribe_commit", let request = body["request_id"] as? String {
+          try? await publishSync("voice.transcript", payload: [
+            "request_id": request, "text": "", "error": "Transcription unavailable"
+          ])
+        }
       }
     } else if frame.event == "sync.request" {
       await onSync()

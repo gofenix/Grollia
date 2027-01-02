@@ -9,6 +9,7 @@ import Foundation
   private let authorize: @MainActor (UUID) -> Bool
   private let configuration: () -> SkydiveVoiceConfig
   private let factory: (SkydiveVoiceProvider) -> any DuplexVoiceBackend
+  private let dictation: HomeLabDictation
   private var call: Call?
   private var listener: Task<Void, Never>?
   private var localReply: Task<Void, Never>?
@@ -57,11 +58,15 @@ import Foundation
   init(store: SessionStore, authorize: @escaping @MainActor (UUID) -> Bool,
        configuration: @escaping () -> SkydiveVoiceConfig,
        renderer: Renderer? = nil,
+       transcriber: @escaping LocalSpeechDuplexBackend.TranscriberProvider = {
+         LocalSpeechDuplexBackend.defaultTranscriber?()
+       },
        factory: @escaping (SkydiveVoiceProvider) -> any DuplexVoiceBackend) {
     self.store = store
     self.authorize = authorize
     self.configuration = configuration
     self.renderer = renderer
+    self.dictation = HomeLabDictation(provider: transcriber)
     self.factory = factory
   }
 
@@ -72,8 +77,12 @@ import Foundation
   }
 
   func receive(_ event: String, data: Data, send: @escaping Output) async {
-    guard let p = try? JSONSerialization.jsonObject(with: data) as? JSONMap,
-      let id = p["voice_session_id"] as? String, !id.isEmpty else { return }
+    guard let p = try? JSONSerialization.jsonObject(with: data) as? JSONMap else { return }
+    if event.hasPrefix("voice.transcribe_") {
+      await dictation.receive(event, p, send: send)
+      return
+    }
+    guard let id = p["voice_session_id"] as? String, !id.isEmpty else { return }
     if event == "voice.start" {
       await stop()
       guard !Task.isCancelled, p["sample_rate"] as? Int == 16000,
@@ -135,6 +144,11 @@ import Foundation
     localReply?.cancel()
     synth?.stopSpeaking(at: .immediate)
     synth = nil
+  }
+
+  func disconnect() async {
+    dictation.reset()
+    await stop()
   }
 
   public func stop() async { await stop(phase: "ended") }
@@ -297,11 +311,19 @@ import Foundation
     synth?.stopSpeaking(at: .immediate)
     let generation = c.generation
     localReply = Task { [weak self] in
-      guard !Task.isCancelled, self?.target(c) != nil, generation == c.generation else { return }
-      guard let response = await store.homeLabSend(text, in: thread, whileConnected: {
-        self?.target(c) != nil && c.generation == generation
-      }), let self, !Task.isCancelled else { return }
+      guard let self, !Task.isCancelled, target(c) != nil, generation == c.generation else { return }
       do {
+        c.speaking = false
+        try await state("thinking", c)
+        guard !Task.isCancelled, target(c) != nil, generation == c.generation else { return }
+        let response = await store.homeLabSend(text, in: thread, whileConnected: {
+          self.target(c) != nil && c.generation == generation
+        })
+        guard !Task.isCancelled, target(c) != nil, generation == c.generation else { return }
+        guard let response else {
+          try await state("listening", c)
+          return
+        }
         let (sentences, queue) = AsyncStream<String>.makeStream()
         defer { queue.finish() }
         let item = response.id.uuidString
@@ -314,6 +336,7 @@ import Foundation
           let current = response.text
           let final = response.run?.status != .running
           let delta = current.hasPrefix(sent) ? String(current.dropFirst(sent.count)) : ""
+          if final && current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { break }
           if !delta.isEmpty || final {
             try await emit("voice.caption", ["role": "agent", "text": final ? current : delta, "final": final], c)
             try Task.checkCancellation()
@@ -362,24 +385,28 @@ import Foundation
     }
   }
 
-  private func synthesize(_ sentence: String, _ config: SkydiveVoiceConfig) -> AsyncStream<Data> {
+  func synthesize(_ sentence: String, _ config: SkydiveVoiceConfig) -> AsyncStream<Data> {
     let speaker = AVSpeechSynthesizer()
     synth = speaker
     let utterance = AVSpeechUtterance(string: sentence)
-    utterance.voice = AVSpeechSynthesisVoice(identifier: config.voiceName)
-      ?? AVSpeechSynthesisVoice(language: config.localeIdentifier.replacingOccurrences(of: "_", with: "-"))
+    utterance.voice = SpeechVoiceSelector.voice(for: sentence, config: config)
     let (frames, sink) = AsyncStream<Data>.makeStream()
-    speaker.write(utterance) { @Sendable buffer in
-      guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else { sink.finish(); return }
-      let count = Int(pcm.frameLength), rate = pcm.format.sampleRate
-      let stride = pcm.stride
-      if let samples = pcm.floatChannelData?[0] {
-        sink.yield(Self.convert(count, rate: rate) { samples[$0 * stride] * 32767 })
-      } else if let samples = pcm.int16ChannelData?[0] {
-        sink.yield(Self.convert(count, rate: rate) { Float(samples[$0 * stride]) })
-      } else {
-        sink.finish()
+    let identity = ObjectIdentifier(speaker)
+    sink.onTermination = { [weak self] _ in
+      Task { @MainActor in
+        guard let self, let current = self.synth, ObjectIdentifier(current) == identity else { return }
+        self.synth = nil
       }
+    }
+    let converter = SpeechPCMConverter()
+    speaker.write(utterance) { @Sendable buffer in
+      guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else {
+        if let tail = converter.convert(nil), !tail.isEmpty { sink.yield(tail) }
+        sink.finish()
+        return
+      }
+      guard let data = converter.convert(pcm) else { sink.finish(); return }
+      if !data.isEmpty { sink.yield(data) }
     }
     return frames
   }
