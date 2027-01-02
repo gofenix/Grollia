@@ -18,8 +18,39 @@ public actor MacExecutionArbiter {
   private var receipts: [UUID: DesktopActionReceipt] = [:]
   private var inFlight: UUID?
 
-  public init(executor: any DesktopActionExecuting = MacDesktopExecutor()) {
+  public private(set) var controlMode: SkydiveControlMode = .fullControl
+  private var onAnnotation: (@Sendable (DesktopAnnotation) -> Void)?
+  private var sequenceDelay: Task<Void, Never>?
+  private var sequencing = false
+
+  public init(executor: any DesktopActionExecuting = MacDesktopExecutor(),
+    onAnnotation: (@Sendable (DesktopAnnotation) -> Void)? = nil
+  ) {
+    self.onAnnotation = onAnnotation
     self.executor = executor
+  }
+
+  public func setControlMode(_ mode: SkydiveControlMode) {
+    guard mode != controlMode else { return }
+    controlMode = mode
+    if sequencing || inFlight != nil || !pendingConfirmations.isEmpty {
+      generation += 1
+      sequenceDelay?.cancel()
+      activePermit.withLock { $0?.invalidate() }
+      invalidatePending(.staleGeneration)
+      _ = executor.releaseAll()
+    }
+  }
+
+  public func setOnAnnotation(_ callback: (@Sendable (DesktopAnnotation) -> Void)?) {
+    onAnnotation = callback
+  }
+
+  public func emitAnnotation(_ annotation: DesktopAnnotation) {
+    let rect = annotation.rect
+    guard state != .humanHeld, state != .stopped, rect.count == 4, rect.allSatisfy(\.isFinite),
+      rect[2] > rect[0], rect[3] > rect[1], annotation.ttlSeconds.isFinite, annotation.ttlSeconds > 0 else { return }
+    onAnnotation?(annotation)
   }
 
   func beginSession(id: UUID, mouse: Bool, escape: Bool,
@@ -88,6 +119,7 @@ public actor MacExecutionArbiter {
   public func recordObservation(_ id: UInt64) {
     guard id > latestObservationID else { return }
     latestObservationID = id
+    sequenceDelay?.cancel()
     activePermit.withLock { $0?.invalidate() }
     invalidatePending(.staleObservation)
     if state == .replanning { state = .running }
@@ -120,6 +152,7 @@ public actor MacExecutionArbiter {
   }
 
   @discardableResult public func humanTakeover(reason: PreemptReason) -> DesktopPreemptEvent {
+    onAnnotation = nil
     let stop = state == .stopped || reason == .doubleEsc || reason == .explicitStop
     let event = preempt(reason, stop ? .stopped : .humanHeld)
     onHold?(reason)
@@ -127,6 +160,7 @@ public actor MacExecutionArbiter {
   }
 
   private func preempt(_ reason: PreemptReason, _ next: ArbiterState) -> DesktopPreemptEvent {
+    sequenceDelay?.cancel()
     let previous = generation
     state = next
     generation += 1
@@ -168,6 +202,11 @@ public actor MacExecutionArbiter {
 
   public func submit(_ command: DesktopCommand, liveContext: DesktopTargetContext? = nil) async -> DesktopActionReceipt
   {
+    guard !sequencing else { return receipt(command, .rejected, message: "Desktop busy") }
+    return await submitStep(command, liveContext: liveContext)
+  }
+
+  private func submitStep(_ command: DesktopCommand, liveContext: DesktopTargetContext?) async -> DesktopActionReceipt {
     if let previous = commands[command.actionID] {
       guard previous == command else { return receipt(command, .rejected, message: "Conflicting action ID") }
       return receipts[command.actionID] ?? receipt(command, .rejected, message: "Action in progress")
@@ -175,6 +214,40 @@ public actor MacExecutionArbiter {
     guard inFlight == nil, pendingConfirmations.isEmpty else { return receipt(command, .rejected, message: "Desktop busy") }
     commands[command.actionID] = command
     return await perform(command, liveContext, approval: nil)
+  }
+
+  public func submitSequence(_ sequence: DesktopActionSequence,
+    contextProvider: @Sendable (DesktopCommand) async -> DesktopTargetContext?
+  ) async -> DesktopSequenceReceipt {
+    let start = ContinuousClock.now
+    var results: [DesktopActionReceipt] = []
+    func finish(_ reason: DesktopReceiptStatus?) -> DesktopSequenceReceipt {
+      let elapsed = start.duration(to: .now).components
+      return .init(sequenceID: sequence.sequenceID, completedSteps: results.count { $0.status == .executed },
+        totalSteps: sequence.steps.count, stoppedEarlyReason: reason, stepReceipts: results,
+        totalDurationMs: Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
+    }
+    guard !sequencing, inFlight == nil, pendingConfirmations.isEmpty else { return finish(.rejected) }
+    sequencing = true
+    defer { sequencing = false; sequenceDelay = nil }
+    for (index, step) in sequence.steps.enumerated() {
+      guard sequence.generation == step.generation else { return finish(.staleGeneration) }
+      guard sequence.observationID == step.observationID else { return finish(.staleObservation) }
+      if let failure = invalid(step) { return finish(failure) }
+      if index > 0, sequence.interStepDelayMs > 0 {
+        let delay = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(sequence.interStepDelayMs)) }
+        sequenceDelay = delay
+        await withTaskCancellationHandler { await delay.value } onCancel: { delay.cancel() }
+        sequenceDelay = nil
+        if let failure = invalid(step) { return finish(failure) }
+      }
+      let context = await contextProvider(step)
+      if let failure = invalid(step) { return finish(failure) }
+      let result = await submitStep(step, liveContext: context)
+      results.append(result)
+      guard result.status == .executed else { return finish(result.status) }
+    }
+    return finish(nil)
   }
 
   public func resolveConfirmation(
@@ -207,7 +280,7 @@ public actor MacExecutionArbiter {
     let start = ContinuousClock.now
     let id = c.actionID
     inFlight = id
-    let token = DesktopDispatchPermit()
+    let token = DesktopDispatchPermit(mode: controlMode)
     activePermit.withLock { $0 = token }
     defer {
       token.invalidate()
@@ -216,14 +289,18 @@ public actor MacExecutionArbiter {
     }
     func finish(
       _ status: DesktopReceiptStatus, _ effect: DesktopEffect = .notDispatched,
-      _ risk: DesktopRiskCategory = .none, _ context: DesktopTargetContext? = nil
+      _ risk: DesktopRiskCategory = .none, _ context: DesktopTargetContext? = nil, message: String? = nil
     ) -> DesktopActionReceipt {
-      let result = receipt(c, status, effect: effect, risk: risk, context: context, start: start)
+      let result = receipt(c, status, effect: effect, risk: risk, context: context, start: start, message: message)
       receipts[id] = result
       onReceipt?(result, pendingConfirmations[id])
       return result
     }
     if let failure = invalid(c) { return finish(failure) }
+    if controlMode == .guideOnly { return finish(.rejected, message: "guide_only_mode") }
+    if controlMode == .backgroundOnly && !c.kind.supportsBackgroundAX && c.kind != .openApp {
+      return finish(.rejected, message: "background_only_forbids_pointer")
+    }
     if executor is MacDesktopExecutor {
       listening.withLock { $0 = true }
       if monitor == nil {
@@ -240,7 +317,11 @@ public actor MacExecutionArbiter {
       target = supplied
     } else {
       if let failure = invalid(c) { return finish(failure) }
-      target = await executor.target(for: c)
+      if let mac = executor as? MacDesktopExecutor {
+        target = await mac.target(for: c, mode: controlMode)
+      } else {
+        target = await executor.target(for: c)
+      }
       if let failure = invalid(c) { return finish(failure) }
     }
     guard let target else { return finish(.staleObservation) }

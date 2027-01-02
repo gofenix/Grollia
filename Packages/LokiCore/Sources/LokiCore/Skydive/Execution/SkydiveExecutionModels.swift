@@ -4,7 +4,7 @@ public enum ArbiterState: String, Codable, Sendable {
   case idle, running, softHeld, humanHeld, replanning, stopped
 }
 public enum DesktopActionKind: String, Codable, Sendable {
-  case axClick, axFocus, axSetText, axScroll, pointerClick, pointerDoubleClick, pointerRightClick
+  case axClick, axShowMenu, axFocus, axSetText, axScroll, pointerClick, pointerDoubleClick, pointerRightClick
   case pointerScroll, typeText, keyCombo, openApp
 }
 public enum DesktopReceiptStatus: String, Codable, Sendable {
@@ -36,6 +36,8 @@ public struct DesktopCommand: Codable, Sendable, Equatable {
   public let scrollDeltaY: Double?
   public let appName: String?
   public let declaredRisk: String?
+  public let targetBundleID: String?
+  public let targetPID: Int32?
   public let summary: String?
 
   public init(
@@ -53,7 +55,9 @@ public struct DesktopCommand: Codable, Sendable, Equatable {
     scrollDeltaY: Double? = nil,
     appName: String? = nil,
     declaredRisk: String? = nil,
-    summary: String? = nil
+    summary: String? = nil,
+    targetBundleID: String? = nil,
+    targetPID: Int32? = nil
   ) {
     self.actionID = actionID
     self.generation = generation
@@ -69,6 +73,8 @@ public struct DesktopCommand: Codable, Sendable, Equatable {
     self.scrollDeltaY = scrollDeltaY
     self.appName = appName
     self.declaredRisk = declaredRisk
+    self.targetBundleID = targetBundleID
+    self.targetPID = targetPID
     self.summary = summary
   }
 }
@@ -198,5 +204,93 @@ public struct DesktopStatus: Codable, Sendable, Equatable {
     self.generation = generation
     self.state = state
     self.latestObservationID = latestObservationID
+  }
+}
+
+public enum SkydiveControlMode: String, Codable, Sendable, CaseIterable {
+  case fullControl, backgroundOnly, guideOnly
+}
+
+public struct DesktopAnnotation: Codable, Sendable, Equatable, Identifiable {
+  public enum Style: String, Codable, Sendable { case spotlight, callout, arrow }
+  public let id: UUID
+  public let rect: [Double]
+  public let label: String
+  public let stepNumber: Int?
+  public let style: Style
+  public let ttlSeconds: Double
+
+  public init(id: UUID = UUID(), rect: [Double], label: String, stepNumber: Int? = nil,
+    style: Style = .spotlight, ttlSeconds: Double = 5.0
+  ) {
+    self.id = id
+    self.rect = rect
+    self.label = label
+    self.stepNumber = stepNumber
+    self.style = style
+    self.ttlSeconds = ttlSeconds
+  }
+}
+
+public struct DesktopCursorGlide: Sendable, Equatable {
+  public let from: CGPoint
+  public let to: CGPoint
+  public let actionLabel: String
+  public let isClick: Bool
+  public let durationMs: Int
+
+  public init(from: CGPoint, to: CGPoint, actionLabel: String, isClick: Bool, durationMs: Int) {
+    self.from = from
+    self.to = to
+    self.actionLabel = actionLabel
+    self.isClick = isClick
+    self.durationMs = durationMs
+  }
+}
+
+public struct DesktopActionSequence: Codable, Sendable, Equatable {
+  public let sequenceID: UUID
+  public let generation: UInt64
+  public let observationID: UInt64
+  public let steps: [DesktopCommand]
+  public let interStepDelayMs: Int
+
+  public init(sequenceID: UUID = UUID(), generation: UInt64, observationID: UInt64,
+    steps: [DesktopCommand], interStepDelayMs: Int = 35
+  ) {
+    self.sequenceID = sequenceID
+    self.generation = generation
+    self.observationID = observationID
+    self.steps = steps
+    self.interStepDelayMs = min(500, max(0, interStepDelayMs))
+  }
+
+  public init(from decoder: Decoder) throws {
+    let data = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(sequenceID: data.decode(UUID.self, forKey: .sequenceID),
+      generation: data.decode(UInt64.self, forKey: .generation),
+      observationID: data.decode(UInt64.self, forKey: .observationID),
+      steps: data.decode([DesktopCommand].self, forKey: .steps),
+      interStepDelayMs: data.decodeIfPresent(Int.self, forKey: .interStepDelayMs) ?? 35)
+  }
+}
+
+public struct DesktopSequenceReceipt: Codable, Sendable, Equatable {
+  public let sequenceID: UUID
+  public let completedSteps: Int
+  public let totalSteps: Int
+  public let stoppedEarlyReason: DesktopReceiptStatus?
+  public let stepReceipts: [DesktopActionReceipt]
+  public let totalDurationMs: Int
+
+  public init(sequenceID: UUID, completedSteps: Int, totalSteps: Int,
+    stoppedEarlyReason: DesktopReceiptStatus?, stepReceipts: [DesktopActionReceipt], totalDurationMs: Int
+  ) {
+    self.sequenceID = sequenceID
+    self.completedSteps = completedSteps
+    self.totalSteps = totalSteps
+    self.stoppedEarlyReason = stoppedEarlyReason
+    self.stepReceipts = stepReceipts
+    self.totalDurationMs = totalDurationMs
   }
 }

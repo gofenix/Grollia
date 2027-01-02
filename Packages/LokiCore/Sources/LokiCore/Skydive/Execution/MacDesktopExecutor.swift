@@ -4,7 +4,8 @@ import Synchronization
 
 public final class DesktopDispatchPermit: Sendable {
   private let valid = Mutex(true)
-  public init() {}
+  let mode: SkydiveControlMode
+  public init(mode: SkydiveControlMode = .fullControl) { self.mode = mode }
   public var isValid: Bool { valid.withLock { $0 } && !Task.isCancelled }
   func invalidate() { valid.withLock { $0 = false } }
   func post(_ body: () -> Void) -> Bool {
@@ -30,17 +31,25 @@ extension DesktopActionExecuting {
   public func releaseAll() -> [String] { [] }
 }
 
-public final class MacDesktopExecutor: DesktopActionExecuting {
-  private let tracker = MacInputHoldTracker()
-  private let onHighlight: (@Sendable (CGRect, String) -> Void)?
+// Both routes use the same live safety context, including ancestor and sibling labels.
+final class AXTargetInspector {
+  private let deadline: ContinuousClock.Instant?
+  private var failed = false
+  init(deadline: ContinuousClock.Instant? = nil) { self.deadline = deadline }
+  var available: Bool { !failed && !Task.isCancelled && (deadline.map { .now < $0 } ?? true) }
 
-  public init(onHighlight: (@Sendable (CGRect, String) -> Void)? = nil) {
-    self.onHighlight = onHighlight
-  }
-
-  private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+  func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    if let deadline {
+      guard available else { return nil }
+      let remaining = ContinuousClock.now.duration(to: deadline).components
+      let seconds = Float(remaining.attoseconds) / 1e18
+      guard seconds > 0, AXUIElementSetMessagingTimeout(element, min(0.1, seconds)) == .success
+      else { failed = true; return nil }
+    }
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+    let result = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    if deadline != nil && ![.success, .attributeUnsupported, .noValue].contains(result) { failed = true }
+    guard result == .success else { return nil }
     return value
   }
 
@@ -49,7 +58,7 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     return (value as! AXUIElement)
   }
 
-  private func bounds(_ node: AXUIElement) -> [Double]? {
+  func bounds(_ node: AXUIElement) -> [Double]? {
     var p = CGPoint.zero
     var s = CGSize.zero
     guard let position = attribute(node, kAXPositionAttribute), let size = attribute(node, kAXSizeAttribute),
@@ -60,9 +69,12 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     return [p.x, p.y, p.x + s.width, p.y + s.height]
   }
 
-  private func point(_ c: DesktopCommand) -> CGPoint? {
+  func point(_ c: DesktopCommand) -> CGPoint? {
+    if c.kind == .pointerScroll, c.pointX == nil, c.pointY == nil, c.targetBounds == nil {
+      return CGEvent(source: nil)?.location
+    }
     if let x = c.pointX, let y = c.pointY, x.isFinite, y.isFinite { return CGPoint(x: x, y: y) }
-    guard let b = c.targetBounds, b.count == 4, b[2] > b[0], b[3] > b[1] else { return nil }
+    guard let b = c.targetBounds, b.count == 4, b.allSatisfy(\.isFinite), b[2] > b[0], b[3] > b[1] else { return nil }
     return CGPoint(x: b[0] / 2 + b[2] / 2, y: b[1] / 2 + b[3] / 2)
   }
 
@@ -91,7 +103,7 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     return result
   }
 
-  private func resolve(_ c: DesktopCommand) -> (DesktopTargetContext, AXUIElement?)? {
+  func resolve(_ c: DesktopCommand) -> (DesktopTargetContext, AXUIElement?)? {
     guard AXIsProcessTrusted() else { return nil }
     if c.kind == .openApp {
       guard let name = c.appName, !name.isEmpty, !name.hasPrefix("-"), !name.contains("/") else { return nil }
@@ -105,10 +117,14 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     } else if let point = point(c) {
       AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit)
     }
-    if hit == nil, let id = c.nodeID, [.axClick, .axFocus, .axSetText, .axScroll].contains(c.kind) {
+    if hit == nil, let id = c.nodeID, [.axClick, .axShowMenu, .axFocus, .axSetText, .axScroll].contains(c.kind) {
       hit = namedNode(id, system: system)
     }
-    guard let node = hit else { return nil }
+    guard let node = hit, let context = context(c, node: node) else { return nil }
+    return (context, node)
+  }
+
+  func context(_ c: DesktopCommand, node: AXUIElement) -> DesktopTargetContext? {
     func strings(_ item: AXUIElement, _ keys: [String]) -> [String] {
       keys.compactMap { attribute(item, $0) as? String }.filter { !$0.isEmpty }
     }
@@ -142,15 +158,38 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     }
     let frame = bounds(node)
     if let expected = c.targetBounds, expected != frame { return nil }
-    return (
-      .init(
-        label: labels.first ?? context.first ?? "", containerContext: context.joined(separator: "\n"),
-        bounds: frame, nodeID: id, identity: "\(pid):\(CFHash(node))"), node
-    )
+    return .init(
+      label: labels.first ?? context.first ?? "", containerContext: context.joined(separator: "\n"),
+      bounds: frame, nodeID: id, identity: "\(pid):\(CFHash(node))")
+  }
+}
+
+public final class MacDesktopExecutor: DesktopActionExecuting {
+  private let tracker = MacInputHoldTracker()
+  private let onHighlight: (@Sendable (CGRect, String) -> Void)?
+
+  private let onCursorGlide: (@Sendable (DesktopCursorGlide) -> Void)?
+  private let background: BackgroundAXExecutor
+
+  public init(onHighlight: (@Sendable (CGRect, String) -> Void)? = nil,
+    onCursorGlide: (@Sendable (DesktopCursorGlide) -> Void)? = nil,
+    background: BackgroundAXExecutor = .init()
+  ) {
+    self.background = background
+    self.onCursorGlide = onCursorGlide
+    self.onHighlight = onHighlight
   }
 
   @concurrent public func target(for command: DesktopCommand) async -> DesktopTargetContext? {
-    resolve(command)?.0
+    await target(for: command, mode: .fullControl)
+  }
+
+  @concurrent func target(for command: DesktopCommand, mode: SkydiveControlMode) async -> DesktopTargetContext? {
+    if command.targetBundleID != nil || command.targetPID != nil ||
+      (mode == .backgroundOnly && command.kind != .openApp) {
+      return await background.target(for: command)
+    }
+    return AXTargetInspector().resolve(command)?.0
   }
 
   private func post(_ event: CGEvent) {
@@ -181,24 +220,51 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     permit: DesktopDispatchPermit
   ) async -> DesktopReceiptStatus {
     guard permit.isValid else { return .cancelled }
+    guard permit.mode != .guideOnly else { return .rejected }
     if let b = context.bounds, b.count == 4 {
       onHighlight?(CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1]), context.label)
     }
-    guard let (current, node) = resolve(c), current == context else { return .staleObservation }
+    if c.targetBundleID != nil || c.targetPID != nil || (permit.mode == .backgroundOnly && c.kind != .openApp) {
+      return await background.execute(c, context: context, permit: permit)
+    }
+    let inspector = AXTargetInspector()
+    guard let (current, node) = inspector.resolve(c), current == context else { return .staleObservation }
+    var destination: CGPoint?
+    if [.pointerClick, .pointerRightClick, .pointerDoubleClick, .pointerScroll].contains(c.kind) {
+      guard let point = inspector.point(c), let origin = CGEvent(source: nil)?.location else { return .rejected }
+      if c.kind == .pointerScroll {
+        guard let delta = c.scrollDeltaY, let amount = Int32(exactly: delta.rounded()), amount != 0 else { return .rejected }
+      }
+      destination = point
+      let glide = DesktopCursorGlide(from: origin, to: point, actionLabel: c.summary ?? context.label,
+        isClick: c.kind != .pointerScroll, durationMs: 120)
+      onCursorGlide?(glide)
+      if origin != point {
+        guard await Self.glide(glide, permit: permit, move: { position in
+          guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+            mouseCursorPosition: position, mouseButton: .left) else { return false }
+          return permit.post { self.post(event) }
+        }) else { return .cancelled }
+      }
+      // Hover can change the control beneath the pointer.
+      guard inspector.resolve(c)?.0 == context else { return .staleObservation }
+    }
     guard permit.isValid else { return .cancelled }
     defer { _ = releaseAll() }
     switch c.kind {
     case .openApp:
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-      process.arguments = ["-a", context.label]
+      process.arguments = (permit.mode == .backgroundOnly ? ["-g"] : []) + ["-a", context.label]
+      guard permit.isValid else { return .cancelled }
       do { try process.run() } catch { return .rejected }
       process.waitUntilExit()
       return process.terminationStatus == 0 ? .executed : .outcomeUnknown
-    case .axClick, .axFocus, .axSetText, .axScroll:
+    case .axClick, .axShowMenu, .axFocus, .axSetText, .axScroll:
       guard let node else { return .rejected }
       let result: AXError
       switch c.kind {
+      case .axShowMenu: result = AXUIElementPerformAction(node, kAXShowMenuAction as CFString)
       case .axFocus: result = AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
       case .axSetText:
         guard let text = c.text else { return .rejected }
@@ -211,7 +277,7 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
       return result == .success ? .executed : result == .cannotComplete ? .outcomeUnknown : .rejected
     case .pointerScroll:
       guard let delta = c.scrollDeltaY, let amount = Int32(exactly: delta.rounded()), amount != 0,
-        let point = point(c),
+        let point = destination,
         let event = CGEvent(
           scrollWheelEvent2Source: nil, units: .pixel,
           wheelCount: 1, wheel1: amount, wheel2: 0, wheel3: 0)
@@ -219,7 +285,7 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
       event.location = point
       return permit.post({ post(event) }) ? .executed : .cancelled
     case .pointerClick, .pointerDoubleClick, .pointerRightClick:
-      guard let point = point(c) else { return .rejected }
+      guard let point = destination else { return .rejected }
       let right = c.kind == .pointerRightClick
       let input = MacInputHoldTracker.Input.mouse(right ? 1 : 0)
       for count in 1...(c.kind == .pointerDoubleClick ? 2 : 1) {
@@ -254,6 +320,23 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     case .keyCombo:
       return combo(c.keyCombo ?? [], permit)
     }
+  }
+
+  static func glide(_ glide: DesktopCursorGlide, permit: DesktopDispatchPermit,
+    move: @Sendable (CGPoint) -> Bool
+  ) async -> Bool {
+    let start = ContinuousClock.now
+    for step in 1...15 {
+      guard permit.isValid else { return false }
+      do { try await Task.sleep(until: start.advanced(by: .milliseconds(glide.durationMs * step / 15)),
+        tolerance: .zero, clock: .continuous) } catch { return false }
+      guard permit.isValid else { return false }
+      let t = Double(step) / 15
+      let progress = t * t * (3 - 2 * t)
+      guard move(CGPoint(x: glide.from.x + (glide.to.x - glide.from.x) * progress,
+        y: glide.from.y + (glide.to.y - glide.from.y) * progress)) else { return false }
+    }
+    return true
   }
 
   // Never divide a UTF-16 surrogate pair between Quartz events.
