@@ -244,7 +244,7 @@ final class SkydiveViewModel {
   var openAIKeySaved = false
   var geminiKeySaved = false
   var openAIModel = "gpt-realtime"
-  var geminiModel = "gemini-2.5-flash-native-audio-preview"
+  var geminiModel = "gemini-2.5-flash-native-audio-latest"
   var doubleEscStopEnabled = true
   var mouseTakeoverEnabled = true
 

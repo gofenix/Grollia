@@ -25,11 +25,13 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
     public func connect(config: SkydiveVoiceConfig, systemContext: String, tools: [DuplexToolDefinition]) async throws {
         if reader != nil { await disconnect() }
         let key = try voiceKey(keys, .geminiLive)
-        let endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.BidiGenerateContent"
-        let url = URL(string: endpoint)!.appending(queryItems: [.init(name: "key", value: key)])
+        let endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        var request = URLRequest(url: URL(string: endpoint)!)
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         var generation: JSONMap = ["responseModalities": ["AUDIO"]]
-        if !config.voiceName.isEmpty {
-            generation["speechConfig"] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": config.voiceName]]]
+        let voice = config.voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !voice.isEmpty {
+            generation["speechConfig"] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
         }
         let model = config.geminiModel
         var setup: JSONMap = [
@@ -41,7 +43,7 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
         let payload = try jsonString(["setup": setup])
         session = UUID()
         let token = session
-        try await socket.connect(URLRequest(url: url))
+        try await socket.connect(request)
         do { try await socket.send(payload) } catch { await socket.disconnect(); throw error }
         guard token == session else { throw CancellationError() }
         calls.removeAll()
@@ -50,7 +52,7 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
         inTurn = false
         input = ""
         output = ""
-        reader = receiveFrames(socket) { [weak self] text in await self?.handle(text, token: token) }
+        reader = receiveFrames(socket) { [weak self] frame in await self?.handle(frame, token: token) }
     }
 
     public func disconnect() async {
@@ -114,9 +116,13 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
         calls.removeAll()
     }
 
-    private func handle(_ text: String?, token: UUID) {
+    private func handle(_ frame: Result<String, VoiceSocketClosed>, token: UUID) {
         guard token == session else { return }
-        guard let text else { sink.yield(.disconnected("WebSocket closed")); return }
+        let text: String
+        switch frame {
+        case .success(let value): text = value
+        case .failure(let close): sink.yield(.disconnected(close.reason)); return
+        }
         guard let map = try? parseMap(text) else { sink.yield(.error("Invalid Live frame")); return }
         if map["setupComplete"] != nil { sink.yield(.connected) }
         if let error = map["error"] as? JSONMap { sink.yield(.error(error["message"] as? String ?? "Live error")) }
@@ -133,7 +139,6 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
         if interrupted {
             invalidateCalls()
             output = ""
-            sink.yield(.serverInterrupted)
         }
         if !discardTurn && !interrupted {
             let parts = (content["modelTurn"] as? JSONMap)?["parts"] as? [JSONMap] ?? []
@@ -160,6 +165,7 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
         if interrupted || content["turnComplete"] as? Bool == true {
             if !input.isEmpty { sink.yield(.userTranscriptFinal(input)) }
             if !output.isEmpty { sink.yield(.agentTranscriptFinal(output)) }
+            sink.yield(interrupted ? .serverInterrupted : .turnComplete)
             input = ""
             output = ""
             inTurn = false

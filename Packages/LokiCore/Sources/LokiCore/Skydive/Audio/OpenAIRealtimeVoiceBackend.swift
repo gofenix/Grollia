@@ -52,7 +52,7 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
         calls.removeAll()
         response = nil
         waiting = false
-        reader = receiveFrames(socket) { [weak self] text in await self?.handle(text, token: token) }
+        reader = receiveFrames(socket) { [weak self] frame in await self?.handle(frame, token: token) }
     }
 
     public func disconnect() async {
@@ -112,9 +112,13 @@ public actor OpenAIRealtimeVoiceBackend: DuplexVoiceBackend {
         if !waiting && !invalidCalls.contains(callID) { try await socket.send(#"{"type":"response.create"}"#) }
     }
 
-    private func handle(_ text: String?, token: UUID) {
+    private func handle(_ frame: Result<String, VoiceSocketClosed>, token: UUID) {
         guard token == session else { return }
-        guard let text else { sink.yield(.disconnected("WebSocket closed")); return }
+        let text: String
+        switch frame {
+        case .success(let value): text = value
+        case .failure(let close): sink.yield(.disconnected(close.reason)); return
+        }
         guard let map = try? parseMap(text), let type = map["type"] as? String else {
             sink.yield(.error("Invalid Realtime frame"))
             return

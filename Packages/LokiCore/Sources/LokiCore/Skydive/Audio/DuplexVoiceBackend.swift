@@ -21,7 +21,7 @@ public enum DuplexVoiceEvent: Sendable, Equatable {
     case userTranscriptDelta(String), userTranscriptFinal(String)
     case agentTranscriptDelta(String), agentTranscriptFinal(String)
     case agentAudioDelta(pcm16: Data, sampleRate: Int, itemID: String?)
-    case serverInterrupted
+    case serverInterrupted, turnComplete
     case toolCall(callID: String, name: String, argumentsJSON: String)
     case error(String)
 }
@@ -44,6 +44,25 @@ public protocol DuplexWebSocketTransport: Sendable {
     func disconnect() async
 }
 
+struct VoiceSocketClosed: Error {
+    let reason: String
+
+    init(_ data: Data?, request: URLRequest?) {
+        let fallback = "WebSocket closed"
+        guard let data, let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, let request else { reason = fallback; return }
+        let credentials = [request.value(forHTTPHeaderField: "x-goog-api-key"),
+                           request.value(forHTTPHeaderField: "Authorization")?.components(separatedBy: " ").last]
+        // Never forward an echoed credential or a diagnostic containing authentication fields.
+        if credentials.compactMap({ $0 }).contains(where: { !$0.isEmpty && text.contains($0) })
+            || text.range(of: #"(?i)authorization|bearer\s|api[-_ ]?key\s*[:=]|[?&]key=|AIza|sk-"#, options: .regularExpression) != nil {
+            reason = fallback
+        } else {
+            reason = text
+        }
+    }
+}
+
 public actor URLSessionDuplexTransport: DuplexWebSocketTransport {
     private var socket: URLSessionWebSocketTask?
     public init() {}
@@ -58,7 +77,10 @@ public actor URLSessionDuplexTransport: DuplexWebSocketTransport {
     }
     public func receive() async throws -> String {
         guard let socket else { throw VoiceError.disconnected }
-        switch try await socket.receive() {
+        let message: URLSessionWebSocketTask.Message
+        do { message = try await socket.receive() }
+        catch { throw VoiceSocketClosed(socket.closeReason, request: socket.originalRequest) }
+        switch message {
         case let .string(text): return text
         case let .data(data): return String(decoding: data, as: UTF8.self)
         @unknown default: throw VoiceError.invalidPayload
@@ -89,16 +111,18 @@ func voiceKey(_ store: any SkydiveKeyStore, _ provider: SkydiveVoiceProvider) th
 }
 
 func receiveFrames(_ socket: any DuplexWebSocketTransport,
-                   handler: @escaping @Sendable (String?) async -> Void) -> Task<Void, Never> {
+                   handler: @escaping @Sendable (Result<String, VoiceSocketClosed>) async -> Void) -> Task<Void, Never> {
     Task {
         do {
             while !Task.isCancelled {
                 let frame = try await socket.receive()
                 try Task.checkCancellation()
-                await handler(frame)
+                await handler(.success(frame))
             }
         } catch {
-            if !Task.isCancelled { await handler(nil) }
+            if !Task.isCancelled {
+                await handler(.failure(error as? VoiceSocketClosed ?? VoiceSocketClosed(nil, request: nil)))
+            }
         }
     }
 }

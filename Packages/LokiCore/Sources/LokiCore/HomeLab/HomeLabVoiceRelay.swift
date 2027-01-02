@@ -27,6 +27,7 @@ import Foundation
     var generation = 0
     var cancelledItems = Set<String>()
     var speaking = false
+    var held = false
     var user, response: String?
     var ready = false
     init(_ id: String, thread: ChatThread, agent: Agent, backend: any DuplexVoiceBackend,
@@ -137,6 +138,7 @@ import Foundation
   }
 
   private func interrupt(_ c: Call) {
+    c.held = true
     c.generation += 1
     c.speaking = false
     c.user = nil
@@ -202,6 +204,7 @@ import Foundation
     guard generation == c.generation, !data.isEmpty,
       item.map({ !c.cancelledItems.contains($0) }) ?? true else { return }
     if !c.speaking {
+      c.held = false
       c.speaking = true
       try await state("speaking", c)
     }
@@ -221,8 +224,20 @@ import Foundation
       c.ready = true
       try await state("listening", c)
     case .disconnected, .error: throw VoiceError.disconnected
+    case .turnComplete:
+      // Never pair an incomplete Gemini transcript with the next turn.
+      c.user = nil
+      c.response = nil
+      if c.speaking { c.speaking = false; try await state("listening", c) }
     case .serverInterrupted:
-      if c.speaking { interrupt(c); try await state("held", c) }
+      if c.held {
+        // A local barge-in already advanced the phone's playback generation.
+        c.user = nil
+        c.response = nil
+      } else if c.speaking || c.config.provider == .geminiLive {
+        interrupt(c)
+        try await state("held", c)
+      }
     case let .agentAudioDelta(data, rate, item):
       guard rate == 24000 else { throw VoiceError.audioFormat }
       try await audio(data, item: item, generation: c.generation, c)

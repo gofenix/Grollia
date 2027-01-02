@@ -3,12 +3,13 @@ import Synchronization
 import Testing
 @testable import LokiCore
 
-private actor MockVoiceSocket: DuplexWebSocketTransport {
+actor MockVoiceSocket: DuplexWebSocketTransport {
     private(set) var request: URLRequest?
     private(set) var sent = [String]()
     private var frames = [String]()
     private var pending: CheckedContinuation<String, Error>?
     private var closed = false
+    private var failure: VoiceSocketClosed?
     func connect(_ request: URLRequest) { self.request = request; closed = false }
     private var blockNextSend = false
     private var blocked: CheckedContinuation<Void, Never>?
@@ -32,9 +33,16 @@ private actor MockVoiceSocket: DuplexWebSocketTransport {
         }
     }
     func receive() async throws -> String {
+        if let failure { throw failure }
         if closed { throw VoiceError.disconnected }
         if !frames.isEmpty { return frames.removeFirst() }
         return try await withCheckedThrowingContinuation { pending = $0 }
+    }
+    func close(reason: String) {
+        let error = VoiceSocketClosed(Data(reason.utf8), request: request)
+        failure = error
+        pending?.resume(throwing: error)
+        pending = nil
     }
     func inject(_ text: String) {
         if let pending {
@@ -146,12 +154,33 @@ struct SkydiveAudioAndVoiceTests {
         await backend.disconnect()
     }
 
+    @Test func geminiSavedModel() throws {
+        for model in ["gemini-2.5-flash-native-audio-preview", "gemini-3.1-flash-live-preview", "gemini-4-live"] {
+            let data = try JSONEncoder().encode(SkydiveVoiceConfig(geminiModel: model))
+            let config = try JSONDecoder().decode(SkydiveVoiceConfig.self, from: data)
+            #expect(config.geminiModel == (model.hasPrefix("gemini-2.5") ? "gemini-2.5-flash-native-audio-latest" : model))
+        }
+    }
+
+    @Test func closeReasonProtectsCredentials() {
+        var request = URLRequest(url: URL(string: "wss://example.org")!)
+        request.setValue("private-value", forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("Bearer other-secret", forHTTPHeaderField: "Authorization")
+        for reason in ["private-value rejected", "invalid other-secret", "key rejected: ?key=unknown", ""] {
+            #expect(VoiceSocketClosed(Data(reason.utf8), request: request).reason == "WebSocket closed")
+        }
+        #expect(VoiceSocketClosed(Data("Model unavailable".utf8), request: request).reason == "Model unavailable")
+    }
+
     @Test func geminiLive() async throws {
         let ws = MockVoiceSocket()
         let backend = GeminiLiveVoiceBackend(transport: ws, keyStore: InMemorySkydiveKeyStore([.geminiLive: "test"]))
         var events = backend.events.makeAsyncIterator()
         try await backend.connect(config: .init(provider: .geminiLive), systemContext: "sys",
                                   tools: [.init(name: "show", description: "show")])
+        let request = try #require(await ws.request)
+        #expect(request.url?.absoluteString == "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+        #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "test")
         await ws.inject(#"{"setupComplete":{}}"#)
         #expect(await events.next() == .connected)
         try await backend.sendAudioChunk(Data([0,1]), sampleRate: 16000)
@@ -175,6 +204,9 @@ struct SkydiveAudioAndVoiceTests {
         #expect(await events.next() == .agentTranscriptFinal("yes"))
         let sent = try await ws.sent.map(parseMap)
         let setup = try #require(sent[0]["setup"] as? JSONMap)
+        #expect(await events.next() == .turnComplete)
+        #expect(setup["model"] as? String == "models/gemini-2.5-flash-native-audio-latest")
+        #expect((setup["generationConfig"] as? JSONMap)?["speechConfig"] == nil)
         #expect((setup["generationConfig"] as? JSONMap)?["responseModalities"] as? [String] == ["AUDIO"])
         for (index, mime) in [(1, "audio/pcm;rate=16000"), (2, "image/jpeg")] {
             let chunks = (sent[index]["realtimeInput"] as? JSONMap)?["mediaChunks"] as? [JSONMap]
@@ -183,6 +215,8 @@ struct SkydiveAudioAndVoiceTests {
         let results = (sent[3]["toolResponse"] as? JSONMap)?["functionResponses"] as? [JSONMap]
         #expect(results?.first?["name"] as? String == "show")
         #expect(results?.first?["id"] as? String == "c")
+        await ws.close(reason: "Model unavailable")
+        #expect(await events.next() == .disconnected("Model unavailable"))
         await backend.disconnect()
     }
 

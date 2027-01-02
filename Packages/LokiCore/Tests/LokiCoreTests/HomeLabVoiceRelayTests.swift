@@ -47,6 +47,62 @@ private actor PhoneFrames {
 }
 
 @MainActor struct HomeLabVoiceRelayTests {
+  @Test func geminiLiveFrames() async throws {
+    let db = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: db.mainContext)
+    let agent = Agent(name: "Core", runtime: .pi)
+    db.mainContext.insert(agent)
+    let thread = try #require(store.homeThread(for: agent))
+    let socket = MockVoiceSocket(), phone = PhoneFrames()
+    let backend = GeminiLiveVoiceBackend(transport: socket, keyStore: InMemorySkydiveKeyStore([.geminiLive: "mock"]))
+    let relay = HomeLabVoiceRelay(store: store, authorize: { $0 == thread.id },
+      configuration: { .init(provider: .geminiLive) }, factory: { _ in backend })
+    func send(_ event: String, _ fields: JSONMap) async throws {
+      let data = try JSONSerialization.data(withJSONObject: fields.merging(["voice_session_id":"call"]) { a,_ in a })
+      await relay.receive("voice." + event, data: data) { try await phone.append($0, $1) }
+    }
+    func waitForPhase(_ count: Int, _ phase: String) async throws {
+      for _ in 0..<200 {
+        if await phone.phases.count >= count { break }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      #expect(await phone.phases.count == count)
+      #expect(await phone.phases.last == phase)
+    }
+    try await send("start", ["thread_id": thread.id.uuidString, "sample_rate": 16000])
+    await socket.inject(#"{"setupComplete":{}}"#)
+    try await waitForPhase(2, "listening")
+    try await send("audio", ["pcm16_base64":"AAE=", "sample_rate":16000])
+    let audio = #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"AgM=","mimeType":"audio/pcm;rate=24000"}}]}}}"#
+    await socket.inject(audio)
+    await socket.inject(#"{"serverContent":{"inputTranscription":{"text":"one"},"turnComplete":true}}"#)
+    try await waitForPhase(4, "listening")
+    await socket.inject(audio)
+    await socket.inject(#"{"serverContent":{"outputTranscription":{"text":"two"},"turnComplete":true}}"#)
+    try await waitForPhase(6, "listening")
+    #expect(thread.messages.isEmpty)
+    await socket.inject(audio)
+    await socket.inject(#"{"serverContent":{"inputTranscription":{"text":"aborted"},"interrupted":true}}"#)
+    try await waitForPhase(8, "held")
+    await socket.inject(audio)
+    try await waitForPhase(9, "speaking")
+    try await send("barge_in", ["audio_end_ms":37, "pre_buffer_base64":"BAU="])
+    await socket.inject(audio)
+    await socket.inject(#"{"serverContent":{"interrupted":true}}"#)
+    await socket.inject(audio)
+    await socket.inject(#"{"serverContent":{"inputTranscription":{"text":"hi"},"outputTranscription":{"text":"yes"},"turnComplete":true}}"#)
+    try await waitForPhase(12, "listening")
+    #expect(await phone.audio == [":0", ":0", ":0", ":1", ":2"])
+    #expect(await phone.pcm == Array(repeating: Data([2,3]), count: 5))
+    #expect(await phone.captions.suffix(4) == ["user:hi:false", "agent:yes:false", "user:hi:true", "agent:yes:true"])
+    #expect(thread.orderedMessages.map(\.text) == ["hi", "yes"])
+    let frames = try await socket.sent.dropFirst().map(parseMap)
+    let chunks = frames.compactMap { (($0["realtimeInput"] as? JSONMap)?["mediaChunks"] as? [JSONMap])?.first }
+    #expect(chunks.compactMap { $0["data"] as? String } == ["AAE=", "BAU="])
+    #expect(chunks.allSatisfy { $0["mimeType"] as? String == "audio/pcm;rate=16000" })
+    await relay.stop()
+  }
+
   @Test(arguments: [SkydiveVoiceProvider.openAIRealtime, .geminiLive])
   func duplex(_ provider: SkydiveVoiceProvider) async throws {
     let db = try Persistence.makeContainer(inMemory: true)

@@ -20,7 +20,7 @@ public struct SkydiveVoiceConfig: Codable, Sendable, Equatable {
     public var scopedBundleID: String?
 
     public init(provider: SkydiveVoiceProvider = .localSpeech, openAIModel: String = "gpt-realtime",
-                geminiModel: String = "gemini-2.5-flash-native-audio-preview", voiceName: String = "",
+                geminiModel: String = "gemini-2.5-flash-native-audio-latest", voiceName: String = "",
                 vadThreshold: Double = 0.015, preBufferMs: Int = 250, localeIdentifier: String = Locale.current.identifier,
                 controlModeRaw: String = "fullControl",
                 showScreenBorder: Bool = true, showAnimatedCursor: Bool = true, scopedBundleID: String? = nil) {
@@ -43,6 +43,9 @@ public struct SkydiveVoiceConfig: Codable, Sendable, Equatable {
         provider = try values.decodeIfPresent(SkydiveVoiceProvider.self, forKey: .provider) ?? provider
         openAIModel = try values.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
         geminiModel = try values.decodeIfPresent(String.self, forKey: .geminiModel) ?? geminiModel
+        if geminiModel == "gemini-2.5-flash-native-audio-preview" {
+            geminiModel = Self().geminiModel
+        }
         voiceName = try values.decodeIfPresent(String.self, forKey: .voiceName) ?? voiceName
         vadThreshold = try values.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? vadThreshold
         preBufferMs = try values.decodeIfPresent(Int.self, forKey: .preBufferMs) ?? preBufferMs
