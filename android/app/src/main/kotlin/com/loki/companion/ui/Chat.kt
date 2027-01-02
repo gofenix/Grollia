@@ -1,5 +1,14 @@
 package com.loki.companion.ui
 
+import android.graphics.ImageDecoder
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.*
+import androidx.compose.ui.platform.LocalContext
+import com.loki.companion.transport.ChatImage
+import kotlinx.coroutines.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -32,6 +41,28 @@ import com.loki.companion.R
     fun draft(value: String) { inbox.drafts[bot.id] = value }
     var sheet by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(false) }
+    val voice = rememberVoice(bot.id, ::draft)
+    val images = inbox.photos[bot.id].orEmpty()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var preparing by remember { mutableStateOf(false) }
+    val imageError = t("Couldn’t add photo.", "无法添加图片。")
+    fun add(source: ImageDecoder.Source?, bitmap: android.graphics.Bitmap?) {
+        if (preparing || images.size >= 4) return
+        preparing = true
+        scope.launch {
+            val image = withContext(Dispatchers.IO) { runCatching { prepareImage(source, bitmap) }.getOrNull() }
+            if (image == null) voice.hint = imageError
+            else inbox.photos[bot.id] = inbox.photos[bot.id].orEmpty() + image
+            preparing = false
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
+        if (it != null) add(ImageDecoder.createSource(context.contentResolver, it), null)
+    }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) {
+        if (it != null) add(null, it)
+    }
     val timeline = inbox.timelines[bot.id]
     val lines = timeline?.lines.orEmpty()
     val jobs = timeline?.jobs.orEmpty()
@@ -62,13 +93,13 @@ import com.loki.companion.R
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list,
                 contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 items(lines, key = { it.id }) { line ->
-                    if (line.user) UserBubble(line.text)
+                    if (line.user) UserBubble(line.text, inbox.images(bot.id, line.id))
                     else if (line.text.isNotEmpty()) RichReply(line.text, line.status == "running")
                     else Text(if (line.status == "running") t("Thinking…", "思考中…") else t("No reply", "暂无回复"),
                         color = muted, fontSize = 14.sp)
                 }
                 items(pending, key = { "pending-" + it.id }) { item ->
-                    UserBubble(item.text)
+                    UserBubble(item.text, item.attachments)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(when {
                             Session.storageError -> t("Couldn’t save", "保存失败")
@@ -96,17 +127,44 @@ import com.loki.companion.R
             }
         }
         if (failed) Text(t("Couldn’t send. Check your connection.", "发送失败，请检查连接。"), Modifier.padding(horizontal = 20.dp), color = muted)
+        if (voice.hint.isNotEmpty() || preparing) Text(if (preparing) t("Preparing photo…", "正在处理图片…") else voice.hint,
+            Modifier.padding(horizontal = 20.dp), color = muted, fontSize = 13.sp)
+        if (images.isNotEmpty()) Box(Modifier.padding(horizontal = 16.dp)) {
+            Thumbnails(images) { index -> inbox.photos[bot.id] = images.filterIndexed { i, _ -> i != index } }
+        }
         Row(Modifier.padding(12.dp).fillMaxWidth().heightIn(min = 54.dp).background(fill, RoundedCornerShape(27.dp))
             .padding(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Tool(t("More options", "更多操作"), { sheet = "menu" }) { Symbol(Glyph.Plus, 22) }
-            Field(draft, t("Message ${bot.title}", "给 ${bot.title} 发消息"), { draft(it); failed = false }, lines = 5,
-                modifier = Modifier.weight(1f).heightIn(min = 44.dp).padding(horizontal = 4.dp, vertical = 6.dp))
-            val send = t("Send", "发送")
-            Box(Modifier.size(44.dp).clip(CircleShape).clickable(enabled = draft.isNotBlank(), role = Role.Button) {
-                submit(Session.homeChat(bot, draft), true)
-            }.semantics { contentDescription = send }, contentAlignment = Alignment.Center) {
-                Box(Modifier.size(36.dp).background(ink.copy(alpha = if (draft.isBlank()) .32f else 1f), CircleShape),
-                    contentAlignment = Alignment.Center) { Symbol(Glyph.Send, 21, paper) }
+            val listening = voice.listening
+            val message = if (listening) voice.transcript else draft
+            val canSend = message.isNotBlank() || images.isNotEmpty()
+            if (listening) {
+                Tool(t("Cancel", "取消"), voice::cancel) { Symbol(Glyph.Close) }
+                val pulse by rememberInfiniteTransition(label = "Listening").animateFloat(.4f, 1f,
+                    infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "Pulse")
+                Box(Modifier.size((6 + 8 * voice.level).dp).background(ink.copy(alpha = pulse), CircleShape))
+                Text(message.ifBlank { t("Listening…", "正在聆听…") }, Modifier.weight(1f).padding(horizontal = 8.dp),
+                    maxLines = 3, overflow = TextOverflow.Ellipsis)
+            } else {
+                Tool(t("More options", "更多操作"), { sheet = "menu" }) { Symbol(Glyph.Plus, 22) }
+                Field(draft, t("Message ${bot.title}", "给 ${bot.title} 发消息"), { draft(it); failed = false; voice.hint = "" }, lines = 5,
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp).padding(horizontal = 4.dp, vertical = 6.dp))
+            }
+            val mic = !listening && !canSend
+            val label = if (mic) t("Voice input", "语音输入") else t("Send", "发送")
+            val enabled = !preparing && (mic || canSend)
+            Box(Modifier.size(44.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button) {
+                if (mic) voice.mic() else {
+                    voice.interrupt()
+                    voice.hint = ""
+                    val sent = Session.homeChat(bot, message, images)
+                    if (sent) inbox.photos.remove(bot.id) else draft(message)
+                    submit(sent, true)
+                }
+            }.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+                Crossfade(mic, label = "Composer action") { showMic ->
+                    Box(Modifier.size(36.dp).background(ink.copy(alpha = if (enabled) 1f else .32f), CircleShape),
+                        contentAlignment = Alignment.Center) { Symbol(if (showMic) Glyph.Mic else Glyph.Send, 21, paper) }
+                }
             }
         }
     }
@@ -128,6 +186,17 @@ import com.loki.companion.R
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             when {
                 id == "menu" -> {
+                    if (images.size < 4 && !preparing) {
+                        Item(Glyph.Photo, t("Photos / screenshots", "图片 / 截图")) {
+                            sheet = null
+                            runCatching { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                                .onFailure { voice.hint = imageError }
+                        }
+                        Item(Glyph.Camera, t("Take photo", "拍照")) {
+                            sheet = null
+                            runCatching { camera.launch(null) }.onFailure { voice.hint = imageError }
+                        }
+                    }
                     if (jobs.isNotEmpty()) TaskRow(t("Tasks", "任务"), "") { sheet = "tasks" }
                     Item(Glyph.Cursor, t("Control Mac", "控制 Mac")) { sheet = null; control() }
                 }
@@ -144,6 +213,7 @@ import com.loki.companion.R
                         val resume = job.status in listOf("waiting", "paused")
                         Field(draft, t("Additional instructions", "补充要求"), { draft(it) }, lines = 4)
                         ActionButton(t("Send instructions", "发送补充要求"), draft.isNotBlank()) {
+                            voice.interrupt()
                             submit(Session.homeJob(bot, "steer", job.id, draft), true)
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -171,12 +241,15 @@ import com.loki.companion.R
     else -> value
 }
 
-@Composable private fun UserBubble(text: String) {
+@Composable private fun UserBubble(text: String, images: List<ChatImage>) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(Modifier.fillMaxWidth(.82f), contentAlignment = Alignment.CenterEnd) {
-            SelectionContainer {
-                Text(text, Modifier.background(fill, RoundedCornerShape(20.dp))
-                    .padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 16.sp, lineHeight = 24.sp)
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Thumbnails(images)
+                if (text.isNotBlank()) SelectionContainer {
+                    Text(text, Modifier.background(fill, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 16.sp, lineHeight = 24.sp)
+                }
             }
         }
     }

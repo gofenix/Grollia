@@ -6,6 +6,18 @@ import kotlinx.serialization.json.*
 import okhttp3.*
 import java.util.concurrent.atomic.AtomicLong
 
+@kotlinx.serialization.Serializable
+data class ChatImage(val name: String, val data_base64: String, val mime: String = "image/jpeg")
+
+internal fun chatPayload(requestId: String, text: String, threadId: String?, local: Boolean?,
+                         attachments: List<ChatImage>) = buildJsonObject {
+    put("request_id", requestId)
+    put("text", text)
+    threadId?.let { put("thread_id", it) }
+    local?.let { put("local", it) }
+    if (attachments.isNotEmpty()) put("attachments", wire.encodeToJsonElement(attachments))
+}
+
 class HubChannelClient(
     private val api: PairingClient, private val pairing: Pairing, val id: String,
     private val hello: (Long) -> DeviceHello, private val status: (String) -> Unit,
@@ -39,14 +51,10 @@ class HubChannelClient(
 
     private val chatRefs = mutableMapOf<String, String>()
 
-    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null, local: Boolean? = null): Boolean {
+    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null, local: Boolean? = null,
+                               attachments: List<ChatImage> = emptyList()): Boolean {
         val ref = refs.incrementAndGet().toString()
-        val sent = homeReady && frame("chat.send", buildJsonObject {
-            put("request_id", requestId)
-            put("text", text)
-            threadId?.let { put("thread_id", it) }
-            local?.let { put("local", it) }
-        }, ref, channel = home)
+        val sent = homeReady && frame("chat.send", chatPayload(requestId, text, threadId, local, attachments), ref, channel = home)
         if (sent) chatRefs[ref] = requestId
         return sent
     }
@@ -185,8 +193,17 @@ class HubChannelClient(
             }
         }
     }
-    @Synchronized private fun lost(ws: WebSocket) {
+    @Synchronized fun networkChanged() {
+        socket?.let { lost(it, true) }
+        api.selectFirst()
+        connect()
+    }
+
+    @Synchronized private fun lost(ws: WebSocket, networkChanged: Boolean = false) {
         if (ws !== socket) return
+        if (!networkChanged) {
+            if (joined) api.selectFirst() else api.advance()
+        }
         chatRefs.clear()
         homeJoin = null
         homeReady = false
@@ -196,6 +213,7 @@ class HubChannelClient(
         timer?.cancel()
         ws.cancel()
         status("Reconnecting")
+        if (networkChanged) return
         val wait = backoff
         backoff = (backoff * 2).coerceAtMost(30_000)
         scope.launch { delay(wait); connect() }

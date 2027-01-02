@@ -12,11 +12,17 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The JVM
 
 Enable Home Lab on Mac and explicitly share the direct conversations that should appear on this phone. Select a bot to chat. Tasks and results appear alongside messages. Tap a task for controls or use + to reach Mac control. All chat and task requests specify the thread and local/remote scope. Older hubs require an upgrade for this flow.
 
-The phone requests sync on each Home Lab join and when the Mac returns. The Mac sends the shared catalog, paginated history and live changes. It retains canonical history. Android stores per-thread completion watermarks so the first sync stays quiet and subsequent reconnects can surface new deliveries. The foreground service can display generic notifications when the phone app is in the background and notification permission is enabled. Force-stopped apps catch up when reopened.
+The phone requests sync on each Home Lab join and when the Mac returns. The Mac sends the shared catalog, paginated history and live changes. It retains canonical history. Android stores per-thread completion watermarks so the first sync stays quiet and subsequent reconnects can surface new deliveries. Background message notifications show the bot name and a short preview by default. Settings can hide the body. The public lock-screen version always uses generic text. Force-stopped apps catch up when reopened.
+
+## Chat input
+
+Tap the microphone on an empty composer to dictate with the device speech service. Settings can enable read-aloud for the open chat. Dictating or sending interrupts playback. Speech recognition and synthesis depend on installed Android services.
+
+Use + to pick an image or take a camera preview. Each message supports up to four JPEGs (1280 px maximum edge, quality 78, under 600 KiB each). Pending photos share the encrypted outbox, with an 8 MiB total encoded image budget. The last 24 sent photos are cached in memory only.
 
 ## Session behavior
 
-- Start pairing on the Mac. Enter the Hub URL and six-digit code on the phone. Use HTTPS. Debug builds also allow HTTP for trusted local development networks.
+- Start pairing on the Mac. Enter the Hub URL and six-digit code on the phone. Use HTTPS. Debug builds also allow HTTP for trusted local development networks. Pair only with a trusted Hub. The phone saves advertised Hub endpoints, tries LAN first and cycles to Tailscale on connection failure. A network change restarts this selection.
 - The pairing token, queued outgoing messages and read watermarks are encrypted using Android Keystore. Reopening restores pairing and syncs from Mac. Pending messages use the same request UUID on retry. Removed shares and local/cloud scope changes clear their cached content and pending sends. Unpairing clears the encrypted state. Remote control starts paused on process restore.
 - Enable Accessibility and overlay access for phone execution. Grant notification permission for the notification Stop action. Mac control uses a separate target lease. Observe the Mac, select a node, then click it or set its text.
 - Stop ends execution in both directions. Resume locally to accept new phone commands. Touch takeover is best effort. A touch during an injected gesture places execution on soft hold because touch-start events lack coordinates. While a modal approval is open, touches go to that dialog, which has its own Stop button.

@@ -3,6 +3,9 @@ package com.loki.companion.ui
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.net.ConnectivityManager
+import android.net.Network
+import kotlinx.coroutines.flow.MutableSharedFlow
 import androidx.compose.runtime.*
 import com.loki.companion.accessibility.LokiAccessibilityService
 import com.loki.companion.execution.*
@@ -35,14 +38,20 @@ object Session {
     var macOnline by mutableStateOf(false)
         private set
     var visible = false
+    var transport by mutableStateOf<String?>(null)
+        private set
+    internal val replies = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
+    private data class Delivery(val event: String, val preview: String, val time: Long)
+    private val recent = mutableMapOf<String, Delivery>()
 
     private fun flush(link: Connection) {
         if (connection !== link || !macOnline) return
-        inbox.flush { link.channel.sendChat(it.id, it.text, it.thread, it.local) }
+        inbox.flush { link.channel.sendChat(it.id, it.text, it.thread, it.local, it.attachments) }
     }
 
     private fun persist(link: Connection) {
-        val state = SavedLink(link.api.base.toString(), link.pair, link.id, inbox.pending, inbox.watermarks)
+        val state = SavedLink(link.url, link.pair, link.id, inbox.pending, inbox.watermarks,
+            link.api.routes.map { it.toString() }, link.api.tails)
         scope.launch(persistence) {
             if (connection !== link) return@launch
             val saved = runCatching { PairingVault(link.context).save(state) }.isSuccess
@@ -55,9 +64,9 @@ object Session {
         }
     }
 
-    internal fun homeChat(bot: Bot, text: String): Boolean {
+    internal fun homeChat(bot: Bot, text: String, images: List<ChatImage>): Boolean {
         val link = connection ?: return false
-        if (!inbox.queue(Outgoing(bot.id, uuid(), text, bot.local))) return false
+        if (!inbox.queue(Outgoing(bot.id, uuid(), text, bot.local, attachments = images))) return false
         persist(link)
         return true
     }
@@ -92,10 +101,32 @@ object Session {
         }
         val previous = inbox.pending
         val before = inbox.watermarks
-        val incoming = inbox.apply(event, data)
-        if (incoming != null) {
+        val updated = inbox.apply(event, data)
+        if (event == "bots.snapshot") recent.keys.retainAll(inbox.bots.map { it.id }.toSet())
+        val incoming = updated ?: if (event == "chat.final" && inbox.synced) {
+            data.str("thread_id")?.lowercase() ?: previous.find { it.id == data.str("request_id") }?.thread
+        } else null
+        if (incoming != null && inbox.bots.any { it.id == incoming }) {
+            val mark = before[incoming]
+            val line = if (updated != null) inbox.timelines[incoming]?.lines?.lastOrNull {
+                !it.user && it.status == "completed" && (it.sequence > (mark?.sequence ?: -1) || it.id in mark?.active.orEmpty())
+            } else null
+            val text = line?.text ?: data.str("text") ?: data.str("preview").orEmpty()
+            val preview = data.str("preview")?.takeIf { it.isNotBlank() } ?: text
+            val now = android.os.SystemClock.elapsedRealtime()
+            val last = recent[incoming]
+            // The same completion can arrive on both chat.final and history.update.
+            val summary = singleLinePreview(preview.take(512)).take(120)
+            val duplicate = summary.isNotBlank() && last != null && last.event != event &&
+                last.preview == summary && now - last.time < 5000
+            if (duplicate) recent.remove(incoming) else {
+                recent[incoming] = Delivery(event, summary, now)
+                if (visible && inbox.selected == incoming) {
+                    if (text.isNotBlank()) replies.tryEmit(incoming to text)
+                } else if (!visible) foreground?.notifyMessage(incoming,
+                    data.str("bot_name") ?: inbox.bots.first { it.id == incoming }.title, preview)
+            }
             if (visible && inbox.selected == incoming) inbox.read(incoming)
-            else if (!visible) foreground?.notifyMessage(incoming)
         }
         if (previous != inbox.pending || before !== inbox.watermarks) persist(link)
         else if (event == "history.snapshot") flush(link)
@@ -108,7 +139,16 @@ object Session {
     @Volatile private var connection: Connection? = null
     @Volatile private var observation: Pair<String, String>? = null
 
-    private class Connection(val api: PairingClient, val pair: Pairing, val id: String, val context: Context) {
+    private class Connection(val api: PairingClient, val pair: Pairing, val id: String, val context: Context, val url: String) {
+        val networks = context.getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var current = networks.activeNetwork
+            override fun onAvailable(network: Network) {
+                if (network != current && connection === this@Connection) channel.networkChanged()
+                current = network
+            }
+            override fun onLost(network: Network) { if (network == current) current = null }
+        }
         val peer = pair.paired_with.device_id
         lateinit var channel: HubChannelClient
         fun send(event: String, data: JsonObject, target: String = peer) = channel.send(event, target, data)
@@ -141,7 +181,9 @@ object Session {
                 val api = PairingClient(url)
                 val id = uuid()
                 val pair = api.claim(code, id, Build.MODEL)
-                val saved = SavedLink(api.base.toString(), pair, id)
+                runCatching { api.discover() }
+                val saved = SavedLink(api.base.toString(), pair, id, urls = api.routes.map { it.toString() },
+                    tailscale = api.tails)
                 try {
                     withContext(persistence) { PairingVault(app).save(saved) }
                     connect(app, saved, restoringLink = false)
@@ -156,16 +198,30 @@ object Session {
     }
 
     private fun connect(app: Context, saved: SavedLink, restoringLink: Boolean) {
-        val api = PairingClient(saved.url)
+        val api = PairingClient(saved.url, saved.urls, saved.tailscale)
         val pair = saved.pair
-        val link = Connection(api, pair, saved.id, app)
+        val link = Connection(api, pair, saved.id, app, saved.url)
         link.channel = HubChannelClient(api, pair, saved.id, { epoch ->
             DeviceHello(Build.MODEL, Capabilities(accessible), arbiter.generation, link.display(), connection_epoch = epoch)
         }, { state ->
             if (connection === link) {
                 if (state.startsWith("Hub rejected request")) control.reset(state)
                 else status = state
+                if (state == "Connected") {
+                    transport = if (api.onTail()) "Tailscale" else "LAN"
+                    scope.launch {
+                        runCatching { api.discover() }.onSuccess {
+                            withContext(Dispatchers.Main) {
+                                if (connection === link) {
+                                    if (status == "Connected") transport = if (api.onTail()) "Tailscale" else "LAN"
+                                    persist(link)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (state == "Reconnecting") {
+                    transport = null
                     scope.launch(Dispatchers.Main) { if (connection === link) inbox.disconnected() }
                     preempt(Reason.connection_lost, false)
                     control.reset("connection_lost")
@@ -185,19 +241,21 @@ object Session {
                 runCatching { applyFeed(link, event, data) }.onFailure { status = "Invalid Hub message" }
             }
         }
+        runCatching { link.networks.registerDefaultNetworkCallback(link.callback) }
         link.channel.connect()
         scope.launch {
             while (connection === link) {
+                val endpoint = api.base
                 runCatching { api.devices(pair.device_token).firstOrNull { it.device_id == link.peer } }
                     .onSuccess { peer ->
-                        if (connection === link) {
+                        if (connection === link && endpoint == api.base) {
                             val online = peer?.online == true
                             if (online && !macOnline) link.channel.sync()
                             macOnline = online
                         }
                     }.onFailure { error ->
                         if (error is PairingClient.Revoked) withContext(Dispatchers.Main) {
-                            if (connection === link) disconnect(false)
+                            if (connection === link && endpoint == api.base) disconnect(false)
                         }
                     }
                 delay(10_000)
@@ -209,7 +267,10 @@ object Session {
         val link = connection ?: return
         stop()
         connection = null
+        runCatching { link.networks.unregisterNetworkCallback(link.callback) }
         link.channel.close()
+        transport = null
+        recent.clear()
         paired = false
         inbox.clear()
         unsupported = false

@@ -16,10 +16,51 @@ data class Peer(val device_id: String, val device_name: String, val device_kind:
 @Serializable
 data class Pairing(val device_token: String, val session_id: String, val paired_with: Peer)
 
-class PairingClient(url: String) {
+internal fun isTail(host: String): Boolean =
+    host.endsWith(".ts.net") || host.startsWith("fd7a:115c:a1e0:") ||
+        (host.startsWith("100.") && host.substringAfter('.').substringBefore('.').toIntOrNull() in 64..127)
+
+class PairingClient(url: String, urls: List<String> = listOf(url), tailscale: Set<String> = emptySet()) {
     class Revoked : Exception()
-    val base = url.trim().toHttpUrl()
-    val http = OkHttpClient.Builder().followRedirects(false).callTimeout(8, TimeUnit.SECONDS).build()
+    private val original = url.trim().toHttpUrl()
+    @Volatile var base = original
+        private set
+    @Volatile var tails = tailscale
+        private set
+    @Volatile var routes = urls.ifEmpty { listOf(url) }.map { it.trim().toHttpUrl() }.distinct()
+        private set
+    init { selectFirst() }
+
+    fun selectFirst() { base = routes.first() }
+    fun advance() {
+        val choices = routes
+        base = choices[(choices.indexOf(base) + 1) % choices.size]
+    }
+    fun onTail() = base.toString() in tails || isTail(base.host)
+
+    suspend fun discover() {
+        val source = base
+        val info = request("/api/homelab/info")
+        if (base != source) return
+        val kinds = linkedMapOf<HttpUrl, String>()
+        fun add(raw: String?, kind: String? = null) {
+            val candidate = runCatching { raw?.toHttpUrl() }.getOrNull() ?: return
+            if ((original.isHttps && !candidate.isHttps) || candidate.username.isNotEmpty() ||
+                candidate.password.isNotEmpty() || candidate.query != null || candidate.fragment != null) return
+            kinds.putIfAbsent(candidate, kind ?: if (isTail(candidate.host)) "tailscale" else "lan")
+        }
+        (info["endpoints"] as? JsonArray)?.forEach {
+            val row = it as? JsonObject ?: return@forEach
+            add(row.str("url"), row.str("kind"))
+        }
+        (info["reachable_urls"] as? JsonArray)?.forEach { add((it as? JsonPrimitive)?.contentOrNull) }
+        if (kinds.isEmpty()) return
+        add(original.toString())
+        add(source.toString())
+        tails = kinds.filterValues { it == "tailscale" }.keys.map { it.toString() }.toSet()
+        routes = kinds.keys.sortedBy { it.toString() in tails }
+    }
+    val http = OkHttpClient.Builder().followRedirects(false).connectTimeout(3, TimeUnit.SECONDS).callTimeout(8, TimeUnit.SECONDS).build()
     private suspend fun request(path: String, body: JsonObject? = null, token: String? = null) =
         withContext(Dispatchers.IO) {
             val request = Request.Builder().url(requireNotNull(base.resolve(path)))

@@ -11,6 +11,18 @@ import android.widget.LinearLayout
 import com.loki.companion.safety.Confirmation
 import kotlinx.coroutines.*
 
+internal const val PREVIEW = "showNotificationPreview"
+internal const val READ_ALOUD = "readAloud"
+internal val android.content.Context.chatPrefs get() = getSharedPreferences("chat", 0)
+
+internal fun notificationText(botName: String?, preview: String?, show: Boolean, chinese: Boolean = true): Pair<String, String> {
+    val body = if (show) singleLinePreview(preview.orEmpty()) else ""
+    val end = body.offsetByCodePoints(0, minOf(120, body.codePointCount(0, body.length)))
+    return botName?.trim().orEmpty().ifBlank { "Loki" } to body.take(end).ifBlank {
+        if (chinese) "你收到了一条新消息" else "You received a new message"
+    }
+}
+
 class SessionService : Service() {
     private var overlay: LinearLayout? = null
     private var resumeButton: Button? = null
@@ -40,19 +52,25 @@ class SessionService : Service() {
     }
     private val chinese get() = resources.configuration.locales[0].language == "zh"
 
-    fun notifyMessage(thread: String) {
+    fun notifyMessage(thread: String, botName: String?, preview: String?) {
         val manager = getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled()) return
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            action = "open.$thread"
             putExtra("openThread", thread)
         }
         val open = PendingIntent.getActivity(this, thread.hashCode(), intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val notification = Notification.Builder(this, "messages")
+        val (title, body) = notificationText(botName, preview, chatPrefs.getBoolean(PREVIEW, true), chinese)
+        val public = Notification.Builder(this, "messages")
             .setSmallIcon(com.loki.companion.R.drawable.loki)
             .setContentTitle("Loki")
-            .setContentText(if (chinese) "你收到了一条新消息" else "New message from your Mac")
+            .setContentText(notificationText(null, null, false, chinese).second).build()
+        val notification = Notification.Builder(this, "messages")
+            .setSmallIcon(com.loki.companion.R.drawable.loki)
+            .setContentTitle(title).setContentText(body)
+            .setPublicVersion(public)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open).setAutoCancel(true).build()
         runCatching { manager.notify(thread, 2, notification) }

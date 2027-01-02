@@ -3,9 +3,11 @@ package com.loki.companion.ui
 import androidx.compose.runtime.*
 import com.loki.companion.protocol.str
 import kotlinx.serialization.Serializable
+import com.loki.companion.transport.ChatImage
 import kotlinx.serialization.json.*
 
-@Serializable internal data class Outgoing(val thread: String, val id: String, val text: String, val local: Boolean = false, val error: String? = null)
+@Serializable internal data class Outgoing(val thread: String, val id: String, val text: String, val local: Boolean = false, val error: String? = null,
+                                      val attachments: List<ChatImage> = emptyList())
 @Serializable internal data class Watermark(val local: Boolean, val sequence: Long, val active: Set<String>,
                                             val finished: Set<String>, val unread: Boolean = false)
 internal data class ChatLine(val id: String, val sequence: Long, val user: Boolean, val text: String, val status: String)
@@ -52,6 +54,10 @@ internal class Inbox {
         private set
     private val pages = mutableMapOf<String, MutableMap<Int, List<ChatLine>>>()
     private val lastPage = mutableMapOf<String, Int>()
+    val photos = mutableStateMapOf<String, List<ChatImage>>()
+    // History may only echo the request UUID. Keep a bounded, session-only image cache.
+    private val sent = linkedMapOf<String, Outgoing>()
+    fun images(thread: String, id: String) = sent[id]?.takeIf { it.thread == thread }?.attachments.orEmpty()
     val drafts = mutableStateMapOf<String, String>()
     var selected by mutableStateOf<String?>(null)
     var pending by mutableStateOf(listOf<Outgoing>())
@@ -73,6 +79,8 @@ internal class Inbox {
         bots = emptyList()
         timelines.clear()
         drafts.clear()
+        photos.clear()
+        sent.clear()
         watermarks = emptyMap()
         pending = emptyList()
     }
@@ -88,7 +96,9 @@ internal class Inbox {
     }
 
     fun queue(item: Outgoing): Boolean {
-        if (bots.none { it.id == item.thread && it.local == item.local } || item.text.isBlank() || item.text.toByteArray().size > 65536 ||
+        if (bots.none { it.id == item.thread && it.local == item.local } ||
+            (item.text.isBlank() && item.attachments.isEmpty()) || item.attachments.size > 4 ||
+            (pending + item).sumOf { message -> message.attachments.sumOf { it.data_base64.length } } > 8 * 1024 * 1024 || item.text.toByteArray().size > 65536 ||
             pending.size >= 100 || pending.any { it.id == item.id }) return false
         pending += item
         return true
@@ -124,6 +134,8 @@ internal class Inbox {
             val scopes = list.associate { it.id to it.local }
             val ids = scopes.keys - bots.filter { scopes[it.id] != it.local }.map { it.id }.toSet()
             timelines.keys.filterNot(ids::contains).forEach { timelines.remove(it) }
+            photos.keys.filterNot(ids::contains).forEach { photos.remove(it) }
+            sent.values.removeAll { it.thread !in ids }
             drafts.keys.filterNot(ids::contains).forEach { drafts.remove(it) }
             watermarks = watermarks.filter { (id, mark) -> id in ids && mark.local == scopes[id] }
             lastPage.keys.retainAll(ids)
@@ -186,6 +198,9 @@ internal class Inbox {
         }?.distinctBy { it.id } ?: if (snapshot) emptyList() else old?.jobs.orEmpty()
         val timeline = Timeline(all.values.sortedBy { it.sequence }, jobs)
         timelines[id] = timeline
+        pending.filter { it.thread == id && all[it.id]?.user == true && it.attachments.isNotEmpty() }
+            .forEach { sent[it.id] = it }
+        while (sent.values.sumOf { it.attachments.size } > 24) sent.remove(sent.keys.first())
         pending = pending.filterNot { it.thread == id && all[it.id]?.user == true }
         inFlight.removeAll(all.keys)
         val mark = watermarks[id]

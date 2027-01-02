@@ -17,7 +17,9 @@ import kotlinx.serialization.encodeToString
 
 @Serializable internal data class SavedLink(val url: String, val pair: Pairing, val id: String,
                                            val outbox: List<Outgoing> = emptyList(),
-                                           val marks: Map<String, Watermark> = emptyMap())
+                                           val marks: Map<String, Watermark> = emptyMap(),
+                                           val urls: List<String> = listOf(url),
+                                           val tailscale: Set<String> = emptySet())
 
 /** Access only on the serial persistence dispatcher. Never persist remote-control grants or chat history. */
 internal class PairingVault(context: Context) {

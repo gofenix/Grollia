@@ -166,9 +166,16 @@ class MainActivity : ComponentActivity() {
         val off = t("Off", "未开启")
         Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Group {
-                Item(Glyph.Desktop, Session.mac, status)
+                val route = if (Session.transport == "LAN") t("LAN", "局域网") else Session.transport
+                Item(Glyph.Desktop, Session.mac, listOfNotNull(status, route).joinToString(" · "))
                 HorizontalDivider(Modifier.padding(start = 49.dp))
                 Item(Glyph.Cursor, t("Control Mac", "控制 Mac"), action = control)
+            }
+            Group {
+                PreferenceSwitch(READ_ALOUD, t("Read replies aloud", "语音朗读回复"),
+                    t("Tap the mic or send to interrupt", "自动播报并支持打断"))
+                HorizontalDivider()
+                PreferenceSwitch(PREVIEW, t("Hide notification previews", "通知隐藏正文"), inverted = true)
             }
             Text(t("Phone access", "手机权限"), Modifier.padding(start = 12.dp), fontSize = 14.sp, color = muted)
             Group {
@@ -314,5 +321,22 @@ class MainActivity : ComponentActivity() {
                 if (inbox.watermarks[bot.id]?.unread == true) Box(Modifier.size(8.dp).background(ink, CircleShape))
             }
         }
+    }
+}
+
+@Composable private fun PreferenceSwitch(key: String, title: String, detail: String? = null, inverted: Boolean = false) {
+    val prefs = androidx.compose.ui.platform.LocalContext.current.chatPrefs
+    var checked by remember { mutableStateOf(prefs.getBoolean(key, inverted) xor inverted) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 16.sp)
+            detail?.let { Text(it, fontSize = 13.sp, color = muted) }
+        }
+        Switch(checked, {
+            checked = it
+            prefs.edit().putBoolean(key, it xor inverted).apply()
+            if (key == PREVIEW && it) Session.foreground?.clearNotifications()
+        }, colors = SwitchDefaults.colors(checkedTrackColor = ink, checkedThumbColor = paper,
+            uncheckedTrackColor = fill, uncheckedThumbColor = muted, uncheckedBorderColor = muted))
     }
 }
