@@ -218,6 +218,12 @@ import LokiCore
       self?.changed(change)
     }
     let socket = HomeLabClient(
+      voiceRelay: store.map { store in
+        HomeLabVoiceRelay(store: store, authorize: { [weak self] threadID in
+          guard let self, self.generation == id else { return false }
+          return self.authorized(threadID.uuidString, local: nil) != nil
+        })
+      },
       onSync: { [weak self] in await self?.resync(id) },
       onMobileChat: { [weak self] request in
         await self?.chat(request, id: id)

@@ -33,7 +33,9 @@ fun DuplexVoiceSheet(hub: HubChannelClient, threadId: String, onDismiss: () -> U
             permission = true
         else request.launch(Manifest.permission.RECORD_AUDIO)
     }
-    LaunchedEffect(engine, permission) { if (permission == true) engine.run() }
+    if (permission == true) {
+        LaunchedEffect(engine) { engine.run() }
+    }
 
     val surface = MaterialTheme.colorScheme.surface
     val ink = MaterialTheme.colorScheme.onSurface

@@ -97,6 +97,8 @@ object Session {
     internal fun homeJob(bot: Bot, action: String, id: String, text: String? = null) =
         macOnline && inbox.synced && connection?.channel?.controlJob(action, id, text, bot.id, bot.local) == true
 
+    val hub: HubChannelClient? get() = connection?.channel
+
     fun refresh() = connection?.channel?.sync() == true
 
     fun markRead(thread: String) {

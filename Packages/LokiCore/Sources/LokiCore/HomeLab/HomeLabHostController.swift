@@ -105,6 +105,12 @@ import Foundation
       try Task.checkCancellation()
       let socket = HomeLabClient(
         baseURL: baseURL,
+        voiceRelay: store.map { store in
+          HomeLabVoiceRelay(store: store, authorize: { [weak self] threadID in
+            guard let self, self.generation == id else { return false }
+            return self.authorized(threadID.uuidString, local: nil) != nil
+          })
+        },
         onSync: { [weak self] in await self?.resync(id) },
         onMobileChat: { [weak self] in await self?.chat($0, id: id) },
         onMobileJobControl: { [weak self] in await self?.control($0, id: id) })

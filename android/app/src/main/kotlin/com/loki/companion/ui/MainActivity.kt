@@ -1,5 +1,6 @@
 package com.loki.companion.ui
 
+import com.loki.companion.voice.DuplexVoiceSheet
 import androidx.compose.foundation.*
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -73,7 +74,14 @@ class MainActivity : ComponentActivity() {
                     when {
                         Session.restoring -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Fox() }
                         !Session.paired -> Pairing()
-                        else -> Connected(onOpenVoiceCall = { /* D4 connects DuplexVoiceSheet here. */ })
+                        else -> {
+                            val hub = Session.hub
+                            var call by remember(hub) { mutableStateOf<String?>(null) }
+                            Connected(onOpenVoiceCall = { call = Session.inbox.selected })
+                            call?.let { threadId ->
+                                if (hub != null) DuplexVoiceSheet(hub, threadId) { call = null }
+                            }
+                        }
                     }
                 }
             }
@@ -176,7 +184,7 @@ class MainActivity : ComponentActivity() {
                 if (chat && status.isNotEmpty()) Text(status, fontSize = 12.sp, color = muted)
             }
             when {
-                Session.held -> Tool(t("Resume control", "恢复控制"), Session::resume) {
+                Session.held && page == "control" -> Tool(t("Resume control", "恢复控制"), Session::resume) {
                     Symbol(Glyph.Resume, color = stopRed)
                 }
                 Session.activeRemoteControl -> Tool(t("Emergency stop", "紧急停止"), {

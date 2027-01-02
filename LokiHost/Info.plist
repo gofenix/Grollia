@@ -29,6 +29,8 @@
 		<key>com.gofenix.Grollia.host</key>
 		<true/>
 	</dict>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>LokiHost 需要在 Mac 上识别已配对手机发送的语音，将通话内容转为消息文本。</string>
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
 	<key>NSSupportsSuddenTermination</key>
