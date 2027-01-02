@@ -13,7 +13,8 @@ internal class MacControl {
     @Volatile var lease: Lease? = null
         private set
     @Volatile var generation = 0L
-    private var actionId: String? = null
+    private var actionId by mutableStateOf<String?>(null)
+    val active get() = actionId != null
 
     var held by mutableStateOf(false)
         private set

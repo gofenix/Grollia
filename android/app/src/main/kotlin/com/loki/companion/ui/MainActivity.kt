@@ -1,6 +1,11 @@
 package com.loki.companion.ui
 
 import androidx.compose.foundation.*
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
@@ -68,7 +73,7 @@ class MainActivity : ComponentActivity() {
                     when {
                         Session.restoring -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Fox() }
                         !Session.paired -> Pairing()
-                        else -> Connected()
+                        else -> Connected(onOpenVoiceCall = { /* D4 connects DuplexVoiceSheet here. */ })
                     }
                 }
             }
@@ -78,6 +83,21 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Pairing() {
         var url by rememberSaveable { mutableStateOf("") }
         var code by remember { mutableStateOf("") }
+        var scanning by remember { mutableStateOf(false) }
+        var unavailable by remember { mutableStateOf(false) }
+        val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            scanning = it
+            unavailable = !it
+        }
+        if (scanning) QrScanner(onClose = { scanning = false }, onFailure = {
+            scanning = false
+            unavailable = true
+        }) { (address, digits) ->
+            scanning = false
+            url = address
+            code = digits
+            Session.pair(this@MainActivity, address, digits)
+        }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Fox()
@@ -95,6 +115,13 @@ class MainActivity : ComponentActivity() {
                 !Session.pairing && url.isNotBlank() && code.length == 6) {
                 Session.pair(this@MainActivity, url, code)
             }
+            TextButton({ permission.launch(Manifest.permission.CAMERA) }, enabled = !Session.pairing) {
+                Symbol(Glyph.Camera, 18)
+                Spacer(Modifier.width(8.dp))
+                Text(t("Scan QR code", "扫码配对"))
+            }
+            if (unavailable) Text(t("Camera unavailable. Enter the address and code above.",
+                "相机不可用，请手动输入地址和配对码。"), color = muted)
             if (Session.status == "Revoked") Text(t("Access was revoked on your Mac.", "Mac 已撤销访问权限。"), color = muted)
             else if (Session.status.contains("failed")) Text(
                 if (Session.status.startsWith("Disconnected")) t("Disconnected locally. Revoke access on your Mac.", "已在本机断开，请在 Mac 上撤销配对。")
@@ -102,7 +129,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun Connected() {
+    @Composable private fun Connected(onOpenVoiceCall: () -> Unit) {
+        val haptic = LocalHapticFeedback.current
         val inbox = Session.inbox
         val bot = inbox.bots.firstOrNull { it.id == inbox.selected }
         var page by remember { mutableStateOf("bots") }
@@ -135,7 +163,7 @@ class MainActivity : ComponentActivity() {
             Session.status == "Home Lab request failed" -> t("Request failed", "请求失败")
             Session.status == "Invalid Hub message" -> t("Invalid response", "响应异常")
             !Session.macOnline -> t("Mac offline", "Mac 离线")
-            else -> t("Mac connected", "Mac 已连接")
+            else -> ""
         }
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Tool(if (home) settings else t("Back", "返回"), { if (home) page = "settings" else back() }) {
@@ -145,18 +173,29 @@ class MainActivity : ComponentActivity() {
                 Text(when (page) { "bots" -> "Loki"; "chat" -> bot?.title.orEmpty(); "settings" -> settings; else -> controlTitle },
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                if (chat) Text(status, fontSize = 12.sp, color = muted)
+                if (chat && status.isNotEmpty()) Text(status, fontSize = 12.sp, color = muted)
             }
-            if (Session.held) Tool(t("Resume control", "恢复控制"), Session::resume) { Symbol(Glyph.Resume) }
-            else Tool(t("Emergency stop", "紧急停止"), Session::stop) {
-                Box(Modifier.size(16.dp).background(stopRed, RoundedCornerShape(4.dp)))
+            when {
+                Session.held -> Tool(t("Resume control", "恢复控制"), Session::resume) {
+                    Symbol(Glyph.Resume, color = stopRed)
+                }
+                Session.activeRemoteControl -> Tool(t("Emergency stop", "紧急停止"), {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    Session.stop()
+                }) { Box(Modifier.size(16.dp).background(stopRed, RoundedCornerShape(4.dp))) }
+                chat -> Tool(t("Voice call", "语音通话"), onOpenVoiceCall) { Symbol(Glyph.Waveform, 22) }
+                else -> Spacer(Modifier.size(44.dp))
             }
         }
-        when (page) {
-            "bots" -> BotList(inbox, status, ::open)
-            "chat" -> if (bot != null) key(bot.id) { Chat(bot) { control() } }
-            "settings" -> Preferences(status) { control() }
-            else -> Control()
+        AnimatedContent(page to bot?.id, transitionSpec = {
+            (fadeIn(tween(160)) + slideInHorizontally(tween(180)) { it / 24 }) togetherWith fadeOut(tween(100))
+        }, label = "Navigation") { (screen, id) ->
+            when (screen) {
+                "bots" -> BotList(inbox, status, ::open)
+                "chat" -> inbox.bots.firstOrNull { it.id == id }?.let { Chat(it) { control() } }
+                "settings" -> Preferences(status) { control() }
+                else -> Control()
+            }
         }
     }
 
@@ -167,7 +206,7 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Group {
                 val route = if (Session.transport == "LAN") t("LAN", "局域网") else Session.transport
-                Item(Glyph.Desktop, Session.mac, listOfNotNull(status, route).joinToString(" · "))
+                Item(Glyph.Desktop, Session.mac, listOfNotNull(status.takeIf { it.isNotBlank() }, route).joinToString(" · "))
                 HorizontalDivider(Modifier.padding(start = 49.dp))
                 Item(Glyph.Cursor, t("Control Mac", "控制 Mac"), action = control)
             }
@@ -292,7 +331,7 @@ class MainActivity : ComponentActivity() {
         return
     }
     LazyColumn(Modifier.fillMaxSize()) {
-        if (!Session.macOnline) item { Text(status, Modifier.padding(horizontal = 16.dp), color = muted, fontSize = 13.sp) }
+        if (status.isNotEmpty()) item { Text(status, Modifier.padding(horizontal = 16.dp), color = muted, fontSize = 13.sp) }
         items(inbox.bots, key = { it.id }) { bot ->
             Row(Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable { open(bot.id) }.padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

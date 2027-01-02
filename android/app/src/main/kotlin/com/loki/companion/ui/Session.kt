@@ -24,7 +24,7 @@ object Session {
     var mac by mutableStateOf("")
     private val control = MacControl()
     val remote get() = control.snapshot
-    data class HomeJob(val id: String, val title: String, val status: String, val message: String? = null)
+    @kotlinx.serialization.Serializable data class HomeJob(val id: String, val title: String, val status: String, val message: String? = null)
     internal val inbox = Inbox()
     private val persistence = Dispatchers.IO.limitedParallelism(1)
     private var attemptedRestore = false
@@ -66,9 +66,22 @@ object Session {
 
     internal fun homeChat(bot: Bot, text: String, images: List<ChatImage>): Boolean {
         val link = connection ?: return false
-        if (!inbox.queue(Outgoing(bot.id, uuid(), text, bot.local, attachments = images))) return false
+        val outgoing = Outgoing(bot.id, uuid(), text, bot.local, attachments = images)
+        if (!inbox.queue(outgoing)) return false
+        cachePhotos(link, outgoing)
         persist(link)
         return true
+    }
+
+    internal val thumbnails get() = connection?.thumbnails
+
+    private fun cachePhotos(link: Connection, outgoing: Outgoing) {
+        if (outgoing.attachments.isEmpty()) return
+        scope.launch(persistence) {
+            if (connection === link) runCatching {
+                link.thumbnails.save(outgoing.thread, outgoing.id, outgoing.attachments)
+            }
+        }
     }
 
     internal fun retry(id: String) {
@@ -92,6 +105,21 @@ object Session {
         connection?.let(::persist)
     }
 
+    // Coalesce bursts without starving a long response. Only read Compose state on Main.
+    private var historyWrite: Job? = null
+    private fun cacheHistory(link: Connection) {
+        if (historyWrite?.isActive == true) return
+        historyWrite = scope.launch(Dispatchers.Main) {
+            delay(150)
+            if (connection !== link) return@launch
+            val snapshot = History(link.id, inbox.bots, inbox.timelines.toMap())
+            historyWrite = null
+            withContext(persistence) {
+                if (connection === link) runCatching { link.cache.save(snapshot) }
+            }
+        }
+    }
+
     private fun applyFeed(link: Connection, event: String, data: JsonObject) {
         if (connection !== link) return
         if (event == "sync.unsupported") unsupported = true
@@ -101,8 +129,17 @@ object Session {
         }
         val previous = inbox.pending
         val before = inbox.watermarks
+        val oldBots = inbox.bots
         val updated = inbox.apply(event, data)
-        if (event == "bots.snapshot") recent.keys.retainAll(inbox.bots.map { it.id }.toSet())
+        if (event == "bots.snapshot" || event.startsWith("history.")) cacheHistory(link)
+        if (event == "bots.snapshot") {
+            val scopes = inbox.bots.associate { it.id to it.local }
+            recent.keys.retainAll(scopes.keys)
+            val removed = oldBots.filter { scopes[it.id] != it.local }.map { it.id }.toSet()
+            if (removed.isNotEmpty()) scope.launch(persistence) {
+                if (connection === link) runCatching { link.thumbnails.removeThreads(removed) }
+            }
+        }
         val incoming = updated ?: if (event == "chat.final" && inbox.synced) {
             data.str("thread_id")?.lowercase() ?: previous.find { it.id == data.str("request_id") }?.thread
         } else null
@@ -134,12 +171,16 @@ object Session {
 
     var paired by mutableStateOf(false)
     var pairing by mutableStateOf(false)
+    private var executing by mutableStateOf(false)
+    val activeRemoteControl get() = control.active || executing
     val held get() = control.held
     @Volatile var foreground: SessionService? = null
     @Volatile private var connection: Connection? = null
     @Volatile private var observation: Pair<String, String>? = null
 
-    private class Connection(val api: PairingClient, val pair: Pairing, val id: String, val context: Context, val url: String) {
+    private class Connection(val api: PairingClient, val pair: Pairing, val id: String, val context: Context, val url: String,
+                             val thumbnails: ThumbnailStore) {
+        val cache = LocalCache(context.noBackupFilesDir)
         val networks = context.getSystemService(ConnectivityManager::class.java)
         val callback = object : ConnectivityManager.NetworkCallback() {
             private var current = networks.activeNetwork
@@ -163,8 +204,11 @@ object Session {
         val app = context.applicationContext
         scope.launch(Dispatchers.Main) {
             try {
+                val history = async(Dispatchers.IO) { LocalCache(app.noBackupFilesDir).load() }
                 val saved = withContext(persistence) { PairingVault(app).load() } ?: return@launch
-                if (!paired && !pairing) connect(app, saved, restoringLink = true)
+                val cached = history.await()?.takeIf { it.owner == saved.id }
+                val photos = withContext(Dispatchers.IO) { ThumbnailStore(app.cacheDir, saved.id).apply { refresh() } }
+                if (!paired && !pairing) connect(app, saved, true, cached, photos)
             } catch (_: Exception) {
                 status = "Restore failed"
             } finally { restoring = false }
@@ -197,10 +241,11 @@ object Session {
         }
     }
 
-    private fun connect(app: Context, saved: SavedLink, restoringLink: Boolean) {
+    private fun connect(app: Context, saved: SavedLink, restoringLink: Boolean, cached: History? = null,
+                        photos: ThumbnailStore = ThumbnailStore(app.cacheDir, saved.id)) {
         val api = PairingClient(saved.url, saved.urls, saved.tailscale)
         val pair = saved.pair
-        val link = Connection(api, pair, saved.id, app, saved.url)
+        val link = Connection(api, pair, saved.id, app, saved.url, photos)
         link.channel = HubChannelClient(api, pair, saved.id, { epoch ->
             DeviceHello(Build.MODEL, Capabilities(accessible), arbiter.generation, link.display(), connection_epoch = epoch)
         }, { state ->
@@ -230,7 +275,9 @@ object Session {
             }
         }, { event, data -> if (connection === link) receive(link, event, data) })
         if (foreground == null) app.startForegroundService(Intent(app, SessionService::class.java))
+        cached?.let(inbox::hydrate)
         inbox.restore(saved.outbox, saved.marks)
+        saved.outbox.forEach { cachePhotos(link, it) }
         connection = link
         paired = true
         mac = pair.paired_with.device_name
@@ -276,7 +323,14 @@ object Session {
         unsupported = false
         storageError = false
         foreground?.clearNotifications()
-        scope.launch(persistence) { runCatching { PairingVault(link.context).clear() } }
+        historyWrite?.cancel()
+        historyWrite = null
+        scope.launch(persistence) {
+            runCatching { PairingVault(link.context).clear() }
+            runCatching { link.cache.clear() }
+            runCatching { link.thumbnails.clear() }
+            BitmapPool.evictAll()
+        }
         macOnline = false
         control.generation = 0
         control.reset("")
@@ -428,11 +482,16 @@ object Session {
                 if (s == null || lease?.lease_id != c.lease_id || foreground == null ||
                     !android.provider.Settings.canDrawOverlays(s))
                     Receipt(c.action_id, c.generation, Status.rejected)
-                else executor.run(s, c, observation?.takeIf { it.first == c.observation_id }?.second,
-                    { request ->
-                        link.send("action.receipt", Receipt(c.action_id, c.generation, Status.confirmation_required).fields())
-                        foreground?.confirm(request) == true
-                    }, { link.lease()?.lease_id == c.lease_id })
+                else try {
+                    executing = true
+                    executor.run(s, c, observation?.takeIf { it.first == c.observation_id }?.second,
+                        { request ->
+                            link.send("action.receipt", Receipt(c.action_id, c.generation, Status.confirmation_required).fields())
+                            foreground?.confirm(request) == true
+                        }, { link.lease()?.lease_id == c.lease_id })
+                } finally {
+                    executing = false
+                }
             }
             link.send("action.receipt", result.fields())
         }

@@ -10,7 +10,7 @@ import kotlinx.serialization.json.*
                                       val attachments: List<ChatImage> = emptyList())
 @Serializable internal data class Watermark(val local: Boolean, val sequence: Long, val active: Set<String>,
                                             val finished: Set<String>, val unread: Boolean = false)
-internal data class ChatLine(val id: String, val sequence: Long, val user: Boolean, val text: String, val status: String)
+@Serializable internal data class ChatLine(val id: String, val sequence: Long, val user: Boolean, val text: String, val status: String)
 private val previewSpace = Regex("""[\s\p{Z}\u0085]+""")
 private val separator = Regex(":?-{2,}:?")
 private val previewPrefix = Regex("""^(?:#{1,6}|>|[-*+])\s+""")
@@ -40,8 +40,8 @@ internal fun previewState(text: String, last: ChatLine?, pending: Outgoing?) = w
     else -> PreviewState.EMPTY
 }
 
-internal data class Bot(val id: String, val title: String, val preview: String, val updatedAt: Long, val local: Boolean)
-internal data class Timeline(val lines: List<ChatLine>, val jobs: List<Session.HomeJob>)
+@Serializable internal data class Bot(val id: String, val title: String, val preview: String, val updatedAt: Long, val local: Boolean)
+@Serializable internal data class Timeline(val lines: List<ChatLine>, val jobs: List<Session.HomeJob>)
 
 /** The Mac is authoritative. Only explicitly shared IDs may accept history or send a queued request. */
 internal class Inbox {
@@ -55,7 +55,7 @@ internal class Inbox {
     private val pages = mutableMapOf<String, MutableMap<Int, List<ChatLine>>>()
     private val lastPage = mutableMapOf<String, Int>()
     val photos = mutableStateMapOf<String, List<ChatImage>>()
-    // History may only echo the request UUID. Keep a bounded, session-only image cache.
+    // History may only echo the request UUID. Keep a bounded, in-memory copy of recent images.
     private val sent = linkedMapOf<String, Outgoing>()
     fun images(thread: String, id: String) = sent[id]?.takeIf { it.thread == thread }?.attachments.orEmpty()
     val drafts = mutableStateMapOf<String, String>()
@@ -88,6 +88,11 @@ internal class Inbox {
     fun read(id: String) {
         val mark = watermarks[id] ?: return
         if (mark.unread) watermarks = watermarks + (id to mark.copy(unread = false))
+    }
+
+    fun hydrate(history: History) {
+        bots = history.bots
+        timelines.putAll(history.timelines)
     }
 
     fun restore(queue: List<Outgoing>, saved: Map<String, Watermark> = emptyMap()) {

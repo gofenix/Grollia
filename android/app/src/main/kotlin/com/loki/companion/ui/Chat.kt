@@ -5,6 +5,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import kotlinx.coroutines.flow.conflate
 import androidx.compose.animation.core.*
 import androidx.compose.ui.platform.LocalContext
 import com.loki.companion.transport.ChatImage
@@ -36,6 +39,7 @@ import com.loki.companion.R
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun Chat(bot: Bot, control: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
     val inbox = Session.inbox
     val draft = inbox.drafts[bot.id].orEmpty()
     fun draft(value: String) { inbox.drafts[bot.id] = value }
@@ -63,6 +67,10 @@ import com.loki.companion.R
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) {
         if (it != null) add(null, it)
     }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) runCatching { camera.launch(null) }.onFailure { voice.hint = imageError }
+        else voice.hint = imageError
+    }
     val timeline = inbox.timelines[bot.id]
     val lines = timeline?.lines.orEmpty()
     val jobs = timeline?.jobs.orEmpty()
@@ -78,7 +86,11 @@ import com.loki.companion.R
     }
     fun submit(sent: Boolean, clear: Boolean = false) {
         failed = !sent
-        if (sent && clear) { draft(""); follow = true }
+        if (sent && clear) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            draft("")
+            follow = true
+        }
         sheet = null
     }
     Column(Modifier.fillMaxSize()) {
@@ -93,7 +105,11 @@ import com.loki.companion.R
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list,
                 contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 items(lines, key = { it.id }) { line ->
-                    if (line.user) UserBubble(line.text, inbox.images(bot.id, line.id))
+                    if (line.user) {
+                        val images = inbox.images(bot.id, line.id)
+                        val files = if (images.isEmpty()) Session.thumbnails?.find(bot.id, line.id).orEmpty() else emptyList()
+                        UserBubble(line.text, images, files)
+                    }
                     else if (line.text.isNotEmpty()) RichReply(line.text, line.status == "running")
                     else Text(if (line.status == "running") t("Thinking…", "思考中…") else t("No reply", "暂无回复"),
                         color = muted, fontSize = 14.sp)
@@ -115,8 +131,12 @@ import com.loki.companion.R
                 }
                 item(key = "tail") { Spacer(Modifier.height(1.dp)) }
             }
-            LaunchedEffect(count, lines.lastOrNull(), pending.lastOrNull(), active.isEmpty()) {
-                if (follow && !list.isScrollInProgress) list.scrollToItem(count)
+            val latest by rememberUpdatedState(Triple(count, lines.lastOrNull(), active.isEmpty()))
+            LaunchedEffect(list) {
+                snapshotFlow { latest }.conflate().collect {
+                    if (follow && !list.isScrollInProgress) list.scrollToItem(latest.first)
+                    delay(80)
+                }
             }
         }
         if (active.isNotEmpty()) {
@@ -194,7 +214,7 @@ import com.loki.companion.R
                         }
                         Item(Glyph.Camera, t("Take photo", "拍照")) {
                             sheet = null
-                            runCatching { camera.launch(null) }.onFailure { voice.hint = imageError }
+                            cameraPermission.launch(android.Manifest.permission.CAMERA)
                         }
                     }
                     if (jobs.isNotEmpty()) TaskRow(t("Tasks", "任务"), "") { sheet = "tasks" }
@@ -241,11 +261,11 @@ import com.loki.companion.R
     else -> value
 }
 
-@Composable private fun UserBubble(text: String, images: List<ChatImage>) {
+@Composable private fun UserBubble(text: String, images: List<ChatImage>, files: List<java.io.File> = emptyList()) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(Modifier.fillMaxWidth(.82f), contentAlignment = Alignment.CenterEnd) {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Thumbnails(images)
+                Thumbnails(images, files)
                 if (text.isNotBlank()) SelectionContainer {
                     Text(text, Modifier.background(fill, RoundedCornerShape(20.dp))
                         .padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 16.sp, lineHeight = 24.sp)
