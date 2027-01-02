@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import Testing
 
 @testable import LokiCore
@@ -18,13 +19,33 @@ private actor LiveMailbox {
   }
 }
 
-@Test(.enabled(if: ProcessInfo.processInfo.environment["LOKI_E2E_DIR"] != nil))
+// Keep the wire path real while making recognition deterministic on Macs without MLX models.
+private struct WireASR: LocalPCMTranscriber {
+  let isAvailable = true
+  func transcribe(pcm16: Data, sampleRate: Int) async -> String {
+    #expect(sampleRate == 16000)
+    #expect(pcm16 == Data(repeating: 1, count: 32000) + Data([2, 3]))
+    return "你好"
+  }
+}
+
+@MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["LOKI_E2E_DIR"] != nil))
 func liveDuplex() async throws {
   let env = ProcessInfo.processInfo.environment
   let root = URL(fileURLWithPath: try #require(env["LOKI_E2E_DIR"]))
   let mailbox = LiveMailbox()
+  let db = try Persistence.makeContainer(inMemory: true)
+  let store = SessionStore(context: db.mainContext)
+  defer { store.cancelAll() }
+  let agent = Agent(name: "Wire", runtime: .pi)
+  db.mainContext.insert(agent)
+  let thread = try #require(store.homeThread(for: agent))
+  let relay = HomeLabVoiceRelay(store: store, authorize: { $0 == thread.id },
+    configuration: { .init(provider: .localSpeech) }, transcriber: { WireASR() },
+    factory: { _ in LocalSpeechDuplexBackend(transcriber: WireASR()) })
   let client = HomeLabClient(
     baseURL: try #require(URL(string: env["LOKI_E2E_URL"] ?? "")),
+    voiceRelay: relay,
     onMobileChat: { await mailbox.put("chat", try! JSONEncoder().encode($0)) },
     onMobileJobControl: { await mailbox.put("control", try! JSONEncoder().encode($0)) },
     onDeviceEvent: { await mailbox.put($0, $1) })
@@ -59,6 +80,7 @@ func liveDuplex() async throws {
   }
   try await send("device.hello", fixture("device_hello_mac"), to: "mac")
   try await client.publishJobsSnapshot([])
+  try thread.id.uuidString.write(to: root.appendingPathComponent("thread"), atomically: true, encoding: .utf8)
   try pair.pairCode.write(
     to: root.appendingPathComponent("code"), atomically: true, encoding: .utf8)
   let chat = try await next("chat")

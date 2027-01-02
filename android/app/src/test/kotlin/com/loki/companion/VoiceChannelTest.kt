@@ -68,7 +68,10 @@ class VoiceChannelTest {
             val client = f.client
             assertTrue(client.startVoice("call", "thread") { _, _ -> })
             val start = f.next("voice.start")
-            assertTrue(client.sendVoice("call", "voice.audio", buildJsonObject { put("pcm16_base64", "AAA=") }))
+            assertTrue(client.sendVoice("call", "voice.audio", buildJsonObject {
+                put("sample_rate", 16000)
+                put("pcm16_base64", "AAA=")
+            }))
             val audio = f.next("voice.audio")
             assertTrue(client.sendVoice("call", "voice.barge_in", bargePayload(Interruption(null, 0, byteArrayOf()))))
             val cut = f.next("voice.barge_in")
@@ -97,6 +100,7 @@ class VoiceChannelTest {
                 assertTrue(client.transcribeChunk("req", seq, pcm))
                 val chunk = f.next("voice.transcribe_chunk")
                 val payload = chunk[4].jsonObject
+                assertEquals(setOf("request_id", "sample_rate", "seq", "pcm16_base64"), payload.keys)
                 assertEquals("req", payload.str("request_id"))
                 assertEquals("16000", payload.str("sample_rate"))
                 assertEquals(seq.toString(), payload.str("seq"))

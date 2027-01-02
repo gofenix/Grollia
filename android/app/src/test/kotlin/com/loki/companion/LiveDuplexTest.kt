@@ -5,6 +5,8 @@ import com.loki.companion.observation.*
 import com.loki.companion.protocol.*
 import com.loki.companion.safety.*
 import com.loki.companion.transport.*
+import com.loki.companion.voice.Interruption
+import com.loki.companion.voice.bargePayload
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.json.*
@@ -64,6 +66,29 @@ class LiveDuplexTest {
             check(client.controlJob("pause", "job"))
             check(home.receive().second.str("status") == "paused")
             log("Home Lab snapshot, chat stream and pause event received")
+            val phases = Channel<String>(Channel.UNLIMITED)
+            check(client.startVoice("call", await("thread")) { event, data ->
+                if (event == "voice.state") phases.trySend(data.str("phase").orEmpty())
+            })
+            check(phases.receive() == "connecting")
+            check(phases.receive() == "listening")
+            check(client.sendVoice("call", "voice.barge_in", bargePayload(Interruption(null, 0, byteArrayOf()))))
+            check(phases.receive() == "held")
+            client.stopVoice("call")
+            val cancelledDictation = requireNotNull(client.beginTranscription("cancel"))
+            check(client.transcribeChunk("cancel", 0, byteArrayOf(0, 0)))
+            client.cancelTranscription("cancel")
+            check(cancelledDictation.await().str("error") != null)
+            val result = requireNotNull(client.beginTranscription("dictation"))
+            check(client.transcribeChunk("dictation", 0, ByteArray(32000) { 1 }))
+            check(client.transcribeChunk("dictation", 1, byteArrayOf(2, 3)))
+            check(client.commitTranscription("dictation"))
+            check(result.await() == buildJsonObject { put("request_id", "dictation"); put("text", "你好") })
+            val empty = requireNotNull(client.beginTranscription("empty"))
+            check(client.commitTranscription("empty"))
+            val failure = empty.await()
+            check(failure.str("text") == "" && !failure.str("error").isNullOrBlank())
+            log("Home Lab voice states, empty barge-in, dictation success and error received")
             signal("ready")
             check(arbiter.acquire(wire.decodeFromJsonElement(next("lease.granted"))))
             repeat(3) {
