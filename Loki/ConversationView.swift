@@ -2289,6 +2289,7 @@ struct QuotedMessageBlock: View {
           .foregroundStyle(Theme.Palette.textSecondary).lineLimit(2)
       }
     }
+    .fixedSize(horizontal: false, vertical: true)
     .padding(.vertical, 2).padding(.horizontal, 6)
   }
 }
@@ -2500,7 +2501,7 @@ private struct MessageView: View {
     return message.text
   }
 
-  var body: some View {
+  private var messageContent: some View {
     VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
       if isUser {
         VStack(alignment: .trailing, spacing: 4) {
@@ -2637,9 +2638,12 @@ private struct MessageView: View {
           .buttonStyle(QuietChipStyle()).help("移除回应").accessibilityLabel("移除 \(reaction) 回应")
       }
     }
-    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-    .padding(.bottom, 8)
-    .overlay(alignment: isUser ? .bottomTrailing : .bottomLeading) {
+  }
+
+  var body: some View {
+    // Keep a dedicated row even while hidden so hovering never shifts or obscures text.
+    VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
+      messageContent
       actions
         .padding(.horizontal, 6).frame(height: 22)
         .background(Theme.Palette.canvas.opacity(0.94), in: Capsule())
@@ -2648,6 +2652,7 @@ private struct MessageView: View {
         .allowsHitTesting(hovering || voiceOver)
         .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
     }
+    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .overlay {
       if isHighlighted {
         RoundedRectangle(cornerRadius: Theme.Metrics.radiusCard, style: .continuous)
