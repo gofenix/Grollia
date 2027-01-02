@@ -20,6 +20,7 @@ struct AXSnapshot: Sendable {
   var app = "", bundle = "", window = ""
   var nodes: [ScreenAXNode] = []
   var truncated = false, available = false
+  var needsVisionFallback: Bool { available && nodes.count < 3 }
 }
 
 public enum AXChangeSignal: Sendable { case activation, focus, window, title }
@@ -30,8 +31,8 @@ public struct MacAXObserverSnapshotter: Sendable {
   public init() {}
 
   /// A blocked IPC call may outlive the deadline. Allow only one outstanding reader.
-  func snapshot() async -> AXSnapshot {
-    await boundedRead { Self.readFrontmost() }
+  func snapshot(targetBundleID: String? = nil, targetPID: Int32? = nil) async -> AXSnapshot {
+    await boundedRead { Self.read(targetBundleID, targetPID) }
   }
 
   func boundedRead(timeout: Duration = .milliseconds(1500),
@@ -103,14 +104,28 @@ public struct MacAXObserverSnapshotter: Sendable {
     return value
   }
 
-  private static func readFrontmost() -> AXSnapshot {
-    guard let app = NSWorkspace.shared.frontmostApplication else { return .init() }
+  fileprivate static func resolve(_ bundle: String?, _ pid: Int32? = nil) -> NSRunningApplication? {
+    if let pid {
+      guard let app = NSRunningApplication(processIdentifier: pid),
+            bundle == nil || app.bundleIdentifier == bundle else { return nil }
+      return app
+    }
+    if let bundle {
+      return NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+        .first { !$0.isTerminated && $0.bundleIdentifier == bundle }
+    }
+    return NSWorkspace.shared.frontmostApplication
+  }
+
+  private static func read(_ bundle: String?, _ pid: Int32?) -> AXSnapshot {
+    guard let app = resolve(bundle, pid) else { return .init() }
     var result = AXSnapshot(app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "")
     guard AXIsProcessTrusted() else { return result }
     let application = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(application, 0.15)
     guard let raw = attribute(application, kAXFocusedWindowAttribute)
-      ?? attribute(application, kAXMainWindowAttribute),
+      ?? attribute(application, kAXMainWindowAttribute)
+      ?? (attribute(application, kAXWindowsAttribute) as? [AXUIElement])?.first,
       CFGetTypeID(raw) == AXUIElementGetTypeID() else { return result }
     let window = raw as! AXUIElement
     result.window = attribute(window, kAXTitleAttribute) as? String ?? ""
@@ -153,11 +168,13 @@ public struct MacAXObserverSnapshotter: Sendable {
     return n
   }
 
-  public func changes() -> AsyncStream<AXChangeSignal> {
+  public func changes() -> AsyncStream<AXChangeSignal> { changes(targetBundleID: nil) }
+
+  func changes(targetBundleID: String?) -> AsyncStream<AXChangeSignal> {
     let (stream, output) = AsyncStream<AXChangeSignal>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let watcher = AXWatcher()
     output.onTermination = { _ in watcher.stopped.withLock { $0 = true } }
-    Thread.detachNewThread { watcher.run(output) }
+    Thread.detachNewThread { watcher.run(output, bundle: targetBundleID) }
     return stream
   }
 }
@@ -173,10 +190,15 @@ private final class AXWatcher: Sendable {
     pending.withLock { $0 = (kind, .now) }
   }
 
-  func run(_ output: AsyncStream<AXChangeSignal>.Continuation) {
+  func run(_ output: AsyncStream<AXChangeSignal>.Continuation, bundle: String?) {
     let center = NSWorkspace.shared.notificationCenter
     let token = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                   object: nil, queue: nil) { [weak self] _ in self?.signal(.activation) }
+                                   object: nil, queue: nil) { [weak self] event in
+      if let bundle {
+        let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard app?.bundleIdentifier == bundle else { return }
+      }
+      self?.signal(.activation) }
     defer { center.removeObserver(token); output.finish() }
     var observer: AXObserver?
     func detach() {
@@ -190,7 +212,7 @@ private final class AXWatcher: Sendable {
       autoreleasepool {
         if rebind.withLock({ let old = $0; $0 = false; return old }) {
           detach()
-          if AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+          if AXIsProcessTrusted(), let pid = MacAXObserverSnapshotter.resolve(bundle)?.processIdentifier {
             observer = bind(pid)
           }
         }

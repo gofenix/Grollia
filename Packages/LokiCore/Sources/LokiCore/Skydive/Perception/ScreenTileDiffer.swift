@@ -74,3 +74,12 @@ public struct ScreenTileDiffer: Sendable {
                  changedNormalizedRect: count > 0 ? normalized : nil, frameHash: String(hash, radix: 16))
   }
 }
+
+extension TileDiffResult {
+  func visionCrop(sparseAX: Bool) -> CGRect? {
+    let display = CGRect(x: 0, y: 0, width: 1, height: 1)
+    guard let rect = changedNormalizedRect else { return sparseAX ? display : nil }
+    guard sparseAX || changeRatio < 0.45 else { return nil }
+    return rect.insetBy(dx: -rect.width * 0.08, dy: -rect.height * 0.08).intersection(display)
+  }
+}

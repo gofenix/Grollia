@@ -141,7 +141,91 @@ struct SkydivePerceptionTests {
     await perception.stop()
   }
 
-  private func makeFrame() throws -> ScreenFrame {
+  @Test func warmCacheAndScopeIsolation() async throws {
+    let source = MockFrames(unavailable: true)
+    let perception = MacScreenPerception(source: source, readAX: {
+      AXSnapshot(app: "Other", bundle: "other", window: "Private", available: true)
+    }, changes: { AsyncStream { $0.finish() } })
+    let stream = await perception.observations()
+    let first = await perception.fastObserve()
+    let start = ContinuousClock.now
+    let warm = await perception.fastObserve(maxAgeMs: 150)
+    let elapsed = ContinuousClock.now - start
+    print("Warm observation hit: \(elapsed)")
+    #expect(elapsed < .milliseconds(5))
+    #expect(warm == first)
+    #expect(await perception.metrics.warmCacheHits == 1)
+    let fresh = await perception.fastObserve(maxAgeMs: 0)
+    #expect(fresh.observationID > warm.observationID)
+    let requested = await perception.fastObserve(includeJPEG: true)
+    #expect(requested.observationID > fresh.observationID)
+    await perception.setScopedBundleID("com.apple.Notes")
+    let scoped = await perception.fastObserve()
+    #expect(await stream.first(where: { _ in true }) == scoped)
+    #expect(await perception.metrics.warmCacheHits == 1)
+    #expect(scoped.scopedBundleID == "com.apple.Notes")
+    #expect(scoped.observationID > requested.observationID)
+    #expect(scoped.windowTitle.isEmpty && scoped.frontmostBundleID.isEmpty && !scoped.axAvailable)
+    #expect(scoped.jpegFrame == nil)
+    #expect(await source.scope == "com.apple.Notes")
+    await perception.stop()
+  }
+
+  @Test func burstStaticSuppressionAndSparseCrop() async throws {
+    let source = MockFrames()
+    let perception = MacScreenPerception(source: source, readAX: {
+      MacAXObserverSnapshotter.prune(.init(role: "AXWebArea", title: "Canvas"))
+    }, changes: { AsyncStream { $0.finish() } })
+    let stream = await perception.observations()
+    await perception.start()
+    let frame = try makeFrame()
+    await perception.notifyActionDispatched()
+    for _ in 0..<50 { await source.send(frame) }
+    let deadline = ContinuousClock.now + .seconds(4)
+    while await perception.metrics.framesEvaluated < 50 && .now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let first = try #require(await stream.first(where: { _ in true }))
+    #expect(first.isBurstFrame && first.needsVisionFallback)
+    #expect(try dimension(first.croppedJpegFrame) == 1024)
+    let metrics = await perception.metrics
+    #expect(metrics.framesEvaluated == 50 && metrics.framesSuppressedStatic == 49)
+    #expect(metrics.framesEmitted == 1 && metrics.burstFramesEmitted == 1)
+    #expect(await source.boosts == 1)
+    try await Task.sleep(for: .milliseconds(1220))
+    #expect(await !perception.fastObserve(maxAgeMs: 5000).isBurstFrame)
+    await perception.stop()
+  }
+
+  @Test func localizedCropAndLegacyDecoding() async throws {
+    let source = MockFrames()
+    let perception = MacScreenPerception(source: source, readAX: {
+      MacAXObserverSnapshotter.prune(.init(role: "AXGroup", children:
+        Array(repeating: .init(role: "AXButton", clickable: true), count: 3)))
+    }, changes: { AsyncStream { $0.finish() } })
+    let history = History()
+    let stream = await perception.observations()
+    let collect = Task { for await item in stream { await history.append(item) } }
+    await perception.start()
+    await source.send(try makeFrame())
+    let baseline = try await history.wait(1)
+    #expect(!baseline.needsVisionFallback && baseline.croppedJpegFrame == nil)
+    await source.send(try makeFrame(mark: true))
+    let update = try await history.wait(2)
+    #expect(update.changeRatio == 1.0 / 160)
+    #expect(try dimension(update.croppedJpegFrame) == 116)
+    let data = try JSONEncoder().encode(update)
+    var old = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    for field in ["scopedBundleID", "needsVisionFallback", "isBurstFrame", "captureLatencyMs"] {
+      old.removeValue(forKey: field)
+    }
+    let decoded = try JSONDecoder().decode(MacObservation.self, from: JSONSerialization.data(withJSONObject: old))
+    #expect(!decoded.isBurstFrame && !decoded.needsVisionFallback && decoded.captureLatencyMs == 0)
+    await perception.stop()
+    await collect.value
+  }
+
+  private func makeFrame(mark: Bool = false) throws -> ScreenFrame {
     var buffer: CVPixelBuffer?
     let result = CVPixelBufferCreate(nil, 1600, 400, kCVPixelFormatType_32BGRA, nil, &buffer)
     try #require(result == kCVReturnSuccess)
@@ -150,6 +234,9 @@ struct SkydivePerceptionTests {
     defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
     let address = try #require(CVPixelBufferGetBaseAddress(pixels))
     memset(address, 255, CVPixelBufferGetBytesPerRow(pixels) * 400)
+    if mark {
+      memset(address.advanced(by: 201 * CVPixelBufferGetBytesPerRow(pixels) + 800 * 4), 0, 100 * 4)
+    }
     return .init(pixels: pixels, displayID: 1, points: CGRect(x: 0, y: 0, width: 800, height: 200), masks: [])
   }
 
@@ -186,6 +273,12 @@ private actor MockFrames: ScreenFrameSource {
     return pair.stream
   }
   func send(_ frame: ScreenFrame) { output?.yield(frame) }
-  func boost() {}
+  private(set) var boosts = 0
+  private(set) var scope: String?
+  func frames(excluding ids: Set<CGWindowID>, scope: String?) -> AsyncStream<ScreenFrame> {
+    self.scope = scope
+    return frames(excluding: ids)
+  }
+  func boost() { boosts += 1 }
   func stop() { output?.finish() }
 }
