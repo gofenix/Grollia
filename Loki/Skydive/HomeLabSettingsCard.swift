@@ -12,6 +12,20 @@ enum HomeLabState: Equatable, Sendable {
   case error(String)
 }
 
+struct HomeLabEndpointItem: Identifiable, Equatable, Sendable {
+  var id: String { url }
+  let url: String
+  let kind: String
+
+  // Legacy discovery reports private LAN and Tailscale-range IPv4 URLs without a kind.
+  static func legacy(_ url: String) -> Self {
+    let octets = URL(string: url)?.host?.split(separator: ".") ?? []
+    let tailscale = octets.count == 4 && octets.first == "100"
+      && (64...127).contains(Int(octets[1]) ?? -1)
+    return Self(url: url, kind: tailscale ? "tailscale" : "lan")
+  }
+}
+
 struct HomeLabPeerItem: Identifiable, Equatable, Sendable {
   var id: String
   var name: String
@@ -24,6 +38,12 @@ struct HomeLabPeerItem: Identifiable, Equatable, Sendable {
 final class HomeLabViewModel {
   var enabled = false
   var port = 4780
+  var preventSleep = true
+  var backgroundHostActive = false
+  var endpoints: [HomeLabEndpointItem] = []
+  var selectedEndpointURL: String?
+  var onTogglePreventSleep: (Bool) -> Void = { _ in }
+  var onSelectEndpoint: (String) -> Void = { _ in }
   var state: HomeLabState = .stopped
   var pairCode: String?
   var pairQRPayload: String?
@@ -80,6 +100,7 @@ struct HomeLabSettingsCard: View {
       Section {
         headerToggle
         if model.enabled { statusRow }
+        if isRunning { availabilityControls }
         if let message = resolvedError, !message.isEmpty {
           Text(message)
             .font(.system(size: 11))
@@ -122,7 +143,7 @@ struct HomeLabSettingsCard: View {
         } header: {
           Text("手机配对").font(.headline)
         } footer: {
-          Text("在手机上输入这台 Mac 的地址和 6 位配对码。配对码仅在有效期内可用。")
+          Text("用手机扫码，或输入所选地址和 6 位配对码。配对码仅在有效期内可用。")
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
         }
@@ -158,7 +179,7 @@ struct HomeLabSettingsCard: View {
         Text("允许手机连接")
           .font(.system(size: 13))
           .foregroundStyle(Theme.Palette.textPrimary)
-        Text("请保持 Mac 唤醒、Loki 运行，并让手机和 Mac 连接到同一网络。关闭聊天窗口不会中断连接。")
+        Text("手机和 Mac 可通过同一局域网或 Tailscale 连接。")
           .font(.system(size: 11))
           .foregroundStyle(Theme.Palette.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -195,15 +216,6 @@ struct HomeLabSettingsCard: View {
           .textSelection(.enabled)
       }
       Spacer(minLength: 0)
-      if let copyValue = copyableAddress {
-        Button(copiedToken == copyValue ? "已复制" : "复制") {
-          copy(copyValue)
-        }
-        .buttonStyle(.borderless)
-        .font(Theme.Typography.meta)
-        .help("复制本机可连地址")
-        .accessibilityLabel("复制本机可连地址")
-      }
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 7)
@@ -213,8 +225,104 @@ struct HomeLabSettingsCard: View {
     .accessibilityLabel("\(statusTitle)，\(statusDetail)")
   }
 
-  @ViewBuilder private var pairingBlock: some View {
+  private var availabilityControls: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Toggle(isOn: Binding(
+        get: { model.preventSleep },
+        set: { enabled in
+          Theme.Haptics.tap()
+          model.preventSleep = enabled
+          model.onTogglePreventSleep(enabled)
+        })
+      ) {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("灭屏防休眠（出门不断联）")
+            .font(.system(size: 13))
+          Text("允许熄屏省电，阻止系统休眠以保持手机随时连回")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) {
+          Text("后台托管状态").font(.system(size: 13))
+          badge(model.backgroundHostActive ? "LokiHost · 已开启" : "LokiHost · 未开启",
+            tint: model.backgroundHostActive ? Theme.Palette.success : Theme.Palette.textSecondary)
+        }
+        Text(model.backgroundHostActive
+          ? "退出窗口或 ⌘Q 后由 LokiHost 继续保活"
+          : "可在“通用”开启退出后后台托管，⌘Q 后仍在线")
+          .font(Theme.Typography.meta)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
+  private func badge(_ label: String, tint: Color) -> some View {
+    Text(label)
+      .font(Theme.Typography.micro)
+      .foregroundStyle(tint)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 3)
+      .background(tint.opacity(0.1), in: Capsule())
+      .fixedSize()
+  }
+
+  private func endpointRow(_ endpoint: HomeLabEndpointItem, selected: Bool) -> some View {
+    let tailscale = endpoint.kind == "tailscale"
+    return HStack(spacing: 8) {
+      Button {
+        Theme.Haptics.tap()
+        model.selectedEndpointURL = endpoint.url
+        model.onSelectEndpoint(endpoint.url)
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(selected ? Color.accentColor : Theme.Palette.textTertiary)
+            .accessibilityHidden(true)
+          Text(endpoint.url)
+            .font(Theme.Typography.meta)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          badge(tailscale ? "Tailscale · 外网可用" : "局域网",
+            tint: tailscale ? Color.accentColor : Theme.Palette.textSecondary)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("使用此地址生成配对二维码：" + endpoint.url)
+      .accessibilityAddTraits(selected ? .isSelected : [])
+
+      Button(copiedToken == endpoint.url ? "已复制" : "复制") {
+        copy(endpoint.url)
+      }
+      .buttonStyle(.borderless)
+      .font(Theme.Typography.meta)
+      .frame(minWidth: 40)
+      .accessibilityLabel("复制地址 " + endpoint.url)
+    }
+  }
+
+  private var pairingBlock: some View {
     VStack(alignment: .leading, spacing: 12) {
+      let endpoints = availableEndpoints
+      let selected = selectedURL(in: endpoints)
+      if !endpoints.isEmpty {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("选择二维码中的连接地址")
+            .font(Theme.Typography.meta)
+            .foregroundStyle(Theme.Palette.textSecondary)
+          ForEach(endpoints) { endpoint in
+            endpointRow(endpoint, selected: selected == endpoint.url)
+          }
+        }
+      }
       HStack {
         Button("生成手机配对码") {
           Theme.Haptics.tap()
@@ -225,7 +333,7 @@ struct HomeLabSettingsCard: View {
         Spacer(minLength: 0)
       }
 
-      if let payload = qrPayload {
+      if let payload = qrPayload(for: selected) {
         HStack(alignment: .center, spacing: 16) {
           HomeLabQRPlate(payload: payload)
           VStack(alignment: .leading, spacing: 8) {
@@ -356,9 +464,17 @@ struct HomeLabSettingsCard: View {
     return false
   }
 
-  private var runningURLs: [String] {
-    if case .running(let urls) = model.state { return urls.filter { !$0.isEmpty } }
-    return []
+  private var availableEndpoints: [HomeLabEndpointItem] {
+    guard case .running(let urls) = model.state else { return [] }
+    let items = model.endpoints.isEmpty
+      ? urls.map(HomeLabEndpointItem.legacy)
+      : model.endpoints
+    var seen = Set<String>()
+    return items.filter { !$0.url.isEmpty && seen.insert($0.url).inserted }
+  }
+
+  private func selectedURL(in endpoints: [HomeLabEndpointItem]) -> String? {
+    endpoints.first { $0.url == model.selectedEndpointURL }?.url ?? endpoints.first?.url
   }
 
   private var resolvedError: String? {
@@ -387,10 +503,8 @@ struct HomeLabSettingsCard: View {
 
   private var statusDetail: String {
     switch model.state {
-    case .running(let urls):
-      let listed = urls.filter { !$0.isEmpty }
-      if listed.isEmpty { return "端口 \(model.port)" }
-      return listed.joined(separator: "  ·  ")
+    case .running:
+      return "端口 \(model.port)"
     case .starting:
       return "正在监听端口 \(model.port)"
     case .error(let message):
@@ -400,22 +514,24 @@ struct HomeLabSettingsCard: View {
     }
   }
 
-  private var copyableAddress: String? {
-    guard isRunning else { return nil }
-    if !runningURLs.isEmpty { return runningURLs.joined(separator: "\n") }
-    return "127.0.0.1:\(model.port)"
-  }
-
-  private var qrPayload: String? {
-    if let payload = model.pairQRPayload?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !payload.isEmpty
-    {
-      return payload
+  private func qrPayload(for endpoint: String?) -> String? {
+    let payload = model.pairQRPayload?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let invite = payload.flatMap { URLComponents(string: $0) }
+    let code = model.pairCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+      ?? invite?.queryItems?.first { $0.name == "code" }?.value
+    if let endpoint, let code, !code.isEmpty {
+      // Match HomeLabPairInfo.payload without issuing a new invitation on selection.
+      var parts = URLComponents()
+      parts.scheme = "loki"
+      parts.host = "pair"
+      parts.queryItems = [
+        URLQueryItem(name: "url", value: endpoint),
+        URLQueryItem(name: "code", value: code),
+      ]
+      return parts.string
     }
-    if let code = model.pairCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
-      return code
-    }
-    return nil
+    if let payload, !payload.isEmpty { return payload }
+    return code?.isEmpty == false ? code : nil
   }
 
   private var formattedPairCode: String {
