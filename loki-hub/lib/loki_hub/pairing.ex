@@ -82,7 +82,11 @@ defmodule LokiHub.Pairing do
     s = id()
 
     with {:ok, %{device_kind: "mac_desktop"} = host} <- device(p, "host_", s) do
-      invite_reply(host, issue(host), ttl, codes)
+      if p["host_only"] == "true" do
+        {:reply, {:ok, %{device_token: issue(host), session_id: s}}, codes}
+      else
+        invite_reply(host, issue(host), ttl, codes)
+      end
     else
       _ -> {:reply, {:error, :invalid_device}, codes}
     end

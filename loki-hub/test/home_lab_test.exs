@@ -17,6 +17,15 @@ defmodule LokiHub.HomeLabTest do
     {:ok, _} = Supervisor.restart_child(LokiHub.Supervisor, Pairing)
   end
 
+  test "desktop startup creates a durable host without a mobile invite" do
+    {:ok, host} = Pairing.start(Map.put(host(), "host_only", "true"))
+    refute Map.has_key?(host, :pair_code)
+    restart()
+    assert {:ok, invite} = Pairing.invite(host.device_token)
+    assert invite.session_id == host.session_id
+    assert {:ok, _} = Pairing.claim(peer(invite.pair_code))
+  end
+
   test "tokens survive restart, revocations survive restart, pending invitations do not" do
     {:ok, h} = Pairing.start(host())
     {:ok, d} = Pairing.claim(peer(h.pair_code))

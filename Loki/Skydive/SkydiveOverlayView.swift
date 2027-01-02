@@ -23,14 +23,13 @@ struct SkydiveOverlayView: View {
     .gAnimation(Theme.Motion.snappy, value: model.phase)
     .gAnimation(Theme.Motion.snappy, value: jobsExpanded)
     .gAnimation(Theme.Motion.snappy, value: model.backgroundJobs.map(\.id))
-    .gAnimation(Theme.Motion.snappy, value: model.fastPathBadge)
   }
 
   private var capsule: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .center, spacing: 10) {
         SkydiveVoiceOrb(
-          phase: model.phase, micLevel: model.micLevel, speakerLevel: model.speakerLevel,
+          phase: model.phase, meter: model.audioMeter,
           muted: model.isMuted)
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
@@ -54,16 +53,6 @@ struct SkydiveOverlayView: View {
       }
 
       if !model.previewCanvasActive { modeBar }
-
-      if let fast = model.fastPathBadge, !fast.isEmpty {
-        Text(fast)
-          .font(Theme.Typography.micro)
-          .foregroundStyle(Theme.Palette.textPrimary)
-          .padding(.horizontal, 8).padding(.vertical, 3)
-          .background(Theme.Palette.surface, in: Capsule())
-          .gHairlineBorder(999, color: Theme.Palette.composerRestingBorder)
-          .transition(.opacity)
-      }
 
       if !model.backgroundJobs.isEmpty {
         jobsStrip
@@ -345,8 +334,7 @@ struct SkydiveActionPulseView: View {
 
 private struct SkydiveVoiceOrb: View {
   var phase: SkydivePhase
-  var micLevel: Double
-  var speakerLevel: Double
+  let meter: SkydiveAudioMeter
   var muted: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -368,8 +356,8 @@ private struct SkydiveVoiceOrb: View {
 
   private var level: Double {
     switch phase {
-    case .speaking: min(1, max(0.08, speakerLevel))
-    case .listening: muted ? 0.08 : min(1, max(0.08, micLevel))
+    case .speaking: min(1, max(0.08, meter.speakerLevel))
+    case .listening: muted ? 0.08 : min(1, max(0.08, meter.micLevel))
     default: 0.12
     }
   }

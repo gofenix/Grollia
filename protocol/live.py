@@ -9,6 +9,10 @@ import time
 import urllib.request
 
 repo = Path(__file__).resolve().parents[1]
+# Build before either client starts its handshake deadline, even on a cold checkout.
+subprocess.run(["swift", "build", "--build-tests", "--package-path", "Packages/LokiCore"],
+               cwd=repo, check=True)
+subprocess.run(["./gradlew", ":app:compileDebugUnitTestKotlin"], cwd=repo / "android", check=True)
 with tempfile.TemporaryDirectory(dir="/tmp", prefix="loki-") as tmp:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -38,7 +42,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="loki-") as tmp:
         else:
             raise TimeoutError("Hub startup")
         mac = start("mac", ".", ["swift", "test", "--package-path", "Packages/LokiCore",
-                                 "--filter", "liveDuplex"])
+                                 "--skip-build", "--filter", "liveDuplex"])
         phone = start("gradle", "android", ["./gradlew", ":app:testDebugUnitTest",
                                            "--tests", "*.LiveDuplexTest"])
         deadline = time.monotonic() + 120

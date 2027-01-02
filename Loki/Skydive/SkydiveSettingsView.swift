@@ -3,11 +3,12 @@ import SwiftUI
 
 struct SkydiveSettingsView: View {
   @Bindable var model: SkydiveViewModel
+  let homeLabModel: HomeLabViewModel
 
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 7) {
         if let error = model.errorMessage { Text(error).foregroundStyle(.secondary) }
 
         Section {
@@ -38,10 +39,7 @@ struct SkydiveSettingsView: View {
               .fixedSize(horizontal: false, vertical: true)
           }
 
-          HStack {
-            Toggle("本机快速指令", isOn: $model.fastPathEnabled)
-              .onChange(of: model.fastPathEnabled) { _, _ in model.saveSettings() }
-            Spacer(minLength: 0)
+          if model.activeBackend != .localSpeech {
             Button("保存") {
               Theme.Haptics.tap()
               model.saveSettings()
@@ -142,7 +140,7 @@ struct SkydiveSettingsView: View {
         } header: {
           Text("物理接管与急停").font(.headline)
         } footer: {
-          Text("支付、删除和发送操作需要确认，目标变化时自动取消。密码和验证码等敏感操作会被拦截。")
+          Text("模型标记风险时会请求确认。目标变化时取消确认，受保护的输入框禁止操作。")
             .font(.system(size: 11)).foregroundStyle(.secondary)
         }
 
@@ -156,6 +154,8 @@ struct SkydiveSettingsView: View {
           Text("缺少任一权限时，Skydive 无法完整听取、观察或操作这台 Mac。")
             .font(.system(size: 11)).foregroundStyle(.secondary)
         }
+        Divider()
+        HomeLabSettingsCard(model: homeLabModel)
       }
       .padding(.horizontal, 20)
       .padding(.vertical, 12)

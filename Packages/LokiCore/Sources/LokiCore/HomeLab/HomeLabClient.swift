@@ -98,6 +98,15 @@ public actor HomeLabClient {
     _ = try await api("api/pair/revoke", token: token, body: ["device_id": deviceID])
   }
 
+  /// Register the desktop without opening a mobile pairing window.
+  public func registerHost(id: String, name: String) async throws -> HomeLabCredential {
+    let data = try await api("api/pair/start", body: [
+      "host_device_id": id, "host_device_name": name,
+      "device_kind": "mac_desktop", "host_only": "true",
+    ])
+    return try JSONDecoder().decode(HomeLabCredential.self, from: data)
+  }
+
   public func startPairing(hostID: String, name: String, token: String? = nil) async throws
     -> HomeLabPairInfo
   {

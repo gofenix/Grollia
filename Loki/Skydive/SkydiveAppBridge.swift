@@ -6,6 +6,7 @@ import LokiCore
 @MainActor final class SkydiveAppBridge {
   static let shared = SkydiveAppBridge()
   let model = SkydiveViewModel()
+  let homeLab = HomeLabAppBridge()
   private let overlay = SkydiveOverlayController()
   private let keys = SkydiveKeychainStore()
   private var session: SkydiveCoordinator?
@@ -22,13 +23,14 @@ import LokiCore
   private var jobs: Task<Void, Never>?
 
   func bind(store: SessionStore, threadID: UUID, available: Bool) {
+    homeLab.bind(store, threadID: available ? threadID : nil)
     targetStore = store
     targetThread = available ? threadID : nil
     updateHotKey()
   }
 
   func unbind(threadID: UUID) {
-    if targetThread == threadID { targetThread = nil; updateHotKey() }
+    if targetThread == threadID { targetThread = nil; homeLab.bind(nil, threadID: nil); updateHotKey() }
   }
 
   private func unregister() {
@@ -84,9 +86,10 @@ import LokiCore
   }
 
   private func syncJobs() {
-    model.backgroundJobs = session?.backgroundJobs.map {
+    let badges: [SkydiveBackgroundJobBadge] = session?.backgroundJobs.map {
       .init(id: $0.id, title: String($0.prompt.prefix(50)), status: $0.status.rawValue)
     } ?? []
+    if badges != model.backgroundJobs { model.backgroundJobs = badges }
   }
 
   private init() {
@@ -97,7 +100,6 @@ import LokiCore
       model.geminiModel = config.geminiModel
       model.controlMode = .init(rawValue: config.controlModeRaw) ?? .fullControl
       model.globalHotkeyEnabled = config.globalHotkeyEnabled
-      model.fastPathEnabled = config.fastPathEnabled
       model.showScreenBorder = config.showScreenBorder
       model.showAnimatedCursor = config.showAnimatedCursor
       model.scopedBundleID = config.scopedBundleID
@@ -131,7 +133,7 @@ import LokiCore
   private var config: SkydiveVoiceConfig {
     .init(provider: .init(rawValue: model.activeBackend.rawValue) ?? .localSpeech,
       openAIModel: model.openAIModel, geminiModel: model.geminiModel,
-      controlModeRaw: model.controlMode.rawValue, fastPathEnabled: model.fastPathEnabled,
+      controlModeRaw: model.controlMode.rawValue,
       globalHotkeyEnabled: model.globalHotkeyEnabled, showScreenBorder: model.showScreenBorder,
       showAnimatedCursor: model.showAnimatedCursor, scopedBundleID: model.scopedBundleID)
   }
@@ -190,7 +192,6 @@ import LokiCore
         let coordinator = try SkydiveCoordinator(store: store, threadID: threadID, config: config)
         session = coordinator
         coordinator.changed = { [weak self] in self?.sync() }
-        coordinator.onFastPath = { [weak self] in self?.model.presentFastPathBadge($0) }
         coordinator.cursor = { [weak self] glide in
           self?.overlay.animateCursor(to: glide.to, label: glide.actionLabel, isClick: glide.isClick)
         }
@@ -228,23 +229,25 @@ import LokiCore
 
   private func sync() {
     guard let session, model.isSessionActive else { return }
-    model.phase = .init(rawValue: session.phase.rawValue) ?? .error
-    model.isMuted = session.isMuted
-    model.controlMode = .init(rawValue: session.controlMode.rawValue) ?? .fullControl
-    if session.phase == .humanHeld { model.annotations = []; model.cursorState = nil }
-    model.micLevel = session.microphone
-    model.speakerLevel = session.speaker
-    model.userCaption = session.userCaption
-    model.agentCaption = session.agentCaption
-    model.errorMessage = session.errorMessage
-    model.pendingConfirmation = session.pending.map {
+    let phase = SkydivePhase(rawValue: session.phase.rawValue) ?? .error
+    if model.phase != phase { model.phase = phase }
+    if model.isMuted != session.isMuted { model.isMuted = session.isMuted }
+    let controlMode = SkydiveControlModeChoice(rawValue: session.controlMode.rawValue) ?? .fullControl
+    if model.controlMode != controlMode { model.controlMode = controlMode }
+    if session.phase == .humanHeld && (!model.annotations.isEmpty || model.cursorState != nil) { model.annotations = []; model.cursorState = nil }
+    model.audioMeter.update(mic: session.microphone, speaker: session.speaker)
+    if model.userCaption != session.userCaption { model.userCaption = session.userCaption }
+    if model.agentCaption != session.agentCaption { model.agentCaption = session.agentCaption }
+    if model.errorMessage != session.errorMessage { model.errorMessage = session.errorMessage }
+    let pending: SkydiveConfirmRequest? = session.pending.map {
       .init(id: $0.actionID, riskCategory: .init(rawValue: $0.riskCategory.rawValue) ?? .security,
         targetLabel: $0.targetLabel, summary: $0.summary, amountOrRecipient: $0.amountOrRecipient,
         expiresAt: $0.expiresAt)
     }
+    if pending != model.pendingConfirmation { model.pendingConfirmation = pending }
   }
 
-  var needsShutdown: Bool { model.canvasVisible || hotKey != nil || stopping != nil }
+  var needsShutdown: Bool { homeLab.needsShutdown || model.canvasVisible || hotKey != nil || stopping != nil }
 
   private func stop() {
     guard model.canvasVisible else { return }
@@ -253,12 +256,12 @@ import LokiCore
     model.previewCanvasActive = false
     model.cursorState = nil
     model.annotations = []
-    model.fastPathBadge = nil
     model.activePulse = nil
     overlay.hide()
     guard model.isSessionActive else { return }
     jobs?.cancel()
     jobs = nil
+    model.audioMeter.update(mic: 0, speaker: 0)
     model.backgroundJobs = []
     startup?.cancel()
     model.isSessionActive = false
@@ -277,6 +280,7 @@ import LokiCore
   func shutdown() async {
     stop()
     unregister()
+    await homeLab.shutdown()
     await stopping?.value
   }
 }

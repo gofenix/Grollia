@@ -25,10 +25,18 @@ public actor HomeLabProcessController {
     guard !isRunning else { return }
     let child = Process()
     child.currentDirectoryURL = directory
-    child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    child.arguments = ["mix", "phx.server"]
+    let release = directory.appendingPathComponent("bin/loki_hub")
+    if FileManager.default.isExecutableFile(atPath: release.path) {
+      child.executableURL = release
+      child.arguments = ["start"]
+    } else {
+      child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      child.arguments = ["mix", "phx.server"]
+    }
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+    env["RELEASE_DISTRIBUTION"] = "none"
+    env["ERL_FLAGS"] = "+S 2:2 +sbwt none +sbwtdcpu none +sbwtdio none"
     env["PORT"] = String(port)
     env["MIX_ENV"] = "dev"
     if let statePath { env["LOKI_HUB_STATE_PATH"] = statePath.path }

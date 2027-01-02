@@ -228,8 +228,7 @@ final class SkydiveViewModel {
   var isSessionActive = false
   var phase: SkydivePhase = .idle
   var isMuted = false
-  var micLevel: Double = 0
-  var speakerLevel: Double = 0
+  let audioMeter = SkydiveAudioMeter()
   var userCaption = ""
   var agentCaption = ""
   var currentActionSummary: String?
@@ -249,8 +248,6 @@ final class SkydiveViewModel {
   var mouseTakeoverEnabled = true
 
   var controlMode: SkydiveControlModeChoice = .fullControl
-  var fastPathEnabled = true
-  var fastPathBadge: String?
   var showScreenBorder = true
   var showAnimatedCursor = true
   var globalHotkeyEnabled = true
@@ -277,7 +274,6 @@ final class SkydiveViewModel {
   @ObservationIgnored var onStopBackgroundJob: @MainActor (UUID) -> Void = { _ in }
   @ObservationIgnored var onRefreshApps: @MainActor () -> Void = {}
 
-  @ObservationIgnored private var fastPathClearTask: Task<Void, Never>?
 
 
   var isHeld: Bool { phase.isHeld }
@@ -310,16 +306,6 @@ final class SkydiveViewModel {
     controlMode = mode
     onSetControlMode(mode)
     saveSettings()
-  }
-
-  func presentFastPathBadge(_ text: String) {
-    fastPathBadge = text
-    fastPathClearTask?.cancel()
-    fastPathClearTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(for: .seconds(2))
-      guard let self, !Task.isCancelled else { return }
-      if self.fastPathBadge == text { self.fastPathBadge = nil }
-    }
   }
 
   func clearAnnotations() {

@@ -58,12 +58,12 @@ struct AppSettingsView: View {
         .tabItem { Label("通用", systemImage: "gearshape") }
       localTab
         .tabItem { Label("本地模型", systemImage: "cpu") }
-      SkydiveSettingsView(model: SkydiveAppBridge.shared.model)
+      SkydiveSettingsView(model: SkydiveAppBridge.shared.model, homeLabModel: SkydiveAppBridge.shared.homeLab.model)
         .tabItem { Label("实时语音", systemImage: "waveform.circle") }
       notificationsTab
         .tabItem { Label("通知", systemImage: "bell.badge") }
     }
-    .frame(width: 560, height: min(710, (NSScreen.main?.visibleFrame.height ?? 850) - 110))
+    .frame(width: 620, height: min(860, (NSScreen.main?.visibleFrame.height ?? 850) - 110))
     .onAppear { refreshLoginStatus() }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refreshLoginStatus()

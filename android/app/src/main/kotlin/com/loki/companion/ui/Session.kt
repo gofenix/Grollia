@@ -20,6 +20,38 @@ object Session {
     var status by mutableStateOf("Not paired")
     var mac by mutableStateOf("")
     var remote by mutableStateOf<RemoteSnapshot?>(null)
+    data class HomeJob(val id: String, val title: String, val status: String)
+    var jobs by mutableStateOf(emptyList<HomeJob>())
+        private set
+    var reply by mutableStateOf("")
+        private set
+    private var requestId: String? = null
+
+    fun homeChat(text: String): Boolean {
+        val id = uuid()
+        if (connection?.channel?.sendChat(id, text) != true) return false
+        requestId = id
+        reply = "Waiting for Mac…"
+        return true
+    }
+
+    fun homeJob(action: String, id: String? = null, text: String? = null) =
+        connection?.channel?.controlJob(action, id, text) == true
+
+    private fun homeEvent(event: String, data: JsonObject) {
+        when (event) {
+            "chat.delta", "chat.final" -> if (data.str("request_id") == requestId) {
+                reply = data.str("text").orEmpty().ifEmpty { "No reply from Mac." }
+                if (event == "chat.final") requestId = null
+            }
+            "jobs.snapshot" -> jobs = (data["jobs"] as? JsonArray).orEmpty().mapNotNull {
+                val row = it as? JsonObject ?: return@mapNotNull null
+                HomeJob(row.str("job_id") ?: return@mapNotNull null,
+                    row.str("title").orEmpty(), row.str("status").orEmpty())
+            }
+        }
+    }
+
     var paired by mutableStateOf(false)
     var pairing by mutableStateOf(false)
     var held by mutableStateOf(false)
@@ -67,6 +99,11 @@ object Session {
                     mac = pair.paired_with.device_name
                     resume()
                 }
+                link.channel.enableHomeLab { event, data ->
+                    scope.launch(Dispatchers.Main) {
+                        if (connection === link) homeEvent(event, data)
+                    }
+                }
                 link.channel.connect()
                 while (connection === link) {
                     runCatching { api.devices(pair.device_token).firstOrNull { it.device_id == link.peer } }
@@ -85,6 +122,9 @@ object Session {
         connection = null
         link.channel.close()
         paired = false
+        requestId = null
+        jobs = emptyList()
+        reply = ""
         remoteLease = null
         remote = null
         mac = ""

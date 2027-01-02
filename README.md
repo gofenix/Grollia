@@ -22,6 +22,8 @@ swift test --package-path Packages/LokiCore
 
 ## 本地模型
 
+构建 Loki 时需安装 Erlang/OTP 28 以上和 Elixir 1.17 以上，并为 Mix 准备 Hex 和 Rebar。Xcode 会把构建机架构的 Home Lab 运行时打进应用。首次构建需要下载锁定的依赖。中枢默认关闭，在「实时语音」中开启后随 Loki 运行，退出应用时停止。端口 4780 使用 HTTP 和 WebSocket，请仅在可信网络或隔离的 Tailscale 网络中开启。配对凭据保存在 `~/.loki/homelab/`。
+
 构建 MLX 需要 Xcode 的 Metal Toolchain。若 `xcrun metal --version` 提示组件缺失，执行 `xcodebuild -downloadComponent MetalToolchain`。首次构建还需要联网解析 Swift 包。若 Xcode 请求批准 `mlx-swift` 的 `CudaBuild` 插件，先核对锁定版本和插件源码，再在 Xcode 中信任该插件。当前锁定版本在 macOS 上不会执行 CUDA 编译，推理使用 Metal。
 
 在「设置 → 本地模型」下载 [Qwen3 4B 4bit](https://huggingface.co/mlx-community/Qwen3-4B-4bit)，约 2.3 GB。下载使用固定版本并逐文件校验 SHA-256，取消会清理临时文件。模型放在 `~/Library/Application Support/Grollia/Models/Qwen3-4B-4bit`，可在同一页释放内存或移除模型。无需安装 Python、Ollama 或启动本地 HTTP 服务。

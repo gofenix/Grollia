@@ -8,9 +8,9 @@ Build with JDK 17, SDK platform 36 and build tools 35.0.0. Set `ANDROID_HOME` to
 
 The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The JVM tests use synthetic nodes, the repository’s shared protocol/fixtures and a loopback MockWebServer. They do not connect to a phone.
 
-## Optional Home Lab feed
+## Home Lab feed
 
-Call `HubChannelClient.enableHomeLab` with an event callback to join the Mac feed on the existing socket. The callback receives chat.delta, chat.final, jobs.snapshot and jobs.event. Use `sendChat` or `controlJob` once joined. A true return value means the socket queued the frame. The existing AX screen does not enable this optional feed. Run `python3 protocol/live.py` from the repository root to exercise both channels together.
+Call `HubChannelClient.enableHomeLab` with an event callback to join the Mac feed on the existing socket. The callback receives chat.delta, chat.final, jobs.snapshot and jobs.event. Use `sendChat` or `controlJob` once joined. A true return value means the socket queued the frame. The Home Lab tab shows the latest reply to this phone and the current task list. It sends messages and task controls to the active direct conversation on the Mac. Run `python3 protocol/live.py` from the repository root to exercise both channels together.
 
 ## Session behavior
 

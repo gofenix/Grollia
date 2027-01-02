@@ -36,13 +36,13 @@ class MainActivity : ComponentActivity() {
                         Text("Loki Companion", style = MaterialTheme.typography.headlineSmall)
                         Text(Session.status, style = MaterialTheme.typography.bodyMedium)
                         TabRow(tab) {
-                            listOf("Pair & Status", "Control Mac").forEachIndexed { i, label ->
+                            listOf("Pair & Status", "Home Lab", "Control Mac").forEachIndexed { i, label ->
                                 Tab(tab == i, { tab = i }, text = { Text(label) })
                             }
                         }
                         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (tab == 0) pairing() else control()
+                            when (tab) { 0 -> pairing(); 1 -> homeLab(); else -> control() }
                         }
                         if (Session.paired) {
                             if (Session.held) OutlinedButton(Session::resume, Modifier.fillMaxWidth()) { Text("Resume phone control") }
@@ -82,6 +82,38 @@ class MainActivity : ComponentActivity() {
         }
         OutlinedButton({ startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }) {
             Text(if (overlay) "✓ Overlay enabled" else "Enable overlay")
+        }
+    }
+
+    @Composable private fun homeLab() {
+        if (!Session.paired) { Text("Pair a Mac to start."); return }
+        var text by remember { mutableStateOf("") }
+        var error by remember { mutableStateOf(false) }
+        fun submit(sent: Boolean) {
+            error = !sent
+            if (sent) text = ""
+        }
+        Text("Active Mac conversation", style = MaterialTheme.typography.titleMedium)
+        if (Session.reply.isNotEmpty()) Text(Session.reply)
+        OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text("Message or task") })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button({ submit(Session.homeChat(text)) }, enabled = text.isNotBlank()) { Text("Send") }
+            OutlinedButton({ submit(Session.homeJob("start", text = text)) }, enabled = text.isNotBlank()) {
+                Text("Start task")
+            }
+        }
+        if (error) Text("Home Lab is offline. Try again when connected.", color = MaterialTheme.colorScheme.error)
+        Session.jobs.forEach { job ->
+            HorizontalDivider()
+            Text("${job.title} · ${job.status}")
+            if (job.status in listOf("queued", "running", "waiting", "paused")) {
+                val action = if (job.status in listOf("waiting", "paused")) "resume" else "pause"
+                Row {
+                    TextButton({ error = !Session.homeJob(action, job.id) }) { Text(action.replaceFirstChar { it.uppercase() }) }
+                    TextButton({ submit(Session.homeJob("steer", job.id, text)) }, enabled = text.isNotBlank()) { Text("Steer") }
+                    TextButton({ error = !Session.homeJob("cancel", job.id) }) { Text("Cancel") }
+                }
+            }
         }
     }
 

@@ -259,7 +259,6 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
       _ = model.errorMessage
       _ = model.isMuted
       _ = model.controlMode
-      _ = model.fastPathBadge
       _ = model.showScreenBorder
       _ = model.showAnimatedCursor
       _ = model.scopedBundleID
