@@ -168,7 +168,10 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
   private let tracker = MacInputHoldTracker()
   private let onHighlight: (@Sendable (CGRect, String) -> Void)?
 
-  private let onCursorGlide: (@Sendable (DesktopCursorGlide) -> Void)?
+  private let glideHandler: Mutex<(@Sendable (DesktopCursorGlide) -> Void)?>
+  func setCursorHandler(_ callback: (@Sendable (DesktopCursorGlide) -> Void)?) {
+    glideHandler.withLock { $0 = callback }
+  }
   private let background: BackgroundAXExecutor
 
   public init(onHighlight: (@Sendable (CGRect, String) -> Void)? = nil,
@@ -176,7 +179,7 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
     background: BackgroundAXExecutor = .init()
   ) {
     self.background = background
-    self.onCursorGlide = onCursorGlide
+    glideHandler = Mutex(onCursorGlide)
     self.onHighlight = onHighlight
   }
 
@@ -238,7 +241,7 @@ public final class MacDesktopExecutor: DesktopActionExecuting {
       destination = point
       let glide = DesktopCursorGlide(from: origin, to: point, actionLabel: c.summary ?? context.label,
         isClick: c.kind != .pointerScroll, durationMs: 120)
-      onCursorGlide?(glide)
+      glideHandler.withLock { $0 }?(glide)
       if origin != point {
         guard await Self.glide(glide, permit: permit, move: { position in
           guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,

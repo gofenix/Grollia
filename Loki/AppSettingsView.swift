@@ -63,7 +63,7 @@ struct AppSettingsView: View {
       notificationsTab
         .tabItem { Label("通知", systemImage: "bell.badge") }
     }
-    .frame(width: 520)
+    .frame(width: 560, height: min(710, (NSScreen.main?.visibleFrame.height ?? 850) - 110))
     .onAppear { refreshLoginStatus() }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refreshLoginStatus()

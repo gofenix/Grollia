@@ -3,6 +3,7 @@ import SwiftUI
 struct SkydiveOverlayView: View {
   @Bindable var model: SkydiveViewModel
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var jobsExpanded = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -20,6 +21,9 @@ struct SkydiveOverlayView: View {
     .frame(maxWidth: 420)
     .gAnimation(Theme.Motion.smooth, value: model.pendingConfirmation?.id)
     .gAnimation(Theme.Motion.snappy, value: model.phase)
+    .gAnimation(Theme.Motion.snappy, value: jobsExpanded)
+    .gAnimation(Theme.Motion.snappy, value: model.backgroundJobs.map(\.id))
+    .gAnimation(Theme.Motion.snappy, value: model.fastPathBadge)
   }
 
   private var capsule: some View {
@@ -30,7 +34,7 @@ struct SkydiveOverlayView: View {
           muted: model.isMuted)
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
-            Text(model.phase.title)
+            Text(model.previewCanvasActive ? "Skydive 预览" : model.phase.title)
               .font(Theme.Typography.headerTitle)
               .foregroundStyle(Theme.Palette.textPrimary)
             if let badge = holdBadge {
@@ -42,33 +46,135 @@ struct SkydiveOverlayView: View {
             }
             Spacer(minLength: 0)
           }
-          captionBlock
+          if model.previewCanvasActive {
+            Text("仅展示浮层，未开启麦克风").font(Theme.Typography.meta).foregroundStyle(.secondary)
+          } else { captionBlock }
         }
         controls
       }
-      if let error = model.errorMessage, !error.isEmpty {
+
+      if !model.previewCanvasActive { modeBar }
+
+      if let fast = model.fastPathBadge, !fast.isEmpty {
+        Text(fast)
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textPrimary)
+          .padding(.horizontal, 8).padding(.vertical, 3)
+          .background(Theme.Palette.surface, in: Capsule())
+          .gHairlineBorder(999, color: Theme.Palette.composerRestingBorder)
+          .transition(.opacity)
+      }
+
+      if !model.backgroundJobs.isEmpty {
+        jobsStrip
+      }
+
+      if !model.previewCanvasActive, let error = model.errorMessage, !error.isEmpty {
         Text(error)
           .font(Theme.Typography.meta)
           .foregroundStyle(Theme.Palette.danger)
           .lineLimit(2)
           .fixedSize(horizontal: false, vertical: true)
       }
-      Text("双按 Esc 或移动鼠标可随时接管")
-        .font(Theme.Typography.micro)
-        .foregroundStyle(Theme.Palette.textTertiary)
+      if !model.previewCanvasActive, model.globalHotkeyEnabled {
+        Text("⌥Space 结束会话")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textTertiary)
+      }
     }
     .padding(.horizontal, 12).padding(.vertical, 10)
     .frame(maxWidth: 420, alignment: .leading)
     .background {
-      Capsule()
+      let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+      shape
         .fill(Theme.Palette.composer)
-        .glassEffect(.regular.tint(Theme.Palette.glassTint), in: Capsule())
+        .glassEffect(.regular.tint(Theme.Palette.glassTint), in: shape)
     }
-    .gHairlineBorder(999, color: Theme.Palette.composerRestingBorder)
+    .gHairlineBorder(24, color: Theme.Palette.composerRestingBorder)
     .shadow(color: Theme.Palette.menuShadowAmbient, radius: 18, y: 10)
     .shadow(color: Theme.Palette.menuShadowContact, radius: 2, y: 1)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Skydive \(model.phase.title)")
+  }
+
+  private var modeBar: some View {
+    HStack(spacing: 4) {
+      ForEach(SkydiveControlModeChoice.allCases) { choice in
+        Button {
+          Theme.Haptics.tap()
+          model.setControlMode(choice)
+        } label: {
+          Text(choice.shortTitle)
+            .font(Theme.Typography.micro)
+            .foregroundStyle(
+              model.controlMode == choice ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(
+              model.controlMode == choice ? Theme.Palette.surface : Color.clear, in: Capsule())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(choice.title)
+        .accessibilityAddTraits(model.controlMode == choice ? .isSelected : [])
+      }
+      Spacer(minLength: 0)
+      if let name = model.scopedAppName {
+        Text("仅限 \(name)")
+          .font(Theme.Typography.micro)
+          .foregroundStyle(Theme.Palette.textSecondary)
+          .padding(.horizontal, 7).padding(.vertical, 3)
+          .background(Theme.Palette.surface, in: Capsule())
+          .lineLimit(1)
+      }
+    }
+  }
+
+  private var jobsStrip: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        Theme.Haptics.tap()
+        jobsExpanded.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Text("\(model.backgroundJobs.count) 个后台任务")
+            .font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textPrimary)
+          Spacer(minLength: 0)
+          Image(systemName: jobsExpanded ? "chevron.up" : "chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Theme.Palette.textTertiary)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(Theme.Palette.surface, in: Capsule())
+      }
+      .buttonStyle(PressableButtonStyle())
+      .accessibilityLabel("\(model.backgroundJobs.count) 个后台任务")
+
+      if jobsExpanded {
+        ForEach(model.backgroundJobs) { job in
+          HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+              Text(job.title)
+                .font(Theme.Typography.meta)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .lineLimit(1)
+              Text(job.status)
+                .font(Theme.Typography.micro)
+                .foregroundStyle(Theme.Palette.textTertiary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Button("停止") {
+              Theme.Haptics.tap()
+              model.stopBackgroundJob(job.id)
+            }
+            .buttonStyle(.borderless)
+            .font(Theme.Typography.micro)
+            .foregroundStyle(Theme.Palette.textSecondary)
+          }
+          .padding(.horizontal, 4)
+        }
+      }
+    }
   }
 
   private var captionBlock: some View {
@@ -123,16 +229,18 @@ struct SkydiveOverlayView: View {
 
   private var controls: some View {
     HStack(spacing: 4) {
-      Button {
-        Theme.Haptics.tap()
-        model.toggleMute()
-      } label: {
-        CircleGlyphLabel(symbol: model.isMuted ? "mic.slash" : "mic")
-      }
-      .buttonStyle(CircleGlyphStyle())
-      .help(model.isMuted ? "取消静音" : "静音")
-      .accessibilityLabel(model.isMuted ? "取消静音" : "静音")
+      if !model.previewCanvasActive {
+        Button {
+          Theme.Haptics.tap()
+          model.toggleMute()
+        } label: {
+          CircleGlyphLabel(symbol: model.isMuted ? "mic.slash" : "mic")
+        }
+        .buttonStyle(CircleGlyphStyle())
+        .help(model.isMuted ? "取消静音" : "静音")
+        .accessibilityLabel(model.isMuted ? "取消静音" : "静音")
 
+      }
       if model.isHeld {
         Button("继续") {
           Theme.Haptics.tap()

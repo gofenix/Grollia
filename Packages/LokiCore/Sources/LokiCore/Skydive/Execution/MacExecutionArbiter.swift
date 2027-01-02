@@ -53,6 +53,15 @@ public actor MacExecutionArbiter {
     onAnnotation?(annotation)
   }
 
+  private var perception: MacScreenPerception?
+
+  func connectCanvas(screen: MacScreenPerception, cursor: @escaping @Sendable (DesktopCursorGlide) -> Void,
+    annotation: @escaping @Sendable (DesktopAnnotation) -> Void) {
+    perception = screen
+    (executor as? MacDesktopExecutor)?.setCursorHandler(cursor)
+    setOnAnnotation(annotation)
+  }
+
   func beginSession(id: UUID, mouse: Bool, escape: Bool,
     hold: @escaping @Sendable (PreemptReason) -> Void,
     receipt: @escaping @Sendable (DesktopActionReceipt, PendingDesktopConfirmation?) -> Void
@@ -78,6 +87,9 @@ public actor MacExecutionArbiter {
     sessionID = nil
     onHold = nil
     onReceipt = nil
+    perception = nil
+    (executor as? MacDesktopExecutor)?.setCursorHandler(nil)
+    onAnnotation = nil
     monitor?.stop()
     monitor = nil
     _ = humanTakeover(reason: .explicitStop)
@@ -350,6 +362,7 @@ public actor MacExecutionArbiter {
     if let failure = invalid(c) { return finish(failure) }
     guard token.isValid else { return finish(.cancelled) }
     let result = await executor.execute(c, context: target, permit: token)
+    if result == .executed || result == .outcomeUnknown { await perception?.notifyActionDispatched() }
     if let failure = invalid(c) {
       return finish(
         failure, result == .executed || result == .outcomeUnknown ? .unknown : .notDispatched,
@@ -388,7 +401,7 @@ extension MacExecutionArbiter {
         let output = try await observe()
         struct Header: Decodable { let observationID: UInt64 }
         let header = try JSONDecoder().decode(Header.self, from: Data(output.utf8))
-        guard before == status(), header.observationID > latestObservationID else {
+        guard before == status(), header.observationID > latestObservationID || (state == .running && header.observationID == latestObservationID && latestObservationID > 0) else {
           return .init(exitCode: 1, error: "Stale observation")
         }
         recordObservation(header.observationID)

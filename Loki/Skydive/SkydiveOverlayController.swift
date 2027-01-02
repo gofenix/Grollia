@@ -55,11 +55,9 @@ enum SkydiveScreenCoordinates {
 @MainActor
 final class SkydiveOverlayController: NSObject, NSWindowDelegate {
   private var orbPanel: SkydiveOrbPanel?
-  private var pulsePanel: SkydivePulsePanel?
+  private var canvases: [SkydivePulsePanel] = []
   private var orbHosting: NSHostingView<SkydiveOverlayView>?
-  private var pulseHosting: NSHostingView<SkydivePulseHostView>?
   private var model: SkydiveViewModel?
-  private let pulsePresentation = SkydivePulsePresentation()
   private var pulseHideTask: Task<Void, Never>?
   private var lastFlashedPulseID: UUID?
   private var userMovedOrb = false
@@ -67,13 +65,13 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
   private var trackingGeneration = 0
   private var screenObserver: NSObjectProtocol?
 
-  /// Window IDs of both overlay panels so ScreenCaptureKit can exclude Loki chrome.
+  /// Window IDs of all overlay panels so ScreenCaptureKit can exclude Loki chrome.
   var excludedWindowIDs: Set<CGWindowID> {
     var ids = Set<CGWindowID>()
     if let orbPanel, orbPanel.windowNumber > 0 {
       ids.insert(CGWindowID(orbPanel.windowNumber))
     }
-    if let pulsePanel, pulsePanel.windowNumber > 0 {
+    for pulsePanel in canvases where pulsePanel.windowNumber > 0 {
       ids.insert(CGWindowID(pulsePanel.windowNumber))
     }
     return ids
@@ -82,10 +80,10 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
   func show(model: SkydiveViewModel) {
     self.model = model
     ensureOrbPanel(model: model)
-    ensurePulsePanel()
     layoutOrbPanel(resetToDefault: !userMovedOrb)
     layoutPulsePanel()
     orbPanel?.orderFrontRegardless()
+    if model.canvasVisible { canvases.forEach { $0.orderFrontRegardless() } }
     startTracking()
     startScreenObservation()
     if let pulse = model.activePulse { flashActionPulse(pulse) }
@@ -97,32 +95,47 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
     pulseHideTask?.cancel()
     pulseHideTask = nil
     lastFlashedPulseID = nil
-    pulsePresentation.clear()
-    pulsePanel?.orderOut(nil)
+    canvases.forEach { $0.orderOut(nil) }
+    canvases.removeAll()
     orbPanel?.orderOut(nil)
     stopScreenObservation()
   }
 
   func flashActionPulse(_ pulse: SkydiveActionPulse) {
-    ensurePulsePanel()
+    model?.activePulse = pulse
     layoutPulsePanel()
-    guard let pulsePanel else { return }
-    let appKit = SkydiveScreenCoordinates.appKitRect(fromQuartz: pulse.screenRect)
-    let local = SkydiveScreenCoordinates.localTopLeftRect(
-      appKitScreenRect: appKit, in: pulsePanel.frame)
-    pulsePresentation.show(localRect: local, label: pulse.label, token: pulse.id)
     lastFlashedPulseID = pulse.id
-    pulsePanel.orderFrontRegardless()
+    canvases.forEach { $0.orderFrontRegardless() }
     pulseHideTask?.cancel()
     pulseHideTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .milliseconds(900))
       guard let self, !Task.isCancelled else { return }
-      self.pulsePresentation.clear()
-      self.pulsePanel?.orderOut(nil)
       if self.model?.activePulse?.id == pulse.id {
         self.model?.activePulse = nil
       }
+      self.syncCanvasVisibility()
     }
+  }
+
+  func animateCursor(to position: CGPoint, label: String, isClick: Bool) {
+    guard let model else { return }
+    var state = model.cursorState
+      ?? SkydiveCursorOverlayState(position: position, label: label, visible: true)
+    state.position = position
+    state.label = label
+    state.visible = true
+    if isClick { state.clickRippleToken = UUID() }
+    model.cursorState = state
+    layoutPulsePanel()
+    canvases.forEach { $0.orderFrontRegardless() }
+  }
+
+  func showAnnotation(_ annotation: SkydiveAnnotationOverlay) {
+    guard let model else { return }
+    model.annotations.removeAll { $0.id == annotation.id }
+    model.annotations.append(annotation)
+    layoutPulsePanel()
+    canvases.forEach { $0.orderFrontRegardless() }
   }
 
   func windowDidMove(_ notification: Notification) {
@@ -164,11 +177,9 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
     orbHosting = hosting
   }
 
-  private func ensurePulsePanel() {
-    if pulsePanel != nil { return }
-    let frame = SkydiveScreenCoordinates.unionFrame()
+  private func makeCanvas(frame: CGRect, model: SkydiveViewModel) -> SkydivePulsePanel {
     let panel = SkydivePulsePanel(
-      contentRect: frame.isNull ? NSRect(x: 0, y: 0, width: 800, height: 600) : frame,
+      contentRect: frame,
       styleMask: [.nonactivatingPanel, .borderless],
       backing: .buffered, defer: false)
     panel.isFloatingPanel = true
@@ -183,14 +194,14 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
     panel.isReleasedWhenClosed = false
     panel.titleVisibility = .hidden
 
-    let hosting = NSHostingView(rootView: SkydivePulseHostView(presentation: pulsePresentation))
+    panel.setFrame(frame, display: false)
+    let hosting = NSHostingView(rootView: SkydiveScreenCanvasView(model: model, screenFrame: frame))
     hosting.sizingOptions = []
     hosting.safeAreaRegions = []
     hosting.wantsLayer = true
     hosting.layer?.backgroundColor = NSColor.clear.cgColor
     panel.contentView = hosting
-    pulsePanel = panel
-    pulseHosting = hosting
+    return panel
   }
 
   private func layoutOrbPanel(resetToDefault: Bool) {
@@ -218,11 +229,14 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
     isProgrammaticMove = false
   }
 
+  // With separate Spaces, WindowServer can move a spanning panel entirely onto a secondary display.
   private func layoutPulsePanel() {
-    guard let panel = pulsePanel else { return }
-    let union = SkydiveScreenCoordinates.unionFrame()
-    guard !union.isNull else { return }
-    panel.setFrame(union, display: true)
+    guard let model else { return }
+    let frames = NSScreen.screens.map(\.frame)
+    guard canvases.map(\.frame) != frames else { return }
+    canvases.forEach { $0.orderOut(nil) }
+    canvases = frames.map { makeCanvas(frame: $0, model: model) }
+    syncCanvasVisibility()
   }
 
   private func startTracking() {
@@ -238,11 +252,20 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
       _ = model.pendingConfirmation
       _ = model.phase
       _ = model.isSessionActive
+      _ = model.previewCanvasActive
       _ = model.userCaption
       _ = model.agentCaption
       _ = model.currentActionSummary
       _ = model.errorMessage
       _ = model.isMuted
+      _ = model.controlMode
+      _ = model.fastPathBadge
+      _ = model.showScreenBorder
+      _ = model.showAnimatedCursor
+      _ = model.scopedBundleID
+      _ = model.annotations
+      _ = model.cursorState
+      _ = model.backgroundJobs
     } onChange: { [weak self] in
       Task { @MainActor in
         guard let self, generation == self.trackingGeneration else { return }
@@ -255,11 +278,25 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
   private func syncFromModel() {
     guard let model else { return }
     layoutOrbPanel(resetToDefault: false)
+    layoutPulsePanel()
     if let pulse = model.activePulse, pulse.id != lastFlashedPulseID {
       flashActionPulse(pulse)
     }
     if model.pendingConfirmation != nil {
       orbPanel?.makeKey()
+    }
+    if model.canvasVisible || model.isSessionActive {
+      orbPanel?.orderFrontRegardless()
+    }
+    syncCanvasVisibility()
+  }
+
+  private func syncCanvasVisibility() {
+    guard let model else { return }
+    if model.canvasVisible || model.activePulse != nil {
+      canvases.forEach { $0.orderFrontRegardless() }
+    } else {
+      canvases.forEach { $0.orderOut(nil) }
     }
   }
 
@@ -283,43 +320,6 @@ final class SkydiveOverlayController: NSObject, NSWindowDelegate {
   }
 }
 
-@MainActor @Observable
-private final class SkydivePulsePresentation {
-  var localRect = CGRect.zero
-  var label = ""
-  var token = UUID()
-  var visible = false
-
-  func show(localRect: CGRect, label: String, token: UUID) {
-    self.localRect = localRect
-    self.label = label
-    self.token = token
-    visible = true
-  }
-
-  func clear() {
-    visible = false
-    label = ""
-    localRect = .zero
-  }
-}
-
-private struct SkydivePulseHostView: View {
-  var presentation: SkydivePulsePresentation
-
-  var body: some View {
-    ZStack {
-      Color.clear
-      if presentation.visible {
-        SkydiveActionPulseView(
-          localRect: presentation.localRect, label: presentation.label, token: presentation.token)
-      }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .allowsHitTesting(false)
-  }
-}
-
 @MainActor
 private final class SkydiveOrbPanel: NSPanel {
   override var canBecomeKey: Bool { true }
@@ -328,6 +328,7 @@ private final class SkydiveOrbPanel: NSPanel {
 
 @MainActor
 private final class SkydivePulsePanel: NSPanel {
+  override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
 }

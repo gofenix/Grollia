@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Observation
@@ -130,6 +131,96 @@ struct SkydiveActionPulse: Equatable, Sendable {
   }
 }
 
+enum SkydiveControlModeChoice: String, CaseIterable, Identifiable, Equatable, Sendable {
+  case fullControl, backgroundOnly, guideOnly
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .fullControl: "全权操控"
+    case .backgroundOnly: "后台不抢鼠标"
+    case .guideOnly: "仅标注指导"
+    }
+  }
+
+  var shortTitle: String {
+    switch self {
+    case .fullControl: "全权"
+    case .backgroundOnly: "后台"
+    case .guideOnly: "仅指导"
+    }
+  }
+}
+
+struct SkydiveAnnotationOverlay: Identifiable, Equatable, Sendable {
+  enum Style: String, Equatable, Sendable {
+    case spotlight, callout, arrow
+  }
+
+  var id: UUID
+  /// Quartz / CGEvent / Accessibility global rect (top-left origin).
+  var screenRect: CGRect
+  var label: String
+  var stepNumber: Int?
+  var style: Style
+  var expiresAt: Date
+
+  init(
+    id: UUID = UUID(), screenRect: CGRect, label: String, stepNumber: Int? = nil,
+    style: Style = .callout, expiresAt: Date
+  ) {
+    self.id = id
+    self.screenRect = screenRect
+    self.label = label
+    self.stepNumber = stepNumber
+    self.style = style
+    self.expiresAt = expiresAt
+  }
+
+  var isExpired: Bool { expiresAt.timeIntervalSinceNow <= 0 }
+}
+
+struct SkydiveCursorOverlayState: Equatable, Sendable {
+  /// Quartz / CGEvent global point (top-left origin).
+  var position: CGPoint
+  var label: String
+  var clickRippleToken: UUID?
+  var visible: Bool
+
+  init(
+    position: CGPoint, label: String = "Loki", clickRippleToken: UUID? = nil, visible: Bool = true
+  ) {
+    self.position = position
+    self.label = label
+    self.clickRippleToken = clickRippleToken
+    self.visible = visible
+  }
+}
+
+struct SkydiveBackgroundJobBadge: Identifiable, Equatable, Sendable {
+  var id: UUID
+  var title: String
+  var status: String
+
+  init(id: UUID = UUID(), title: String, status: String) {
+    self.id = id
+    self.title = title
+    self.status = status
+  }
+}
+
+struct SkydiveAppScopeOption: Identifiable, Equatable, Sendable {
+  /// Bundle identifier.
+  var id: String
+  var name: String
+
+  init(id: String, name: String) {
+    self.id = id
+    self.name = name
+  }
+}
+
 /// UI-facing session state. Integration maps `SkydiveCoordinator` onto the live
 /// fields and assigns the action closures; none of the overlay views import LokiCore.
 @MainActor @Observable
@@ -157,6 +248,20 @@ final class SkydiveViewModel {
   var doubleEscStopEnabled = true
   var mouseTakeoverEnabled = true
 
+  var controlMode: SkydiveControlModeChoice = .fullControl
+  var fastPathEnabled = true
+  var fastPathBadge: String?
+  var showScreenBorder = true
+  var showAnimatedCursor = true
+  var globalHotkeyEnabled = true
+  var scopedBundleID: String?
+  var availableApps: [SkydiveAppScopeOption] = []
+  var annotations: [SkydiveAnnotationOverlay] = []
+  var cursorState: SkydiveCursorOverlayState?
+  var backgroundJobs: [SkydiveBackgroundJobBadge] = []
+  /// Settings preview lights the canvas without starting a voice session.
+  var previewCanvasActive = false
+
   @ObservationIgnored var onStartSession: @MainActor () -> Void = {}
   @ObservationIgnored var onStopSession: @MainActor () -> Void = {}
   @ObservationIgnored var onToggleMute: @MainActor () -> Void = {}
@@ -166,10 +271,29 @@ final class SkydiveViewModel {
   @ObservationIgnored var onRejectConfirmation: @MainActor () -> Void = {}
   @ObservationIgnored var onSaveSettings: @MainActor () -> Void = {}
   @ObservationIgnored var onRefreshPermissions: @MainActor () -> Void = {}
+  @ObservationIgnored var onSetControlMode: @MainActor (SkydiveControlModeChoice) -> Void = { _ in }
+  @ObservationIgnored var onClearAnnotations: @MainActor () -> Void = {}
+  @ObservationIgnored var onPreviewCanvasDemo: @MainActor () -> Void = {}
+  @ObservationIgnored var onStopBackgroundJob: @MainActor (UUID) -> Void = { _ in }
+  @ObservationIgnored var onRefreshApps: @MainActor () -> Void = {}
+
+  @ObservationIgnored private var fastPathClearTask: Task<Void, Never>?
+
 
   var isHeld: Bool { phase.isHeld }
 
   var needsAttention: Bool { pendingConfirmation != nil || phase == .confirming }
+
+  var canvasVisible: Bool { isSessionActive || previewCanvasActive }
+
+  var scopedAppName: String? {
+    guard let scopedBundleID else { return nil }
+    return availableApps.first(where: { $0.id == scopedBundleID })?.name ?? scopedBundleID
+  }
+
+  var liveAnnotations: [SkydiveAnnotationOverlay] {
+    annotations.filter { !$0.isExpired }
+  }
 
   func startSession() { onStartSession() }
   func stopSession() { onStopSession() }
@@ -180,6 +304,35 @@ final class SkydiveViewModel {
   func rejectConfirmation() { onRejectConfirmation() }
   func saveSettings() { onSaveSettings() }
   func refreshPermissions() { onRefreshPermissions() }
+  func refreshApps() { onRefreshApps() }
+
+  func setControlMode(_ mode: SkydiveControlModeChoice) {
+    controlMode = mode
+    onSetControlMode(mode)
+    saveSettings()
+  }
+
+  func presentFastPathBadge(_ text: String) {
+    fastPathBadge = text
+    fastPathClearTask?.cancel()
+    fastPathClearTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .seconds(2))
+      guard let self, !Task.isCancelled else { return }
+      if self.fastPathBadge == text { self.fastPathBadge = nil }
+    }
+  }
+
+  func clearAnnotations() {
+    annotations = []
+    onClearAnnotations()
+  }
+
+  func stopBackgroundJob(_ id: UUID) {
+    backgroundJobs.removeAll { $0.id == id }
+    onStopBackgroundJob(id)
+  }
+
+  func previewCanvasDemo() { onPreviewCanvasDemo() }
 
   func clearOpenAIKey() {
     openAIKeyInput = ""
@@ -192,4 +345,5 @@ final class SkydiveViewModel {
     geminiKeySaved = false
     onSaveSettings()
   }
+
 }
