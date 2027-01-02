@@ -10,7 +10,7 @@ extension SessionStore {
       if controlBridge == nil {
         controlBridge = try LokiControlBridge(baseDirectory: controlBridgeBaseDirectory) { [weak self] owner, action in
           guard let self else { return .init(exitCode: 1, error: "Session closed") }
-          return self.handleControl(action, owner: owner)
+          return await self.handleControl(action, owner: owner)
         }
       }
       if let bridge = controlBridge {
@@ -30,7 +30,7 @@ extension SessionStore {
     stream.extraEnvironment = environment
   }
 
-  private func handleControl(_ action: BotControlAction, owner: BotControlContext) -> BotControlResponse {
+  private func handleControl(_ action: BotControlAction, owner: BotControlContext) async -> BotControlResponse {
     func fail(_ reason: String) -> BotControlResponse { .init(exitCode: 1, error: reason) }
     guard !shuttingDown, let thread = fetchThread(owner.threadID), !thread.archived,
       let bot = thread.agent, bot.id == owner.botID else { return fail("Thread unavailable") }
@@ -47,6 +47,8 @@ extension SessionStore {
     }
 
     switch action {
+    case .desktop(let desktop):
+      return await desktopArbiter.control(desktop, observe: desktopObserveHandler)
     case .jobStart(let goal, let priority):
       let level: DelegationPriority?
       switch priority?.lowercased() {

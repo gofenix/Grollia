@@ -29,7 +29,7 @@ public enum LokiColleaguePrompt {
         return BotControlResponse(exitCode: 1, error: "Missing or invalid LOKI_CTL_TOKEN")
       }
       do {
-        let action = try Arguments(request.argv).action(defaultID: context.jobID)
+        let action = try Arguments(request.argv).action(defaultID: context.jobID, stdin: request.stdin)
         return await self.handler(context, action)
       } catch {
         return BotControlResponse(exitCode: 2, error: "Invalid arguments: \(error). See loki-ctl --help")
@@ -86,6 +86,11 @@ public enum LokiColleaguePrompt {
     loki-ctl remind <afterSeconds> <note> [--job <id>]
     loki-ctl watch <source> <locator> [--job <id>] [--criteria <criteria>]
     loki-ctl silent [note]
+    loki-ctl desktop status|observe [--json]
+    loki-ctl desktop act --stdin
+    loki-ctl desktop hold [--reason <r>]
+    loki-ctl desktop resume --generation <n>
+    loki-ctl desktop receipt --action <uuid>
     """
 
   private static let skill = """
@@ -113,6 +118,12 @@ public enum LokiColleaguePrompt {
         sys.exit(0)
     try:
         request = {"token": os.getenv("LOKI_CTL_TOKEN"), "argv": args}
+        if args[:1] == ["desktop"]:
+            if "--json" in args:
+                args.remove("--json")
+            if args[:2] == ["desktop", "act"] and "--stdin" in args:
+                args.remove("--stdin")
+                request["stdin"] = sys.stdin.read(1048577)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(60)
             client.connect(os.environ["LOKI_CTL_SOCKET"])
@@ -156,7 +167,7 @@ private struct Arguments {
     else { throw Invalid("empty argument") }
   }
 
-  func action(defaultID: UUID?) throws -> BotControlAction {
+  func action(defaultID: UUID?, stdin: String?) throws -> BotControlAction {
     func uuid(_ text: String) throws -> UUID {
       guard let id = UUID(uuidString: text) else { throw Invalid("expected a UUID") }
       return id
@@ -170,6 +181,26 @@ private struct Arguments {
     }
     let revision = try flags["--revision"].map(number)
     switch (words.first, words.dropFirst().first, words.count) {
+    case ("desktop", "status", 2):
+      try check()
+      return .desktop(.status)
+    case ("desktop", "observe", 2):
+      try check()
+      return .desktop(.observe)
+    case ("desktop", "act", 2):
+      try check()
+      guard let stdin else { throw Invalid("expected --stdin") }
+      return .desktop(.act(try JSONDecoder().decode(DesktopCommand.self, from: Data(stdin.utf8))))
+    case ("desktop", "hold", 2):
+      try check("--reason")
+      return .desktop(.hold(reason: flags["--reason"]))
+    case ("desktop", "resume", 2):
+      try check("--generation")
+      guard let generation = UInt64(flags["--generation"] ?? "") else { throw Invalid("expected generation") }
+      return .desktop(.resume(generation: generation))
+    case ("desktop", "receipt", 2):
+      try check("--action")
+      return .desktop(.receipt(actionID: try uuid(flags["--action"] ?? "")))
     case ("job", "start", 3):
       try check("--priority")
       return .jobStart(goal: words[2], priority: flags["--priority"])

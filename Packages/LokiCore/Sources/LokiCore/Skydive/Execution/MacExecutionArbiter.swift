@@ -1,0 +1,269 @@
+import Foundation
+import Synchronization
+
+public actor MacExecutionArbiter {
+  public private(set) var generation: UInt64 = 1
+  public private(set) var state: ArbiterState = .running
+  public private(set) var latestObservationID: UInt64 = 0
+  public private(set) var pendingConfirmations: [UUID: PendingDesktopConfirmation] = [:]
+  private let executor: any DesktopActionExecuting
+  private var monitor: MacPhysicalTakeoverMonitor?
+  private let listening = Mutex(false)
+  // The tap can revoke a dispatch immediately, even before its actor message runs.
+  private let activePermit = Mutex<DesktopDispatchPermit?>(nil)
+  private var commands: [UUID: DesktopCommand] = [:]
+  private var receipts: [UUID: DesktopActionReceipt] = [:]
+  private var inFlight: UUID?
+
+  public init(executor: any DesktopActionExecuting = MacDesktopExecutor()) {
+    self.executor = executor
+  }
+
+  public func status() -> DesktopStatus {
+    .init(generation: generation, state: state, latestObservationID: latestObservationID)
+  }
+
+  public func receipt(actionID: UUID) -> DesktopActionReceipt? { receipts[actionID] }
+
+  public func recordObservation(_ id: UInt64) {
+    guard id > latestObservationID else { return }
+    latestObservationID = id
+    activePermit.withLock { $0?.invalidate() }
+    invalidatePending(.staleObservation)
+    if state == .replanning { state = .running }
+  }
+
+  private func invalidatePending(_ status: DesktopReceiptStatus) {
+    for id in pendingConfirmations.keys {
+      if let command = commands[id] { receipts[id] = receipt(command, status) }
+    }
+    pendingConfirmations.removeAll()
+  }
+
+  @discardableResult public func softHoldForVoice() -> DesktopPreemptEvent? {
+    guard state == .running else { return nil }
+    return preempt(.voiceSoftHold, .softHeld)
+  }
+
+  public func resumeFromSoftHold() {
+    if state == .softHeld { state = .running }
+  }
+
+  public func replanAfterVoiceCorrection() {
+    guard state == .softHeld || state == .running else { return }
+    _ = preempt(.voiceSoftHold, .replanning)
+  }
+
+  @discardableResult public func humanTakeover(reason: PreemptReason) -> DesktopPreemptEvent {
+    let stop = state == .stopped || reason == .doubleEsc || reason == .explicitStop
+    return preempt(reason, stop ? .stopped : .humanHeld)
+  }
+
+  private func preempt(_ reason: PreemptReason, _ next: ArbiterState) -> DesktopPreemptEvent {
+    let previous = generation
+    state = next
+    generation += 1
+    activePermit.withLock { $0?.invalidate() }
+    if next == .humanHeld || next == .stopped { listening.withLock { $0 = false } }
+    let released = executor.releaseAll()
+    invalidatePending(.staleGeneration)
+    return .init(
+      reason: reason, previousGeneration: previous, generation: generation,
+      state: state, releasedInputs: released, timestampMs: UInt64(Date().timeIntervalSince1970 * 1000))
+  }
+
+  public func resumeFromHumanHold() {
+    if state == .humanHeld {
+      state = .running
+      listening.withLock { $0 = true }
+    }
+  }
+
+  private func receipt(
+    _ c: DesktopCommand, _ status: DesktopReceiptStatus,
+    effect: DesktopEffect = .notDispatched, risk: DesktopRiskCategory = .none,
+    context: DesktopTargetContext? = nil, start: ContinuousClock.Instant = .now,
+    message: String? = nil
+  ) -> DesktopActionReceipt {
+    let elapsed = start.duration(to: .now).components
+    return .init(
+      actionID: c.actionID, generation: c.generation, currentGeneration: generation,
+      status: status, effect: effect, riskCategory: risk, highlightRect: context?.bounds,
+      message: message, durationMs: Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
+  }
+
+  private func invalid(_ c: DesktopCommand) -> DesktopReceiptStatus? {
+    if generation != c.generation { return .staleGeneration }
+    if state != .running || Task.isCancelled { return .cancelled }
+    if latestObservationID != c.observationID { return .staleObservation }
+    return nil
+  }
+
+  public func submit(_ command: DesktopCommand, liveContext: DesktopTargetContext? = nil) async -> DesktopActionReceipt
+  {
+    if let previous = commands[command.actionID] {
+      guard previous == command else { return receipt(command, .rejected, message: "Conflicting action ID") }
+      return receipts[command.actionID] ?? receipt(command, .rejected, message: "Action in progress")
+    }
+    guard inFlight == nil else { return receipt(command, .rejected, message: "Desktop busy") }
+    commands[command.actionID] = command
+    return await perform(command, liveContext, approval: nil)
+  }
+
+  public func resolveConfirmation(
+    actionID: UUID, approved: Bool,
+    liveContext: DesktopTargetContext?
+  ) async -> DesktopActionReceipt {
+    guard let c = commands[actionID] else {
+      return .init(
+        actionID: actionID, generation: generation, currentGeneration: generation,
+        status: .rejected, effect: .notDispatched, riskCategory: .none, durationMs: 0)
+    }
+    guard inFlight == nil else { return receipt(c, .rejected, message: "Desktop busy") }
+    guard let pending = pendingConfirmations.removeValue(forKey: actionID) else {
+      return receipts[actionID] ?? receipt(c, .rejected)
+    }
+    if !approved {
+      let result = receipt(c, .cancelled, risk: pending.riskCategory)
+      receipts[actionID] = result
+      return result
+    }
+    receipts[actionID] = nil
+    return await perform(c, liveContext, approval: pending)
+  }
+
+  private func perform(
+    _ c: DesktopCommand, _ supplied: DesktopTargetContext?,
+    approval: PendingDesktopConfirmation?
+  ) async -> DesktopActionReceipt {
+    let start = ContinuousClock.now
+    let id = c.actionID
+    inFlight = id
+    let token = DesktopDispatchPermit()
+    activePermit.withLock { $0 = token }
+    defer {
+      token.invalidate()
+      activePermit.withLock { $0 = nil }
+      inFlight = nil
+    }
+    func finish(
+      _ status: DesktopReceiptStatus, _ effect: DesktopEffect = .notDispatched,
+      _ risk: DesktopRiskCategory = .none, _ context: DesktopTargetContext? = nil
+    ) -> DesktopActionReceipt {
+      let result = receipt(c, status, effect: effect, risk: risk, context: context, start: start)
+      receipts[id] = result
+      return result
+    }
+    if let failure = invalid(c) { return finish(failure) }
+    if executor is MacDesktopExecutor {
+      listening.withLock { $0 = true }
+      if monitor == nil {
+        let tap = MacPhysicalTakeoverMonitor()
+        let ready = await tap.start(
+          active: { [weak self] in self?.listening.withLock { $0 } ?? false },
+          callback: { [weak self] reason in
+            self?.activePermit.withLock { $0?.invalidate() }
+            Task(priority: .high) { await self?.takeoverFromMonitor(reason) }
+          })
+        if ready { monitor = tap }
+        if let failure = invalid(c) { return finish(failure) }
+        guard ready else {
+          _ = humanTakeover(reason: .permissionRevoked)
+          return finish(.riskBlocked)
+        }
+      }
+    }
+    let target: DesktopTargetContext?
+    if let supplied {
+      target = supplied
+    } else {
+      if let failure = invalid(c) { return finish(failure) }
+      target = await executor.target(for: c)
+      if let failure = invalid(c) { return finish(failure) }
+    }
+    guard let target else { return finish(.staleObservation) }
+    let fingerprint = MacSafetyGuard.targetFingerprint(target)
+    if let approval,
+      !MacSafetyGuard.verifyStillMatches(
+        pending: approval, currentLabel: target.label,
+        currentFingerprint: fingerprint)
+    {
+      return finish(.staleObservation)
+    }
+    let risk = MacSafetyGuard.classify(c, context: target)
+    switch risk.decision {
+    case .block:
+      _ = humanTakeover(reason: .humanClickOrKey)
+      return finish(.riskBlocked, .notDispatched, risk.category)
+    case .confirm where approval == nil:
+      pendingConfirmations[id] = .init(
+        actionID: id, generation: generation, riskCategory: risk.category,
+        targetLabel: target.label, summary: c.summary ?? c.kind.rawValue, targetFingerprint: fingerprint,
+        amountOrRecipient: risk.amountOrRecipient, expiresAt: Date().addingTimeInterval(30))
+      return finish(.confirmationRequired, .notDispatched, risk.category, target)
+    default: break
+    }
+    if let failure = invalid(c) { return finish(failure) }
+    guard token.isValid else { return finish(.cancelled) }
+    let result = await executor.execute(c, context: target, permit: token)
+    if let failure = invalid(c) {
+      return finish(
+        failure, result == .executed || result == .outcomeUnknown ? .unknown : .notDispatched,
+        risk.category, target)
+    }
+    return finish(
+      result, result == .executed ? .dispatched : result == .outcomeUnknown ? .unknown : .notDispatched,
+      risk.category, target)
+  }
+
+  private func takeoverFromMonitor(_ reason: PreemptReason) {
+    if reason == .permissionRevoked { monitor = nil }
+    guard state != .stopped, state != .humanHeld || reason == .doubleEsc else { return }
+    _ = humanTakeover(reason: reason)
+  }
+}
+
+/// The perception adapter returns a JSON observation carrying its own monotonic observationID.
+public typealias DesktopObserveHandler = @Sendable () async throws -> String
+
+extension MacExecutionArbiter {
+  public func control(_ action: DesktopControlAction, observe: DesktopObserveHandler?) async -> BotControlResponse {
+    func json(_ value: some Encodable) throws -> BotControlResponse {
+      .init(output: String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
+    }
+    do {
+      switch action {
+      case .status: return try json(status())
+      case .observe:
+        guard let observe else { return .init(exitCode: 1, error: "Desktop perception unavailable") }
+        let before = status()
+        let output = try await observe()
+        struct Header: Decodable { let observationID: UInt64 }
+        let header = try JSONDecoder().decode(Header.self, from: Data(output.utf8))
+        guard before == status(), header.observationID > latestObservationID else {
+          return .init(exitCode: 1, error: "Stale observation")
+        }
+        recordObservation(header.observationID)
+        return .init(output: output)
+      case .act(let command):
+        guard observe != nil, latestObservationID > 0 else {
+          return .init(exitCode: 1, error: "Observe the desktop first")
+        }
+        return try json(await submit(command))
+      case .hold(let reason):
+        let reason = reason.flatMap(PreemptReason.init(rawValue:)) ?? .humanClickOrKey
+        if reason == .voiceSoftHold { _ = softHoldForVoice() } else { _ = humanTakeover(reason: reason) }
+        return try json(status())
+      case .resume(let expected):
+        guard expected == generation, state == .softHeld || state == .humanHeld else {
+          return .init(exitCode: 1, error: "Stale generation or desktop cannot resume")
+        }
+        if state == .softHeld { resumeFromSoftHold() } else { resumeFromHumanHold() }
+        return try json(status())
+      case .receipt(let id):
+        guard let value = receipt(actionID: id) else { return .init(exitCode: 1, error: "Unknown action") }
+        return try json(value)
+      }
+    } catch { return .init(exitCode: 1, error: error.localizedDescription) }
+  }
+}

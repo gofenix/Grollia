@@ -106,7 +106,12 @@ public struct BotControlContext: Codable, Sendable, Equatable {
   }
 }
 
+public enum DesktopControlAction: Codable, Sendable, Equatable {
+  case status, observe, act(DesktopCommand), hold(reason: String?), resume(generation: UInt64), receipt(actionID: UUID)
+}
+
 public enum BotControlAction: Codable, Sendable, Equatable {
+  case desktop(DesktopControlAction)
   case jobStart(goal: String, priority: String?)
   case jobList
   case jobShow(id: UUID)
@@ -124,8 +129,10 @@ public enum BotControlAction: Codable, Sendable, Equatable {
 public struct BotControlRequest: Codable, Sendable {
   public let token: String?
   public let argv: [String]
+  public let stdin: String?
 
-  public init(token: String?, argv: [String]) {
+  public init(token: String?, argv: [String], stdin: String? = nil) {
+    self.stdin = stdin
     self.token = token
     self.argv = argv
   }
