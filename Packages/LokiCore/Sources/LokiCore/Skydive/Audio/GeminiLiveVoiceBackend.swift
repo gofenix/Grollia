@@ -66,20 +66,21 @@ public actor GeminiLiveVoiceBackend: DuplexVoiceBackend {
         sink.yield(.disconnected(nil))
     }
 
-    private static func media(_ data: Data, mime: String) throws -> String {
+    private static func media(_ data: Data, field: String, mime: String) throws -> String {
         let chunk = ["mimeType": mime, "data": data.base64EncodedString()]
-        return try jsonString(["realtimeInput": ["mediaChunks": [chunk]]])
+        // Gemini Live can acknowledge setup but silently ignore legacy mediaChunks.
+        return try jsonString(["realtimeInput": [field: chunk]])
     }
 
     public func sendAudioChunk(_ pcm16: Data, sampleRate: Int) async throws {
         guard sampleRate == 16000, pcm16.count.isMultiple(of: 2) else { throw VoiceError.audioFormat }
-        try await socket.send(Self.media(pcm16, mime: "audio/pcm;rate=16000"))
+        try await socket.send(Self.media(pcm16, field: "audio", mime: "audio/pcm;rate=16000"))
     }
 
     public func sendScreenFrame(jpegData: Data, observationID: UInt64, summary: String?) async throws {
         let token = session
         try await screens.send(observationID) { [socket, weak self] in
-            try await socket.send(Self.media(jpegData, mime: "image/jpeg"))
+            try await socket.send(Self.media(jpegData, field: "video", mime: "image/jpeg"))
             if let summary {
                 try await self?.sendSummary(summary, observationID: observationID, token: token)
             }

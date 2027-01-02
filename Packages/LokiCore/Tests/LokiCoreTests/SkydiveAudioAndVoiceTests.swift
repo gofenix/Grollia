@@ -208,9 +208,13 @@ struct SkydiveAudioAndVoiceTests {
         #expect(setup["model"] as? String == "models/gemini-2.5-flash-native-audio-latest")
         #expect((setup["generationConfig"] as? JSONMap)?["speechConfig"] == nil)
         #expect((setup["generationConfig"] as? JSONMap)?["responseModalities"] as? [String] == ["AUDIO"])
-        for (index, mime) in [(1, "audio/pcm;rate=16000"), (2, "image/jpeg")] {
-            let chunks = (sent[index]["realtimeInput"] as? JSONMap)?["mediaChunks"] as? [JSONMap]
-            #expect(chunks?.first?["mimeType"] as? String == mime)
+        for (index, field, mime, payload) in [(1, "audio", "audio/pcm;rate=16000", "AAE="),
+                                              (2, "video", "image/jpeg", "AQ==")] {
+            let input = try #require(sent[index]["realtimeInput"] as? JSONMap)
+            #expect(input.keys.sorted() == [field])
+            let chunk = try #require(input[field] as? JSONMap)
+            #expect(chunk["mimeType"] as? String == mime)
+            #expect(chunk["data"] as? String == payload)
         }
         let results = (sent[3]["toolResponse"] as? JSONMap)?["functionResponses"] as? [JSONMap]
         #expect(results?.first?["name"] as? String == "show")

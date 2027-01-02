@@ -97,7 +97,7 @@ private actor PhoneFrames {
     #expect(await phone.captions.suffix(4) == ["user:hi:false", "agent:yes:false", "user:hi:true", "agent:yes:true"])
     #expect(thread.orderedMessages.map(\.text) == ["hi", "yes"])
     let frames = try await socket.sent.dropFirst().map(parseMap)
-    let chunks = frames.compactMap { (($0["realtimeInput"] as? JSONMap)?["mediaChunks"] as? [JSONMap])?.first }
+    let chunks = frames.compactMap { ($0["realtimeInput"] as? JSONMap)?["audio"] as? JSONMap }
     #expect(chunks.compactMap { $0["data"] as? String } == ["AAE=", "BAU="])
     #expect(chunks.allSatisfy { $0["mimeType"] as? String == "audio/pcm;rate=16000" })
     await relay.stop()
