@@ -131,12 +131,15 @@ struct AppSettingsView: View {
       } header: {
         Label("本地 · Qwen3 4B", systemImage: "cpu")
       } footer: {
-        Text("MLX · 4 位量化。所有 Bot 共用一份模型，首次发送时载入，空闲后自动释放内存。")
+        Text("MLX · 4 位量化 · 独立后台推理进程。打开本地会话时自动预热，空闲 5 分钟后退出进程并彻底释放内存。")
           .font(.system(size: 11)).foregroundStyle(.secondary)
       }
     }
     .formStyle(.grouped)
     .fixedSize(horizontal: false, vertical: true)
+    .padding(.top, 20)
+    .padding(.horizontal, 24)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
   private var notificationsTab: some View {

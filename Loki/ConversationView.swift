@@ -2,6 +2,8 @@ import AppKit
 import AVFoundation
 import LokiCore
 import ImageIO
+import Observation
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -74,14 +76,7 @@ struct ConversationView: View {
   private var bot: WorkspaceAgent? { workspace.bot(of: thread) }
   private var composerDraft: ComposerDraftContent { workspace.composerDraft(in: threadID) }
 
-  private func avatar(for message: WorkspaceMessage) -> AvatarStyle? {
-    if let id = message.senderAgentID, let agent = agents.first(where: { $0.id == id }) {
-      return agent.avatarStyle
-    }
-    return bot?.avatarStyle
-  }
-
-  private func byline(for message: WorkspaceMessage) -> String {
+  private func byline(for message: WorkspaceMessage, in thread: WorkspaceThread, bot: WorkspaceAgent?) -> String {
     guard let sender = message.senderName, !sender.isEmpty else {
       return bot?.name ?? "Bot"
     }
@@ -91,7 +86,7 @@ struct ConversationView: View {
   }
 
   private func scrollToBottom() {
-    // `follow` already snaps via TranscriptScroll.onChange. Bumping the nonce as well
+    // Enabling `follow` already snaps the table to the bottom. Bumping the nonce as well
     // would schedule a second back-to-back scroll/layout pass.
     if follow {
       scrollToBottomNonce &+= 1
@@ -102,7 +97,7 @@ struct ConversationView: View {
 
   private func followLatestAfterSend() {
     unreadDividerSequence = nil
-    // Already pinned to the bottom: the incoming row's size-change anchor keeps follow.
+    // Appending a row keeps an already-following transcript pinned.
     if !follow { follow = true }
   }
 
@@ -151,7 +146,7 @@ struct ConversationView: View {
       showDetails: showDetails,
       savedDetailsWidth: $savedDetailsWidth,
       chat: chatColumn,
-      inspector: inspectorHost
+      inspector: { inspectorHost }
     )
     .background(Theme.Palette.canvas)
     .onChange(of: searchJump, initial: true) { _, request in
@@ -414,7 +409,7 @@ struct ConversationView: View {
 
   private var chatColumn: some View {
     VStack(spacing: 0) {
-      T3ChatHeader(
+      ConversationChatHeader(
         store: store, threadID: threadID, supportsVoice: bot != nil && thread.kind == .direct && !thread.archived,
         title: thread.title,
         botName: bot?.name,
@@ -426,6 +421,7 @@ struct ConversationView: View {
         isInspectorOpen: showDetails,
         activeInspectorTab: inspectorTab,
         leadingClearance: leadingClearance,
+        scrolled: scrolled,
         onSelectTab: toggleInspector,
         onToggleInspector: { toggleInspector(.overview) })
       if let adapter = store.active[thread.id], let request = adapter.permissions.first {
@@ -498,24 +494,23 @@ struct ConversationView: View {
       )) {
       ZStack(alignment: .bottom) {
         TranscriptScroll(
-          messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
+          threadID: threadID, messages: visible, jump: transcriptJump, follow: $follow, scrolled: $scrolled,
           scrollToBottomNonce: scrollToBottomNonce,
           userTurns: derived.userTurns, highlightedMessageID: highlightedMessageID,
           composerDockHeight: composerDockHeight, jumpTo: jumpTo,
           bottomClearance: max(80, composerDockHeight + 16),
           onSelectionChange: { quote = $0 }
-        ) { index, message in
+        ) { [thread, bot, workspace, rowActions, highlightedMessageID] index, message in
           let context = derived.rows[index]
-          let retry = retryAction(for: message, at: index, prompt: context.prompt, newest: newest, busy: busy)
-          let isNew = message.id == newest && Date.now.timeIntervalSince(message.createdAt) < 2
-          EquatableTranscriptRow(
+          let sender = message.senderAgentID.flatMap(workspace.agent) ?? bot
+          return EquatableTranscriptRow(
             message: message,
             isHighlighted: highlightedMessageID == message.id,
             dateDivider: context.showsDaySeparator,
             showUnreadDivider: message.id == unreadDividerID,
-            avatar: message.role == .user ? nil : avatar(for: message),
-            byline: byline(for: message),
-            canRetry: retry != nil,
+            avatar: message.role == .user ? nil : sender?.avatarStyle,
+            byline: byline(for: message, in: thread, bot: bot),
+            canRetry: rowActions.retries[message.id] != nil,
             workingDirectory: thread.workingDirectory,
             isDirect: thread.kind == .direct,
             isArchived: thread.archived,
@@ -529,9 +524,6 @@ struct ConversationView: View {
             actions: rowActions,
             workspace: workspace
           )
-          .equatable()
-          // Keep one identity per row: a newer message must not rebuild a reply that is still streaming.
-          .gEntrance(isNew: isNew)
         }
         .onAppear {
           unreadDividerSequence = thread.firstUnreadReplySequence
@@ -648,14 +640,18 @@ struct ConversationView: View {
         .background(alignment: .top) {
           VStack(spacing: 0) {
             LinearGradient(
-              colors: [Theme.Palette.canvas.opacity(0), Theme.Palette.canvas],
+              stops: [
+                .init(color: Theme.Palette.canvas.opacity(0), location: 0),
+                .init(color: Theme.Palette.canvas.opacity(0.88), location: 0.62),
+                .init(color: Theme.Palette.canvas.opacity(0.96), location: 1)
+              ],
               startPoint: .top,
               endPoint: .bottom
             )
-            .frame(height: 18)
-            Theme.Palette.canvas
+            .frame(height: 32)
+            Theme.Palette.canvas.opacity(0.96)
           }
-          .padding(.top, -18)
+          .padding(.top, -32)
           .allowsHitTesting(false)
         }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
@@ -754,46 +750,40 @@ struct ConversationView: View {
   }
 
   private var welcomeHero: some View {
-    let wash = bot.map { Theme.Palette.avatar($0.avatarStyle.color).opacity(0.065) }
-      ?? Theme.Palette.textPrimary.opacity(0.025)
     let about = bot?.about.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return VStack(spacing: 11) {
+    return VStack(spacing: 14) {
       if let bot {
-        AvatarView(style: bot.avatarStyle, size: 68)
+        AvatarView(style: bot.avatarStyle, size: 48)
       } else {
-        RoomMark(members: thread.members, agents: agents, size: 68)
+        RoomMark(members: thread.members, agents: agents, size: 48)
       }
-      Text(bot?.name ?? thread.title).font(Theme.Typography.h1)
+      Text(bot?.name ?? thread.title)
+        .font(.system(size: 21, weight: .semibold))
+        .tracking(-0.3)
         .foregroundStyle(Theme.Palette.textPrimary).accessibilityAddTraits(.isHeader)
       Text(about.isEmpty
         ? (bot == nil ? "在这里和房间里的 Bot 一起聊点什么。" : "从一个问题、一段文字，或一个新点子开始。")
         : about)
-        .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+        .font(.system(size: 13.5)).foregroundStyle(Theme.Palette.textSecondary)
         .multilineTextAlignment(.center).lineLimit(4)
       if let bot {
         Label(bot.runtime.chooserLabel, systemImage: "bolt")
           .font(Theme.Typography.micro).foregroundStyle(Theme.Palette.textTertiary)
           .padding(.horizontal, 8).padding(.vertical, 4)
-          .gSurface(999).gHairlineBorder(999)
+          .background(Theme.Palette.surface.opacity(0.65), in: Capsule())
+          .overlay {
+            Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 0.5).allowsHitTesting(false)
+          }
       }
       if !thread.archived {
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 6) { starterPrompts }
-          VStack(spacing: 6) { starterPrompts }
+          HStack(spacing: 8) { starterPrompts }
+          VStack(spacing: 8) { starterPrompts }
         }
-        .padding(.top, 4)
+        .padding(.top, 6)
       }
     }
-    .padding(22).frame(maxWidth: 500)
-    .background {
-      RadialGradient(stops: [
-        .init(color: wash, location: 0),
-        .init(color: wash.opacity(0.45), location: 0.45),
-        .init(color: .clear, location: 1)
-      ], center: .center, startRadius: 4, endRadius: 155)
-        .frame(width: 480, height: 340)
-        .allowsHitTesting(false).accessibilityHidden(true)
-    }
+    .padding(.horizontal, 28).padding(.vertical, 36).frame(maxWidth: 500)
   }
 
   private struct StarterPrompt: Identifiable {
@@ -819,7 +809,7 @@ struct ConversationView: View {
         composerFocused = true
         editorController.focus()
       }
-      .buttonStyle(QuietChipStyle())
+      .buttonStyle(StarterPromptChipStyle())
     }
   }
 
@@ -851,6 +841,191 @@ struct ConversationView: View {
     editorController.setTextAndMoveCursorToEnd(draft.text)
     composerFocused = true
     editorController.focus()
+  }
+}
+
+private struct StarterPromptChipStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    HoverStarterChip { hovering in
+      configuration.label
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(
+          hovering ? Theme.Palette.rowHover : Theme.Palette.surface.opacity(0.65),
+          in: Capsule())
+        .overlay {
+          Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 0.5).allowsHitTesting(false)
+        }
+        .opacity(configuration.isPressed ? 0.82 : 1)
+        .contentShape(Capsule())
+    }
+  }
+}
+
+private struct HoverStarterChip<Label: View>: View {
+  @State private var hovering = false
+  @ViewBuilder let label: (Bool) -> Label
+
+  var body: some View {
+    label(hovering).onHover { hovering = $0 }
+      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
+  }
+}
+
+/// Conversation chrome header: seamless at rest, frosted glass once the transcript scrolls.
+private struct ConversationChatHeader: View {
+  let store: SessionStore
+  let threadID: UUID
+  let supportsVoice: Bool
+  @State private var showVoiceHint = false
+  let title: String
+  var botName: String? = nil
+  let avatar: AvatarStyle?
+  var groupMembers: [WorkspaceMember] = []
+  var agents: [WorkspaceAgent] = []
+  var runtimeLabel: String? = nil
+  var isUnverified = false
+  let isInspectorOpen: Bool
+  let activeInspectorTab: T3InspectorTab
+  var leadingClearance: CGFloat = 0
+  var scrolled = false
+  let onSelectTab: (T3InspectorTab) -> Void
+  let onToggleInspector: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if let avatar {
+        AvatarView(style: avatar, size: 20)
+      } else {
+        RoomMark(members: groupMembers, agents: agents, size: 20)
+      }
+      HStack(spacing: 6) {
+        if let botName, !botName.isEmpty, botName != title {
+          Text(botName).foregroundStyle(Theme.Palette.textSecondary)
+          Text("/").foregroundStyle(Theme.Palette.textTertiary)
+        }
+        Text(title).foregroundStyle(Theme.Palette.textPrimary).help(title)
+      }
+      .font(Theme.Typography.headerTitle).lineLimit(1)
+      if let runtimeLabel, !runtimeLabel.isEmpty {
+        ViewThatFits(in: .horizontal) {
+          pill(runtimeLabel, color: Theme.Palette.textSecondary)
+          Color.clear.frame(width: 0, height: 0)
+        }.layoutPriority(-1)
+      }
+      if isUnverified {
+        pill("未验证", color: Theme.Palette.warning)
+      }
+      Spacer(minLength: 0)
+      HStack(spacing: 2) {
+        let voice = SkydiveAppBridge.shared
+        icon("waveform.circle", voice.model.isSessionActive ? "结束实时语音" : "实时语音",
+          active: voice.model.isSessionActive) {
+          if supportsVoice || voice.model.isSessionActive {
+            voice.toggle(store: store, threadID: threadID)
+          } else {
+            showVoiceHint = true
+          }
+        }
+        .onChange(of: threadID, initial: true) { _, id in
+          voice.bind(store: store, threadID: id, available: supportsVoice)
+        }
+        .onChange(of: supportsVoice) { _, available in
+          voice.bind(store: store, threadID: threadID, available: available)
+        }
+        .onDisappear { voice.unbind(threadID: threadID) }
+        .popover(isPresented: $showVoiceHint, arrowEdge: .bottom) {
+          Text("请在未归档的单聊中启动实时语音。")
+            .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+            .frame(width: 224, alignment: .leading).padding(14)
+        }
+        icon("books.vertical", "资料库", active: isInspectorOpen && activeInspectorTab == .library) {
+          onSelectTab(.library)
+        }
+        icon("slider.horizontal.3", "Bot 设置", active: isInspectorOpen && activeInspectorTab == .settings) {
+          onSelectTab(.settings)
+        }
+        icon("sidebar.right", "切换详情栏", active: isInspectorOpen, action: onToggleInspector)
+      }.fixedSize()
+    }
+    .monospacedDigit()
+    .padding(.leading, 12 + leadingClearance).padding(.trailing, 12)
+    .frame(maxWidth: .infinity).frame(height: 44)
+    .background {
+      ZStack {
+        Theme.Palette.canvas.opacity(scrolled ? 0 : 1)
+        Rectangle().fill(.ultraThinMaterial).opacity(scrolled ? 1 : 0)
+        Theme.Palette.canvas.opacity(scrolled ? 0.76 : 0)
+      }
+      .allowsHitTesting(false)
+    }
+    .overlay(alignment: .bottom) {
+      Rectangle()
+        .fill(Theme.Palette.hairline)
+        .frame(height: 0.5)
+        .opacity(scrolled ? 1 : 0)
+        .allowsHitTesting(false)
+    }
+    .gAnimation(Theme.Motion.ease(0.16), value: scrolled)
+  }
+
+  private func pill(_ text: String, color: Color) -> some View {
+    Text(text).font(Theme.Typography.micro).foregroundStyle(color)
+      .padding(.horizontal, 7).padding(.vertical, 3)
+      .background(Theme.Palette.surface.opacity(0.65), in: Capsule())
+      .overlay { Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 0.5).allowsHitTesting(false) }
+      .fixedSize()
+  }
+
+  private func icon(_ symbol: String, _ label: String, active: Bool,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
+        .foregroundStyle(active ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+        .frame(width: 28, height: 28)
+        .background(active ? Theme.Palette.rowHover : .clear, in: Circle())
+        .contentShape(Circle())
+    }
+    .buttonStyle(QuietHoverStyle(radius: 999, fill: Theme.Palette.rowHover))
+    .accessibilityLabel(label).accessibilityAddTraits(active ? .isSelected : []).help(label)
+  }
+}
+
+private struct GrokThinkingStatus: View {
+  var label: String
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 8) {
+      GrokThinkingPulse()
+      Text(label == RunStage.thinking.label ? "正在思考" : label)
+        .font(.system(size: 13))
+        .foregroundStyle(Theme.Palette.textSecondary)
+        .lineLimit(1)
+    }
+    .frame(minHeight: 22, alignment: .leading)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(label == RunStage.thinking.label ? "正在思考" : label)
+  }
+}
+
+private struct GrokThinkingPulse: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var bright = false
+
+  var body: some View {
+    Circle()
+      .fill(Theme.Palette.textPrimary)
+      .frame(width: 7, height: 7)
+      .opacity(reduceMotion ? 0.56 : (bright ? 0.86 : 0.26))
+      .onAppear {
+        guard !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: Theme.Motion.dot / 2).repeatForever(autoreverses: true)) {
+          bright = true
+        }
+      }
+      .accessibilityHidden(true)
   }
 }
 
@@ -892,7 +1067,8 @@ private struct ConversationColumnSplit<Chat: View, Inspector: View>: View {
   let showDetails: Bool
   @Binding var savedDetailsWidth: Double
   let chat: Chat
-  let inspector: Inspector
+  let inspector: () -> Inspector
+  @State private var inspectorReady = false
   @State private var containerWidth: CGFloat = 0
   @GestureState private var detailsDrag: CGFloat = 0
 
@@ -919,8 +1095,18 @@ private struct ConversationColumnSplit<Chat: View, Inspector: View>: View {
             @unknown default: break
             }
           }
-        inspector
-          .frame(width: detailsWidth)
+        Group {
+          if inspectorReady {
+            inspector()
+          } else {
+            Color.clear.accessibilityHidden(true)
+              .task {
+                await Task.yield()
+                if !Task.isCancelled { inspectorReady = true }
+              }
+          }
+        }
+        .frame(width: detailsWidth)
       }
     }
     .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
@@ -1194,22 +1380,21 @@ private struct ConversationTurnRail: View {
 
 @MainActor @Observable private final class TranscriptScrollTracker {
   var visibleIDs: Set<UUID> = []
+  var visibleSequence: Int?
   var activeTick = 0
 }
 
 /// The only view that reads the scroll tracker, so scrolling re-evaluates the rail alone.
 private struct TrackedTurnRail: View {
   let tracker: TranscriptScrollTracker
-  let messages: [WorkspaceMessage]
   let turns: [WorkspaceMessage]
   let highlightedMessageID: UUID?
   let follow: Bool
   let jumpTo: (UUID) -> Void
 
   var body: some View {
-    let visibleIDs = tracker.visibleIDs
     ConversationTurnRail(turns: turns, highlightedMessageID: highlightedMessageID,
-      visibleSequence: visibleIDs.isEmpty ? nil : messages.last(where: { visibleIDs.contains($0.id) })?.sequence,
+      visibleSequence: follow ? nil : tracker.visibleSequence,
       activeIndex: follow ? 27 : tracker.activeTick, jumpTo: jumpTo)
   }
 }
@@ -1391,7 +1576,8 @@ private struct FinishedWorker {
   }
 }
 
-private struct TranscriptScroll<Row: View>: View {
+private struct TranscriptScroll: View {
+  let threadID: UUID
   let messages: [WorkspaceMessage]
   let jump: TranscriptJump?
   @Binding var follow: Bool
@@ -1403,74 +1589,24 @@ private struct TranscriptScroll<Row: View>: View {
   let jumpTo: (UUID) -> Void
   let bottomClearance: CGFloat
   let onSelectionChange: (QuoteSelection?) -> Void
-  @ViewBuilder let row: (Int, WorkspaceMessage) -> Row
+  let row: (Int, WorkspaceMessage) -> EquatableTranscriptRow
 
-  // Never read this in `body`: that would re-evaluate the whole transcript while scrolling.
   @State private var scrollTracker = TranscriptScrollTracker()
-  @State private var position = ScrollPosition()
-  private enum Target: Hashable { case bottom }
-  @State private var phase = ScrollPhase.idle
 
   var body: some View {
-    ScrollView {
-      LazyVStack(alignment: .leading, spacing: 0) {
-        ForEach(messages.enumerated(), id: \.element.id) { index, message in
-          row(index, message).id(message.id)
-        }
-        Color.clear.frame(height: bottomClearance).accessibilityHidden(true).id(Target.bottom)
-      }
-      .scrollTargetLayout().frame(maxWidth: Theme.Metrics.readingWidth + 2 * Theme.Metrics.gutter)
-      .frame(maxWidth: .infinity, alignment: .top)
-      .background(TranscriptSelectionProbe(onChange: onSelectionChange))
-    }
+    AppKitTranscriptScrollView(
+      threadID: threadID, rows: messages.enumerated().map { row($0.offset, $0.element) },
+      jump: jump, follow: $follow, scrolled: $scrolled, scrollToBottomNonce: scrollToBottomNonce,
+      turnCount: userTurns.count, tracker: scrollTracker, bottomClearance: bottomClearance,
+      onSelectionChange: onSelectionChange
+    )
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
     .clipped()
-    .contentMargins(.top, 14, for: .scrollContent)
-    .defaultScrollAnchor(.bottom)
-    .defaultScrollAnchor(.top, for: .alignment)
-    .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
-    .scrollPosition($position)
-    .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.15) { ids in
-      // The turn rail is the only reader. Skip writes while it is hidden, and ignore
-      // streaming/layout size changes so token ticks never touch `visibleIDs`.
-      guard userTurns.count >= 4 else { return }
-      guard isUserScroll || scrollTracker.visibleIDs.isEmpty else { return }
-      let visible = Set(ids)
-      if scrollTracker.visibleIDs != visible { scrollTracker.visibleIDs = visible }
-    }
-    .onScrollGeometryChange(for: ScrollEdges.self, of: ScrollEdges.init) { old, edges in
-      if scrolled != edges.offTop { scrolled = edges.offTop }
-      // Only user scrolling changes whether the transcript follows new content.
-      if isUserScroll || (position.isPositionedByUser && old.height == edges.height
-        && old.viewport == edges.viewport && old.offset != edges.offset) {
-        if follow != edges.atBottom { follow = edges.atBottom }
-      }
-    }
-    .onScrollGeometryChange(for: Int.self) { geometry in
-      guard geometry.containerSize.width >= 720, userTurns.count >= 4 else { return 0 }
-      let range = max(1, geometry.contentSize.height + geometry.contentInsets.top
-        + geometry.contentInsets.bottom - geometry.containerSize.height)
-      let fraction = (geometry.contentOffset.y + geometry.contentInsets.top) / range
-      return Int((min(1, max(0, fraction)) * CGFloat(min(28, userTurns.count) - 1)).rounded())
-    } action: { _, tick in
-      if scrollTracker.activeTick != tick { scrollTracker.activeTick = tick }
-    }
-    .onScrollPhaseChange { _, next, context in
-      if isUserScroll && next == .idle {
-        follow = ScrollEdges(context.geometry).atBottom
-      }
-      phase = next
-    }
-    .onChange(of: follow) { _, following in
-      if following && !isUserScroll { position.scrollTo(id: Target.bottom, anchor: .bottom) }
-    }
-    .onChange(of: scrollToBottomNonce) { _, _ in
-      position.scrollTo(id: Target.bottom, anchor: .bottom)
-    }
     .overlay(alignment: .leading) {
       if userTurns.count >= 4 {
         GeometryReader { geometry in
           if geometry.size.width >= 720 {
-            TrackedTurnRail(tracker: scrollTracker, messages: messages, turns: userTurns,
+            TrackedTurnRail(tracker: scrollTracker, turns: userTurns,
               highlightedMessageID: highlightedMessageID, follow: follow, jumpTo: jumpTo)
               .frame(maxHeight: .infinity)
               .padding(.bottom, composerDockHeight)
@@ -1478,33 +1614,757 @@ private struct TranscriptScroll<Row: View>: View {
         }
       }
     }
-    .onChange(of: resolvedJump, initial: true) { _, request in
-      if let request { position.scrollTo(id: request.messageID, anchor: .top) }
+  }
+}
+
+@MainActor private final class TranscriptTableView: NSTableView {
+  override var canBecomeKeyView: Bool { false }
+  override func accessibilityRole() -> NSAccessibility.Role? { .group }
+  override func accessibilitySubrole() -> NSAccessibility.Subrole? { nil }
+
+  // Expose the messages themselves without asking AppKit for virtual table rows.
+  private var visibleMessages: [Any] {
+    let range = rows(in: visibleRect)
+    guard range.length > 0 else { return [] }
+    let cells = (range.location..<NSMaxRange(range)).compactMap {
+      view(atColumn: 0, row: $0, makeIfNecessary: false)
+    }
+    return NSAccessibility.unignoredChildren(from: cells)
+  }
+
+  override func accessibilityChildren() -> [Any]? { visibleMessages }
+  override func accessibilityVisibleChildren() -> [Any]? { visibleMessages }
+
+  override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+    if let view = responder as? NSView, view.isDescendant(of: self) { return true }
+    return super.validateProposedFirstResponder(responder, for: event)
+  }
+}
+
+private enum TranscriptMetrics {
+  static let actionHeight: CGFloat = 22
+  static let actionGap: CGFloat = 4
+
+  static func contentWidth(_ width: CGFloat) -> CGFloat {
+    max(1, min(Theme.Metrics.readingWidth, width - 2 * Theme.Metrics.gutter))
+  }
+}
+
+/// A stream owns no hosting view. Its one-shot observation captures only a weak
+/// view reference and a generation, so detaching a recycled cell ends the loop.
+@MainActor private final class TranscriptLiveReply: NSView {
+  private let label = NSTextField(wrappingLabelWithString: "")
+  private let dot = CALayer()
+  private let workspace: WorkspaceClient
+  private let messageID: UUID
+  private let fallback: String
+  private let contentWidth: CGFloat
+  private let spacingAfter: CGFloat
+  private let pendingLabel: String
+  private let heightChanged: @MainActor (CGFloat) -> Void
+  private var generation = 0
+  private var displayedText: String?
+  private var textHeight: CGFloat = 0
+
+  override var isFlipped: Bool { true }
+
+  init(row: EquatableTranscriptRow, width: CGFloat, heightChanged: @escaping @MainActor (CGFloat) -> Void) {
+    workspace = row.workspace
+    messageID = row.message.id
+    fallback = row.message.bubbles.last?.text ?? row.message.text
+    contentWidth = TranscriptMetrics.contentWidth(width)
+    spacingAfter = row.spacingAfter
+    let stage = row.activity?.stage
+    pendingLabel = stage == .thinking ? "正在思考" : stage?.label ?? "正在思考"
+    self.heightChanged = heightChanged
+    super.init(frame: .zero)
+    autoresizingMask = [.width, .height]
+    label.isEditable = false
+    label.isSelectable = true
+    label.isBordered = false
+    label.drawsBackground = false
+    label.lineBreakMode = .byWordWrapping
+    label.maximumNumberOfLines = 0
+    label.cell?.wraps = true
+    label.setAccessibilityRole(.staticText)
+    addSubview(label)
+    wantsLayer = true
+    dot.actions = ["hidden": NSNull(), "position": NSNull(), "backgroundColor": NSNull()]
+    dot.bounds.size = CGSize(width: 7, height: 7)
+    dot.cornerRadius = 3.5
+    dot.opacity = 0.56
+    dot.isHidden = true
+    layer?.addSublayer(dot)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateDotColor()
+  }
+
+  private func updateDotColor() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      dot.backgroundColor = NSColor(Theme.Palette.textPrimary).cgColor
     }
   }
 
-  private var resolvedJump: TranscriptJump? {
-    guard let jump, messages.contains(where: { $0.id == jump.messageID }) else { return nil }
-    return jump
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    generation &+= 1
+    dot.removeAllAnimations()
+    guard window != nil else { return }
+    displayedText = nil
+    observeText(generation)
   }
 
-  private var isUserScroll: Bool { phase == .interacting || phase == .decelerating }
+  private func observeText(_ version: Int) {
+    guard generation == version, window != nil else { return }
+    let source = withObservationTracking {
+      workspace.liveStreamingText(for: messageID, fallback: fallback)
+    } onChange: { [weak self] in
+      // Observation fires on willSet. Read and re-arm after the mutation.
+      Task { @MainActor [weak self] in self?.observeText(version) }
+    }
+    let clean = assistantDisplayText(source)
+    let text = clean.contains(where: { !$0.isWhitespace }) ? clean : ""
+    guard displayedText != text else { return }
+    let wasPending = displayedText?.isEmpty
+    displayedText = text
+    if text.isEmpty {
+      updateDotColor()
+      label.attributedStringValue = NSAttributedString(string: pendingLabel, attributes: [
+        .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(Theme.Palette.textSecondary),
+      ])
+      dot.isHidden = false
+      if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 0.26
+        pulse.toValue = 0.86
+        pulse.duration = Theme.Motion.dot / 2
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        dot.add(pulse, forKey: "pulse")
+      }
+    } else {
+      if wasPending == true {
+        dot.removeAllAnimations()
+        dot.isHidden = true
+      }
+      label.attributedStringValue = Self.styled(text)
+    }
+    let labelWidth = text.isEmpty ? max(1, contentWidth - 15) : contentWidth
+    let measured = ceil(label.sizeThatFits(NSSize(width: labelWidth, height: .greatestFiniteMagnitude)).height)
+    if wasPending != text.isEmpty || abs(textHeight - measured) > 0.5 {
+      textHeight = measured
+      needsLayout = true
+      let bodyHeight = text.isEmpty ? max(22, measured) : measured
+      heightChanged(bodyHeight + TranscriptMetrics.actionGap + TranscriptMetrics.actionHeight + spacingAfter)
+    }
+  }
 
-  private struct ScrollEdges: Equatable {
-    let offset: CGFloat
-    let height: CGFloat
-    let viewport: CGFloat
-    let atBottom: Bool
+  override func layout() {
+    super.layout()
+    let x = (bounds.width - contentWidth) / 2
+    let pending = displayedText?.isEmpty == true
+    let indent: CGFloat = pending ? 15 : 0
+    label.frame = NSRect(x: x + indent, y: pending ? max(0, (22 - textHeight) / 2) : 0,
+      width: max(1, contentWidth - indent), height: textHeight)
+    if pending { dot.position = CGPoint(x: x + 3.5, y: 11) }
+  }
 
-    init(_ geometry: ScrollGeometry) {
-      offset = geometry.contentOffset.y + geometry.contentInsets.top
-      height = geometry.contentSize.height
-      viewport = geometry.containerSize.height
-      atBottom = geometry.contentSize.height + geometry.contentInsets.bottom
-        - geometry.visibleRect.maxY <= 24
+  private static let bodyFont = NSFont.systemFont(ofSize: Theme.Typography.bodySize)
+  private static let paragraph: NSParagraphStyle = {
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = Theme.Typography.bodyLineSpacing
+    style.lineBreakMode = .byWordWrapping
+    return style
+  }()
+
+  private static func styled(_ text: String) -> NSAttributedString {
+    let base: [NSAttributedString.Key: Any] = [
+      .font: bodyFont, .paragraphStyle: paragraph, .foregroundColor: NSColor(Theme.Palette.textPrimary),
+    ]
+    // Leave fenced blocks intact until the full Markdown renderer takes over.
+    guard text.utf8.contains(where: {
+      $0 == UInt8(ascii: "*") || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "`")
+    }),
+      !text.contains("```"),
+      let inline = try? AttributedString(markdown: text,
+        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    else { return NSAttributedString(string: text, attributes: base) }
+    let result = NSMutableAttributedString()
+    for run in inline.runs {
+      var attributes = base
+      let intent = run.inlinePresentationIntent ?? []
+      if intent.contains(.code) {
+        attributes[.font] = NSFont.monospacedSystemFont(ofSize: Theme.Typography.inlineCodeSize, weight: .regular)
+        attributes[.foregroundColor] = NSColor(Theme.Palette.inlineCodeText)
+        attributes[.backgroundColor] = NSColor(Theme.Palette.inlineCodeFill)
+      } else {
+        var font = intent.contains(.stronglyEmphasized)
+          ? NSFont.systemFont(ofSize: Theme.Typography.bodySize, weight: .semibold) : bodyFont
+        if intent.contains(.emphasized) {
+          font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        }
+        attributes[.font] = font
+      }
+      result.append(NSAttributedString(string: String(inline[run.range].characters), attributes: attributes))
+    }
+    return result
+  }
+}
+
+@MainActor private final class TranscriptRowCellView: NSTableCellView {
+  override var canBecomeKeyView: Bool { false }
+  static let reuseID = NSUserInterfaceItemIdentifier("TranscriptRow")
+  private struct Measurement: Equatable {
+    let fingerprint: Int
+    let size: CGSize
+  }
+  private var host: NSHostingView<AnyView>?
+  private var live: TranscriptLiveReply?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    identifier = Self.reuseID
+    setAccessibilityElement(false)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  override func prepareForReuse() {
+    live?.removeFromSuperview()
+    live = nil
+    super.prepareForReuse()
+  }
+
+  func update(_ row: EquatableTranscriptRow, width: CGFloat, fingerprint: Int, isNewest: Bool,
+    heightChanged: @escaping @MainActor (CGFloat) -> Void) {
+    let wasLive = live != nil
+    live?.removeFromSuperview()
+    live = nil
+    if row.usesLiveLabel {
+      host?.removeFromSuperview()
+      host = nil
+      let reply = TranscriptLiveReply(row: row, width: width, heightChanged: heightChanged)
+      reply.frame = bounds
+      live = reply
+      addSubview(reply)
+      return
     }
 
-    var offTop: Bool { offset > 1 }
+    let isNew = !wasLive && isNewest && Date.now.timeIntervalSince(row.message.createdAt) < 2
+    let content = AnyView(
+      row.equatable().frame(width: width).fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: Measurement.self, of: {
+          Measurement(fingerprint: fingerprint, size: $0.size)
+        }) { heightChanged($0.size.height) }
+        .gEntrance(isNew: isNew)
+        .id(row.message.id)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    )
+    if let host {
+      host.rootView = content
+    } else {
+      let host = NSHostingView(rootView: content)
+      host.safeAreaRegions = []
+      host.sizingOptions = []
+      host.frame = bounds
+      host.autoresizingMask = [.width, .height]
+      self.host = host
+      addSubview(host)
+    }
+  }
+}
+
+private extension EquatableTranscriptRow {
+  // Keep the full view for rows with their own chrome or a structured timeline.
+  var usesLiveLabel: Bool {
+    message.role == .assistant && message.run?.status == .running
+      && message.run?.steps.isEmpty == true && message.run?.errorMessage == nil
+      && !message.isWorkerTask && message.artifacts.isEmpty && message.attachments.isEmpty
+      && !message.isProactive && message.reaction == nil && message.bubbles.count <= 1
+      && message.bubbles.first?.rows.isEmpty != false
+      && !showSpeakerIdentity && !dateDivider && !showUnreadDivider && handoff == nil && !isHighlighted
+  }
+}
+
+private struct AppKitTranscriptScrollView: NSViewRepresentable {
+  let threadID: UUID
+  let rows: [EquatableTranscriptRow]
+  let jump: TranscriptJump?
+  @Binding var follow: Bool
+  @Binding var scrolled: Bool
+  let scrollToBottomNonce: Int
+  let turnCount: Int
+  let tracker: TranscriptScrollTracker
+  let bottomClearance: CGFloat
+  let onSelectionChange: (QuoteSelection?) -> Void
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.drawsBackground = false
+    scroll.borderType = .noBorder
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
+    scroll.automaticallyAdjustsContentInsets = false
+    scroll.contentInsets = NSEdgeInsets(top: 14, left: 0, bottom: bottomClearance, right: 0)
+    scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+
+    let table = TranscriptTableView()
+    table.style = .plain
+    table.rowSizeStyle = .custom
+    table.headerView = nil
+    table.backgroundColor = .clear
+    table.selectionHighlightStyle = .none
+    table.focusRingType = .none
+    table.intercellSpacing = .zero
+    table.usesAutomaticRowHeights = false
+    table.gridStyleMask = []
+    table.floatsGroupRows = false
+    table.autoresizingMask = [.width]
+    table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+    let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Transcript"))
+    column.minWidth = 0
+    column.resizingMask = .autoresizingMask
+    table.addTableColumn(column)
+    scroll.documentView = table
+    context.coordinator.attach(scroll, table: table)
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.update(self)
+  }
+
+  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    coordinator.detach()
+  }
+
+  @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    private struct CachedHeightEntry {
+      let width: CGFloat
+      let contentFingerprint: Int
+      var height: CGFloat
+      var measured = false
+    }
+
+    private weak var scroll: NSScrollView?
+    private weak var table: NSTableView?
+    private let probe = TranscriptSelectionProbe.Probe()
+    private var parent: AppKitTranscriptScrollView
+    private var rows: [EquatableTranscriptRow] = []
+    private var indexes: [UUID: Int] = [:]
+    private var fingerprints: [Int] = []
+    private var heightCache: [UUID: CachedHeightEntry] = [:]
+    private var pendingHeights: [UUID: CGFloat] = [:]
+    private var revision = 0
+    private var width: CGFloat = 0
+    private var viewport = CGSize.zero
+    private var appliedJump: TranscriptJump?
+    private var following = false
+    private var isLiveScrolling = false
+    private var changingLayout = false
+    private var initialPositionPending = false
+    private var viewportUpdateQueued = false
+    private var refreshRail = false
+
+    init(_ parent: AppKitTranscriptScrollView) {
+      self.parent = parent
+      super.init()
+    }
+
+    func attach(_ scroll: NSScrollView, table: NSTableView) {
+      self.scroll = scroll
+      self.table = table
+      table.delegate = self
+      table.dataSource = self
+      // A zero-size sibling of the rows always has the correct enclosing scroll
+      // view, even when the first and last cells have both been recycled.
+      table.addSubview(probe)
+      probe.onChange = parent.onSelectionChange
+      let clip = scroll.contentView
+      clip.postsBoundsChangedNotifications = true
+      clip.postsFrameChangedNotifications = true
+      let center = NotificationCenter.default
+      center.addObserver(self, selector: #selector(boundsChanged),
+        name: NSView.boundsDidChangeNotification, object: clip)
+      center.addObserver(self, selector: #selector(viewportResized),
+        name: NSView.frameDidChangeNotification, object: clip)
+      center.addObserver(self, selector: #selector(startScrolling),
+        name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+      center.addObserver(self, selector: #selector(endScrolling),
+        name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    }
+
+    func detach() {
+      NotificationCenter.default.removeObserver(self)
+      probe.disconnect()
+      probe.onChange = nil
+      table?.delegate = nil
+      table?.dataSource = nil
+      scroll = nil
+      table = nil
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+      let cell = tableView.makeView(withIdentifier: TranscriptRowCellView.reuseID, owner: nil)
+        as? TranscriptRowCellView ?? TranscriptRowCellView(frame: .zero)
+      configure(cell, at: row)
+      return cell
+    }
+
+    private func configure(_ cell: TranscriptRowCellView, at index: Int) {
+      let row = rows[index]
+      let id = row.message.id, fingerprint = fingerprints[index], measuredWidth = width
+      // A mounted AppKit label may report its size synchronously, before
+      // NSTableView has associated the view with a row.
+      _ = rowHeight(at: index)
+      let live = row.usesLiveLabel
+      cell.update(row, width: width, fingerprint: fingerprint, isNewest: index == rows.count - 1) {
+        [weak self] height in
+        guard let self, self.width == measuredWidth, self.indexes[id] == index,
+          self.fingerprints[index] == fingerprint, let cached = self.heightCache[id],
+          height.isFinite, height > 0 else { return }
+        let height = max(24, height)
+        let tolerance: CGFloat = live || cached.measured ? 0.5 : 1.5
+        guard abs(height - cached.height) > tolerance else {
+          self.pendingHeights.removeValue(forKey: id)
+          self.heightCache[id]?.height = height
+          self.heightCache[id]?.measured = true
+          return
+        }
+        self.rowHeightDidChange(messageID: id, height: height)
+      }
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+      rowHeight(at: row)
+    }
+
+    private func rowHeight(at row: Int) -> CGFloat {
+      let model = rows[row]
+      let id = model.message.id, fingerprint = fingerprints[row]
+      if let cached = heightCache[id], cached.width == width,
+        cached.contentFingerprint == fingerprint { return cached.height }
+
+      let height = estimatedHeight(for: model, width: TranscriptMetrics.contentWidth(width))
+      heightCache[id] = CachedHeightEntry(width: width, contentFingerprint: fingerprint, height: height)
+      return height
+    }
+
+    // Sample at most 256 bytes. Counting graphemes or scanning the whole
+    // Markdown document here makes opening a thread scale with its byte size.
+    private func estimatedHeight(for row: EquatableTranscriptRow, width: CGFloat) -> CGFloat {
+      let message = row.message
+      let user = message.role == .user
+      let bytes = message.text.utf8
+      let sample = bytes.prefix(256)
+      var breaks = 0, pipes = 0, ticks = 0, fences = 0, nonASCII = 0
+      for byte in sample {
+        if byte == 10 { breaks += 1 }
+        if byte == 124 { pipes += 1 }
+        if byte >= 128 { nonASCII += 1 }
+        ticks = byte == 96 ? ticks + 1 : 0
+        if ticks == 3 { fences += 1 }
+      }
+      let scale = CGFloat(bytes.count) / CGFloat(max(1, sample.count))
+      let available = max(40, user ? min(width, Theme.Metrics.bubbleMax) - 28 : width)
+      // A CJK glyph typically occupies three UTF-8 bytes and one em.
+      let units = CGFloat(sample.count - nonASCII) * 0.5 + CGFloat(nonASCII) / 3
+      let wrapped = units * scale * Theme.Typography.bodySize / available
+      let lines = max(1, ceil(max(wrapped, 1 + CGFloat(breaks) * scale)))
+      var height = 18 + (lines - 1) * (18 + Theme.Typography.bodyLineSpacing)
+      if user { height += 18 }
+      if !user {
+        height += CGFloat((fences + 1) / 2) * 40
+        if pipes >= 4 { height += CGFloat(breaks + 1) * 9 }
+        if !message.traceRows.isEmpty { height += 32 }
+      }
+      if row.dateDivider { height += 21 + Theme.Metrics.turnSpacing }
+      if row.showUnreadDivider { height += 20 + Theme.Metrics.turnSpacing }
+      if row.handoff != nil { height += 22 + Theme.Metrics.turnSpacing }
+      if row.showSpeakerIdentity { height += user ? 17 : 30 }
+      if !message.attachments.isEmpty { height += 112 }
+      if message.quotedMessage != nil { height += 44 }
+      return height + TranscriptMetrics.actionGap + TranscriptMetrics.actionHeight + row.spacingAfter
+    }
+
+    func update(_ next: AppKitTranscriptScrollView) {
+      guard let scroll, let table else { return }
+      changingLayout = true
+      defer { changingLayout = false }
+      let previous = parent
+      parent = next
+      probe.onChange = next.onSelectionChange
+      let insetChanged = scroll.contentInsets.bottom != next.bottomClearance
+      if insetChanged {
+        scroll.contentInsets = NSEdgeInsets(top: 14, left: 0, bottom: next.bottomClearance, right: 0)
+      }
+      let size = scroll.contentView.bounds.size
+      // Don't measure history at the zero width proposed during installation.
+      guard size.width > 1, size.height > 1 else { return }
+      let firstLayout = width == 0
+      let resized = size != viewport
+      viewport = size
+      let targetWidth = min(size.width, Theme.Metrics.readingWidth + 2 * Theme.Metrics.gutter)
+      let reflow = abs(width - targetWidth) > 0.5
+      if reflow {
+        width = targetWidth
+        pendingHeights.removeAll()
+      }
+      if abs(table.tableColumns[0].width - size.width) > 0.5 {
+        table.tableColumns[0].width = size.width
+      }
+
+      let oldCount = rows.count
+      let reset = firstLayout || previous.threadID != next.threadID || next.rows.count < oldCount
+        || rows.indices.contains { rows[$0].message.id != next.rows[$0].message.id }
+      let appended = next.rows.count > oldCount
+      var heightChanged = false
+      revision &+= 1
+      if reset {
+        rows = next.rows
+        indexes = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($1.message.id, $0) })
+        fingerprints = Array(repeating: revision, count: rows.count)
+        heightCache.removeAll(keepingCapacity: true)
+        pendingHeights.removeAll()
+        table.reloadData()
+      } else {
+        // Equality covers the whole presentation (including neighbor spacing,
+        // retry state and highlights). Version only changed content so cache
+        // lookups never hash long Markdown strings or attachment data.
+        var changed: [(index: Int, oldHeight: CGFloat?)] = []
+        for index in rows.indices where rows[index] != next.rows[index] {
+          let id = rows[index].message.id
+          let cached = heightCache[id]
+          changed.append((index, cached?.height))
+          fingerprints[index] = revision
+          pendingHeights.removeValue(forKey: id)
+          // Keep the last measured size until the replacement content reports
+          // its own. A temporary estimate here would bounce the bottom twice.
+          if let cached, cached.width == width, cached.measured,
+            table.view(atColumn: 0, row: index, makeIfNecessary: false) != nil {
+            heightCache[id] = CachedHeightEntry(width: width, contentFingerprint: revision, height: cached.height)
+          }
+        }
+        rows = next.rows
+        if appended {
+          let additions = oldCount..<rows.count
+          for index in additions {
+            indexes[rows[index].message.id] = index
+            fingerprints.append(revision)
+          }
+          table.insertRows(at: IndexSet(integersIn: additions), withAnimation: [])
+        }
+        if reflow {
+          let range = table.rows(in: table.visibleRect)
+          for index in range.location..<NSMaxRange(range) {
+            updateVisibleCell(at: index)
+          }
+          noteHeights(IndexSet(integersIn: rows.indices))
+        } else if !changed.isEmpty {
+          var resizedRows = IndexSet()
+          for (index, old) in changed {
+            updateVisibleCell(at: index)
+            let height = tableView(table, heightOfRow: index)
+            if let old, abs(height - old) <= 0.5 { continue }
+            resizedRows.insert(index)
+          }
+          heightChanged = !resizedRows.isEmpty
+          noteHeights(resizedRows)
+        }
+      }
+
+      let snap = next.follow && (!following || reset || appended || resized || insetChanged
+        || previous.scrollToBottomNonce != next.scrollToBottomNonce || heightChanged)
+      following = next.follow
+      let jump = next.jump.flatMap { indexes[$0.messageID] == nil ? nil : $0 }
+      let shouldJump = jump != nil && jump != appliedJump
+      appliedJump = jump
+      if shouldJump, let jump, let index = indexes[jump.messageID] {
+        scrollToRow(index, animated: !firstLayout)
+      } else if snap {
+        scrollToBottom()
+      }
+      // AppKit can restore the clip origin while installing its document view.
+      // Recheck the initial position once after that first layout finishes.
+      if firstLayout { initialPositionPending = true }
+      queueViewportUpdate(rail: reset || appended || resized || shouldJump || snap)
+    }
+
+    private func updateVisibleCell(at index: Int) {
+      if let cell = table?.view(atColumn: 0, row: index, makeIfNecessary: false) as? TranscriptRowCellView {
+        configure(cell, at: index)
+      }
+    }
+
+    private func rowHeightDidChange(messageID: UUID, height: CGFloat) {
+      let wasEmpty = pendingHeights.isEmpty
+      pendingHeights[messageID] = height
+      // Never enter NSTableView layout recursively from a SwiftUI layout callback.
+      if wasEmpty {
+        DispatchQueue.main.async { [weak self] in self?.flushHeights() }
+      }
+    }
+
+    private func flushHeights() {
+      guard !pendingHeights.isEmpty, table != nil else { return }
+      var changed = IndexSet()
+      for (id, height) in pendingHeights {
+        guard let index = indexes[id], let cached = heightCache[id],
+          cached.contentFingerprint == fingerprints[index], cached.width == width,
+          abs(cached.height - height) > 0.5 else { continue }
+        heightCache[id]?.height = height
+        heightCache[id]?.measured = true
+        changed.insert(index)
+      }
+      pendingHeights.removeAll(keepingCapacity: true)
+      guard !changed.isEmpty else { return }
+      changingLayout = true
+      noteHeights(changed)
+      if parent.follow { scrollToBottom() }
+      changingLayout = false
+      queueViewportUpdate(rail: true)
+    }
+
+    private func noteHeights(_ changed: IndexSet) {
+      guard let table, let scroll, !changed.isEmpty else { return }
+      let clip = scroll.contentView
+      // Preserve the first visible row's screen position when estimates above
+      // it are corrected. Followers are pinned to the new bottom by the caller.
+      let first = parent.follow ? -1 : table.row(at: NSPoint(x: 0, y: max(0, clip.bounds.minY)))
+      let anchor = first >= 0 ? table.rect(ofRow: first).minY - clip.bounds.minY : nil
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0
+        table.noteHeightOfRows(withIndexesChanged: changed)
+        if let anchor {
+          var target = clip.bounds
+          target.origin.y = table.rect(ofRow: first).minY - anchor
+          let point = clip.constrainBoundsRect(target).origin
+          if abs(point.y - clip.bounds.minY) > 0.5 {
+            clip.scroll(to: point)
+            scroll.reflectScrolledClipView(clip)
+          }
+        }
+      }
+    }
+
+    private var documentHeight: CGFloat {
+      guard let table, !rows.isEmpty else { return 0 }
+      return table.rect(ofRow: rows.count - 1).maxY
+    }
+
+    private func scrollToBottom() {
+      guard let scroll else { return }
+      let clip = scroll.contentView
+      let bottom = documentHeight + scroll.contentInsets.bottom - clip.bounds.height
+      let y = max(-scroll.contentInsets.top, bottom)
+      guard abs(clip.bounds.minY - y) > 0.5 else { return }
+      clip.scroll(to: NSPoint(x: 0, y: y))
+      scroll.reflectScrolledClipView(clip)
+    }
+
+    private func scrollToRow(_ index: Int, animated: Bool) {
+      guard let scroll, let table else { return }
+      let clip = scroll.contentView
+      var target = clip.bounds
+      target.origin.y = table.rect(ofRow: index).minY - scroll.contentInsets.top
+      let point = clip.constrainBoundsRect(target).origin
+      if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = 0.18
+          clip.animator().setBoundsOrigin(point)
+        } completionHandler: { [weak self] in
+          DispatchQueue.main.async { self?.queueViewportUpdate(rail: true) }
+        }
+      } else {
+        clip.scroll(to: point)
+        scroll.reflectScrolledClipView(clip)
+      }
+    }
+
+    @objc private func viewportResized() {
+      guard !changingLayout, let scroll, scroll.contentView.bounds.size != viewport else { return }
+      update(parent)
+    }
+
+    @objc private func startScrolling() {
+      initialPositionPending = false
+      isLiveScrolling = true
+    }
+
+    @objc private func endScrolling() {
+      isLiveScrolling = false
+      queueViewportUpdate(rail: true)
+    }
+
+    @objc private func boundsChanged() {
+      guard !changingLayout, let scroll else { return }
+      let clip = scroll.contentView
+      guard viewport == clip.bounds.size else {
+        viewportResized()
+        return
+      }
+      let event = NSApp.currentEvent
+      let user = isLiveScrolling || (event?.window === scroll.window
+        && (event?.type == .scrollWheel || event?.type == .leftMouseDragged))
+      if user {
+        initialPositionPending = false
+        let atBottom = documentHeight + scroll.contentInsets.bottom - clip.bounds.maxY <= 28
+        if parent.follow != atBottom { parent.follow = atBottom }
+      }
+      queueViewportUpdate(rail: user)
+    }
+
+    // SwiftUI bindings must not be written inside updateNSView. Coalesce
+    // AppKit's bounds notifications and publish only actual viewport changes.
+    private func queueViewportUpdate(rail: Bool) {
+      refreshRail = refreshRail || rail
+      guard !viewportUpdateQueued else { return }
+      viewportUpdateQueued = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let scroll, let table else { return }
+        if initialPositionPending {
+          initialPositionPending = false
+          changingLayout = true
+          if parent.follow { scrollToBottom() }
+          else if let appliedJump, let index = indexes[appliedJump.messageID] {
+            scrollToRow(index, animated: false)
+          }
+          changingLayout = false
+        }
+        viewportUpdateQueued = false
+        let visible = scroll.contentView.bounds
+        let offset = visible.minY + scroll.contentInsets.top
+        let offTop = offset > 1
+        if parent.scrolled != offTop { parent.scrolled = offTop }
+        let tracker = parent.tracker
+        defer { refreshRail = false }
+        guard parent.turnCount >= 4, visible.width >= 720,
+          refreshRail || tracker.visibleIDs.isEmpty else { return }
+        let range = table.rows(in: table.visibleRect)
+        let visibleRows = range.length > 0 ? rows[range.location..<NSMaxRange(range)] : rows[0..<0]
+        let ids = Set(visibleRows.map { $0.message.id })
+        if tracker.visibleIDs != ids { tracker.visibleIDs = ids }
+        let sequence = visibleRows.last?.message.sequence
+        if tracker.visibleSequence != sequence { tracker.visibleSequence = sequence }
+        let extent = max(1, documentHeight + scroll.contentInsets.top
+          + scroll.contentInsets.bottom - visible.height)
+        let tick = Int((min(1, max(0, offset / extent)) * CGFloat(min(28, parent.turnCount) - 1)).rounded())
+        if tracker.activeTick != tick { tracker.activeTick = tick }
+      }
+    }
   }
 }
 
@@ -1802,10 +2662,15 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
   private var isBusy: Bool { store.workspaceIsBusy(threadID) }
 
-  private var localChat: Bool { thread.kind == .direct && bot?.runtime == .local }
+  // Enter must only consult the in-memory catalog. conversation(_:) can fetch a
+  // SwiftData snapshot if the thread box has not been populated yet.
+  private var localChat: Bool {
+    guard let cached = workspace.thread(threadID) else { return false }
+    return workspace.bot(of: cached)?.runtime == .local
+  }
 
   private var canSend: Bool {
-    if thread.archived { return false }
+    guard workspace.thread(threadID)?.archived == false else { return false }
     let hasText = draft.hasNonEmptyText
     if let editingQueuedID,
       let queued = queuedMessages.first(where: { $0.id == editingQueuedID })
@@ -1829,8 +2694,7 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
 
   private var activeTrigger: ComposerTriggerMatch? {
-    guard !thread.archived, editingQueuedID == nil,
-      let match = draft.trigger
+    guard let match = draft.trigger, editingQueuedID == nil, !thread.archived
     else { return nil }
     if localChat && match.kind != .slash { return nil }
     if let dismissed = dismissedTrigger,
@@ -2156,8 +3020,8 @@ private struct T3ConversationComposer<Accessory: View>: View {
   }
 
   private func submitOrSave() {
-    guard canSend else { return }
     if editingQueuedID != nil {
+      guard canSend else { return }
       saveQueuedEdit()
     } else {
       sendDraft()
@@ -2170,32 +3034,38 @@ private struct T3ConversationComposer<Accessory: View>: View {
       openModelPicker = true
       return
     }
-    historyIndex = nil
-    savedDraftBeforeHistory = ""
     let prompt = draft.text
+    let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     let attachments = pending
     let replyTo = replyingTo
-    let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
-    // Empty the composer on this turn so the next frame does not wait on SwiftData.
+    guard !text.isEmpty || !attachments.isEmpty else { return }
+    historyIndex = nil
+    savedDraftBeforeHistory = ""
     pending = []
     attachmentError = nil
     replyingTo = nil
     draft.updateFromEditor("", cursorUTF16: 0)
     editorController.clearAfterSend()
     onFollowLatest()
-    let result = workspace.apply(.send(
-      threadID: threadID, prompt: prompt,
-      attachments: attachments.map(WorkspacePendingAttachment.init), replyTo: replyTo,
-      preservingDraft: false), id: commandID)
-    guard result.succeeded else {
-      draft.text = prompt
-      pending = attachments
-      replyingTo = replyTo
-      editorController.setTextAndMoveCursorToEnd(prompt)
-      onError(result.errorMessage ?? store.errorMessage ?? "未能发送消息。")
+
+    @MainActor func restore(_ message: String) {
+      // A rejection arrives on a later turn. Preserve any intervening edits.
+      let current = draft.text
+      let restored = current.isEmpty || current == text || current == prompt
+        ? prompt : [prompt, current].filter { !$0.isEmpty }.joined(separator: "\n")
+      draft.text = restored
+      editorController.setText(restored, moveCursorToEnd: true, notify: false)
+      let existing = Set(pending.map(\.id))
+      pending = attachments.filter { !existing.contains($0.id) } + pending
+      if replyingTo == nil { replyingTo = replyTo }
+      workspace.persistDraft(in: threadID, debounced: true)
+      onError(message)
       store.errorMessage = nil
-      return
     }
+    let scheduled = workspace.sendOptimistic(
+      threadID: threadID, prompt: text, attachments: attachments,
+      replyTo: replyTo, preservingDraft: false, onError: restore)
+    if !scheduled { restore("未能发送消息。") }
   }
 
   private func steerDraft() {
@@ -2850,6 +3720,7 @@ struct LocalFilePreviewItem: Identifiable, Equatable {
 
 /// Same spoken-text cleanup `MessageView` uses for settled replies, including think-tag stripping.
 private func assistantDisplayText(_ source: String) -> String {
+  guard source.utf8.contains(UInt8(ascii: "<")) else { return source }
   var text = source
   while let start = text.range(of: "<think>", options: [.caseInsensitive]),
     let end = text.range(of: "</think>", options: [.caseInsensitive], range: start.upperBound..<text.endIndex)
@@ -2912,6 +3783,28 @@ private struct MessageView: View {
       source: source, isStreaming: streaming, workspaceRoot: workspaceRoot,
       onOpenImage: { openImage(ImageLightboxItem(url: $0, title: $1, workspaceRoot: workspaceRoot)) },
       onOpenFile: { openFile(LocalFilePreviewItem(target: $0)) })
+  }
+
+  @ViewBuilder
+  private func streamingReplyOrThinking(fallbackText: String, showsPendingWhenEmpty: Bool) -> some View {
+    let pendingLabel = activity?.stage.label ?? "正在思考"
+    VStack(alignment: .leading, spacing: 0) {
+      if showsPendingWhenEmpty {
+        LiveStreamingSpokenGate(
+          workspace: workspace, messageID: message.id, fallbackText: fallbackText,
+          snapshotSpoken: fallbackText.contains { !$0.isWhitespace }
+        ) { spoken in
+          if !spoken {
+            GrokThinkingStatus(label: pendingLabel)
+          }
+        }
+      }
+      LiveStreamingReplyLeaf(
+        workspace: workspace, messageID: message.id, fallbackText: fallbackText,
+        workspaceRoot: workspaceRoot, startedAt: activity?.startedAt,
+        pendingLabel: pendingLabel, showsPendingWhenEmpty: false,
+        onOpenImage: openImage, onOpenFile: openFile)
+    }
   }
 
   let message: WorkspaceMessage
@@ -2984,7 +3877,12 @@ private struct MessageView: View {
               }
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
-            .background(Theme.Palette.bubbleUser, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(Theme.Palette.bubbleUser, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble, style: .continuous))
+            .overlay {
+              RoundedRectangle(cornerRadius: Theme.Metrics.radiusBubble, style: .continuous)
+                .strokeBorder(Theme.Palette.bubbleUserBorder, lineWidth: 0.5)
+                .allowsHitTesting(false)
+            }
             .frame(maxWidth: Theme.Metrics.bubbleMax, alignment: .trailing)
           }
           if showSpeakerIdentity { announcedTimestamp }
@@ -3044,24 +3942,15 @@ private struct MessageView: View {
                       .equatable()
                   }
                   if running && bubble.id == turns.last?.id {
-                    LiveStreamingReplyLeaf(
-                      workspace: workspace, messageID: message.id,
-                      fallbackText: bubble.text, workspaceRoot: workspaceRoot,
-                      startedAt: activity?.startedAt,
-                      pendingLabel: activity?.stage.label ?? "正在思考",
-                      showsPendingWhenEmpty: !hasSpoken,
-                      onOpenImage: openImage, onOpenFile: openFile)
+                    streamingReplyOrThinking(
+                      fallbackText: bubble.text, showsPendingWhenEmpty: !hasSpoken)
                   } else if spoken {
                     replyBody(assistantDisplayText(bubble.text), streaming: false)
                   }
                 }
               }
             } else if running {
-              LiveStreamingReplyLeaf(
-                workspace: workspace, messageID: message.id, fallbackText: message.text,
-                workspaceRoot: workspaceRoot, startedAt: activity?.startedAt,
-                pendingLabel: activity?.stage.label ?? "正在思考",
-                showsPendingWhenEmpty: true, onOpenImage: openImage, onOpenFile: openFile)
+              streamingReplyOrThinking(fallbackText: message.text, showsPendingWhenEmpty: true)
             }
           }
           if running && !message.isWorkerTask {
@@ -3129,20 +4018,20 @@ private struct MessageView: View {
   var body: some View {
     // Keep a dedicated 22pt row even while unhovered so hovering never shifts or obscures text,
     // without building Menu/ShareLink subviews for every idle message in the transcript.
-    VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
+    VStack(alignment: isUser ? .trailing : .leading, spacing: TranscriptMetrics.actionGap) {
       messageContent
       Group {
         if hovering || voiceOver {
           actions
-            .padding(.horizontal, 6).frame(height: 22)
-            .background(Theme.Palette.canvas.opacity(0.94), in: Capsule())
-            .overlay { Capsule().strokeBorder(Theme.Palette.hairlineStrong, lineWidth: 0.5) }
+            .padding(.horizontal, 6).frame(height: TranscriptMetrics.actionHeight)
+            .background(Theme.Palette.surfaceRaised.opacity(0.94), in: Capsule())
+            .overlay { Capsule().strokeBorder(Theme.Palette.hairline, lineWidth: 0.5) }
             .transition(.opacity)
         } else {
-          Color.clear.frame(height: 22)
+          Color.clear.frame(height: TranscriptMetrics.actionHeight)
         }
       }
-      .frame(height: 22)
+      .frame(height: TranscriptMetrics.actionHeight)
       .gAnimation(Theme.Motion.ease(Theme.Motion.hoverReveal), value: hovering)
     }
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)

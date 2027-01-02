@@ -1,7 +1,5 @@
+import Darwin
 import Foundation
-import MLX
-import MLXLLM
-import MLXLMCommon
 
 public struct LocalMLXStatus: Sendable {
   public let installed: Bool
@@ -10,82 +8,58 @@ public struct LocalMLXStatus: Sendable {
   public let busy: Bool
 }
 
-enum LocalMLXError: LocalizedError {
-  case busy, missing, invalid(String), tooLong, empty
-  var errorDescription: String? {
+package enum LocalMLXError: LocalizedError {
+  case busy, missing, invalid(String), tooLong, empty, unavailable, disconnected, worker(String)
+  package var errorDescription: String? {
     switch self {
     case .busy: "本地模型正在使用中，请稍后重试。"
     case .missing: "请在设置中下载 Qwen3 4B 本地模型。"
     case .invalid(let name): "本地模型文件 \(name) 校验失败，请重新下载。"
     case .tooLong: "输入过长，请缩短后重试。"
+    case .unavailable: "找不到本地模型辅助程序，请重新安装 Loki。"
+    case .disconnected: "本地模型进程意外退出，请重试。"
+    case .worker(let reason): reason
     case .empty: "请输入文字。"
     }
   }
 }
 
-enum LocalMLXPrefixCachePlan: Equatable {
-  case fresh
-  case reuse(keep: Int, trim: Int)
-
-  init(cachedTokens: [Int], promptTokens: [Int], cacheOffset: Int?, canTrim: Bool) {
-    guard !promptTokens.isEmpty, !cachedTokens.isEmpty, cacheOffset == cachedTokens.count else {
-      self = .fresh
-      return
-    }
-    var common = 0
-    while common < min(cachedTokens.count, promptTokens.count),
-      cachedTokens[common] == promptTokens[common] { common += 1 }
-    // TokenIterator needs a nonempty suffix to compute the first logits.
-    let keep = min(common, promptTokens.count - 1)
-    let trim = cachedTokens.count - keep
-    self = trim == 0 || canTrim ? .reuse(keep: keep, trim: trim) : .fresh
-  }
-
-  /// A failed or partial trim invalidates the whole cache.
-  func apply(to cache: [KVCache]) -> Int? {
-    guard case .reuse(let keep, let trim) = self, !cache.isEmpty,
-      cache.allSatisfy({ $0.offset == keep + trim }) else { return nil }
-    if trim > 0 {
-      // MLXLMCommon 2.31.3's trimPromptCache only calls cache.first?.trim.
-      guard canTrimPromptCache(cache), trimPromptCache(cache, numTokens: trim) == trim else { return nil }
-      for layer in cache.dropFirst() where layer.offset != keep {
-        guard layer.offset == keep + trim, layer.trim(trim) == trim else { return nil }
-      }
-    }
-    return cache.allSatisfy { $0.offset == keep } ? keep : nil
-  }
-}
-
-/// One set of weights and one exact token prefix per process.
 public actor LocalMLX {
   public static let shared = LocalMLX()
   private let files: LocalMLXFiles
-  private var container: ModelContainer?
   private var progress: Double?
   private var downloadID: UUID?
   private var downloadTask: Task<Void, Error>?
   private var activeGeneration: Task<Void, Never>?
-  private var loadingTask: Task<ModelContainer, Error>?
-  private var cachedModelID: String?
-  private var cachedTokens: [Int] = []
-  private var cachedKVCache: [KVCache] = []
-  private var hasWarmedShaders = false
-  private var warmingShaders = false
+  private var warming: Task<Void, Never>?
+  private var warmed = false
+  private var loaded = false
+  public private(set) var memoryBytes = 0
+  private var process: MLXWorkerProcess?
+  private let executable: @Sendable () throws -> URL
+  private let idleTimeout: Duration
+  private var pending: Pending?
+  private var stopping: Task<Void, Never>?
+  private var removing = false
   private var generating: Bool { activeGeneration != nil }
   private var idle: Task<Void, Never>?
   private var pressure: (any DispatchSourceMemoryPressure)?
 
-  init(files: LocalMLXFiles = .init()) {
+  init(files: LocalMLXFiles = .init(), idleTimeout: Duration = .seconds(300),
+    executable: @escaping @Sendable () throws -> URL = MLXWorkerProcess.locate) {
     self.files = files
+    self.idleTimeout = idleTimeout
+    self.executable = executable
   }
 
   public func status() async -> LocalMLXStatus {
-    LocalMLXStatus(installed: files.installed, loaded: container != nil, progress: progress,
+    if let process, !process.isRunning { disconnect(process) }
+    return LocalMLXStatus(installed: files.installed, loaded: loaded, progress: progress,
       busy: generating || downloadTask != nil)
   }
 
   public func download() async throws {
-    guard downloadTask == nil, !generating else { throw LocalMLXError.busy }
+    guard downloadTask == nil, !generating, stopping == nil, !removing else { throw LocalMLXError.busy }
     let id = UUID()
     downloadID = id
     progress = 0
@@ -111,130 +85,169 @@ public actor LocalMLX {
   public func cancelDownload() async { downloadTask?.cancel() }
 
   public func remove() async throws {
-    guard downloadTask == nil, !generating else { throw LocalMLXError.busy }
+    guard downloadTask == nil, !generating, stopping == nil, !removing else { throw LocalMLXError.busy }
+    removing = true
+    defer { removing = false }
     await unload()
     try files.remove()
   }
 
   public func unload() async {
-    guard !generating else { return }
-    loadingTask?.cancel()
-    loadingTask = nil
-    clearPromptCache()
-    hasWarmedShaders = false
-    guard container != nil else { return }
-    idle?.cancel()
-    idle = nil
-    pressure?.cancel()
-    pressure = nil
-    container = nil
-    Memory.clearCache()
-  }
-
-  private func clearPromptCache() {
-    cachedModelID = nil
-    cachedTokens = []
-    cachedKVCache = []
-  }
-
-  private static func parameters(maxTokens: Int) -> GenerateParameters {
-    GenerateParameters(maxTokens: maxTokens, temperature: 0.7, topP: 0.8, topK: 20)
-  }
-
-  /// Exercise both prompt and single-token decode kernels without touching chat state.
-  public func prewarm() async {
-    guard !Task.isCancelled, !hasWarmedShaders, !warmingShaders, loadingTask == nil,
-      downloadTask == nil, !generating, files.installed else { return }
-    do {
-      let loaded = try await model()
-      guard container === loaded, !generating, downloadTask == nil else { return }
-      warmingShaders = true
-      defer {
-        warmingShaders = false
-        if container === loaded, !generating { scheduleIdleUnload() }
-      }
-      try await loaded.perform { context in
-        try Task.checkCancellation()
-        let parameters = Self.parameters(maxTokens: 1)
-        let cache = context.model.newCache(parameters: parameters)
-        defer { MLX.Stream().synchronize() }
-        var iterator = try TokenIterator(input: LMInput(tokens: MLXArray([0, 1])),
-          model: context.model, cache: cache, parameters: parameters)
-        try Task.checkCancellation()
-        _ = iterator.next()
-      }
-      try Task.checkCancellation()
-      if container === loaded { hasWarmedShaders = true }
-    } catch {
-      // Best effort: actual generate() will surface any real error.
+    if let stopping { return await stopping.value }
+    warming?.cancel()
+    activeGeneration?.cancel()
+    guard let process else { return }
+    disconnect(process, error: CancellationError())
+    let task = Task {
+      await process.shutdown()
+      stopping = nil
     }
+    stopping = task
+    await task.value
+  }
+
+  public func prewarm() async {
+    guard !Task.isCancelled, !warmed, warming == nil, stopping == nil,
+      downloadTask == nil, !removing, !generating, files.installed else { return }
+    idle?.cancel()
+    let task = Task {
+      defer {
+        warming = nil
+        if !generating { scheduleIdleUnload() }
+      }
+      // Best effort. A real turn reports any model or worker error.
+      try? await request(.prewarm)
+    }
+    warming = task
+    await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
   }
 
   private func scheduleIdleUnload() {
     idle?.cancel()
-    guard container != nil else { return }
-    idle = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(300)) } catch { return }
-      await self?.unload()
+    guard process != nil else { return }
+    idle = Task { [weak self, idleTimeout] in
+      do { try await Task.sleep(for: idleTimeout) } catch { return }
+      await self?.unloadIfIdle()
     }
   }
 
-  private func model() async throws -> ModelContainer {
-    if let container { return container }
-    if let loading = loadingTask {
-      return try await loading.value
+  private func unloadIfIdle() async {
+    guard !Task.isCancelled, !generating else { return }
+    await unload()
+  }
+
+  private struct Pending {
+    let id: String
+    let output: AsyncThrowingStream<String, Error>.Continuation?
+    let completion: CheckedContinuation<Void, Error>
+  }
+
+  private func connect() throws -> MLXWorkerProcess {
+    if let process {
+      if process.isRunning { return process }
+      disconnect(process)
     }
-    let files = self.files
-    let task = Task<ModelContainer, Error> {
-      try await files.verifyFastDetached()
-      try Task.checkCancellation()
-      Memory.cacheLimit = 128 * 1024 * 1024
-      return try await LLMModelFactory.shared.loadContainer(
-        configuration: .init(directory: files.directory))
-    }
-    loadingTask = task
-    do {
-      let model = try await withTaskCancellationHandler {
-        try await task.value
-      } onCancel: {
-        task.cancel()
+    let worker = try MLXWorkerProcess(executable: executable())
+    process = worker
+    Task { [weak self, weak worker, events = worker.events] in
+      for await response in events {
+        guard let self, let worker else { return }
+        await self.receive(response, from: worker)
       }
-      guard loadingTask == task else { throw CancellationError() }
-      loadingTask = nil
-      container = model
-      if pressure == nil {
-        let monitor = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
-        monitor.setEventHandler { [weak self] in Task { await self?.unload() } }
-        monitor.resume()
-        pressure = monitor
-      }
-      return model
-    } catch {
-      if loadingTask == task { loadingTask = nil }
-      throw error
+      if let worker { await self?.disconnect(worker) }
     }
+    let monitor = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
+    monitor.setEventHandler { [weak self] in Task { await self?.unloadIfIdle() } }
+    monitor.resume()
+    pressure = monitor
+    return worker
+  }
+
+  private func disconnect(_ worker: MLXWorkerProcess, error: Error = LocalMLXError.disconnected) {
+    guard process === worker else { return }
+    process = nil
+    pressure?.cancel()
+    pressure = nil
+    idle?.cancel()
+    idle = nil
+    loaded = false
+    warmed = false
+    memoryBytes = 0
+    pending?.completion.resume(throwing: error)
+    pending = nil
+  }
+
+  private func request(_ operation: MLXRequest.Operation, messages: [[String: String]]? = nil,
+    output: AsyncThrowingStream<String, Error>.Continuation? = nil) async throws {
+    try Task.checkCancellation()
+    let worker = try connect()
+    let request = MLXRequest(op: operation, modelID: MLXRequest.model, directory: files.directory.path,
+      messages: messages, maxTokens: messages == nil ? nil : 2048, temperature: messages == nil ? nil : 0.7)
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        pending = Pending(id: request.id, output: output, completion: continuation)
+        worker.send(request)
+      }
+    } onCancel: {
+      Task { await self.cancel(request.id, on: worker) }
+    }
+  }
+
+  private func cancel(_ id: String, on worker: MLXWorkerProcess) {
+    guard process === worker, pending?.id == id else { return }
+    worker.send(MLXRequest(op: .cancel, requestID: id))
+    // Wait for the original terminal event before accepting a new turn.
+    // Bound that wait if Metal is wedged.
+    Task {
+      try? await Task.sleep(for: .seconds(3))
+      guard pending?.id == id else { return }
+      await unload()
+    }
+  }
+
+  private func receive(_ response: MLXResponse, from worker: MLXWorkerProcess) {
+    guard process === worker, let pending, pending.id == response.id else { return }
+    if let bytes = response.memoryBytes { memoryBytes = bytes }
+    switch response.event {
+    case .ready:
+      loaded = true
+      if pending.output != nil { return }
+      warmed = true
+    case .token:
+      if let text = response.text { pending.output?.yield(text) }
+      return
+    case .done:
+      break
+    case .error:
+      self.pending = nil
+      pending.completion.resume(throwing: LocalMLXError.worker(response.message ?? "本地模型生成失败，请重试。"))
+      return
+    }
+    self.pending = nil
+    pending.completion.resume()
   }
 
   public func generate(messages: [[String: String]]) async throws -> AsyncThrowingStream<String, Error> {
     try Task.checkCancellation()
     // A stopped turn may still be unwinding when the next queued turn arrives.
-    while let activeGeneration {
-      await activeGeneration.value
+    while let task = stopping ?? activeGeneration {
+      await task.value
       try Task.checkCancellation()
     }
-    guard downloadTask == nil else { throw LocalMLXError.busy }
+    guard downloadTask == nil, !removing else { throw LocalMLXError.busy }
     guard files.installed else { throw LocalMLXError.missing }
     let history = try Self.bounded(messages)
     idle?.cancel()
     let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
     let worker = Task {
       do {
-        try await infer(history, output: continuation)
+        await warming?.value
+        try Task.checkCancellation()
+        try await request(.infer, messages: history, output: continuation)
         try Task.checkCancellation()
         generationFinished()
         continuation.finish()
       } catch {
-        clearPromptCache()
         generationFinished()
         continuation.finish(throwing: error)
       }
@@ -268,7 +281,7 @@ public actor LocalMLX {
 
   /// Qwen3 adds this empty block when generating with thinking disabled, but
   /// strips it from historical replies unless reasoning_content is explicit.
-  static func templateMessages(_ history: [[String: String]]) -> [[String: String]] {
+  package static func templateMessages(_ history: [[String: String]]) -> [[String: String]] {
     history.map { message in
       guard message["role"] == "assistant", let content = message["content"],
         !content.contains("</think>") else { return message }
@@ -278,90 +291,140 @@ public actor LocalMLX {
       return formatted
     }
   }
+}
 
-  private func infer(_ history: [[String: String]],
-    output: AsyncThrowingStream<String, Error>.Continuation) async throws {
-    let model = try await model()
-    try Task.checkCancellation()
-    var messages = Self.templateMessages(history)
-    let firstTurn = history.first?["role"] == "system" ? 1 : 0
-    while true {
-      let input = try await model.prepare(input: UserInput(messages: messages,
-        additionalContext: ["enable_thinking": false]))
-      try Task.checkCancellation()
-      if input.text.tokens.size <= 8192 {
-        let tokens = input.text.tokens.asArray(Int32.self).map(Int.init)
-        guard !tokens.isEmpty else { throw LocalMLXError.empty }
-        try await decode(tokens, model: model, output: output)
-        return
-      }
-      guard messages.count > firstTurn + 1 else { throw LocalMLXError.tooLong }
-      messages.remove(at: firstTurn)
-      if messages[firstTurn]["role"] == "assistant" { messages.remove(at: firstTurn) }
+// One UTF-8 JSON object per LF. Only the engine imports MLX.
+package struct MLXRequest: Codable, Sendable {
+  package enum Operation: String, Codable { case prewarm, infer, cancel, unload, ping, shutdown }
+  package static let model = RuntimeCapabilities.localModel.id
+  package var id = UUID().uuidString
+  package let op: Operation
+  package var modelID: String?
+  package var directory: String?
+  package var messages: [[String: String]]?
+  package var maxTokens: Int?
+  package var temperature: Float?
+  package var requestID: String?
+}
+
+package struct MLXResponse: Codable, Sendable {
+  package enum Event: String, Codable { case ready, token, done, error }
+  package struct Metrics: Codable, Sendable {
+    package let promptTokens, reusedTokens, generatedTokens, layers: Int
+    package init(promptTokens: Int, reusedTokens: Int, generatedTokens: Int, layers: Int) {
+      self.promptTokens = promptTokens
+      self.reusedTokens = reusedTokens
+      self.generatedTokens = generatedTokens
+      self.layers = layers
     }
   }
+  package let id: String
+  package let event: Event
+  package let memoryBytes: Int?
+  package let text: String?
+  package let metrics: Metrics?
+  package let message: String?
 
-  // KVCache isn't Sendable. The actor relinquishes its only references before
-  // perform, and reacquires them only after the iterator and Metal stream drain.
-  private struct CacheTransfer: @unchecked Sendable {
-    let layers: [KVCache]
-  }
-
-  private func decode(_ prompt: [Int], model: ModelContainer,
-    output: AsyncThrowingStream<String, Error>.Continuation) async throws {
-    let modelID = await model.configuration.name
-    if cachedModelID != modelID { clearPromptCache() }
-    let plan = LocalMLXPrefixCachePlan(cachedTokens: cachedTokens, promptTokens: prompt,
-      cacheOffset: cachedKVCache.first?.offset, canTrim: canTrimPromptCache(cachedKVCache))
-    let keep = plan.apply(to: cachedKVCache)
-    let previous = CacheTransfer(layers: keep == nil ? [] : cachedKVCache)
-    clearPromptCache()
-    let (completed, allTokens) = try await model.perform { context in
-      try Task.checkCancellation()
-      let parameters = Self.parameters(maxTokens: 2048)
-      let cache = previous.layers.isEmpty ? context.model.newCache(parameters: parameters) : previous.layers
-      let input = LMInput(tokens: MLXArray(Array(prompt.dropFirst(keep ?? 0))))
-      let tokens = try Self.streamTokens(prompt, input: input, context: context,
-        cache: cache, parameters: parameters, output: output)
-      return (CacheTransfer(layers: cache), tokens)
-    }
-    try Task.checkCancellation()
-    guard let offset = completed.layers.first?.offset, offset >= prompt.count,
-      offset <= allTokens.count, completed.layers.allSatisfy({ $0.offset == offset }) else { return }
-    cachedModelID = modelID
-    cachedTokens = Array(allTokens.prefix(offset))
-    cachedKVCache = completed.layers
-  }
-
-  private static func streamTokens(_ prompt: [Int], input: LMInput, context: ModelContext,
-    cache: [KVCache], parameters: GenerateParameters,
-    output: AsyncThrowingStream<String, Error>.Continuation) throws -> [Int] {
-    // Match MLXLMCommon's text stream, but retain raw IDs including the terminal
-    // token. next() feeds the returned ID into KV before sampling its successor.
-    defer { MLX.Stream().synchronize() }
-    var iterator = try TokenIterator(input: input, model: context.model, cache: cache, parameters: parameters)
-    let tokenizer = context.tokenizer
-    var stops = context.configuration.eosTokenIds
-    if let eos = tokenizer.eosTokenId { stops.insert(eos) }
-    for token in context.configuration.extraEOSTokens {
-      if let id = tokenizer.convertTokenToId(token) { stops.insert(id) }
-    }
-    var detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
-    let processor = ToolCallProcessor(format: context.configuration.toolCallFormat ?? .json)
-    var allTokens = prompt
-    while !Task.isCancelled, let token = iterator.next() {
-      try Task.checkCancellation()
-      allTokens.append(token)
-      if token == tokenizer.unknownTokenId || stops.contains(token) { break }
-      detokenizer.append(token: token)
-      if let chunk = detokenizer.next(), let text = processor.processChunk(chunk),
-        case .terminated = output.yield(text) { throw CancellationError() }
-    }
-    try Task.checkCancellation()
-    return allTokens
+  package init(id: String, event: Event, memoryBytes: Int? = nil, text: String? = nil,
+    metrics: Metrics? = nil, message: String? = nil) {
+    self.id = id
+    self.event = event
+    self.memoryBytes = memoryBytes
+    self.text = text
+    self.metrics = metrics
+    self.message = message
   }
 }
 
-private extension LocalMLXFiles {
-  @concurrent func verifyFastDetached() async throws { try verifyFast() }
+final class MLXWorkerProcess: Sendable {
+  private let child = Process()
+  private let input: FileHandle
+  private let writer = DispatchQueue(label: "Loki.MLX.stdin")
+  let events: AsyncStream<MLXResponse>
+  var isRunning: Bool { child.isRunning }
+
+  static func locate() throws -> URL {
+    let bundle = Bundle.main.bundleURL
+    let helper = "LokiMLXWorker"
+    var candidates = [bundle.appending(path: "Contents/Helpers/").appending(path: helper)]
+    // An installed app must never execute a binary from a user's working directory.
+    if bundle.pathExtension != "app" {
+      let binary = URL(filePath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+      let root = URL(filePath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+      candidates += [binary.deletingLastPathComponent(), bundle.deletingLastPathComponent(),
+        root.appending(path: ".build/debug"), root.appending(path: ".build/release")]
+        .map { $0.appending(path: helper) }
+    }
+    guard let url = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) })
+    else { throw LocalMLXError.unavailable }
+    return url
+  }
+
+  init(executable: URL) throws {
+    let incoming = Pipe(), outgoing = Pipe()
+    input = incoming.fileHandleForWriting
+    let output = outgoing.fileHandleForReading
+    guard fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) == 0,
+      fcntl(input.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0 else { throw LocalMLXError.unavailable }
+    child.executableURL = executable
+    child.standardInput = incoming
+    child.standardOutput = outgoing
+    child.standardError = FileHandle.standardError
+    let (stream, continuation) = AsyncStream<MLXResponse>.makeStream()
+    events = stream
+    try child.run()
+    DispatchQueue(label: "Loki.MLX.stdout").async { [child] in
+      defer { continuation.finish() }
+      let decoder = JSONDecoder()
+      var buffer = Data()
+      var chunk = [UInt8](repeating: 0, count: 16384)
+      while true {
+        let n = chunk.withUnsafeMutableBytes { Darwin.read(output.fileDescriptor, $0.baseAddress, $0.count) }
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { return }
+        buffer.append(contentsOf: chunk.prefix(n))
+        while let end = buffer.firstIndex(of: 10) {
+          guard let event = try? decoder.decode(MLXResponse.self, from: buffer[..<end]) else {
+            if child.isRunning { child.terminate() }
+            return
+          }
+          continuation.yield(event)
+          buffer.removeSubrange(...end)
+        }
+        guard buffer.count <= 1024 * 1024 else {
+          if child.isRunning { child.terminate() }
+          return
+        }
+      }
+    }
+  }
+
+  func send(_ request: MLXRequest) {
+    writer.async { [child, input] in
+      do {
+        var data = try JSONEncoder().encode(request)
+        data.append(10)
+        try input.write(contentsOf: data)
+      } catch {
+        if child.isRunning { child.terminate() }
+      }
+    }
+  }
+
+  func shutdown() async {
+    send(MLXRequest(op: .unload))
+    send(MLXRequest(op: .shutdown))
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [child] in
+      if child.isRunning { child.terminate() }
+    }
+    await withCheckedContinuation { completion in
+      DispatchQueue.global().async { [child] in
+        child.waitUntilExit()
+        completion.resume()
+      }
+    }
+  }
+
+  deinit { try? input.close() }
 }

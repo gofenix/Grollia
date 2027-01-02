@@ -4,12 +4,12 @@ import SwiftUI
 
 enum Theme {
   enum Palette {
-    static let canvas = adaptive(light: 0xFCFCFC, dark: 0x111111)
-    static let sidebar = adaptive(light: 0xF5F5F5, dark: 0x171717)
-    static let inspector = adaptive(light: 0xFAFAFA, dark: 0x161616)
-    static let surface = adaptive(light: 0xF4F4F4, dark: 0x1B1B1B)
-    static let surfaceRaised = adaptive(light: 0xFFFFFF, dark: 0x222222)
-    static let codeSurface = adaptive(light: 0xF6F6F7, dark: 0x151617)
+    static let canvas = adaptive(light: 0xFCFCFC, dark: 0x0E0E10)
+    static let sidebar = adaptive(light: 0xF4F4F5, dark: 0x141416)
+    static let inspector = adaptive(light: 0xFAFAFA, dark: 0x131315)
+    static let surface = adaptive(light: 0xF3F3F5, dark: 0x19191C)
+    static let surfaceRaised = adaptive(light: 0xFFFFFF, dark: 0x202024)
+    static let codeSurface = adaptive(light: 0xF6F6F8, dark: 0x141417)
     static var inlineCodeText: Color { textSecondary }
     static let inlineCodeFill = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.055, 0.085))
     static let selection = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.075, 0.11))
@@ -21,11 +21,20 @@ enum Theme {
     static let menuShadowContact = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.06, 0.28))
     static let glassTint = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.72, 0.04))
     static let bubbleAssistant = adaptive(light: 0xEFEFEF, dark: 0x232323)
-    static let bubbleUser = adaptive(light: 0x1C1C1C, dark: 0x383838)
+    static let bubbleUser = adaptive(light: 0x161618, dark: 0x2A2A2E)
+    static let bubbleUserBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.04, 0.10))
     static let composer = adaptive(light: 0xFFFFFF, dark: 0x1B1B1B)
     static let composerControl = adaptive(light: 0xEFEFEF, dark: 0x353535)
     static let composerShadow = Color.black.opacity(0.08)
     static let composerRestingBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.08, 0.10))
+    static let composerGlassFill = adaptive(light: 0xFFFFFF, dark: 0x1A1A1D, alpha: (0.84, 0.80))
+    static let composerGlassBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.09, 0.11))
+    static let composerGlassFocusBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.20, 0.22))
+    static let composerSpecularTop = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, alpha: (0.90, 0.12))
+    static let composerShadowAmbient = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.065, 0.42))
+    static let composerShadowContact = adaptive(light: 0x000000, dark: 0x000000, alpha: (0.045, 0.24))
+    static let sidebarSelectedLight = Color.white
+    static let sidebarSelectedBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.07, 0.09))
     static let onBubble = Color.white
 
     static let hairline = adaptive(light: 0x000000, dark: 0xFFFFFF, alpha: (0.075, 0.085))
@@ -70,12 +79,12 @@ enum Theme {
   }
 
   enum Typography {
-    static let bodySize: CGFloat = 14
-    static let bodyLineSpacing: CGFloat = 5
+    static let bodySize: CGFloat = 14.5
+    static let bodyLineSpacing: CGFloat = 5.5
 
-    static let h1 = Font.system(size: 20, weight: .semibold)
-    static let h2 = Font.system(size: 16, weight: .semibold)
-    static let h3 = Font.system(size: 14.5, weight: .semibold)
+    static let h1 = Font.system(size: 21, weight: .semibold)
+    static let h2 = Font.system(size: 17, weight: .semibold)
+    static let h3 = Font.system(size: 15, weight: .semibold)
     static let headerTitle = Font.system(size: 13.5, weight: .semibold)
     static let body = Font.system(size: bodySize)
     static let byline = Font.system(size: 12.5, weight: .medium)
@@ -111,13 +120,13 @@ enum Theme {
     static let radiusRow: CGFloat = 9
     static let radiusBlock: CGFloat = 10
     static let radiusCard: CGFloat = 12
-    static let radiusBubble: CGFloat = 16
+    static let radiusBubble: CGFloat = 18
     static let radiusReply: CGFloat = 16
-    static let radiusInlineCode: CGFloat = 4
-    static let radiusCode: CGFloat = 8
-    static let radiusComposer: CGFloat = 18
+    static let radiusInlineCode: CGFloat = 5
+    static let radiusCode: CGFloat = 12
+    static let radiusComposer: CGFloat = 22
 
-    static let turnSpacing: CGFloat = 18
+    static let turnSpacing: CGFloat = 22
     static let sameSenderSpacing: CGFloat = 4
     static let consecutiveReplySpacing: CGFloat = 4
     static let bubbleSpacing: CGFloat = 4

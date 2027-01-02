@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// Immutable snapshot. All network access is confined to install().
-struct LocalMLXFiles: Sendable {
+package struct LocalMLXFiles: Sendable {
   struct Asset: Sendable {
     let name: String
     let bytes: Int64
@@ -47,8 +47,8 @@ struct LocalMLXFiles: Sendable {
     Asset(name: "model.safetensors", bytes: 2263022529, digest: "e240c0bdc0ebb0681bf0da0f98d9719fd6ebe269a3633f81542c13e81345651d"),
   ]
 
-  let directory: URL
-  init(directory: URL = URL.applicationSupportDirectory.appending(path: "Grollia/Models/Qwen3-4B-4bit")) {
+  package let directory: URL
+  package init(directory: URL = URL.applicationSupportDirectory.appending(path: "Grollia/Models/Qwen3-4B-4bit")) {
     self.directory = directory
   }
 
@@ -91,7 +91,7 @@ struct LocalMLXFiles: Sendable {
 
   /// Avoid re-hashing the 2.26 GB safetensors file on every cold load when stat metadata
   /// matches the post-SHA-256 verification receipt.
-  func verifyFast() throws {
+  package func verifyFast() throws {
     guard installed else { throw LocalMLXError.missing }
     if let current = currentManifest(in: directory),
       let data = try? Data(contentsOf: directory.appending(path: Self.manifestName)),

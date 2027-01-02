@@ -75,6 +75,8 @@ public struct WorkspaceAttachment: Identifiable, Equatable, Sendable, Codable {
   public var relativePath: String
   public var byteCount: Int
   public var createdAt: Date
+  /// Available only while the optimistic row has no file on disk.
+  public var previewData: Data? = nil
   public var isImage: Bool { mimeType.hasPrefix("image/") }
   public var url: URL { AttachmentStore.root.appending(path: relativePath) }
 }
@@ -380,8 +382,57 @@ public struct WorkspaceBotSettings: Equatable, Sendable, Codable {
 }
 
 public enum WorkspaceCommandBody: Equatable, Sendable, Codable {
+  // HostRuntime pattern-matches a five-field send. Keep that shape and the legacy
+  // Boolean wire representation for commands without preallocated message IDs.
+  public struct SendOptions: Equatable, Sendable, Codable {
+    public let preservingDraft: Bool
+    public let userMessageID: UUID?
+    public let assistantMessageID: UUID?
+
+    fileprivate init(preservingDraft: Bool, userMessageID: UUID?, assistantMessageID: UUID?) {
+      self.preservingDraft = preservingDraft
+      self.userMessageID = userMessageID
+      self.assistantMessageID = assistantMessageID
+    }
+
+    private enum CodingKeys: CodingKey { case preservingDraft, userMessageID, assistantMessageID }
+    public init(from decoder: Decoder) throws {
+      if let flag = try? decoder.singleValueContainer().decode(Bool.self) {
+        self.init(preservingDraft: flag, userMessageID: nil, assistantMessageID: nil)
+        return
+      }
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      self.init(preservingDraft: try values.decode(Bool.self, forKey: .preservingDraft),
+        userMessageID: try values.decodeIfPresent(UUID.self, forKey: .userMessageID),
+        assistantMessageID: try values.decodeIfPresent(UUID.self, forKey: .assistantMessageID))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      if userMessageID == nil && assistantMessageID == nil {
+        var value = encoder.singleValueContainer()
+        try value.encode(preservingDraft)
+        return
+      }
+      var values = encoder.container(keyedBy: CodingKeys.self)
+      try values.encode(preservingDraft, forKey: .preservingDraft)
+      try values.encodeIfPresent(userMessageID, forKey: .userMessageID)
+      try values.encodeIfPresent(assistantMessageID, forKey: .assistantMessageID)
+    }
+  }
+
+  private enum SendCodingKeys: String, CodingKey {
+    case threadID, prompt, attachments, replyTo, options = "preservingDraft"
+  }
   case send(threadID: UUID, prompt: String, attachments: [WorkspacePendingAttachment],
-    replyTo: UUID?, preservingDraft: Bool)
+    replyTo: UUID?, options: SendOptions)
+
+  public static func send(threadID: UUID, prompt: String, attachments: [WorkspacePendingAttachment],
+    replyTo: UUID?, preservingDraft: Bool, userMessageID: UUID? = nil, assistantMessageID: UUID? = nil
+  ) -> Self {
+    .send(threadID: threadID, prompt: prompt, attachments: attachments, replyTo: replyTo,
+      options: SendOptions(preservingDraft: preservingDraft, userMessageID: userMessageID,
+        assistantMessageID: assistantMessageID))
+  }
   case steer(threadID: UUID, prompt: String)
   case cancelReply(threadID: UUID)
   case archive(threadID: UUID, archived: Bool)

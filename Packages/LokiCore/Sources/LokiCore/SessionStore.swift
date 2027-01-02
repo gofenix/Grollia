@@ -277,7 +277,7 @@ import SwiftData
   }
   @ObservationIgnored private var pendingStream: [UUID: BufferedReply] = [:]
   @ObservationIgnored private var streamUIFlushScheduled = false
-  private let streamUIInterval: TimeInterval = 0.05
+  private let streamUIInterval: TimeInterval = 0.066
   private let flushInterval: TimeInterval = 2
   @ObservationIgnored var composerDrafts: [UUID: ComposerDraftContent] = [:]
   /// An empty in-memory draft is authoritative and must not resurrect the saved draft.
@@ -595,7 +595,7 @@ import SwiftData
 
   @discardableResult public func send(_ prompt: String, in thread: ChatThread,
     attachments pending: [AttachmentStore.Pending] = [], replyingTo: UUID? = nil,
-    preservingDraft: Bool = false) -> Bool {
+    preservingDraft: Bool = false, userMessageID: UUID? = nil, assistantMessageID: UUID? = nil) -> Bool {
     let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     // Image-only messages are valid.
     guard !(text.isEmpty && pending.isEmpty), !thread.archived else { return false }
@@ -604,6 +604,16 @@ import SwiftData
         preservingDraft: preservingDraft)
     }
     guard let agent = thread.agent else { return false }
+    // Message.id is unique. Never let a replay under a different command ID
+    // upsert an existing turn, even if it belongs to another conversation.
+    if let userMessageID, userMessageID == assistantMessageID || fetchMessage(userMessageID) != nil {
+      errorMessage = "消息 ID 已存在。"
+      return false
+    }
+    if let assistantMessageID, fetchMessage(assistantMessageID) != nil {
+      errorMessage = "消息 ID 已存在。"
+      return false
+    }
     let runtime = agent.runtime
     if let replyingTo, let source = thread.messages.first(where: { $0.id == replyingTo }),
       source.isLocalChat != (runtime == .local) {
@@ -622,11 +632,13 @@ import SwiftData
       }
       do {
         let user = Message(role: .user, text: text, sequence: nextSequence(in: thread))
+        if let userMessageID { user.id = userMessageID }
         guard let response = try applyExplicitCommand(text, in: thread, sourceIDs: [user.id]) else { return false }
         user.sequence = nextSequence(in: thread)
         user.delivery = .handled
         thread.messages.append(user)
         let reply = Message(role: .assistant, text: response, sequence: nextSequence(in: thread))
+        if let assistantMessageID { reply.id = assistantMessageID }
         thread.messages.append(reply)
         thread.updatedAt = .now
         if !preservingDraft {
@@ -690,6 +702,7 @@ import SwiftData
     guard let stored = storeAttachments(pending) else { return rejectInput() }
     let sequence = prior.map { ($0.messages.last?.sequence ?? -1) + 1 } ?? nextSequence(in: thread)
     let user = Message(role: .user, text: runtime == .local ? text : visible, sequence: sequence)
+    if let userMessageID { user.id = userMessageID }
     if runtime == .local { user.senderRuntime = RuntimeKind.local.rawValue }
     user.attachments = stored
     user.replyToID = replyingTo
@@ -704,7 +717,8 @@ import SwiftData
     }
     // Stage the origin before any guest or room can call back.
     let direct = mentionedAgents.isEmpty && mentionedGroups.isEmpty
-    let saved = direct ? drain(thread, unsavedInput: user, prior: prior) : save()
+    let saved = direct ? drain(thread, unsavedInput: user, prior: prior,
+      assistantMessageID: assistantMessageID) : save()
     guard saved else {
       for attachment in stored { AttachmentStore.remove(attachment) }
       return false
@@ -820,7 +834,7 @@ import SwiftData
   /// Rebuild only completed local pairs. A queued input may precede the previous
   /// assistant in sequence order, so use the persisted source links for pairing.
   private func startLocalChat(_ input: Message, in thread: ChatThread, agent: Agent,
-    prior: WorkspaceConversation?, replySequence: Int?) -> Bool {
+    prior: WorkspaceConversation?, replySequence: Int?, assistantMessageID: UUID? = nil) -> Bool {
     discardResident(thread)
     let redacted = Set(((try? context.fetch(FetchDescriptor<WikiRedaction>())) ?? []).map(\.messageID))
     let reset = thread.runtimeSession(for: RuntimeKind.local.rawValue)?.cursor ?? -1
@@ -856,7 +870,8 @@ import SwiftData
         local.first { $0.id == id }
       }, files: [])
     }
-    let reply = newAssistantMessage(in: thread, agent: agent, sequence: replySequence)
+    let reply = newAssistantMessage(in: thread, agent: agent, sequence: replySequence,
+      id: assistantMessageID)
     reply.sourceMessageIDs = [input.id]
     let run = Run(status: .running)
     reply.run = run
@@ -876,7 +891,7 @@ import SwiftData
 
   @discardableResult
   func drain(_ thread: ChatThread, unsavedInput: Message? = nil,
-    prior: WorkspaceConversation? = nil) -> Bool {
+    prior: WorkspaceConversation? = nil, assistantMessageID: UUID? = nil) -> Bool {
     // A busy host still queues its input in the same transaction.
     func saveQueuedInput() -> Bool { unsavedInput == nil || save() }
     let replySequence = unsavedInput.map { $0.sequence + 1 }
@@ -898,7 +913,8 @@ import SwiftData
       return saveQueuedInput()
     }
     if agent.runtime == .local {
-      return startLocalChat(first, in: thread, agent: agent, prior: prior, replySequence: replySequence)
+      return startLocalChat(first, in: thread, agent: agent, prior: prior, replySequence: replySequence,
+        assistantMessageID: first.id == unsavedInput?.id ? assistantMessageID : nil)
     }
     guard let binary = directBinary(agent.runtime, in: thread) else { return saveQueuedInput() }
     let runtime = agent.runtime
@@ -922,7 +938,8 @@ import SwiftData
       thread.contextCursor = -1
       history = HandoffHistory(messages: [], runtime: runtime, sessionID: nil)
     }
-    let reply = newAssistantMessage(in: thread, agent: agent, sequence: replySequence)
+    let reply = newAssistantMessage(in: thread, agent: agent, sequence: replySequence,
+      id: assistantMessageID)
     reply.sourceMessageIDs = incoming.map(\.id)
     let run = Run(status: .running)
     run.cliSessionID = concurrent ? nil : thread.cliSessionID
@@ -1126,8 +1143,10 @@ import SwiftData
     return "Background tasks in this conversation:\n" + summaries.joined(separator: "\n\n")
   }
 
-  func newAssistantMessage(in thread: ChatThread, agent: Agent, sequence: Int? = nil) -> Message {
+  func newAssistantMessage(in thread: ChatThread, agent: Agent, sequence: Int? = nil,
+    id: UUID? = nil) -> Message {
     let message = Message(role: .assistant, text: "", sequence: sequence ?? nextSequence(in: thread))
+    if let id { message.id = id }
     message.senderName = agent.name
     message.senderModel = agent.model.isEmpty ? nil : agent.model
     message.senderRuntime = agent.runtime.rawValue

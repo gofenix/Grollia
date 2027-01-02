@@ -8,6 +8,120 @@ import Testing
 
 private let environment = ProcessInfo.processInfo.environment
 
+/// A FIFO barrier after all sends scheduled on this MainActor turn.
+@MainActor private func afterScheduledSends() async {
+  await withCheckedContinuation { continuation in
+    DispatchQueue.main.async { continuation.resume() }
+  }
+}
+
+@MainActor private final class OptimisticConnection: RuntimeConnection {
+  let permissions: [PermissionRequest] = []
+  let acceptsSteering = false
+  func start(binary: String, directory: String, sessionID: String?, prompt: String,
+    images: [AttachmentStore.Image], session: @escaping (String) -> Void,
+    emit: @escaping (RuntimeEvent) -> Void) throws {}
+  func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {}
+  func answer(_ request: PermissionRequest, approve: Bool) {}
+  func cancel() {}
+}
+
+// Run correctness checks in the ordinary suite, independently of the timing gate.
+@MainActor struct OptimisticSendTests {
+  @Test func sendRetainsLegacyWireFormatAndRoundTripsIDs() throws {
+    let id = UUID()
+    let legacy = Data("""
+      {"send":{"threadID":"\(id)","prompt":"test","attachments":[],"preservingDraft":false}}
+      """.utf8)
+    let body = WorkspaceCommandBody.send(threadID: id, prompt: "test", attachments: [],
+      replyTo: nil, preservingDraft: false)
+    let decoder = JSONDecoder()
+    #expect(try decoder.decode(WorkspaceCommandBody.self, from: legacy) == body)
+    let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(body)) as? [String: [String: Any]]
+    #expect(json?["send"]?["preservingDraft"] as? Bool == false)
+    let identified = WorkspaceCommandBody.send(threadID: id, prompt: "test", attachments: [],
+      replyTo: nil, preservingDraft: true, userMessageID: UUID(), assistantMessageID: UUID())
+    #expect(try decoder.decode(WorkspaceCommandBody.self, from: JSONEncoder().encode(identified)) == identified)
+  }
+
+  @Test func cliReconcilesAfterPullAndKeepsFirstStreamSubscription() async throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext, makeCodex: { _ in OptimisticConnection() })
+    defer { store.cancelAll() }
+    let bot = try #require(store.createBot(name: "Agent", runtime: .codex, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    let id = thread.id
+    thread.binaryPath = "/bin/echo"
+    let prior = Message(role: .assistant, text: "Earlier", sequence: 9)
+    thread.messages.append(prior)
+    try container.mainContext.save()
+    let client = WorkspaceClient(store: store)
+    _ = client.conversation(id)
+    let scheduled = client.sendOptimistic(threadID: id, prompt: "  Next ", replyTo: prior.id)
+    #expect(scheduled)
+    let staged = try #require(client.conversation(id)?.messages)
+    try #require(staged.count == 3)
+    #expect(staged.map(\.sequence) == [9, 10, 11])
+    #expect(staged[1].text == "Next")
+    #expect(staged[1].quotedMessage?.quotePreviewText == "Earlier")
+    #expect(staged[2].senderAgentID == bot.id)
+    #expect(staged[2].sourceMessageIDs == [staged[1].id])
+    #expect(staged[2].run?.status == .running)
+    let replyID = staged[2].id
+    let changes = Mutex(0)
+    withObservationTracking { _ = client.liveStreamingText(for: replyID, fallback: "") }
+      onChange: { changes.withLock { $0 += 1 } }
+    #expect(client.apply(.setReaction(messageID: prior.id, reaction: "👍")).succeeded)
+    #expect(client.conversation(id)?.messages.map(\.id) == staged.map(\.id))
+    await afterScheduledSends()
+    let sent = try #require(client.conversation(id)?.messages)
+    #expect(sent.map(\.id) == staged.map(\.id))
+    #expect(sent.first?.reaction == "👍")
+    #expect(sent.map(\.sequence) == staged.map(\.sequence))
+    let reply = try #require(store.activeReplyByID[replyID])
+    store.apply(.text("First"), reply: reply, thread: thread)
+    store.flushStreamUI()
+    #expect(changes.withLock { $0 } == 1)
+    #expect(client.liveStreamingText(for: replyID, fallback: "") == "First")
+  }
+
+  @Test func rejectionRemovesPreviewBeforeCallbackAndRapidRetryQueuesInOrder() async throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let store = SessionStore(context: container.mainContext)
+    defer { store.cancelAll() }
+    store.generateLocal = { _ in AsyncThrowingStream { _ in } }
+    let bot = try #require(store.createBot(name: "Local", runtime: .local, workdir: "/tmp"))
+    let thread = try #require(store.homeThread(for: bot))
+    let id = thread.id
+    let client = WorkspaceClient(store: store)
+    let before = try #require(client.conversation(id))
+    let file = PendingAttachment(filename: "test.txt", mimeType: "text/plain", data: Data([1]))
+    var errors: [String] = []
+    client.sendOptimistic(threadID: id, prompt: "", attachments: [file]) { error in
+      errors.append(error)
+      #expect(client.conversation(id)?.messages == before.messages)
+    }
+    #expect(errors.isEmpty)
+    #expect(client.conversation(id)?.messages.first?.attachments.first?.previewData == file.data)
+    await afterScheduledSends()
+    #expect(errors.count == 1)
+    #expect(errors.first?.contains("附件") == true)
+    #expect(thread.messages.isEmpty)
+    client.sendOptimistic(threadID: id, prompt: "one")
+    let pair = try #require(client.conversation(id)?.messages)
+    try #require(pair.count == 2)
+    client.sendOptimistic(threadID: id, prompt: "two")
+    #expect(client.conversation(id)?.messages == pair)
+    #expect(thread.messages.isEmpty)
+    await afterScheduledSends()
+    let messages = thread.orderedMessages
+    #expect(messages.map(\.text) == ["one", "", "two"])
+    #expect(messages.prefix(2).map(\.id) == pair.map(\.id))
+    #expect(store.queuedMessageIDs(in: thread) == Set(messages.suffix(1).map(\.id)))
+    #expect(client.conversation(id)?.messages.map(\.id) == messages.map(\.id))
+  }
+}
+
 /// Run with `LOKI_RUN_PERF=1 swift test --package-path Packages/LokiCore --filter PerfBenchmarksTests`.
 /// Timings are informational except for the opt-in warm Enter and live stream budgets.
 @Suite(.serialized, .enabled(if: (environment["LOKI_RUN_PERF"] ?? environment["IORI_RUN_PERF"]) == "1",
@@ -284,6 +398,52 @@ private let environment = ProcessInfo.processInfo.environment
       $0.models == ["sonnet", "opus"] && $0.efforts == ["low", "medium", "high"]
         && $0.supportsAppendSystemPrompt
     })
+  }
+
+  @Test func workspaceOptimisticSend200Messages() async throws {
+    let container = try Persistence.makeContainer(inMemory: true)
+    let context = container.mainContext
+    let store = SessionStore(context: context)
+    defer { store.cancelAll() }
+    store.generateLocal = { _ in AsyncThrowingStream { _ in } }
+    let thread = addThread(0, messages: 200, in: context, runtime: .local)
+    let id = thread.id
+    try context.save()
+    let client = WorkspaceClient(store: store)
+    let before = try #require(client.conversation(id))
+    let cursor = store.workspaceCursor
+    #if DEBUG
+    let runtime = store.workspaceRuntime
+    let saves = runtime.contextSaveCount, snapshots = runtime.messageSnapshotCount
+    #endif
+    let start = ContinuousClock.now
+    let scheduled = client.sendOptimistic(threadID: id, prompt: "Test Enter")
+    let elapsed = ContinuousClock.now - start
+    Self.report("workspace_optimistic_send_200msgs_ms", elapsed)
+    #expect(elapsed < .milliseconds(1))
+    #expect(scheduled)
+    #expect(!context.hasChanges)
+    #expect(!store.hasPendingDeferredSave)
+    #expect(store.workspaceCursor == cursor)
+    #if DEBUG
+    #expect(runtime.contextSaveCount == saves)
+    #expect(runtime.messageSnapshotCount == snapshots)
+    #endif
+    let staged = try #require(client.conversation(id))
+    #expect(before.messages.count == 200)
+    #expect(staged.messages.count == 202)
+    #expect(staged.messages.suffix(2).map(\.sequence) == [200, 201])
+    #expect(staged.messages.last?.run?.status == .running)
+    await afterScheduledSends()
+    let sent = try #require(client.conversation(id))
+    #expect(sent.cursor == client.cursor && sent.cursor > cursor)
+    #expect(sent.messages.map(\.id) == staged.messages.map(\.id))
+    #expect(Set(sent.messages.map(\.id)).count == 202)
+    try #require(store.flushPendingSave())
+    let reader = SessionStore(context: ModelContext(container))
+    let persisted = try #require(reader.fetchThread(id))
+    #expect(persisted.orderedMessages.map(\.id) == staged.messages.map(\.id))
+    #expect(persisted.orderedMessages.suffix(2).map(\.sequence) == [200, 201])
   }
 
   @Test func workspaceSendIncremental200Messages() throws {

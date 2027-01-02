@@ -2,6 +2,8 @@ import Foundation
 import Observation
 import SwiftData
 
+public typealias PendingAttachment = AttachmentStore.Pending
+
 @MainActor @Observable public final class WorkspaceClient {
   @MainActor @Observable fileprivate final class ThreadBox {
     var value: WorkspaceConversation?
@@ -14,6 +16,7 @@ import SwiftData
 
   @ObservationIgnored private var liveStreamBoxes: [UUID: LiveMessageStreamBox] = [:]
   @ObservationIgnored private var threadBoxes: [UUID: ThreadBox] = [:]
+  @ObservationIgnored private var optimisticIDs: [UUID: (user: UUID, assistant: UUID)] = [:]
   public let store: SessionStore
   public private(set) var catalog: WorkspaceCatalog
   public private(set) var conversations: [UUID: WorkspaceConversation] = [:]
@@ -91,6 +94,9 @@ import SwiftData
   private func updateConversation(_ id: UUID, _ incoming: WorkspaceConversation?) {
     // A conversation revision is immutable, including during delta replay.
     if conversations[id]?.cursor != incoming?.cursor { conversations[id] = incoming }
+    // Keep accepting authoritative revisions, but don't let a pull or a scheduled
+    // watch sync replace the visible pair until its own command has finished.
+    guard optimisticIDs[id] == nil else { return }
     if let box = threadBoxes[id], box.value?.cursor != incoming?.cursor { box.value = incoming }
   }
 
@@ -120,6 +126,100 @@ import SwiftData
     let result = store.applyWorkspaceCommand(WorkspaceCommand(id: id, body: body), fromUI: true)
     pull(from: store.workspaceCursor)
     return result
+  }
+
+  /// Returns true when scheduled, including sends routed through the normal queue.
+  /// Rejections arrive via onError after the authoritative conversation is restored.
+  @discardableResult
+  public func sendOptimistic(
+    threadID: UUID, prompt: String, attachments: [PendingAttachment] = [],
+    replyTo: UUID? = nil, preservingDraft: Bool = false,
+    onError: (@MainActor (String) -> Void)? = nil
+  ) -> Bool {
+    let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty || !attachments.isEmpty else { return false }
+    let ids = stageOptimisticTurn(in: threadID, text: text, attachments: attachments, replyTo: replyTo)
+    // Queue fallbacks here too. A second Enter must never overtake the staged send.
+    DispatchQueue.main.async { [self] in
+      let commandID = store.workspaceDraft(threadID)?.pendingCommandID ?? UUID()
+      let result = apply(.send(threadID: threadID, prompt: prompt,
+        attachments: attachments.map(WorkspacePendingAttachment.init), replyTo: replyTo,
+        preservingDraft: preservingDraft, userMessageID: ids?.user, assistantMessageID: ids?.assistant),
+        id: commandID)
+      if let ids {
+        optimisticIDs.removeValue(forKey: threadID)
+        // A rejection may publish no delta at all. Restore the latest snapshot
+        // even when its cursor still equals the one before the optimistic edit.
+        threadBoxes[threadID]?.value = store.workspaceConversation(threadID)
+        if store.workspaceRuntime.messageIndexByThread[threadID]?[ids.assistant] == nil {
+          clearLiveStreamingText(for: ids.assistant)
+        }
+      }
+      if !result.succeeded { onError?(result.errorMessage ?? "未能发送消息。") }
+    }
+    return true
+  }
+
+  private func stageOptimisticTurn(in id: UUID, text: String, attachments: [PendingAttachment],
+    replyTo: UUID?) -> (user: UUID, assistant: UUID)? {
+    // threadBox(for:) can fault a conversation on a cache miss. Use only
+    // cached snapshots or a known-empty catalog entry on the keypress.
+    guard optimisticIDs[id] == nil, !text.contains("@"),
+      let thread = thread(id), !thread.archived, let agent = bot(of: thread) else { return nil }
+    let box: ThreadBox
+    if let existing = threadBoxes[id] {
+      box = existing
+    } else if let cached = conversations[id] {
+      box = ThreadBox(cached)
+      threadBoxes[id] = box
+    } else {
+      guard thread.messageCount == 0 else { return nil }
+      box = ThreadBox(WorkspaceConversation(cursor: cursor, thread: thread, messages: []))
+      threadBoxes[id] = box
+    }
+    guard var value = box.value, !value.thread.archived, value.thread.kind == .direct,
+      !value.messages.contains(where: { $0.run?.status == .running || $0.delivery == .pending })
+    else { return nil }
+    let quote = replyTo.flatMap { sourceID in
+      value.messages.last { $0.id == sourceID }.map {
+        WorkspaceQuotedMessage(id: $0.id, quotePreviewText: $0.quotePreviewText,
+          senderName: $0.senderName, isWorkerTask: $0.isWorkerTask, role: $0.role)
+      }
+    }
+    let now = Date.now
+    let sequence = (value.messages.last?.sequence ?? -1) + 1
+    let user = UUID(), assistant = UUID()
+    let previews = attachments.map {
+      WorkspaceAttachment(id: $0.id, filename: $0.filename, mimeType: $0.mimeType,
+        relativePath: "pending/\($0.id.uuidString)", byteCount: $0.byteCount, createdAt: now,
+        previewData: $0.data)
+    }
+    value.messages.reserveCapacity(value.messages.count + 2)
+    value.messages.append(WorkspaceMessage(
+      id: user, role: .user, text: text, sequence: sequence, createdAt: now,
+      hidden: false, senderName: nil, senderRuntime: agent.runtime == .local ? agent.runtime.rawValue : nil,
+      senderAgentID: nil, thinking: "", isProactive: false, replyToID: replyTo, dispatchedTask: nil,
+      savedTaskID: nil, reaction: nil, artifacts: [], hasRejectedArtifacts: nil, delivery: .pending,
+      sourceMessageIDs: nil, previousWorkerID: nil, kind: .chat, attachments: previews, run: nil,
+      displayReplyText: text, quotePreviewText: text, isTranscriptReply: false,
+      bubbles: text.isEmpty ? [] : [WorkspaceBubble(id: user, text: text, rows: [])],
+      traceRows: [], quotedMessage: quote))
+    value.messages.append(WorkspaceMessage(
+      id: assistant, role: .assistant, text: "", sequence: sequence + 1, createdAt: now,
+      hidden: false, senderName: agent.name, senderRuntime: agent.runtime.rawValue,
+      senderModel: agent.model.isEmpty ? nil : agent.model, senderAgentID: agent.id,
+      thinking: "", isProactive: false, replyToID: nil, dispatchedTask: nil, savedTaskID: nil,
+      reaction: nil, artifacts: [], hasRejectedArtifacts: nil, delivery: nil, sourceMessageIDs: [user],
+      previousWorkerID: nil, kind: .chat, attachments: [],
+      run: WorkspaceRun(id: UUID(), errorMessage: nil, status: .running, duration: 0,
+        cliSessionID: nil, isDemo: false, steps: []),
+      displayReplyText: "", quotePreviewText: "", isTranscriptReply: false,
+      bubbles: [], traceRows: [], quotedMessage: nil))
+    value.thread.messageCount = value.messages.count
+    value.thread.updatedAt = now
+    optimisticIDs[id] = (user, assistant)
+    box.value = value
+    return (user, assistant)
   }
 
   public func persistDraft(

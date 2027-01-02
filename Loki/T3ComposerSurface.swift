@@ -487,7 +487,7 @@ struct T3ComposerDock<ModelControl: View, Accessory: View, TriggerChrome: View>:
   }
 
   private var composerCard: some View {
-    let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
     let targeted = !textOnly && (isDropTargeted || dropping)
     return VStack(alignment: .leading, spacing: 8) {
       if editingQueuedID != nil {
@@ -593,12 +593,28 @@ struct T3ComposerDock<ModelControl: View, Accessory: View, TriggerChrome: View>:
     }
     .padding(10)
     .background {
-      shape.fill(Theme.Palette.composer)
-        .shadow(color: Theme.Palette.composerShadow, radius: 8, y: 2)
+      shape.fill(.ultraThinMaterial)
+        .overlay { shape.fill(Theme.Palette.composerGlassFill) }
+        .overlay {
+          RoundedRectangle(cornerRadius: Theme.Metrics.radiusComposer, style: .continuous)
+            .inset(by: 0.5)
+            .strokeBorder(
+              LinearGradient(
+                colors: [Theme.Palette.composerSpecularTop, Theme.Palette.composerSpecularTop.opacity(0.0), .clear],
+                startPoint: .top,
+                endPoint: UnitPoint(x: 0.5, y: 0.22)
+              ),
+              lineWidth: 1
+            )
+            .allowsHitTesting(false)
+        }
+        .clipShape(shape)
+        .shadow(color: Theme.Palette.composerShadowAmbient, radius: 20, y: 6)
+        .shadow(color: Theme.Palette.composerShadowContact, radius: 3, y: 1)
     }
     .overlay {
       shape.strokeBorder(
-        isFocused ? Theme.Palette.hairlineStrong : Theme.Palette.composerRestingBorder,
+        isFocused ? Theme.Palette.composerGlassFocusBorder : Theme.Palette.composerGlassBorder,
         lineWidth: 0.5
       )
       .allowsHitTesting(false)
@@ -815,8 +831,8 @@ private struct T3ComposerContextStrip: View, Equatable {
             .lineLimit(1)
             .truncationMode(.middle)
         }
-        .font(Theme.Typography.micro)
-        .foregroundStyle(Theme.Palette.textSecondary)
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.Palette.textTertiary)
         .padding(.horizontal, 6)
         .frame(height: 22)
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -849,8 +865,8 @@ private struct T3ComposerContextStrip: View, Equatable {
             Text(footer.branchName ?? "分支")
               .lineLimit(1)
           }
-          .font(Theme.Typography.micro)
-          .foregroundStyle(Theme.Palette.textSecondary)
+          .font(.system(size: 11))
+          .foregroundStyle(Theme.Palette.textTertiary)
           .padding(.horizontal, 6)
           .frame(height: 22)
         }
@@ -860,7 +876,7 @@ private struct T3ComposerContextStrip: View, Equatable {
       }
     }
     .frame(height: 26)
-    .padding(.horizontal, 4)
+    .padding(.horizontal, 10)
   }
 }
 
@@ -871,15 +887,16 @@ private struct T3ComposerSendGlyph: View {
 
   var body: some View {
     Image(systemName: isEditing ? "checkmark" : "arrow.up")
-      .font(.system(size: 13, weight: .bold))
+      .font(.system(size: 12.5, weight: .bold))
       .symbolEffect(.bounce, value: canSend)
       .symbolEffectsRemoved(reduceMotion || !canSend)
-      .foregroundStyle(canSend ? Theme.Palette.actionGlyph : Theme.Palette.textTertiary)
-      .frame(width: 30, height: 30)
-      .background(canSend ? Theme.Palette.actionFill : Theme.Palette.composerControl, in: Circle())
+      .foregroundStyle(canSend ? Theme.Palette.canvas : Theme.Palette.textTertiary)
+      .frame(width: 28, height: 28)
+      .background(canSend ? Theme.Palette.textPrimary : Theme.Palette.composerControl, in: Circle())
       .contentShape(Circle())
-      .opacity(canSend ? 1 : 0.35)
-      .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: canSend)
+      .scaleEffect(reduceMotion ? 1 : (canSend ? 1 : 0.94))
+      .opacity(canSend ? 1 : 0.72)
+      .gAnimation(Theme.Motion.pop, value: canSend)
   }
 }
 
@@ -1050,11 +1067,11 @@ private struct T3ComposerTrailingActions: View {
       if isBusy {
         Button(action: onStop) {
           Image(systemName: "stop.fill")
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(Color.white)
-            .frame(width: 30, height: 30)
+            .frame(width: 28, height: 28)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(PressableButtonStyle(scale: 0.92))
         .background(Theme.Palette.stopRed, in: Circle())
         .help("停止这次回复")
         .accessibilityLabel("停止这次回复")
@@ -1063,7 +1080,7 @@ private struct T3ComposerTrailingActions: View {
         Button(action: onSend) {
           T3ComposerSendGlyph(canSend: canSend, isEditing: editingQueuedID != nil)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(PressableButtonStyle(scale: 0.92))
         .disabled(!canSend)
         .accessibilityLabel(editingQueuedID != nil ? "保存修改" : (queuesOnSend ? "加入队列" : "发送"))
         .help(editingQueuedID != nil ? "保存排队消息（Return）" : (queuesOnSend ? "加入队列（Return，⇧Return 换行）" : "发送（Return，⇧Return 换行）"))

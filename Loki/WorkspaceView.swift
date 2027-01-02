@@ -322,7 +322,7 @@ struct WorkspaceView: View {
     } label: {
       RosterChromeGlyph(symbol: "plus")
     }
-    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 32, height: 32)
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28, height: 28)
     .glassEffect(.regular.interactive(), in: .circle).accessibilityLabel("新建与更多")
     .help("新建 Bot、群聊或分组")
   }
@@ -773,18 +773,23 @@ private struct NewBotSheetView: View {
 
   var body: some View {
     let canCreate = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    VStack(alignment: .leading, spacing: 18) {
+    VStack(alignment: .leading, spacing: 20) {
       ZStack {
-        Text("创建 Bot").font(Theme.Typography.h2).frame(maxWidth: .infinity)
+        Text("创建 Bot").font(Theme.Typography.h2).tracking(-0.2).frame(maxWidth: .infinity)
         CloseCircleButton(action: onCancel).frame(maxWidth: .infinity, alignment: .trailing)
       }
       AvatarPickerPreview(shape: $avatar.shape, color: $avatar.color, size: 96)
       TextField("给你的 Bot 起个名字", text: $name).textFieldStyle(.plain).font(.system(size: 15))
         .multilineTextAlignment(.center)
         .focused($namingBot)
-        .defaultFocus($namingBot, true).padding(.horizontal, 12).padding(.vertical, 9)
-        .background(Theme.Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Metrics.radiusRow))
-        .gHairlineBorder(Theme.Metrics.radiusRow).accessibilityLabel("Bot 名称")
+        .defaultFocus($namingBot, true).padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Theme.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
+            .allowsHitTesting(false)
+        }
+        .accessibilityLabel("Bot 名称")
         .onSubmit { if canCreate { onCreate(name, avatar) } }
       AvatarPicker(shape: $avatar.shape, color: $avatar.color, previewSize: 0)
         .frame(maxWidth: .infinity)
@@ -793,13 +798,33 @@ private struct NewBotSheetView: View {
         Button("取消", action: onCancel)
           .keyboardShortcut(.cancelAction).buttonStyle(QuietChipStyle())
         Button("创建") { onCreate(name, avatar) }
-          .keyboardShortcut(.defaultAction).buttonStyle(PrimaryButtonStyle(compact: true))
-          .disabled(!canCreate).opacity(canCreate ? 1 : 0.45)
+          .keyboardShortcut(.defaultAction).buttonStyle(NewBotCreateButtonStyle())
+          .disabled(!canCreate)
       }
     }
-    .padding(24).frame(width: 440)
+    .padding(26).frame(width: 440)
     .background(Theme.Palette.canvas)
     .onAppear { namingBot = true }
+  }
+}
+
+private struct NewBotCreateButtonStyle: ButtonStyle {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.isEnabled) private var isEnabled
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(.system(size: 13, weight: .bold))
+      .foregroundStyle(isEnabled ? Theme.Palette.canvas : Theme.Palette.textTertiary)
+      .padding(.horizontal, 16).padding(.vertical, 7)
+      .background(isEnabled ? Theme.Palette.textPrimary : Theme.Palette.composerControl, in: Capsule())
+      .overlay {
+        Capsule().strokeBorder(isEnabled ? Color.clear : Theme.Palette.hairline, lineWidth: 0.5)
+          .allowsHitTesting(false)
+      }
+      .opacity(configuration.isPressed ? 0.82 : 1)
+      .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.98 : 1))
+      .animation(Theme.Motion.ease(Theme.Motion.press), value: configuration.isPressed)
   }
 }
 
@@ -1235,7 +1260,7 @@ private struct RosterRow: View {
       badgedMark()
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 5) {
-          Text(title).font(.system(size: 14, weight: highlighted ? .semibold : .medium))
+          Text(title).font(.system(size: 13.5, weight: highlighted ? .semibold : .medium))
             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
           Spacer(minLength: 4)
           if isPinned {
@@ -1259,12 +1284,12 @@ private struct RosterRow: View {
         }
       }
     }
-    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).frame(height: 50)
+    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).frame(height: 52)
     .accessibilityElement(children: .combine)
   }
 
   private func preview(_ title: String, color: Color) -> some View {
-    Text(title).font(.system(size: 13)).foregroundStyle(color).lineLimit(1)
+    Text(title).font(.system(size: 12)).foregroundStyle(color).lineLimit(1)
   }
 }
 
@@ -1277,10 +1302,17 @@ private struct WorkspaceRosterEntryButton<Label: View, Actions: View>: View {
   @State private var hovering = false
   @Environment(\.colorScheme) private var scheme
 
+  private var selectedFill: Color {
+    scheme == .dark ? Color.white.opacity(0.085) : Theme.Palette.surfaceRaised
+  }
+
+  private var selectedBorder: Color {
+    scheme == .dark ? Color.white.opacity(0.10) : Theme.Palette.sidebarSelectedBorder
+  }
+
   private var fill: Color {
-    let dark = scheme == .dark
-    return (dark ? Color.white : .black)
-      .opacity(selected ? (dark ? 0.10 : 0.07) : hovering ? (dark ? 0.06 : 0.04) : 0)
+    if selected { return selectedFill }
+    return hovering ? Theme.Palette.rowHover : Color.clear
   }
 
   var body: some View {
@@ -1311,26 +1343,34 @@ private struct WorkspaceRosterEntryButton<Label: View, Actions: View>: View {
         .padding(.trailing, 6)
       }
     }
-    .background(fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .background(fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(selected ? selectedBorder : .clear, lineWidth: 0.5)
+        .allowsHitTesting(false)
+    }
+    .shadow(color: selected && scheme != .dark ? Color.black.opacity(0.04) : .clear, radius: 4, y: 1)
     .onHover { hovering = $0 }
     .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)
+    .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: selected)
   }
 }
 
 private struct RosterChromeGlyph: View {
   let symbol: String
-  var size: CGFloat = 32
+  var size: CGFloat = 28
   @Environment(\.colorScheme) private var scheme
   @State private var hovering = false
 
   var body: some View {
     let dark = scheme == .dark
-    Image(systemName: symbol).font(.system(size: size == 32 ? 15 : 12, weight: .medium))
+    Image(systemName: symbol).font(.system(size: size >= 28 ? 13 : 12, weight: .medium))
       .foregroundStyle(Theme.Palette.textPrimary.opacity(0.86))
       .frame(width: size, height: size)
       .background((dark ? Color.white : .black).opacity(hovering ? 0.05 : 0), in: Circle())
-      .background(dark ? Color(white: 41.0 / 255) : .white, in: Circle())
-      .overlay(Circle().strokeBorder(.black.opacity(0.05), lineWidth: 0.5))
+      .background(Theme.Palette.surfaceRaised.opacity(0.85), in: Circle())
+      .overlay(Circle().strokeBorder(Theme.Palette.hairline, lineWidth: 0.5))
+      .shadow(color: Color.black.opacity(dark ? 0.22 : 0.06), radius: 3, y: 1)
       .contentShape(Circle())
       .onHover { hovering = $0 }
       .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: hovering)

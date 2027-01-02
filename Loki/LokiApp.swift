@@ -42,7 +42,11 @@ private struct LokiRootView<Content: View>: View {
   var body: some View {
     switch lifecycle.workspace {
     case nil:
-      ProgressView()
+      HStack(spacing: 0) {
+        Theme.Palette.sidebar.frame(width: 260)
+        Theme.Palette.canvas
+      }
+      .ignoresSafeArea()
     case .success(let workspace):
       content(workspace.store)
         .modelContainer(workspace.container)
@@ -80,6 +84,7 @@ private struct LokiRootView<Content: View>: View {
     }
     #endif
   }
+  private var openingWorkspace: Task<Void, Never>?
   private var automation: Task<Void, Never>?
   private var subscriptionBridge: SubscriptionNotificationBridge?
   private var wakeObserver: NSObjectProtocol?
@@ -91,6 +96,7 @@ private struct LokiRootView<Content: View>: View {
     DistributedNotificationCenter.default().addObserver(
       self, selector: #selector(handleReopen(_:)), name: HostAppBootstrap.reopenNotification,
       object: nil, suspensionBehavior: .deliverImmediately)
+    applyAppearanceOverride()
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -113,15 +119,21 @@ private struct LokiRootView<Content: View>: View {
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    applyAppearanceOverride()
     UNUserNotificationCenter.current().delegate = self
-    Task { @MainActor in
+    openingWorkspace = Task { @MainActor in
+      defer { openingWorkspace = nil }
+      await Task.yield()
+      guard !Task.isCancelled else { return }
+      // A yield can resume before the run loop commits the initial window.
+      // Submit the shell before opening the store and laying out history.
+      CATransaction.flush()
       do {
         workspace = .success(try await HostAppBootstrap.openDefaultWorkspace())
-        startAutomation()
       } catch {
         workspace = .failure(error)
       }
+      guard !Task.isCancelled else { return }
+      startAutomation()
     }
   }
 
@@ -234,6 +246,7 @@ private struct LokiRootView<Content: View>: View {
 
   func applicationWillTerminate(_ notification: Notification) {
     DistributedNotificationCenter.default().removeObserver(self)
+    openingWorkspace?.cancel()
     automation?.cancel()
     if let wakeObserver {
       NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)

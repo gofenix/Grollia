@@ -506,7 +506,7 @@ private struct NativeMarkdownSegment: View {
         ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
           Text(paragraph)
             .font(Theme.Typography.body)
-            .lineSpacing(4)
+            .lineSpacing(Theme.Typography.bodyLineSpacing)
             .foregroundStyle(Theme.Palette.textPrimary)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
@@ -516,7 +516,7 @@ private struct NativeMarkdownSegment: View {
     } else if MarkdownViewPlain.isSimpleInline(text) {
       Text(MarkdownViewPlain.simpleInline(text))
         .font(Theme.Typography.body)
-        .lineSpacing(4)
+        .lineSpacing(Theme.Typography.bodyLineSpacing)
         .foregroundStyle(Theme.Palette.textPrimary)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
@@ -652,10 +652,10 @@ private struct NativeMarkdownBlocksView: View {
 
   private func headingTop(_ level: Int) -> CGFloat {
     switch level {
-    case 1: 10
-    case 2: 8
-    case 3: 6
-    default: 4
+    case 1: 14
+    case 2: 12
+    case 3: 8
+    default: 6
     }
   }
 
@@ -676,6 +676,7 @@ private struct NativeMarkdownBlockView: View {
     case .heading(let level, let text):
       Text(text)
         .font(headingFont(level))
+        .tracking(headingTracking(level))
         .foregroundStyle(level >= 5 ? Theme.Palette.textSecondary : Theme.Palette.textPrimary)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
@@ -683,7 +684,7 @@ private struct NativeMarkdownBlockView: View {
     case .paragraph(let text):
       Text(text)
         .font(Theme.Typography.body)
-        .lineSpacing(4)
+        .lineSpacing(Theme.Typography.bodyLineSpacing)
         .foregroundStyle(Theme.Palette.textPrimary)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
@@ -697,13 +698,14 @@ private struct NativeMarkdownBlockView: View {
         }
       }
     case .quote(let inner):
-      HStack(alignment: .top, spacing: 10) {
+      HStack(alignment: .top, spacing: 12) {
         RoundedRectangle(cornerRadius: 1.25, style: .continuous)
           .fill(Theme.Palette.hairlineStrong)
           .frame(width: 2.5)
         NativeMarkdownBlocksView(blocks: inner)
           .foregroundStyle(Theme.Palette.textSecondary)
       }
+      .padding(.leading, 12)
       .padding(.vertical, 2)
     case .thematicBreak:
       Rectangle()
@@ -716,9 +718,18 @@ private struct NativeMarkdownBlockView: View {
   private func headingFont(_ level: Int) -> Font {
     switch level {
     case 1: Theme.Typography.h1
-    case 2: .system(size: 17, weight: .semibold)
-    case 3: .system(size: 15, weight: .semibold)
+    case 2: Theme.Typography.h2
+    case 3: Theme.Typography.h3
     default: .system(size: 13.5, weight: .semibold)
+    }
+  }
+
+  private func headingTracking(_ level: Int) -> CGFloat {
+    switch level {
+    case 1: -0.3
+    case 2: -0.2
+    case 3: -0.1
+    default: 0
     }
   }
 }
@@ -731,7 +742,7 @@ private struct NativeMarkdownListRow: View {
       marker
       Text(item.text)
         .font(Theme.Typography.body)
-        .lineSpacing(4)
+        .lineSpacing(Theme.Typography.bodyLineSpacing)
         .foregroundStyle(Theme.Palette.textPrimary)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
@@ -1201,7 +1212,8 @@ private struct NativeInlineParser {
           var piece = AttributedString(code)
           piece.font = .system(size: Theme.Typography.inlineCodeSize, design: .monospaced)
             .weight(bold ? .semibold : .regular)
-          piece.backgroundColor = Color.primary.opacity(0.06)
+          piece.foregroundColor = Theme.Palette.inlineCodeText
+          piece.backgroundColor = Theme.Palette.inlineCodeFill
           if italic { piece.inlinePresentationIntent = .emphasized }
           if strike { piece.strikethroughStyle = .single }
           result.append(piece)
@@ -1682,17 +1694,19 @@ private struct ReplyCodeBlockView: View {
     let descriptor = CodeSyntaxHighlighter.language(language)
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text(descriptor.label).font(Theme.Typography.monoSmall)
+        Text(descriptor.label)
+          .font(.system(size: 11.5, weight: .medium, design: .monospaced))
           .foregroundStyle(Theme.Palette.textTertiary)
         Spacer()
         Button { wrapLines.toggle() } label: {
           Label("换行", systemImage: "arrow.turn.down.left")
             .font(Theme.Typography.meta)
             .foregroundStyle(wrapLines ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .padding(.horizontal, 6).frame(height: 22)
-            .background(wrapLines ? Theme.Palette.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .padding(.horizontal, 7).frame(height: 22)
+            .background(wrapLines ? Theme.Palette.selection : .clear,
+              in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(QuietHoverStyle())
+        .buttonStyle(QuietHoverStyle(radius: 6, fill: Theme.Palette.rowHover))
         Button {
           NSPasteboard.general.clearContents()
           NSPasteboard.general.setString(code, forType: .string)
@@ -1707,19 +1721,19 @@ private struct ReplyCodeBlockView: View {
           }
           .font(Theme.Typography.meta)
           .foregroundStyle(copied ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-          .padding(.horizontal, 6).frame(height: 22)
+          .padding(.horizontal, 7).frame(height: 22)
           .gAnimation(Theme.Motion.ease(Theme.Motion.quick), value: copied)
         }
-        .buttonStyle(QuietHoverStyle())
+        .buttonStyle(QuietHoverStyle(radius: 6, fill: Theme.Palette.rowHover))
         .help("复制代码").accessibilityLabel(copied ? "已复制" : "复制代码")
       }
-      .padding(.horizontal, 10).frame(height: 28)
-      .background(Theme.Palette.surface.opacity(0.65))
+      .padding(.horizontal, 12).frame(height: 30)
+      .background(Theme.Palette.surface.opacity(0.72))
       Hairline()
       let highlighted = Text(highlightedCode(language: descriptor.id))
         .font(.system(size: Theme.Typography.codeSize, design: .monospaced))
-        .lineSpacing(3).textSelection(.enabled)
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .lineSpacing(4).textSelection(.enabled)
+        .padding(.horizontal, 14).padding(.vertical, 14)
       if wrapLines {
         highlighted.fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -1736,8 +1750,8 @@ private struct ReplyCodeBlockView: View {
       }
     }
     .background(Theme.Palette.codeSurface)
-    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusBlock, style: .continuous))
-    .gHairlineBorder(Theme.Metrics.radiusBlock)
+    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusCode, style: .continuous))
+    .gHairlineBorder(Theme.Metrics.radiusCode)
     .task(id: copyRevision) {
       guard copied else { return }
       do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
@@ -1970,8 +1984,8 @@ struct ReplyTableView: View {
     .overlay(alignment: .trailing) {
       if !fits { ReplyOverflowFade(surface: Theme.Palette.surface) }
     }
-    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusBlock, style: .continuous))
-    .gHairlineBorder(Theme.Metrics.radiusBlock)
+    .clipShape(RoundedRectangle(cornerRadius: Theme.Metrics.radiusCode, style: .continuous))
+    .gHairlineBorder(Theme.Metrics.radiusCode)
     .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
       if abs(width - available) > 0.5 { available = width }
     }
@@ -1996,8 +2010,8 @@ struct ReplyTableView: View {
     GridRow {
       ForEach(values.enumerated(), id: \.offset) { index, value in
         cell(value).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-          .frame(width: max(0, widths[index] - 20), alignment: alignment(for: index))
-          .padding(.horizontal, 10).padding(.vertical, 8)
+          .frame(width: max(0, widths[index] - 28), alignment: alignment(for: index))
+          .padding(.horizontal, 14).padding(.vertical, 9)
           .frame(maxHeight: .infinity, alignment: .center).background(fill).textSelection(.enabled)
       }
     }
@@ -2077,7 +2091,7 @@ struct ReplyTableView: View {
     func measure(_ value: String, column: Int, font: NSFont) -> AttributedString {
       let parsed = inlineText(value)
       let line = ReplyMarkdown.preview(value, limit: 10_000)
-      let width = ceil((line as NSString).size(withAttributes: [.font: font]).width) + 20
+      let width = ceil((line as NSString).size(withAttributes: [.font: font]).width) + 28
       natural[column] = min(Self.wrapColumn, max(natural[column], width))
       return parsed
     }

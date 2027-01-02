@@ -833,8 +833,8 @@ extension SessionStore {
     runtime.appliedOrder.removeAll { runtime.pendingCommands[$0] != nil }
     for (id, body) in runtime.pendingCommands {
       runtime.applied.removeValue(forKey: id)
-      guard case .send(let threadID, let text, let attachments, let quote, let preserving) = body,
-        !preserving, let draft = composerDrafts[threadID], draft.text.isEmpty,
+      guard case .send(let threadID, let text, let attachments, let quote, let options) = body,
+        !options.preservingDraft, let draft = composerDrafts[threadID], draft.text.isEmpty,
         draft.attachments.isEmpty, draft.replyToID == nil else { continue }
       draft.text = text
       draft.attachments = attachments.map(\.pending)
@@ -1344,7 +1344,7 @@ extension SessionStore {
     case .freshSession(let threadID):
       guard let thread = fetchThread(threadID) else { return fail("会话已不存在。") }
       return freshSession(in: thread) ? ok() : fail()
-    case .send(let threadID, let prompt, let attachments, let replyTo, let preservingDraft):
+    case .send(let threadID, let prompt, let attachments, let replyTo, let options):
       let thread: ChatThread
       if let cached = workspaceRuntime.lastSendThread, cached.modelContext === context,
         !cached.isDeleted, cached.id == threadID {
@@ -1357,7 +1357,8 @@ extension SessionStore {
       // Record the pending command in memory without forcing a synchronous journal write before send().
       persistWorkspaceDraft(in: threadID, pendingCommandID: command.id, debounced: true)
       let sent = send(prompt, in: thread, attachments: attachments.map(\.pending),
-        replyingTo: replyTo, preservingDraft: preservingDraft)
+        replyingTo: replyTo, preservingDraft: options.preservingDraft,
+        userMessageID: options.userMessageID, assistantMessageID: options.assistantMessageID)
       if sent {
         workspaceRuntime.drafts[threadID] = WorkspaceDraft(threadID: threadID)
       }
