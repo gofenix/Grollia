@@ -12,6 +12,8 @@ import Foundation
   private var call: Call?
   private var listener: Task<Void, Never>?
   private var localReply: Task<Void, Never>?
+  typealias Renderer = @MainActor (String, SkydiveVoiceConfig) -> AsyncStream<Data>
+  private let renderer: Renderer?
   private var synth: AVSpeechSynthesizer?
 
   @MainActor private final class Call {
@@ -54,10 +56,12 @@ import Foundation
 
   init(store: SessionStore, authorize: @escaping @MainActor (UUID) -> Bool,
        configuration: @escaping () -> SkydiveVoiceConfig,
+       renderer: Renderer? = nil,
        factory: @escaping (SkydiveVoiceProvider) -> any DuplexVoiceBackend) {
     self.store = store
     self.authorize = authorize
     self.configuration = configuration
+    self.renderer = renderer
     self.factory = factory
   }
 
@@ -130,6 +134,7 @@ import Foundation
     c.response = nil
     localReply?.cancel()
     synth?.stopSpeaking(at: .immediate)
+    synth = nil
   }
 
   public func stop() async { await stop(phase: "ended") }
@@ -141,7 +146,6 @@ import Foundation
     listener = nil
     interrupt(c)
     localReply = nil
-    synth = nil
     await c.backend.disconnect()
     try? await c.send("voice.state", JSONEncoder().encode(["voice_session_id": c.id, "phase": phase]))
   }
@@ -222,7 +226,13 @@ import Foundation
       }
       if final && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if c.config.provider == .localSpeech {
-          if user { reply(text, thread, store, c) }
+          if user {
+            let generation = c.generation
+            try await emit("voice.caption", ["role": "user", "text": text, "final": true], c)
+            guard target(c) != nil, generation == c.generation else { return }
+            reply(text, thread, store, c)
+            return
+          }
         } else {
           if user { c.user = text } else { c.response = text }
           try persist(c, thread, store)
@@ -284,37 +294,93 @@ import Foundation
   // instead of speaking it through the Mac's speakers.
   private func reply(_ text: String, _ thread: ChatThread, _ store: SessionStore, _ c: Call) {
     localReply?.cancel()
+    synth?.stopSpeaking(at: .immediate)
     let generation = c.generation
     localReply = Task { [weak self] in
+      guard !Task.isCancelled, self?.target(c) != nil, generation == c.generation else { return }
       guard let response = await store.homeLabSend(text, in: thread, whileConnected: {
         self?.target(c) != nil && c.generation == generation
-      }) else { return }
+      }), let self, !Task.isCancelled else { return }
       do {
-        while response.run?.status == .running {
-          try await Task.sleep(for: .milliseconds(100))
-          guard self?.target(c) != nil else { return }
-        }
-        try Task.checkCancellation()
-        guard let self, !response.text.isEmpty else { return }
-        try await self.emit("voice.caption", ["role": "agent", "text": response.text, "final": true], c)
-        let synth = AVSpeechSynthesizer()
-        self.synth = synth
-        let utterance = AVSpeechUtterance(string: response.text)
-        utterance.voice = AVSpeechSynthesisVoice(language: c.config.localeIdentifier.replacingOccurrences(of: "_", with: "-"))
-        let (frames, sink) = AsyncStream<Data>.makeStream()
-        synth.write(utterance) { @Sendable buffer in
-          guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0,
-            let samples = pcm.floatChannelData?[0] else { sink.finish(); return }
-          sink.yield(Self.convert(Int(pcm.frameLength), rate: pcm.format.sampleRate) { samples[$0] * 32767 })
-        }
-        for await data in frames {
+        let (sentences, queue) = AsyncStream<String>.makeStream()
+        defer { queue.finish() }
+        let item = response.id.uuidString
+        async let playback: Void = render(sentences, item: item, generation: generation, c)
+        var chunker = SentenceSpeechChunker()
+        var sent = ""
+        while true {
           try Task.checkCancellation()
-          try await self.audio(data, item: response.id.uuidString, generation: generation, c)
+          guard target(c) != nil, generation == c.generation else { return }
+          let current = response.text
+          let final = response.run?.status != .running
+          let delta = current.hasPrefix(sent) ? String(current.dropFirst(sent.count)) : ""
+          if !delta.isEmpty || final {
+            try await emit("voice.caption", ["role": "agent", "text": final ? current : delta, "final": final], c)
+            try Task.checkCancellation()
+            for sentence in chunker.append(delta) { queue.yield(sentence) }
+            sent = current
+          }
+          if final { break }
+          try await Task.sleep(for: .milliseconds(50))
         }
+        if let tail = chunker.finish() { queue.yield(tail) }
+        queue.finish()
+        try await playback
         try Task.checkCancellation()
         c.speaking = false
-        try await self.state("listening", c)
-      } catch { if !Task.isCancelled && self?.call === c { await self?.stop(phase: "error") } }
+        try await state("listening", c)
+      } catch { if !Task.isCancelled && call === c { await stop(phase: "error") } }
     }
+  }
+
+  private func render(_ sentences: AsyncStream<String>, item: String, generation: Int, _ c: Call) async throws {
+    // AVSpeech can render much faster than real time in ~10 ms callbacks.
+    // Give AudioTrack a short lead without flooding the phone's bounded queue.
+    let packetBytes = 1920 // 40 ms of mono 24 kHz PCM16
+    var playbackEnd = ContinuousClock.now
+    func transmit(_ packet: Data) async throws {
+      let deadline = playbackEnd - .milliseconds(240)
+      if deadline > .now { try await Task.sleep(until: deadline, clock: .continuous) }
+      try Task.checkCancellation()
+      try await audio(packet, item: item, generation: generation, c)
+      playbackEnd = max(playbackEnd, .now) + .microseconds(packet.count * 1_000_000 / 48000)
+    }
+    for await sentence in sentences {
+      try Task.checkCancellation()
+      guard target(c) != nil, generation == c.generation else { return }
+      let frames = renderer?(sentence, c.config) ?? synthesize(sentence, c.config)
+      var pending = Data()
+      for await data in frames {
+        try Task.checkCancellation()
+        pending.append(data)
+        while pending.count >= packetBytes {
+          try await transmit(Data(pending.prefix(packetBytes)))
+          pending.removeFirst(packetBytes)
+        }
+      }
+      if !pending.isEmpty { try await transmit(pending) }
+    }
+  }
+
+  private func synthesize(_ sentence: String, _ config: SkydiveVoiceConfig) -> AsyncStream<Data> {
+    let speaker = AVSpeechSynthesizer()
+    synth = speaker
+    let utterance = AVSpeechUtterance(string: sentence)
+    utterance.voice = AVSpeechSynthesisVoice(identifier: config.voiceName)
+      ?? AVSpeechSynthesisVoice(language: config.localeIdentifier.replacingOccurrences(of: "_", with: "-"))
+    let (frames, sink) = AsyncStream<Data>.makeStream()
+    speaker.write(utterance) { @Sendable buffer in
+      guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else { sink.finish(); return }
+      let count = Int(pcm.frameLength), rate = pcm.format.sampleRate
+      let stride = pcm.stride
+      if let samples = pcm.floatChannelData?[0] {
+        sink.yield(Self.convert(count, rate: rate) { samples[$0 * stride] * 32767 })
+      } else if let samples = pcm.int16ChannelData?[0] {
+        sink.yield(Self.convert(count, rate: rate) { Float(samples[$0 * stride]) })
+      } else {
+        sink.finish()
+      }
+    }
+    return frames
   }
 }

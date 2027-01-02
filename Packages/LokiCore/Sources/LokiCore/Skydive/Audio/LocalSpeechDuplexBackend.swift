@@ -1,5 +1,11 @@
 import AVFoundation
 import Speech
+import Synchronization
+
+public protocol LocalPCMTranscriber: Sendable {
+    var isAvailable: Bool { get async }
+    func transcribe(pcm16: Data, sampleRate: Int) async throws -> String
+}
 
 public struct SentenceSpeechChunker: Sendable {
     private var pending = ""
@@ -50,6 +56,8 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
     public nonisolated let events: AsyncStream<DuplexVoiceEvent>
     private let sink: AsyncStream<DuplexVoiceEvent>.Continuation
     private var config = SkydiveVoiceConfig()
+    private lazy var speechFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000,
+                                                  channels: 1, interleaved: false)
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -64,16 +72,46 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
     private var detector = LocalVoiceActivityDetector()
     private var pending = Data()
 
-    public init() { (events, sink) = AsyncStream.makeStream() }
+    public typealias TranscriberProvider = @Sendable () -> (any LocalPCMTranscriber)?
+    private static let provider = Mutex<TranscriberProvider?>(nil)
+    public static var defaultTranscriber: TranscriberProvider? {
+        get { provider.withLock { $0 } }
+        set { provider.withLock { $0 = newValue } }
+    }
+
+    private let injected: (any LocalPCMTranscriber)?
+    private var transcriber: (any LocalPCMTranscriber)?
+    private var utterance = Data()
+    private var transcriptions: [UInt64: Task<Void, Never>] = [:]
+    private var lastID: UInt64 = 0
+
+    public init(transcriber: (any LocalPCMTranscriber)? = nil) {
+        (events, sink) = AsyncStream.makeStream()
+        injected = transcriber
+    }
 
     init(output: sending any LocalSpeechOutput) {
         (events, sink) = AsyncStream.makeStream()
+        injected = nil
         self.output = output
     }
 
     public func connect(config: SkydiveVoiceConfig, systemContext: String, tools: [DuplexToolDefinition]) async throws {
-        if recognizer != nil { disconnect() }
+        if recognizer != nil || transcriber != nil { disconnect() }
+        recognitionGeneration &+= 1
         let connection = recognitionGeneration
+        let candidate = injected ?? Self.defaultTranscriber?()
+        let available = await candidate?.isAvailable == true
+        try Task.checkCancellation()
+        guard connection == recognitionGeneration else { throw CancellationError() }
+        self.config = config
+        pending.removeAll()
+        if available {
+            transcriber = candidate
+            detector = .init(threshold: config.vadThreshold, preBufferMs: 250, minSilenceFrames: 55)
+            sink.yield(.connected)
+            return
+        }
         let permission = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }
@@ -81,10 +119,8 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
         guard permission == .authorized,
               let recognizer = SFSpeechRecognizer(locale: Locale(identifier: config.localeIdentifier)),
               recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { throw VoiceError.speechUnavailable }
-        self.config = config
         self.recognizer = recognizer
         detector = .init(threshold: config.vadThreshold, preBufferMs: config.preBufferMs, minSilenceFrames: 60)
-        pending.removeAll()
         sink.yield(.connected)
     }
 
@@ -133,10 +169,8 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
     }
 
     public func sendAudioChunk(_ pcm16: Data, sampleRate: Int) throws {
-        guard recognizer != nil else { throw VoiceError.disconnected }
-        guard sampleRate == 16000, pcm16.count.isMultiple(of: 2),
-              let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)
-        else { throw VoiceError.audioFormat }
+        guard recognizer != nil || transcriber != nil else { throw VoiceError.disconnected }
+        guard sampleRate == 16000, pcm16.count.isMultiple(of: 2) else { throw VoiceError.audioFormat }
         pending.append(pcm16)
         while pending.count >= 320 {
             let frame = Data(pending.prefix(320))
@@ -144,8 +178,21 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
             let event = detector.process(frame, timestampMs: DispatchTime.now().uptimeNanoseconds / 1_000_000,
                                          isPlaying: activeSpeechGeneration != nil)
             if case .speechStarted = event, activeSpeechGeneration != nil {
-                cancelAndTruncate(itemID: nil, audioEndMs: 0)
+                interruptOutputAndRecognition()
                 sink.yield(.serverInterrupted)
+            }
+            if let transcriber {
+                if case let .speechStarted(opening, _) = event {
+                    utterance = opening
+                } else if detector.isSpeaking || !utterance.isEmpty {
+                    utterance.append(frame)
+                }
+                // Keep the detector active across a 30s split so speech continues without a new onset.
+                if !utterance.isEmpty && (!detector.isSpeaking || utterance.count >= 30 * 16000 * 2) {
+                    submit(utterance, to: transcriber)
+                    utterance = Data()
+                }
+                continue
             }
             var audio = frame
             if request == nil {
@@ -154,7 +201,8 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
                 if !opening.isEmpty { audio = opening }
             }
             let count = AVAudioFrameCount(audio.count / 2)
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else { throw VoiceError.audioFormat }
+            guard let format = speechFormat,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else { throw VoiceError.audioFormat }
             buffer.frameLength = count
             audio.copyBytes(to: UnsafeMutableRawBufferPointer(start: buffer.int16ChannelData![0], count: audio.count))
             request?.append(buffer)
@@ -169,6 +217,25 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
                     try? await Task.sleep(for: .seconds(2))
                     await self?.expire(id)
                 }
+            }
+        }
+    }
+
+    // Serialize utterances without blocking capture. A cancelled model may still return a result.
+    private func submit(_ audio: Data, to transcriber: any LocalPCMTranscriber) {
+        let previous = transcriptions[lastID]
+        lastID &+= 1
+        let id = lastID
+        transcriptions[id] = Task {
+            defer { self.transcriptions[id] = nil }
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            do {
+                let text = try await transcriber.transcribe(pcm16: audio, sampleRate: 16000)
+                guard !Task.isCancelled else { return }
+                self.sink.yield(.userTranscriptFinal(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+            } catch {
+                if !Task.isCancelled { self.sink.yield(.error(error.localizedDescription)) }
             }
         }
     }
@@ -199,16 +266,30 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
     }
 
     public func cancelAndTruncate(itemID: String?, audioEndMs: Int) {
+        interruptOutputAndRecognition()
+        // An external barge-in supplies a fresh opening buffer. An onset detected
+        // inside sendAudioChunk must keep its current detector and pending frames.
+        if transcriber != nil {
+            utterance = Data()
+            pending.removeAll()
+            detector = .init(threshold: config.vadThreshold, preBufferMs: 250, minSilenceFrames: 55)
+        }
+    }
+
+    private func interruptOutputAndRecognition() {
         speechGeneration &+= 1
         chunker.reset()
         speaking = nil
         output?.stop()
+        for transcription in transcriptions.values { transcription.cancel() }
+        transcriptions.removeAll()
+        for (task, _) in finishing.values { task.cancel() }
+        finishing.removeAll()
     }
 
     public func disconnect() {
         cancelAndTruncate(itemID: nil, audioEndMs: 0)
-        for (task, _) in finishing.values { task.cancel() }
-        finishing.removeAll()
+        transcriber = nil
         recognizer = nil
         recognitionGeneration &+= 1
         task?.cancel()

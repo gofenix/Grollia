@@ -20,12 +20,21 @@ private actor RelayBackend: DuplexVoiceBackend {
 }
 
 private actor PhoneFrames {
+  var captions = [String]()
+  var pcm = [Data]()
   var phases = [String]()
   var audio = [String]()
   func append(_ event: String, _ data: Data) throws {
     let fields = try parseMap(String(decoding: data, as: UTF8.self))
     if let phase = fields["phase"] as? String { phases.append(phase) }
+    if event == "voice.caption" {
+      captions.append("\(fields["role"] as? String ?? ""):\(fields["text"] as? String ?? ""):\(fields["final"] as? Bool == true)")
+    }
     if event == "voice.agent_audio" {
+      #expect(fields["sample_rate"] as? Int == 24000)
+      if let encoded = fields["pcm16_base64"] as? String, let data = Data(base64Encoded: encoded) {
+        pcm.append(data)
+      }
       audio.append("\(fields["item_id"] as? String ?? ""):\(fields["generation"] as? Int ?? -1)")
     }
   }
@@ -75,5 +84,95 @@ private actor PhoneFrames {
     #expect(await backend.trace == [chunk, "old:37", chunk, "stop"])
     try await send("start", ["thread_id": UUID().uuidString, "sample_rate": 16000])
     #expect(await phone.phases.last == "error")
+  }
+}
+
+private struct PhoneASR: LocalPCMTranscriber {
+  let isAvailable = true
+  func transcribe(pcm16: Data, sampleRate: Int) async -> String { "hello" }
+}
+
+@MainActor private final class PhoneRuntime: RuntimeConnection {
+  var permissions = [PermissionRequest]()
+  var acceptsSteering = false
+  var emit: ((RuntimeEvent) -> Void)?
+  func start(binary: String, directory: String, sessionID: String?, prompt: String,
+             images: [AttachmentStore.Image], session: @escaping (String) -> Void,
+             emit: @escaping (RuntimeEvent) -> Void) throws {
+    session(UUID().uuidString)
+    self.emit = emit
+    emit(.text("Hi!"))
+  }
+  func steer(_ prompt: String, emit: @escaping (RuntimeEvent) -> Void) throws {}
+  func answer(_ request: PermissionRequest, approve: Bool) {}
+  func cancel() { emit = nil }
+}
+
+extension HomeLabVoiceRelayTests {
+  @Test func localPCMCall() async throws {
+    let db = try Persistence.makeContainer(inMemory: true)
+    let runtime = PhoneRuntime()
+    let store = SessionStore(context: db.mainContext, makeCodex: { _ in runtime })
+    defer { store.cancelAll() }
+    let agent = Agent(name: "Core", runtime: .codex)
+    agent.defaultWorkdir = "/tmp"
+    db.mainContext.insert(agent)
+    let thread = try #require(store.homeThread(for: agent))
+    thread.binaryPath = "/bin/echo"
+    let phone = PhoneFrames()
+    let backend = LocalSpeechDuplexBackend(transcriber: PhoneASR())
+    let first = AsyncStream<Data>.makeStream()
+    let frame = Data(repeating: 5, count: 1920)
+    var rendered = [String]()
+    let relay = HomeLabVoiceRelay(store: store, authorize: { $0 == thread.id },
+      configuration: { .init(provider: .localSpeech) }, renderer: { text, _ in
+        rendered.append(text)
+        if rendered.count == 1 { return first.stream }
+        return AsyncStream { $0.yield(frame); $0.finish() }
+      }, factory: { _ in backend })
+    func send(_ event: String, _ fields: JSONMap) async throws {
+      var payload = fields
+      payload["voice_session_id"] = "local"
+      await relay.receive("voice." + event, data: try JSONSerialization.data(withJSONObject: payload)) {
+        try await phone.append($0, $1)
+      }
+    }
+    try await send("start", ["sample_rate": 16000, "thread_id": thread.id.uuidString])
+    for _ in 0..<200 where await phone.phases.last != "listening" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await phone.phases == ["connecting", "listening"])
+    let speech = Data(repeating: 22, count: 320 * 12)
+    let silence = Data(count: 320 * 55)
+    for _ in 0..<8 { first.continuation.yield(Data(frame.prefix(480))) }
+    try await send("audio", ["sample_rate": 16000, "pcm16_base64": (speech + silence).base64EncodedString()])
+    for _ in 0..<400 where await phone.audio.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(await phone.captions == ["user:hello:true", "agent:Hi!:false"])
+    #expect(await phone.pcm == [frame, frame])
+    let item = try #require(thread.orderedMessages.last?.id.uuidString)
+    #expect(await phone.audio == [item + ":0", item + ":0"])
+    runtime.emit?(.done)
+    for _ in 0..<200 where await phone.captions.last != "agent:Hi!:true" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await phone.captions.last == "agent:Hi!:true")
+    #expect(thread.orderedMessages.map(\.text) == ["hello", "Hi!"])
+    let start = ContinuousClock.now
+    try await send("barge_in", ["audio_end_ms": 25, "item_id": item, "pre_buffer_base64": speech.base64EncodedString()])
+    #expect(start.duration(to: .now) < .milliseconds(50))
+    #expect(await phone.phases.last == "held")
+    first.continuation.yield(Data(count: 320))
+    first.continuation.finish()
+    try await send("audio", ["sample_rate": 16000, "pcm16_base64": silence.base64EncodedString()])
+    for _ in 0..<400 where await phone.audio.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
+    runtime.emit?(.done)
+    for _ in 0..<200 where await phone.phases.last != "listening" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await phone.phases.last == "listening")
+    #expect(await phone.pcm == [frame, frame, frame])
+    #expect(await phone.audio.last == thread.orderedMessages.last?.id.uuidString.appending(":1"))
+    #expect(rendered == ["Hi!", "Hi!"])
+    await relay.stop()
   }
 }

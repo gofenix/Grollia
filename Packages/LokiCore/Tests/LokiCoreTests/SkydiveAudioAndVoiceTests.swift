@@ -317,3 +317,68 @@ struct SkydiveAudioAndVoiceTests {
         #expect(try JSONDecoder().decode(SkydiveVoiceConfig.self, from: encoded) == config)
     }
 }
+
+private actor TestPCMTranscriber: LocalPCMTranscriber {
+    let isAvailable = true
+    var received = [Data]()
+    private var blocked: CheckedContinuation<String, Never>?
+
+    func transcribe(pcm16: Data, sampleRate: Int) async -> String {
+        #expect(sampleRate == 16000)
+        received.append(pcm16)
+        if received.count == 2 {
+            return await withCheckedContinuation { blocked = $0 }
+        }
+        return "turn \(received.count)"
+    }
+
+    func release() {
+        blocked?.resume(returning: "stale")
+        blocked = nil
+    }
+}
+
+extension SkydiveAudioAndVoiceTests {
+    @Test func pcmEndpointAndCancellation() async throws {
+        let model = TestPCMTranscriber()
+        let backend = LocalSpeechDuplexBackend(transcriber: model)
+        var events = backend.events.makeAsyncIterator()
+        let config = SkydiveVoiceConfig(provider: .localSpeech)
+        let start = ContinuousClock.now
+        try await backend.connect(config: config, systemContext: "", tools: [])
+        #expect(start.duration(to: .now) < .milliseconds(20))
+        #expect(await events.next() == .connected)
+        let silence = Data(count: 320 * 55)
+        let speech = frame(6000) + frame(6000)
+        let input = silence + speech + silence
+        try await backend.sendAudioChunk(input.dropLast(2), sampleRate: 16000)
+        #expect(await model.received.isEmpty)
+        try await backend.sendAudioChunk(Data(count: 2), sampleRate: 16000)
+        #expect(await events.next() == .userTranscriptFinal("turn 1"))
+        #expect(await model.received == [Data(count: 320 * 23) + speech + silence])
+
+        try await backend.sendAudioChunk(input, sampleRate: 16000)
+        for _ in 0..<200 where await model.received.count < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await model.received.count == 2)
+        await backend.cancelAndTruncate(itemID: nil, audioEndMs: 0)
+        await model.release()
+        try await backend.sendAudioChunk(input, sampleRate: 16000)
+        #expect(await events.next() == .userTranscriptFinal("turn 3"))
+        await backend.disconnect()
+        #expect(await events.next() == .disconnected(nil))
+    }
+
+    @Test func pcmContinuousSpeechSplitsAtThirtySeconds() async throws {
+        let model = TestPCMTranscriber()
+        let backend = LocalSpeechDuplexBackend(transcriber: model)
+        var events = backend.events.makeAsyncIterator()
+        try await backend.connect(config: .init(), systemContext: "", tools: [])
+        #expect(await events.next() == .connected)
+        try await backend.sendAudioChunk(Data(repeating: 24, count: 960000), sampleRate: 16000)
+        #expect(await events.next() == .userTranscriptFinal("turn 1"))
+        #expect(await model.received.first?.count == 960000)
+        await backend.disconnect()
+    }
+}
