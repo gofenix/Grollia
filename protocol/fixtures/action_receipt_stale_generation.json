@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "type": "action.receipt",
+  "session_id": "demo",
+  "message_id": "action_receipt_stale_generation",
+  "source_device_id": "android",
+  "device_id": "mac",
+  "generation": 8,
+  "action_id": "click",
+  "status": "stale_generation",
+  "effect": "not_dispatched"
+}

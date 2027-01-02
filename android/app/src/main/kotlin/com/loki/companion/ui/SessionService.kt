@@ -1,0 +1,104 @@
+package com.loki.companion.ui
+
+import android.app.*
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.IBinder
+import android.provider.Settings
+import android.view.*
+import android.widget.Button
+import android.widget.LinearLayout
+import com.loki.companion.safety.Confirmation
+import kotlinx.coroutines.*
+
+class SessionService : Service() {
+    private var overlay: LinearLayout? = null
+    private var resumeButton: Button? = null
+    fun updateHold() {
+        resumeButton?.post { resumeButton?.visibility = if (Session.held) View.VISIBLE else View.GONE }
+    }
+    @Volatile var modal = false
+        private set
+    private var dialog: AlertDialog? = null
+    private val windows get() = getSystemService(WindowManager::class.java)
+    override fun onBind(intent: Intent): IBinder? = null
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("session", "Remote control", NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(this, 1, Intent(this, SessionService::class.java).setAction("stop"),
+            PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        startForeground(1, Notification.Builder(this, "session")
+            .setContentTitle("Loki · paired session").setContentText("Open companion to manage access")
+            .setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true).setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build())
+        Session.foreground = this
+        showOverlay()
+    }
+    fun showOverlay() {
+        if (!Settings.canDrawOverlays(this) || overlay != null) return
+        val button = Button(this).apply {
+            text = "Stop Loki"
+            filterTouchesWhenObscured = true
+            setOnClickListener { Session.stop() }
+        }
+        val params = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or Gravity.END
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(button)
+            resumeButton = Button(this@SessionService).apply {
+                text = "Resume"
+                filterTouchesWhenObscured = true
+                visibility = if (Session.held) View.VISIBLE else View.GONE
+                setOnClickListener { Session.resume() }
+            }
+            addView(resumeButton)
+        }
+        runCatching { windows.addView(panel, params); overlay = panel }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "stop") Session.stop()
+        return START_NOT_STICKY
+    }
+
+    suspend fun confirm(request: Confirmation): Boolean = withContext(Dispatchers.Main) {
+        if (!Settings.canDrawOverlays(this@SessionService)) return@withContext false
+        val answer = CompletableDeferred<Boolean>()
+        val prompt = AlertDialog.Builder(this@SessionService, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle("Approve ${request.assessment.risk}?")
+            .setMessage(request.assessment.summary)
+            .setPositiveButton("Approve") { _, _ -> answer.complete(true) }
+            .setNegativeButton("Cancel") { _, _ -> answer.complete(false) }
+            .setNeutralButton("Stop Loki") { _, _ -> Session.stop() }
+            .setOnDismissListener { answer.complete(false) }.create()
+        prompt.window?.apply {
+            setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+            addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        try {
+            dialog = prompt
+            prompt.show()
+            prompt.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
+            // This touch-modal window consumes all input, including outside taps (cancel).
+            modal = true
+            withTimeoutOrNull(20_000) { answer.await() } ?: false
+        } finally {
+            modal = false
+            prompt.dismiss()
+            dialog = null
+        }
+    }
+
+    override fun onDestroy() {
+        dialog?.dismiss()
+        overlay?.let { runCatching { windows.removeView(it) } }
+        Session.foreground = null
+        if (Session.paired) Session.disconnect()
+        super.onDestroy()
+    }
+}

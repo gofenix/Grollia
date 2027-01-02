@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "type": "observation.delta",
+  "session_id": "demo",
+  "message_id": "observation_delta",
+  "source_device_id": "android",
+  "device_id": "mac",
+  "generation": 7,
+  "observation_id": "o2",
+  "base_observation_id": "o1",
+  "changed": [
+    {
+      "id": "submit",
+      "role": "button",
+      "label": "OK",
+      "enabled": false,
+      "bounds": [
+        0,
+        0,
+        100,
+        44
+      ]
+    }
+  ],
+  "removed": []
+}

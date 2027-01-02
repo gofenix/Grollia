@@ -1,0 +1,115 @@
+defmodule LokiHub.HomeLabTest do
+  use ExUnit.Case
+  import Phoenix.ConnTest, except: [connect: 2]
+  import Phoenix.ChannelTest
+  import HubFixtures
+  alias LokiHub.Pairing
+  @endpoint LokiHubWeb.Endpoint
+
+  defp join_lab(d) do
+    {:ok, s} = connect(LokiHubWeb.UserSocket, %{"token" => d.device_token})
+    {:ok, _, s} = subscribe_and_join(s, "homelab:main", %{})
+    s
+  end
+
+  defp restart do
+    :ok = Supervisor.terminate_child(LokiHub.Supervisor, Pairing)
+    {:ok, _} = Supervisor.restart_child(LokiHub.Supervisor, Pairing)
+  end
+
+  test "tokens survive restart, revocations survive restart, pending invitations do not" do
+    {:ok, h} = Pairing.start(host())
+    {:ok, d} = Pairing.claim(peer(h.pair_code))
+    {:ok, invite} = Pairing.invite(h.device_token)
+    path = Application.fetch_env!(:loki_hub, :state_path)
+    refute File.read!(path) =~ d.device_token
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+    restart()
+    assert {:ok, %{session_id: s}} = Pairing.authenticate(d.device_token)
+    assert s == h.session_id
+    assert {:error, :unauthorized} = Pairing.claim(peer(invite.pair_code))
+    assert {:ok, _} = Pairing.revoke(h.device_token, "android")
+    restart()
+    assert {:error, :unauthorized} = Pairing.authenticate(d.device_token)
+  end
+
+  test "discovery reports LAN and Tailscale IPv4, plus real online peers" do
+    ips = [
+      {~c"en0", [flags: [:up], addr: {192, 168, 1, 5}]},
+      {~c"utun5", [flags: [:up], addr: {100, 90, 1, 2}]},
+      {~c"lo0", [flags: [:up], addr: {127, 0, 0, 1}]}
+    ]
+
+    assert LokiHub.Discovery.urls({:ok, ips}, 4780) == [
+             "http://192.168.1.5:4780",
+             "http://100.90.1.2:4780"
+           ]
+
+    {:ok, h} = Pairing.start(host())
+    {:ok, d} = Pairing.claim(peer(h.pair_code))
+    join_lab(d)
+    info = json_response(get(build_conn(), "/api/homelab/info"), 200)
+    assert info["ok"] and info["paired_device_count"] > 0
+    assert Enum.any?(info["online_devices"], &(&1["device_id"] == "android"))
+    refute inspect(info) =~ h.session_id
+  end
+
+  test "remote clients can only claim, with bounded attempts" do
+    remote = %{build_conn() | remote_ip: {10, 0, 0, 9}}
+    assert json_response(post(remote, "/api/pair/start", host()), 401)
+    assert json_response(get(remote, "/api/homelab/info"), 401)
+
+    for _ <- 1..20,
+        do: assert(json_response(post(remote, "/api/pair/claim", peer("invalid")), 401))
+
+    assert json_response(post(remote, "/api/pair/claim", peer("invalid")), 429)
+  end
+
+  test "a Mac in another session cannot receive a phone request" do
+    {:ok, h} = Pairing.start(host())
+    {:ok, other} = Pairing.start(host())
+    {:ok, d} = Pairing.claim(peer(h.pair_code))
+    join_lab(other)
+    phone = join_lab(d)
+    ref = push(phone, "jobs.control", %{"action" => "start"})
+    assert_reply(ref, :error, %{reason: "offline"})
+    assert {:error, :unauthorized} = Pairing.revoke(d.device_token, "mac")
+  end
+
+  test "chat, control, snapshots, events and role isolation" do
+    {:ok, h} = Pairing.start(host())
+    {:ok, d} = Pairing.claim(peer(h.pair_code))
+    phone = join_lab(d)
+    chat = %{"request_id" => "r", "text" => "hi"}
+    ref = push(phone, "chat.send", chat)
+    assert_reply(ref, :error, %{reason: "offline"})
+    mac = join_lab(h)
+
+    for {src, event, p} <- [
+          {phone, "chat.send", chat},
+          {mac, "chat.delta", chat},
+          {mac, "chat.final", chat},
+          {mac, "jobs.snapshot", %{"jobs" => []}},
+          {mac, "jobs.event", %{"status" => "done"}},
+          {phone, "jobs.control", %{"action" => "pause", "job_id" => "j"}}
+        ] do
+      ref = push(src, event, p)
+      assert_reply(ref, :ok)
+      assert_push(^event, ^p)
+    end
+
+    {:ok, invite} = Pairing.invite(h.device_token)
+    {:ok, another} = Pairing.claim(Map.put(peer(invite.pair_code), "device_id", "second"))
+    join_lab(another)
+    assert_push("jobs.snapshot", %{"jobs" => []})
+
+    for {src, event, p} <- [
+          {phone, "jobs.event", %{}},
+          {mac, "chat.send", chat},
+          {phone, "jobs.control", %{"action" => "bad"}}
+        ] do
+      ref = push(src, event, p)
+      assert_reply(ref, :error)
+    end
+  end
+end

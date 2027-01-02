@@ -1,0 +1,31 @@
+{
+  "v": 1,
+  "type": "observation.snapshot",
+  "session_id": "demo",
+  "message_id": "observation_snapshot",
+  "source_device_id": "android",
+  "device_id": "mac",
+  "generation": 7,
+  "observation_id": "o1",
+  "nodes": [
+    {
+      "id": "submit",
+      "role": "button",
+      "label": "OK",
+      "enabled": true,
+      "bounds": [
+        0,
+        0,
+        100,
+        44
+      ]
+    }
+  ],
+  "display": {
+    "width": 1080,
+    "height": 1920,
+    "scale": 2,
+    "display_epoch": 1
+  },
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}

@@ -1,0 +1,606 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "session_id",
+    "message_id",
+    "source_device_id",
+    "device_id"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "message_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_device_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "device_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "connection_epoch": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "device_kind",
+        "connection_epoch",
+        "capabilities",
+        "display"
+      ],
+      "properties": {
+        "type": {
+          "const": "device.hello"
+        },
+        "device_kind": {
+          "enum": [
+            "mac_desktop",
+            "android_phone"
+          ]
+        },
+        "connection_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "actions": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "ax.click",
+                  "ax.focus",
+                  "ax.set_text",
+                  "ax.scroll",
+                  "pointer.tap",
+                  "pointer.swipe",
+                  "key.press",
+                  "system.back",
+                  "app.open"
+                ]
+              }
+            },
+            "accessibility": {
+              "type": "boolean"
+            },
+            "frames": {
+              "type": "boolean"
+            }
+          }
+        },
+        "display": {
+          "type": "object",
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "display_epoch": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scale": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "capabilities"
+      ],
+      "properties": {
+        "type": {
+          "const": "device.capabilities_changed"
+        },
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "actions": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "ax.click",
+                  "ax.focus",
+                  "ax.set_text",
+                  "ax.scroll",
+                  "pointer.tap",
+                  "pointer.swipe",
+                  "key.press",
+                  "system.back",
+                  "app.open"
+                ]
+              }
+            },
+            "accessibility": {
+              "type": "boolean"
+            },
+            "frames": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "lease.acquire"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "lease_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "lease.release"
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "lease_id",
+        "holder_device_id",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "lease.granted"
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "holder_device_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "observation.request"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "observation_id",
+        "generation",
+        "nodes",
+        "display"
+      ],
+      "properties": {
+        "type": {
+          "const": "observation.snapshot"
+        },
+        "observation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "role": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bounds": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "display": {
+          "type": "object",
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "display_epoch": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scale": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "observation_id",
+        "base_observation_id",
+        "generation",
+        "changed",
+        "removed"
+      ],
+      "properties": {
+        "type": {
+          "const": "observation.delta"
+        },
+        "observation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "base_observation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "role": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bounds": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "action_id",
+        "lease_id",
+        "generation",
+        "observation_id",
+        "action"
+      ],
+      "properties": {
+        "type": {
+          "const": "device.command"
+        },
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "node_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "text": {
+              "type": "string"
+            },
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "end_x": {
+              "type": "integer"
+            },
+            "end_y": {
+              "type": "integer"
+            },
+            "delta": {
+              "type": "integer"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "app_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "ax.click"
+                }
+              },
+              "required": [
+                "kind",
+                "node_id"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "ax.focus"
+                }
+              },
+              "required": [
+                "kind",
+                "node_id"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "ax.set_text"
+                }
+              },
+              "required": [
+                "kind",
+                "node_id",
+                "text"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "ax.scroll"
+                }
+              },
+              "required": [
+                "kind",
+                "delta"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "pointer.tap"
+                }
+              },
+              "required": [
+                "kind",
+                "x",
+                "y"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "pointer.swipe"
+                }
+              },
+              "required": [
+                "kind",
+                "x",
+                "y",
+                "end_x",
+                "end_y"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "key.press"
+                }
+              },
+              "required": [
+                "kind",
+                "key"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "system.back"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "app.open"
+                }
+              },
+              "required": [
+                "kind",
+                "app_id"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "device.preempt"
+        },
+        "reason": {
+          "enum": [
+            "voice_soft_hold",
+            "human_takeover",
+            "explicit_stop",
+            "permission_revoked",
+            "connection_lost",
+            "lease_expired"
+          ]
+        },
+        "released_inputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "action_id",
+        "generation",
+        "status",
+        "effect"
+      ],
+      "properties": {
+        "type": {
+          "const": "action.receipt"
+        },
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "enum": [
+            "executed",
+            "rejected",
+            "stale_generation",
+            "stale_observation",
+            "risk_blocked",
+            "confirmation_required",
+            "cancelled",
+            "outcome_unknown"
+          ]
+        },
+        "effect": {
+          "enum": [
+            "not_dispatched",
+            "dispatched",
+            "verified",
+            "unknown"
+          ]
+        }
+      }
+    }
+  ]
+}

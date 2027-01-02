@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "type": "action.receipt",
+  "session_id": "demo",
+  "message_id": "action_receipt_executed",
+  "source_device_id": "android",
+  "device_id": "mac",
+  "generation": 7,
+  "action_id": "click",
+  "status": "executed",
+  "effect": "verified"
+}

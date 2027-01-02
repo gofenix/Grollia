@@ -1,0 +1,175 @@
+package com.loki.companion.transport
+
+import com.loki.companion.protocol.*
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+import okhttp3.*
+import java.util.concurrent.atomic.AtomicLong
+
+class HubChannelClient(
+    private val api: PairingClient, private val pairing: Pairing, val id: String,
+    private val hello: (Long) -> DeviceHello, private val status: (String) -> Unit,
+    private val receive: (String, JsonObject) -> Unit
+) {
+    private val home = "homelab:main"
+    private var homeJoin: String? = null
+    private var homeReady = false
+    private var homeFeed: ((String, JsonObject) -> Unit)? = null
+
+    @Synchronized fun enableHomeLab(feed: (String, JsonObject) -> Unit) {
+        homeFeed = feed
+        if (joined && homeJoin == null) joinHome()
+    }
+
+    private fun joinHome() {
+        val ref = refs.incrementAndGet().toString()
+        homeJoin = ref
+        frame("phx_join", JsonObject(emptyMap()), ref, channel = home)
+    }
+
+    @Synchronized fun sendChat(requestId: String, text: String, threadId: String? = null) =
+        homeReady && frame("chat.send", buildJsonObject {
+            put("request_id", requestId)
+            put("text", text)
+            threadId?.let { put("thread_id", it) }
+        }, refs.incrementAndGet().toString(), channel = home)
+
+    @Synchronized fun controlJob(action: String, jobId: String? = null, text: String? = null) =
+        homeReady && frame("jobs.control", buildJsonObject {
+            put("action", action)
+            jobId?.let { put("job_id", it) }
+            text?.let { put("text", it) }
+        }, refs.incrementAndGet().toString(), channel = home)
+
+    private val topic = "device:session:${pairing.session_id}"
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refs = AtomicLong()
+    private var epoch = 0L
+    private var socket: WebSocket? = null
+    private var join = ""
+    private var joined = false
+    private var heartbeat: String? = null
+    private var timer: Job? = null
+    private var backoff = 1000L
+
+    @Synchronized fun connect() {
+        if (!scope.isActive || socket != null) return
+        epoch = maxOf(epoch + 1, System.currentTimeMillis())
+        join = refs.incrementAndGet().toString()
+        val url = api.base.newBuilder().encodedPath("/socket/websocket").query(null)
+            .addQueryParameter("token", pairing.device_token).addQueryParameter("vsn", "2.0.0").build()
+        socket = api.http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) = opened(webSocket)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                runCatching { message(webSocket, text) }.onFailure { status("Invalid Hub message") }
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket)
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(webSocket)
+        })
+    }
+    @Synchronized private fun opened(ws: WebSocket) {
+        if (ws !== socket) return
+        frame("phx_join", JsonObject(emptyMap()), join)
+        timer = scope.launch {
+            while (isActive) {
+                delay(20_000)
+                beat(ws)
+            }
+        }
+    }
+    @Synchronized private fun beat(ws: WebSocket) {
+        if (ws !== socket) return
+        if (!joined || heartbeat != null) return lost(ws)
+        if (homeFeed != null && homeJoin == null) joinHome()
+        heartbeat = refs.incrementAndGet().toString()
+        // Phoenix v2 names the phx_heartbeat event "heartbeat" on topic "phoenix".
+        frame("heartbeat", JsonObject(emptyMap()), heartbeat!!, true)
+    }
+    private fun frame(event: String, payload: JsonObject, ref: String, beat: Boolean = false, channel: String = topic) =
+        socket?.send(buildJsonArray {
+            add(if (beat) JsonNull else JsonPrimitive(if (channel == home) homeJoin else join)); add(ref)
+            add(if (beat) "phoenix" else channel); add(event); add(payload)
+        }.toString()) == true
+
+    @Synchronized fun send(event: String, target: String, data: JsonObject): Boolean {
+        if (!joined) return false
+        val payload = JsonObject(data + Envelope(event, pairing.session_id, id, target).fields() +
+            ("connection_epoch" to JsonPrimitive(epoch)))
+        return frame(event, payload, refs.incrementAndGet().toString())
+    }
+
+    @Synchronized private fun message(ws: WebSocket, text: String) {
+        if (socket !== ws) return
+        val f = wire.parseToJsonElement(text).jsonArray
+        require(f.size == 5)
+        val ref = f[1].jsonPrimitive.contentOrNull
+        val event = f[3].jsonPrimitive.content
+        val payload = f[4].jsonObject
+        if (f[2].jsonPrimitive.content == "phoenix" && ref == heartbeat && event == "phx_reply") {
+            heartbeat = null
+            return
+        }
+        if (f[2].jsonPrimitive.content == home) {
+            if (homeJoin == null || f[0].jsonPrimitive.contentOrNull != homeJoin) return
+            when (event) {
+                "phx_reply" -> {
+                    if (ref == homeJoin) {
+                        homeReady = payload.str("status") == "ok"
+                        if (!homeReady) homeJoin = null
+                    }
+                    if (payload.str("status") != "ok") status("Home Lab request failed")
+                }
+                "phx_close", "phx_error" -> {
+                    homeReady = false
+                    homeJoin = null
+                }
+                "chat.delta", "chat.final", "jobs.snapshot", "jobs.event" ->
+                    if (homeReady) homeFeed?.invoke(event, payload)
+            }
+            return
+        }
+        if (f[2].jsonPrimitive.content != topic || f[0].jsonPrimitive.contentOrNull != join) return
+        when (event) {
+            "phx_close", "phx_error" -> lost(ws)
+            "phx_reply" -> {
+                if (payload.str("status") != "ok") {
+                    if (ref == join) lost(ws) else status("Hub rejected request: ${payload["response"]?.jsonObject?.str("reason")}")
+                } else if (ref == join) {
+                    joined = true
+                    backoff = 1000L
+                    send("device.hello", id, hello(epoch).fields())
+                    if (homeFeed != null) joinHome()
+                    status("Connected")
+                }
+            }
+            else -> {
+                if (event == "presence_state" || event == "presence_diff") return
+                val e = payload.validatedEnvelope()
+                if (joined && e.v == 1 && e.type == event && e.session_id == pairing.session_id &&
+                    (e.source_device_id == pairing.paired_with.device_id || e.source_device_id == id)) receive(event, payload)
+            }
+        }
+    }
+    @Synchronized private fun lost(ws: WebSocket) {
+        if (ws !== socket) return
+        homeJoin = null
+        homeReady = false
+        joined = false
+        heartbeat = null
+        socket = null
+        timer?.cancel()
+        ws.cancel()
+        status("Reconnecting")
+        val wait = backoff
+        backoff = (backoff * 2).coerceAtMost(30_000)
+        scope.launch { delay(wait); connect() }
+    }
+    @Synchronized fun close() {
+        scope.cancel()
+        homeJoin = null
+        homeReady = false
+        joined = false
+        socket?.cancel()
+        socket = null
+    }
+}

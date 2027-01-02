@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "type": "device.hello",
+  "session_id": "demo",
+  "message_id": "device_hello_mac",
+  "source_device_id": "mac",
+  "device_id": "mac",
+  "device_kind": "mac_desktop",
+  "name": "mac",
+  "connection_epoch": 1,
+  "generation": 7,
+  "capabilities": {
+    "actions": [
+      "ax.click",
+      "ax.focus",
+      "ax.set_text",
+      "ax.scroll",
+      "pointer.tap",
+      "pointer.swipe",
+      "key.press",
+      "system.back",
+      "app.open"
+    ],
+    "accessibility": true,
+    "frames": false
+  },
+  "display": {
+    "width": 1080,
+    "height": 1920,
+    "scale": 2,
+    "display_epoch": 1
+  }
+}

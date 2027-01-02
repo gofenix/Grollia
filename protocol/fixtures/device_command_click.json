@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "type": "device.command",
+  "session_id": "demo",
+  "message_id": "device_command_click",
+  "source_device_id": "mac",
+  "device_id": "android",
+  "action_id": "click",
+  "generation": 7,
+  "observation_id": "o1",
+  "lease_id": "lease",
+  "action": {
+    "kind": "ax.click",
+    "node_id": "submit"
+  }
+}

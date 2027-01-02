@@ -1,0 +1,37 @@
+plugins {
+    id 'com.android.application' version '8.12.0'
+    id 'org.jetbrains.kotlin.android' version '2.1.20'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.1.20'
+    id 'org.jetbrains.kotlin.plugin.serialization' version '2.1.20'
+}
+android {
+    namespace 'com.loki.companion'
+    compileSdk 36
+    defaultConfig {
+        minSdk 28
+        targetSdk 36
+        versionCode 1
+        versionName '0.1'
+    }
+    buildFeatures { compose true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation 'androidx.activity:activity-compose:1.11.0'
+    implementation 'androidx.compose.material3:material3:1.3.2'
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+}
+
+tasks.withType(Test).configureEach {
+    def fixtures = rootProject.file('../protocol/fixtures')
+    inputs.dir(fixtures)
+    systemProperty 'loki.fixtures', fixtures.absolutePath
+    inputs.property('liveDirectory', System.getenv('LOKI_E2E_DIR') ?: '')
+}

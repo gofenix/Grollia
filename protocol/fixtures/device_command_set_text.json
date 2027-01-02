@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "type": "device.command",
+  "session_id": "demo",
+  "message_id": "device_command_set_text",
+  "source_device_id": "mac",
+  "device_id": "android",
+  "action_id": "set_text",
+  "generation": 7,
+  "observation_id": "o1",
+  "lease_id": "lease",
+  "action": {
+    "kind": "ax.set_text",
+    "node_id": "input",
+    "text": "Hello"
+  }
+}

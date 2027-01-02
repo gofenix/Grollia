@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "type": "device.preempt",
+  "session_id": "demo",
+  "message_id": "device_preempt_human_takeover",
+  "source_device_id": "android",
+  "device_id": "android",
+  "generation": 8,
+  "reason": "human_takeover",
+  "released_inputs": []
+}
