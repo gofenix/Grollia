@@ -15,7 +15,7 @@ public enum DesktopEffect: String, Codable, Sendable {
   case notDispatched, dispatched, verified, unknown
 }
 public enum DesktopRiskCategory: String, Codable, Sendable {
-  case none, money, delete, send, security
+  case none, money, delete, send, security, confirm
 }
 public enum PreemptReason: String, Codable, Sendable {
   case voiceSoftHold, humanMouseMove, humanClickOrKey, doubleEsc, explicitStop, permissionRevoked
@@ -174,6 +174,7 @@ public struct DesktopTargetContext: Codable, Sendable, Equatable {
   public let containerContext: String
   public let bounds: [Double]?
   public let nodeID: String?
+  public let isProtected: Bool
   public let identity: String
 
   public init(
@@ -181,12 +182,13 @@ public struct DesktopTargetContext: Codable, Sendable, Equatable {
     containerContext: String = "",
     bounds: [Double]? = nil,
     nodeID: String? = nil,
-    identity: String = ""
+    identity: String = "", isProtected: Bool = false
   ) {
     self.label = label
     self.containerContext = containerContext
     self.bounds = bounds
     self.nodeID = nodeID
+    self.isProtected = isProtected
     self.identity = identity
   }
 }
@@ -230,6 +232,14 @@ public struct DesktopAnnotation: Codable, Sendable, Equatable, Identifiable {
     self.style = style
     self.ttlSeconds = ttlSeconds
   }
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(id: values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+      rect: values.decode([Double].self, forKey: .rect), label: values.decode(String.self, forKey: .label),
+      stepNumber: values.decodeIfPresent(Int.self, forKey: .stepNumber),
+      style: values.decodeIfPresent(Style.self, forKey: .style) ?? .callout,
+      ttlSeconds: values.decodeIfPresent(Double.self, forKey: .ttlSeconds) ?? 5)
+  }
 }
 
 public struct DesktopCursorGlide: Sendable, Equatable {
@@ -245,52 +255,5 @@ public struct DesktopCursorGlide: Sendable, Equatable {
     self.actionLabel = actionLabel
     self.isClick = isClick
     self.durationMs = durationMs
-  }
-}
-
-public struct DesktopActionSequence: Codable, Sendable, Equatable {
-  public let sequenceID: UUID
-  public let generation: UInt64
-  public let observationID: UInt64
-  public let steps: [DesktopCommand]
-  public let interStepDelayMs: Int
-
-  public init(sequenceID: UUID = UUID(), generation: UInt64, observationID: UInt64,
-    steps: [DesktopCommand], interStepDelayMs: Int = 35
-  ) {
-    self.sequenceID = sequenceID
-    self.generation = generation
-    self.observationID = observationID
-    self.steps = steps
-    self.interStepDelayMs = min(500, max(0, interStepDelayMs))
-  }
-
-  public init(from decoder: Decoder) throws {
-    let data = try decoder.container(keyedBy: CodingKeys.self)
-    try self.init(sequenceID: data.decode(UUID.self, forKey: .sequenceID),
-      generation: data.decode(UInt64.self, forKey: .generation),
-      observationID: data.decode(UInt64.self, forKey: .observationID),
-      steps: data.decode([DesktopCommand].self, forKey: .steps),
-      interStepDelayMs: data.decodeIfPresent(Int.self, forKey: .interStepDelayMs) ?? 35)
-  }
-}
-
-public struct DesktopSequenceReceipt: Codable, Sendable, Equatable {
-  public let sequenceID: UUID
-  public let completedSteps: Int
-  public let totalSteps: Int
-  public let stoppedEarlyReason: DesktopReceiptStatus?
-  public let stepReceipts: [DesktopActionReceipt]
-  public let totalDurationMs: Int
-
-  public init(sequenceID: UUID, completedSteps: Int, totalSteps: Int,
-    stoppedEarlyReason: DesktopReceiptStatus?, stepReceipts: [DesktopActionReceipt], totalDurationMs: Int
-  ) {
-    self.sequenceID = sequenceID
-    self.completedSteps = completedSteps
-    self.totalSteps = totalSteps
-    self.stoppedEarlyReason = stoppedEarlyReason
-    self.stepReceipts = stepReceipts
-    self.totalDurationMs = totalDurationMs
   }
 }

@@ -149,12 +149,13 @@ struct SkydivePerceptionTests {
     let stream = await perception.observations()
     let first = await perception.fastObserve()
     let start = ContinuousClock.now
-    let warm = await perception.fastObserve(maxAgeMs: 150)
-    let elapsed = ContinuousClock.now - start
-    print("Warm observation hit: \(elapsed)")
+    var warm = first
+    for _ in 0..<100 { warm = await perception.fastObserve(maxAgeMs: 150) }
+    let elapsed = (ContinuousClock.now - start) / 100
+    print("Mean warm observation hit (100 reads): \(elapsed)")
     #expect(elapsed < .milliseconds(5))
     #expect(warm == first)
-    #expect(await perception.metrics.warmCacheHits == 1)
+    #expect(await perception.metrics.warmCacheHits == 100)
     let fresh = await perception.fastObserve(maxAgeMs: 0)
     #expect(fresh.observationID > warm.observationID)
     let requested = await perception.fastObserve(includeJPEG: true)
@@ -162,7 +163,7 @@ struct SkydivePerceptionTests {
     await perception.setScopedBundleID("com.apple.Notes")
     let scoped = await perception.fastObserve()
     #expect(await stream.first(where: { _ in true }) == scoped)
-    #expect(await perception.metrics.warmCacheHits == 1)
+    #expect(await perception.metrics.warmCacheHits == 100)
     #expect(scoped.scopedBundleID == "com.apple.Notes")
     #expect(scoped.observationID > requested.observationID)
     #expect(scoped.windowTitle.isEmpty && scoped.frontmostBundleID.isEmpty && !scoped.axAvailable)

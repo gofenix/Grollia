@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 import Synchronization
@@ -124,13 +125,28 @@ final class AXTargetInspector {
     return (context, node)
   }
 
+  static func isProtected(roles: [String], bundleID: String?) -> Bool {
+    if roles.contains(kAXSecureTextFieldSubrole) { return true }
+    switch bundleID?.lowercased() {
+    case "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.coreauthui",
+      "com.apple.localauthentication.uiagent", "com.apple.loginwindow", "com.apple.netauthagent",
+      "com.apple.securityagenthelper.arm64", "com.apple.securityagenthelper.x86_64",
+      "com.apple.authorizationhosthelper.arm64", "com.apple.authorizationhosthelper.x86_64": return true
+    default: return false
+    }
+  }
+
   func context(_ c: DesktopCommand, node: AXUIElement) -> DesktopTargetContext? {
     func strings(_ item: AXUIElement, _ keys: [String]) -> [String] {
       keys.compactMap { attribute(item, $0) as? String }.filter { !$0.isEmpty }
     }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(node, &pid) == .success else { return nil }
+    let roles = strings(node, [kAXRoleAttribute, kAXSubroleAttribute])
+    let protected = Self.isProtected(roles: roles, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
     let labels = strings(node, [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute])
-    var context = labels + strings(node, [kAXRoleAttribute, kAXSubroleAttribute])
-    if !context.contains("AXSecureTextField") {
+    var context = labels + roles
+    if !protected {
       context += strings(node, [kAXValueAttribute]).map { String($0.prefix(2048)) }
     }
     // Amounts and recipients are often sibling static text in a confirmation dialog.
@@ -147,11 +163,9 @@ final class AXTargetInspector {
       context += strings(next, [kAXTitleAttribute, kAXDescriptionAttribute])
       parent = next
     }
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(node, &pid) == .success else { return nil }
     let id = attribute(node, kAXIdentifierAttribute) as? String
     if let requestedID = c.nodeID, requestedID != id { return nil }
-    if let expected = c.expectedLabel, !labels.contains(expected),
+    if !protected, let expected = c.expectedLabel, !labels.contains(expected),
       attribute(node, kAXValueAttribute) as? String != expected
     {
       return nil
@@ -160,7 +174,7 @@ final class AXTargetInspector {
     if let expected = c.targetBounds, expected != frame { return nil }
     return .init(
       label: labels.first ?? context.first ?? "", containerContext: context.joined(separator: "\n"),
-      bounds: frame, nodeID: id, identity: "\(pid):\(CFHash(node))")
+      bounds: frame, nodeID: id, identity: "\(pid):\(CFHash(node))", isProtected: protected)
   }
 }
 

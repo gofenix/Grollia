@@ -88,6 +88,7 @@ public enum LokiColleaguePrompt {
     loki-ctl silent [note]
     loki-ctl desktop status|observe [--json]
     loki-ctl desktop act --stdin
+    loki-ctl desktop annotate --stdin  # {"rect":[left,top,right,bottom],"label":"Next","style":"spotlight"}
     loki-ctl desktop hold [--reason <r>]
     loki-ctl desktop resume --generation <n>
     loki-ctl desktop receipt --action <uuid>
@@ -121,7 +122,7 @@ public enum LokiColleaguePrompt {
         if args[:1] == ["desktop"]:
             if "--json" in args:
                 args.remove("--json")
-            if args[:2] == ["desktop", "act"] and "--stdin" in args:
+            if args[1:2] in (["act"], ["annotate"]) and "--stdin" in args:
                 args.remove("--stdin")
                 request["stdin"] = sys.stdin.read(1048577)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -191,6 +192,10 @@ private struct Arguments {
       try check()
       guard let stdin else { throw Invalid("expected --stdin") }
       return .desktop(.act(try JSONDecoder().decode(DesktopCommand.self, from: Data(stdin.utf8))))
+    case ("desktop", "annotate", 2):
+      try check()
+      guard let stdin else { throw Invalid("expected --stdin") }
+      return .desktop(.annotate(try JSONDecoder().decode(DesktopAnnotation.self, from: Data(stdin.utf8))))
     case ("desktop", "hold", 2):
       try check("--reason")
       return .desktop(.hold(reason: flags["--reason"]))

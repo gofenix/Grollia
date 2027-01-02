@@ -107,7 +107,7 @@ public struct BotControlContext: Codable, Sendable, Equatable {
 }
 
 public enum DesktopControlAction: Codable, Sendable, Equatable {
-  case status, observe, act(DesktopCommand), hold(reason: String?), resume(generation: UInt64), receipt(actionID: UUID)
+  case status, observe, act(DesktopCommand), annotate(DesktopAnnotation), hold(reason: String?), resume(generation: UInt64), receipt(actionID: UUID)
 }
 
 public enum BotControlAction: Codable, Sendable, Equatable {

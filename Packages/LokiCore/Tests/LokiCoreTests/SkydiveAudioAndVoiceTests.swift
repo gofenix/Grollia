@@ -304,16 +304,16 @@ struct SkydiveAudioAndVoiceTests {
     }
 
     @Test func legacyVoiceSettings() throws {
-        let old = #"{"provider":"geminiLive","openAIModel":"old","geminiModel":"live","voiceName":"v","vadThreshold":0.03,"preBufferMs":180,"localeIdentifier":"zh_CN"}"#
+        let old = #"{"fastPathEnabled":false,"provider":"geminiLive","openAIModel":"old","geminiModel":"live","voiceName":"v","vadThreshold":0.03,"preBufferMs":180,"localeIdentifier":"zh_CN"}"#
         var config = try JSONDecoder().decode(SkydiveVoiceConfig.self, from: Data(old.utf8))
         #expect(config == SkydiveVoiceConfig(provider: .geminiLive, openAIModel: "old", geminiModel: "live",
                                              voiceName: "v", vadThreshold: 0.03, preBufferMs: 180, localeIdentifier: "zh_CN"))
         #expect(config.controlModeRaw == "fullControl" && config.scopedBundleID == nil)
-        #expect(config.fastPathEnabled && config.globalHotkeyEnabled && config.showScreenBorder && config.showAnimatedCursor)
+        #expect(config.globalHotkeyEnabled && config.showScreenBorder && config.showAnimatedCursor)
         config.controlModeRaw = "guideOnly"
         config.scopedBundleID = "com.example.app"
-        config.fastPathEnabled = false
         let encoded = try JSONEncoder().encode(config)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("fastPathEnabled"))
         #expect(try JSONDecoder().decode(SkydiveVoiceConfig.self, from: encoded) == config)
     }
 }

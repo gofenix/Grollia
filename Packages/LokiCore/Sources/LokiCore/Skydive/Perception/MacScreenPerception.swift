@@ -380,9 +380,10 @@ public actor MacScreenPerception {
   }
 
   public func fastObserve(maxAgeMs: Int = 150, includeJPEG: Bool = false) async -> MacObservation {
-    if let cache, cache.value.scopedBundleID == scope, cache.value.isBurstFrame == bursting,
+    let now = ContinuousClock.now
+    if let cache, cache.value.scopedBundleID == scope, cache.value.isBurstFrame == (now < burstUntil),
        !includeJPEG || cache.value.jpegFrame != nil,
-       ContinuousClock.now - cache.time < .milliseconds(maxAgeMs) {
+       now - cache.time < .milliseconds(maxAgeMs) {
       metrics.warmCacheHits += 1
       return cache.value
     }

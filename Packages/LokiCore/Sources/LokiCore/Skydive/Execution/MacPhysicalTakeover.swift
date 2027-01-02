@@ -93,7 +93,7 @@ public final class MacInputHoldTracker: Sendable {
 // Only the run-loop thread touches the tap and policy. A weak owner lets the
 // loop terminate even if no input arrives after the desktop session closes.
 public final class MacPhysicalTakeoverMonitor: Sendable {
-  private final class Listener {
+  final class Listener {
     var policy = InputTakeoverPolicy()
     var tap: CFMachPort?
     let callback: @Sendable (PreemptReason) -> Void

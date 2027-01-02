@@ -1,3 +1,4 @@
+import Synchronization
 import Foundation
 import Testing
 
@@ -81,25 +82,35 @@ struct SkydiveExecutionTests {
   }
 
   @Test func risk() async {
-    for label in ["支付", "转账", "删除", "发送", "Pay", "Transfer", "Delete", "Send"] {
-      #expect(MacSafetyGuard.classify(command(), context: .init(label: label)).decision == .confirm)
+    for label in ["讨论删除方案", "发送时间", "Pay", "Password", "sudo", "OTP"] {
+      #expect(MacSafetyGuard.classify(command(), context: .init(label: label)).decision == .allow)
     }
-    for text in ["密码", "验证码", "sudo", "Password", "OTP"] {
-      #expect(MacSafetyGuard.classify(command(label: text), context: nil).decision == .block)
+    func risky(_ risk: String) -> DesktopCommand {
+      .init(generation: 1, observationID: 0, kind: .pointerClick, declaredRisk: risk)
     }
+    for risk in ["confirm", "money", "delete", "send", "unknown"] {
+      #expect(MacSafetyGuard.classify(risky(risk), context: nil).decision == .confirm)
+    }
+    #expect(MacSafetyGuard.classify(risky("  "), context: nil).decision == .allow)
+    #expect(AXTargetInspector.isProtected(roles: ["AXButton"], bundleID: "com.apple.SecurityAgent"))
+    #expect(!AXTargetInspector.isProtected(roles: ["AXButton"], bundleID: "com.example.chat"))
+    let secure = DesktopTargetContext(label: "Input",
+      isProtected: AXTargetInspector.isProtected(roles: ["AXTextField", "AXSecureTextField"], bundleID: nil))
+    #expect(MacSafetyGuard.classify(command(), context: secure).decision == .block)
+    #expect(MacSafetyGuard.classify(risky("confirm"), context: secure).decision == .block)
     let executor = RecordingDesktop()
     let a = MacExecutionArbiter(executor: executor)
-    let c = command()
+    let c = risky("money")
     let original = DesktopTargetContext(label: "确认订单", containerContext: "¥99")
     #expect(await a.submit(c, liveContext: original).status == .confirmationRequired)
     let pending = await a.pendingConfirmations[c.actionID]
-    #expect(pending?.amountOrRecipient == "¥99")
+    #expect(pending?.riskCategory == .money)
     let changed = DesktopTargetContext(label: "确认订单", containerContext: "¥199")
     #expect(
       await a.resolveConfirmation(actionID: c.actionID, approved: true, liveContext: changed).status
         == .staleObservation)
     #expect(await executor.calls == 0)
-    let next = command()
+    let next = risky("confirm")
     _ = await a.submit(next, liveContext: original)
     #expect(
       await a.resolveConfirmation(actionID: next.actionID, approved: true, liveContext: original).status == .executed)
@@ -184,6 +195,8 @@ struct SkydiveExecutionTests {
     let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let a = MacExecutionArbiter(executor: RecordingDesktop())
+    let annotations = Mutex<[DesktopAnnotation]>([])
+    await a.setOnAnnotation { mark in annotations.withLock { $0.append(mark) } }
     let bridge = try LokiControlBridge(baseDirectory: root) { _, action in
       guard case .desktop(let desktop) = action else { return .init(exitCode: 1) }
       return await a.control(desktop) { #"{"observationID":42}"# }
@@ -194,6 +207,10 @@ struct SkydiveExecutionTests {
       let data = try await run(bridge.executableURL, env, args, input: input)
       return try JSONDecoder().decode(type, from: data)
     }
+    let input = Data(#"{"rect":[1,2,3,4],"label":"Next","style":"spotlight"}"#.utf8)
+    let ack = try await cli([String: Bool].self, ["annotate", "--stdin"], input: input)
+    #expect(ack["ok"] == true)
+    #expect(annotations.withLock { $0.first?.style } == .spotlight)
     let status = try await cli(DesktopStatus.self, ["status", "--json"])
     let obs = try await cli([String: Int].self, ["observe", "--json"])
     #expect(obs["observationID"] == 42)

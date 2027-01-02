@@ -111,7 +111,7 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
             let value = text ?? last
             if final || failure != nil {
                 finishing[generation] = nil
-                if !value.isEmpty { sink.yield(.userTranscriptFinal(value)) }
+                sink.yield(.userTranscriptFinal(value))
                 if let failure, value.isEmpty { sink.yield(.error(failure)) }
             } else {
                 finishing[generation] = (previous, value)
@@ -124,7 +124,7 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
             partial = text
         }
         if final || failure != nil {
-            if !partial.isEmpty { sink.yield(.userTranscriptFinal(partial)) }
+            sink.yield(.userTranscriptFinal(partial))
             if let failure { sink.yield(.error(failure)) }
             task = nil
             request = nil
@@ -176,7 +176,7 @@ public actor LocalSpeechDuplexBackend: DuplexVoiceBackend {
     private func expire(_ id: UInt64) {
         guard let (task, text) = finishing.removeValue(forKey: id) else { return }
         task.cancel()
-        if !text.isEmpty { sink.yield(.userTranscriptFinal(text)) }
+        sink.yield(.userTranscriptFinal(text))
     }
 
     // AVSpeechSynthesizer owns the FIFO of completed utterances. Keep only

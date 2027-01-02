@@ -15,7 +15,6 @@ public struct SkydiveVoiceConfig: Codable, Sendable, Equatable {
     public var preBufferMs: Int
     public var localeIdentifier: String
     public var controlModeRaw: String
-    public var fastPathEnabled: Bool
     public var globalHotkeyEnabled: Bool
     public var showScreenBorder: Bool
     public var showAnimatedCursor: Bool
@@ -24,7 +23,7 @@ public struct SkydiveVoiceConfig: Codable, Sendable, Equatable {
     public init(provider: SkydiveVoiceProvider = .localSpeech, openAIModel: String = "gpt-realtime",
                 geminiModel: String = "gemini-2.5-flash-native-audio-preview", voiceName: String = "",
                 vadThreshold: Double = 0.015, preBufferMs: Int = 250, localeIdentifier: String = Locale.current.identifier,
-                controlModeRaw: String = "fullControl", fastPathEnabled: Bool = true, globalHotkeyEnabled: Bool = true,
+                controlModeRaw: String = "fullControl", globalHotkeyEnabled: Bool = true,
                 showScreenBorder: Bool = true, showAnimatedCursor: Bool = true, scopedBundleID: String? = nil) {
         self.provider = provider
         self.openAIModel = openAIModel
@@ -34,7 +33,6 @@ public struct SkydiveVoiceConfig: Codable, Sendable, Equatable {
         self.preBufferMs = preBufferMs
         self.localeIdentifier = localeIdentifier
         self.controlModeRaw = controlModeRaw
-        self.fastPathEnabled = fastPathEnabled
         self.globalHotkeyEnabled = globalHotkeyEnabled
         self.showScreenBorder = showScreenBorder
         self.showAnimatedCursor = showAnimatedCursor
@@ -52,7 +50,6 @@ public struct SkydiveVoiceConfig: Codable, Sendable, Equatable {
         preBufferMs = try values.decodeIfPresent(Int.self, forKey: .preBufferMs) ?? preBufferMs
         localeIdentifier = try values.decodeIfPresent(String.self, forKey: .localeIdentifier) ?? localeIdentifier
         controlModeRaw = try values.decodeIfPresent(String.self, forKey: .controlModeRaw) ?? controlModeRaw
-        fastPathEnabled = try values.decodeIfPresent(Bool.self, forKey: .fastPathEnabled) ?? fastPathEnabled
         globalHotkeyEnabled = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeyEnabled) ?? globalHotkeyEnabled
         showScreenBorder = try values.decodeIfPresent(Bool.self, forKey: .showScreenBorder) ?? showScreenBorder
         showAnimatedCursor = try values.decodeIfPresent(Bool.self, forKey: .showAnimatedCursor) ?? showAnimatedCursor

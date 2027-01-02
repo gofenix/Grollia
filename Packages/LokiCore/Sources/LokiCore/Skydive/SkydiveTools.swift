@@ -8,11 +8,9 @@ extension SkydiveCoordinator {
       var properties: JSONMap = [:]
       for key in required + optional {
         switch key {
-        case "stepNumber", "interStepDelayMs", "targetPID", "generation", "observationID", "afterSeconds", "expectedRevision": properties[key] = ["type":"integer"]
+        case "stepNumber", "targetPID", "generation", "observationID", "afterSeconds", "expectedRevision": properties[key] = ["type":"integer"]
         case "ttlSeconds", "pointX", "pointY", "scrollDeltaY": properties[key] = ["type":"number"]
-        case "steps":
-          let step = tool("step", "", ["kind"], fields)
-          properties[key] = ["type":"array", "items":try! parseMap(step.parametersJSON)]
+        case "background": properties[key] = ["type":"boolean"]
         case "rect", "targetBounds", "keyCombo": properties[key] = ["type":"array","items":["type":key == "keyCombo" ? "string":"number"]]
         default: properties[key] = ["type":"string"]
         }
@@ -22,13 +20,14 @@ extension SkydiveCoordinator {
     }
     return [
       tool("desktop_observe", "Inspect current Mac desktop and get generation and observationID"),
-      tool("desktop_act", "One action: axClick, axFocus, axSetText, axScroll, pointerClick, pointerDoubleClick, pointerRightClick, pointerScroll, typeText, keyCombo or openApp",
+      tool("desktop_act", "One action: axClick, axFocus, axSetText, axScroll, pointerClick, pointerDoubleClick, pointerRightClick, pointerScroll, typeText, keyCombo or openApp. Use targetBundleID/targetPID for background AX and declaredRisk for confirmation.",
         ["generation","observationID","kind"], fields),
-      tool("desktop_act_sequence", "Execute 1–20 desktop actions using one observation",
-        ["generation","observationID","steps"], ["sequenceID","interStepDelayMs"]),
+      tool("desktop_set_mode", "Switch to fullControl, backgroundOnly or guideOnly at the user's request", ["mode"]),
       tool("desktop_annotate", "Mark [left,top,right,bottom] in screen points, even in guide mode",
         ["rect","label"], ["stepNumber","style","ttlSeconds"]),
       tool("desktop_hold", "Stop actions until the user explicitly resumes"),
+      tool("run_ptc", "Give Pi a goal or Python/shell script composing loki-ctl calls, optionally as a background job",
+        [], ["goal","script","background"]),
       tool("job_start", "Start a background Pi job", ["goal"], ["priority"]),
       tool("job_list", "List this conversation's jobs"),
       tool("job_steer", "Correct a job", ["id","note"], ["expectedRevision"]),
@@ -60,26 +59,29 @@ extension SkydiveCoordinator {
       switch name {
       case "desktop_observe": action = .desktop(.observe)
       case "desktop_annotate":
-        guard let rect = args["rect"] as? [Double], rect.count == 4, rect[2] > rect[0], rect[3] > rect[1]
-        else { throw VoiceError.invalidPayload }
-        let mark = DesktopAnnotation(rect: rect, label: try text("label"), stepNumber: args["stepNumber"] as? Int,
-          style: .init(rawValue: args["style"] as? String ?? "") ?? .callout,
-          ttlSeconds: min(30, max(0.5, args["ttlSeconds"] as? Double ?? 5)))
-        await arbiter.emitAnnotation(mark)
-        return #"{"ok":true}"#
-      case "desktop_act_sequence":
-        guard var steps = args["steps"] as? [JSONMap], (1...20).contains(steps.count),
-          await arbiter.latestObservationID > 0 else { throw VoiceError.invalidPayload }
-        for i in steps.indices {
-          steps[i]["actionID"] = steps[i]["actionID"] ?? UUID().uuidString
-          steps[i]["generation"] = steps[i]["generation"] ?? args["generation"]
-          steps[i]["observationID"] = steps[i]["observationID"] ?? args["observationID"]
+        action = .desktop(.annotate(try JSONDecoder().decode(DesktopAnnotation.self, from: Data(input.utf8))))
+      case "desktop_set_mode":
+        guard let mode = SkydiveControlMode(rawValue: try text("mode")) else { throw VoiceError.invalidPayload }
+        await setControlMode(mode)
+        return try jsonString(["mode": mode.rawValue])
+      case "run_ptc":
+        guard args["goal"] != nil || args["script"] != nil,
+          args["background"] == nil || args["background"] is Bool else { throw VoiceError.invalidPayload }
+        let task = try ["goal", "script"].compactMap { key in
+          args[key] == nil ? nil : key + ": " + (try text(key))
+        }.joined(separator: "\n")
+        let prompt = """
+          Run a short Python or shell script in one turn. Use only loki-ctl desktop observe|act --stdin|annotate --stdin|hold for desktop access.
+          Echo generation and observationID, declare irreversible risks, and stop on hold, generation change, error or non-executed receipt.
+          Use loki-ctl job|watch|remind|silent as needed.
+          \(task)
+          """
+        if args["background"] as? Bool == true {
+          action = .jobStart(goal: prompt, priority: nil)
+        } else {
+          guard store.send(prompt, in: thread, preservingDraft: true) else { throw VoiceError.disconnected }
+          return #"{"ok":true,"dispatched":true}"#
         }
-        args["steps"] = steps
-        args["sequenceID"] = args["sequenceID"] ?? UUID().uuidString
-        let sequence = try JSONDecoder().decode(DesktopActionSequence.self, from: JSONSerialization.data(withJSONObject: args))
-        let receipt = await arbiter.submitSequence(sequence) { _ in nil }
-        return String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self)
       case "desktop_act":
         if args["actionID"] == nil { args["actionID"] = UUID().uuidString }
         let command = try JSONDecoder().decode(DesktopCommand.self, from: JSONSerialization.data(withJSONObject: args))

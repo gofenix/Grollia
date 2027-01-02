@@ -49,6 +49,7 @@ extension SessionStore {
 
     switch action {
     case .desktop(let desktop):
+      if case .annotate = desktop, skydiveThreadID == nil { return fail("No active desktop canvas") }
       if let skydiveThreadID {
         guard owner.threadID == skydiveThreadID else { return fail("Desktop belongs to another thread") }
         if case .resume = desktop { return fail("Resume from the floating panel") }

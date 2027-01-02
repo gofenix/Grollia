@@ -65,7 +65,8 @@ private actor TestDesktop: DesktopActionExecuting {
 }
 
 @MainActor struct SkydiveCoordinatorTests {
-  private func fixture(runtime: RuntimeKind = .pi, _ body: @MainActor (SkydiveCoordinator, TestAudio, TestVoice, TestFrames, TestDesktop, ChatThread) async throws -> Void) async throws {
+  private func fixture(runtime: RuntimeKind = .pi, provider: SkydiveVoiceProvider = .openAIRealtime,
+    _ body: @MainActor (SkydiveCoordinator, TestAudio, TestVoice, TestFrames, TestDesktop, ChatThread) async throws -> Void) async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -77,7 +78,7 @@ private actor TestDesktop: DesktopActionExecuting {
     thread.binaryPath = "/usr/bin/false"
     let audio = TestAudio(), voice = TestVoice(), frames = TestFrames(), desktop = TestDesktop()
     let screen = MacScreenPerception(source: frames, readAX: { .init() }, changes: { AsyncStream { $0.finish() } })
-    let c = try SkydiveCoordinator(store: store, threadID: thread.id, config: .init(provider: .openAIRealtime),
+    let c = try SkydiveCoordinator(store: store, threadID: thread.id, config: .init(provider: provider),
       audio: audio, backend: voice, screen: screen, arbiter: .init(executor: desktop))
     #expect(await audio.starts == 0)
     #expect(await frames.starts == 0)
@@ -95,7 +96,7 @@ private actor TestDesktop: DesktopActionExecuting {
     try await fixture { c, audio, voice, frames, _, _ in
       #expect(await audio.starts == 1)
       #expect(await frames.ids == [42, 43])
-      #expect(await voice.names.count == 12)
+      #expect(await voice.names.count == 13)
       let observe = try #require(c.store.desktopObserveHandler)
       let first = try await observe()
       let second = try await observe()
@@ -108,10 +109,12 @@ private actor TestDesktop: DesktopActionExecuting {
   @Test func interruption() async throws {
     try await fixture { c, _, voice, _, _, _ in
       let event = DuplexAudioEvent.bargeIn(audioEndMs: 91, itemID: "a", preBufferedPCM: Data([1,2]))
+      let start = ContinuousClock.now
       await c.handle(event)
+      #expect(ContinuousClock.now - start < .milliseconds(40))
       #expect(await c.arbiter.state == .softHeld)
       #expect(await voice.trace == ["a:91","AQI="])
-      await c.receive(.userTranscriptFinal(" [noise] "))
+      await c.receive(.userTranscriptFinal("  \n "))
       #expect(await c.arbiter.state == .running)
       await c.handle(event)
       let generation = await c.arbiter.generation
@@ -121,8 +124,10 @@ private actor TestDesktop: DesktopActionExecuting {
       await c.arbiter.recordObservation(1)
       await c.handle(event)
       await c.receive(.userTranscriptFinal("停止。"))
-      #expect(c.phase == .humanHeld)
-      #expect(await c.arbiter.state == .stopped)
+      #expect(c.phase == .listening)
+      #expect(await c.arbiter.state == .replanning)
+      _ = await c.dispatch("desktop_hold", "{}")
+      #expect(await c.arbiter.state == .humanHeld)
     }
   }
 
@@ -135,7 +140,7 @@ private actor TestDesktop: DesktopActionExecuting {
       let frame = try JSONDecoder().decode(MacObservation.self, from: Data(result.utf8))
       var rect: CGRect?
       c.pulse = { bounds, _ in rect = bounds }
-      let args = try jsonString(["kind":"pointerClick","generation":await c.arbiter.generation,"observationID":frame.observationID])
+      let args = try jsonString(["kind":"pointerClick","declaredRisk":"delete","generation":await c.arbiter.generation,"observationID":frame.observationID])
       await c.receive(.toolCall(callID: "3", name: "desktop_act", argumentsJSON: args))
       for _ in 0..<100 where c.pending == nil { await Task.yield() }
       #expect(rect == CGRect(x: 4, y: 5, width: 26, height: 35))
@@ -151,7 +156,9 @@ private actor TestDesktop: DesktopActionExecuting {
     try await fixture { c, audio, voice, _, desktop, _ in
       for reason in [PreemptReason.doubleEsc, .humanMouseMove, .humanClickOrKey] {
         let old = await c.arbiter.generation
+        let start = ContinuousClock.now
         await c.takeover(reason)
+        #expect(ContinuousClock.now - start < .milliseconds(50))
         #expect(c.phase == .humanHeld)
         await c.receive(.userTranscriptFinal(""))
         #expect(c.phase == .humanHeld)
@@ -166,33 +173,30 @@ private actor TestDesktop: DesktopActionExecuting {
     }
   }
 
-  @Test func localDirectAndFastPath() async throws {
-    try await fixture(runtime: .local) { c, _, voice, _, desktop, thread in
-      #expect(c.phase == .listening)
-      #expect(Set(await voice.names) == ["desktop_observe","desktop_act","desktop_act_sequence","desktop_annotate","desktop_hold"])
-      await desktop.mutate()
-      let before = thread.orderedMessages.count
-      let start = ContinuousClock.now
-      await c.receive(.userTranscriptFinal("打开 Safari"))
-      print("Coordinator fast path (stub executor): \(start.duration(to: .now))")
-      #expect(await desktop.calls == 1)
-      #expect(c.fastPathBadge?.hasSuffix("ms · 打开 Safari") == true)
-      #expect(thread.orderedMessages.count == before)
-      await c.receive(.toolCall(callID: "duplicate", name: "desktop_act", argumentsJSON: "{}"))
-      #expect(await voice.outputs["duplicate"]?.contains("skipped") == true)
+  @Test func localTranscriptReachesModel() async throws {
+    try await fixture(provider: .localSpeech) { c, _, _, _, desktop, thread in
       await c.handle(.bargeIn(audioEndMs: 0, itemID: nil, preBufferedPCM: Data()))
-      await c.receive(.userTranscriptFinal("刷新"))
-      #expect(await desktop.calls == 2)
-      await c.handle(.speechStarted(preBufferedPCM: Data(), timestampMs: 0))
+      await c.receive(.userTranscriptFinal("嗯"))
+      #expect(thread.orderedMessages.last(where: { $0.role == .user })?.text.hasPrefix("嗯\n") == true)
+      #expect(await desktop.calls == 0)
+    }
+  }
+
+  @Test func noLocalIntentRouting() async throws {
+    try await fixture(runtime: .local) { c, _, voice, _, desktop, _ in
+      #expect(Set(await voice.names) == ["desktop_observe","desktop_act","desktop_set_mode","desktop_annotate","desktop_hold"])
+      await c.receive(.userTranscriptFinal("打开 Safari"))
       await c.receive(.userTranscriptDelta("别动"))
-      #expect(c.phase == .humanHeld)
+      #expect(c.phase == .listening)
+      #expect(await desktop.calls == 0)
     }
   }
 
   @Test func guideAndBackground() async throws {
     try await fixture { c, _, _, _, desktop, _ in
       await desktop.mutate()
-      await c.setControlMode(.guideOnly)
+      _ = await c.dispatch("desktop_set_mode", #"{"mode":"guideOnly"}"#)
+      #expect(c.controlMode == .guideOnly)
       var mark: DesktopAnnotation?
       c.annotation = { mark = $0 }
       _ = await c.dispatch("desktop_annotate", #"{"rect":[1,2,3,4],"label":"Next"}"#)
@@ -207,7 +211,8 @@ private actor TestDesktop: DesktopActionExecuting {
       }
       let guide = try await act("pointerClick")
       #expect(guide == .rejected)
-      await c.setControlMode(.backgroundOnly)
+      _ = await c.dispatch("desktop_set_mode", #"{"mode":"backgroundOnly"}"#)
+      #expect(await c.arbiter.controlMode == .backgroundOnly)
       let pointer = try await act("pointerClick")
       #expect(pointer == .rejected)
       let ax = try await act("axClick")
@@ -216,20 +221,30 @@ private actor TestDesktop: DesktopActionExecuting {
     }
   }
 
-  @Test func sequenceBargeIn() async throws {
+  @Test func ptcDispatch() async throws {
+    try await fixture { c, _, voice, _, _, thread in
+      #expect(await voice.names.contains("run_ptc"))
+      #expect(await c.dispatch("run_ptc", "{}").contains("error"))
+      _ = await c.dispatch("run_ptc", #"{"goal":"Find Next","background":true}"#)
+      let job = try #require(c.store.colleagueListJobs(in: thread).first)
+      #expect(job.prompt.contains("Find Next"))
+      #expect(job.prompt.contains("loki-ctl desktop"))
+      _ = await c.dispatch("run_ptc", #"{"script":"loki-ctl desktop observe","background":false}"#)
+      #expect(thread.orderedMessages.last(where: { $0.role == .user })?.text.contains("script: loki-ctl desktop observe") == true)
+    }
+  }
+
+  @Test func bargeInStopsScriptActions() async throws {
     try await fixture { c, _, _, _, desktop, _ in
-      await desktop.mutate()
       _ = await c.dispatch("desktop_observe", "{}")
       let status = await c.arbiter.status()
-      let args = try jsonString(["generation":status.generation,"observationID":status.latestObservationID,
-        "steps":[["kind":"axClick"],["kind":"axClick"]],"interStepDelayMs":500])
-      let task = Task { await c.dispatch("desktop_act_sequence", args) }
-      for _ in 0..<100 where await desktop.calls == 0 { try await Task.sleep(for: .milliseconds(2)) }
+      let command = DesktopCommand(generation: status.generation, observationID: status.latestObservationID, kind: .axClick)
       await c.handle(.bargeIn(audioEndMs: 0, itemID: nil, preBufferedPCM: Data()))
-      let receipt = try JSONDecoder().decode(DesktopSequenceReceipt.self, from: Data(await task.value.utf8))
-      #expect(receipt.completedSteps == 1)
-      #expect(receipt.stoppedEarlyReason != nil)
-      #expect(await desktop.calls == 1)
+      let result = await c.arbiter.control(.act(command), observe: c.store.desktopObserveHandler)
+      let receipt = try JSONDecoder().decode(DesktopActionReceipt.self, from: Data(result.output.utf8))
+      #expect(receipt.status == .staleGeneration)
+      #expect(await desktop.calls == 0)
+      #expect(desktop.releases.withLock { $0 } == 1)
     }
   }
 }
